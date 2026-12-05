@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { highlight } from "$lib/components/editor/highlighter";
+	import { highlight } from "$lib/highlight/highlighter";
 	import {
 		rosePine,
 		rosePineDawn,
 		themeToCssVars,
 		type Theme
-	} from "$lib/components/editor/themes";
+	} from "$lib/highlight/themes";
 
 	type Props = {
 		code: string;

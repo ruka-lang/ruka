@@ -2,64 +2,60 @@
 	import ExampleViewer from "$lib/components/ExampleViewer.svelte";
 	import CodeBlock from "$lib/components/ui/codeBlock.svelte";
 	import { Button } from "$lib/components/ui";
-	import { pickExamples } from "$lib/playground/landingExamples";
-
-	const examples = pickExamples();
+	import { examples } from "$lib/examples";
 
 	const snippets = {
 		inference: `\
-let name   = "Ruka"
+let name = "Ruka"
 let answer = 42
-let lookup = (key: string) -> ?(int) do ...`,
+var scores: [..]int = .{}
+scores.push(answer)            // [..]int, from the annotation`,
 
 		expressions: `\
-let label = "pass" if score >= 60 else "fail"
+let label = if score >= 60 => "pass" else => "fail"
 
-let grade = match score with
-    90..=100 do "A"
-    80..=89  do "B"
-    else        "C"
-end`,
+let grade = match score {
+    90..=100 => "A"
+    80..=89 => "B"
+    else => "C"
+}`,
 
-		modes: `\
-let @private = ..              // private / local
-let consume  = (&buf) do ..    // takes ownership; mutable
-let fast     = ($data) do ..   // copied to stack; mutable
-let repeat   = (*n) do ..      // n is borrowed; mutable
-let work = () do
-    let counter = 0           // mutable by default at runtime scope
-    let #lut = build_table()  // forced compile-time evaluation
-end`,
+		control: `\
+const fill = (var buf: [..]u8, byte: u8) {   // in-out parameter
+    buf.push(byte)
+}
 
-		behaviours: `\
-let shape = behaviour {
-    area(self):      () -> f64
+local var scratch: [64]u8 = ...              // guaranteed on the stack
+const close (move self) = () { ... }         // consumes its receiver
+const table = build_table()                  // evaluated at compile time`,
+
+		interfaces: `\
+const shape = interface {
+    area(self): () -> f64
     perimeter(self): () -> f64
 }
 
-let describe = (s: shape) do
-    ruka.println("area=\${s.area()}")
-end`,
+const describe = (s: shape) {
+    println("area = {s.area()}")
+}`,
 
 		patterns: `\
-let (x, y)        = point   // tuple destructuring
-let {name, age}   = person  // record destructuring
+let .{x, y} = point                  // record destructuring
+let .{quot, rem} = divmod(7, 2)
 
-if some(name) = lookup(id) do
-    ruka.println("hello, \${name}")
-end
+if some(name) = lookup(id) {
+    println("hello, {name}")
+}
 
-for ok(row) in rows do
-    handle(row)    // rows that don't match ok(_) are skipped
-end`,
+for ok(row) in rows => handle(row)   // non-matching rows are skipped`,
 
 		testing: `\
-let @add = (a, b) do a + b
+const add = (a: int, b: int): int => a + b
 
-test addition = () do
-    ruka.expect_eq(add(1, 2), 3)
-    ruka.expect_eq(add(0, 0), 0)
-end`
+test "add combines two numbers" {
+    std.testing.expect_eq(add(1, 2), 3)
+    std.testing.expect_eq(add(0, 0), 0)
+}`
 	};
 </script>
 
@@ -75,16 +71,14 @@ end`
 			control when needed. Write what you mean; let the compiler fill in the rest.
 		</p>
 		<div class="hero-actions">
-			<Button variant="primary" href="/playground">Open the playground</Button>
-			<Button variant="ghost" href="/reference">Read the reference</Button>
+			<Button variant="primary" href="/reference">Read the reference</Button>
+			<Button variant="ghost" href="/grammar">Browse the grammar</Button>
 		</div>
 	</header>
 
 	<section class="examples" aria-labelledby="examples-heading">
-		<h2 id="examples-heading" class="section-title">Try it</h2>
-		<p class="section-lede">
-			Pick an example to run it in-browser.
-		</p>
+		<h2 id="examples-heading" class="section-title">A taste</h2>
+		<p class="section-lede">Pick an example to see the program and what it prints.</p>
 		<ExampleViewer height="400px" {examples} />
 	</section>
 
@@ -108,8 +102,8 @@ end`
 				<div class="feature-meta">
 					<h3 class="feature-title">Expression-based</h3>
 					<p class="feature-desc">
-						<code>if</code>, <code>match</code>, loops and blocks all produce values. The same forms work everywhere an expression
-						is expected.
+						<code>if</code>, <code>match</code>, loops and blocks all produce values. The
+						same forms work everywhere an expression is expected.
 					</p>
 				</div>
 				<div class="feature-code"><CodeBlock code={snippets.expressions} /></div>
@@ -117,32 +111,35 @@ end`
 
 			<div class="feature">
 				<div class="feature-meta">
-					<h3 class="feature-title">Opt-in control with modes</h3>
+					<h3 class="feature-title">Opt-in control</h3>
 					<p class="feature-desc">
-						Five symbol prefixes cover mutability, ownership transfer, stack
-						allocation, locality, and compile-time evaluation. They apply anywhere a name is introduced.
+						Values are garbage collected and immutable by default. One keyword each opts
+						into mutation (<code>var</code>), stack storage (<code>local</code>),
+						ownership transfer (<code>move</code>), or compile-time evaluation (<code
+							>const</code
+						>).
 					</p>
 				</div>
-				<div class="feature-code"><CodeBlock code={snippets.modes} /></div>
+				<div class="feature-code"><CodeBlock code={snippets.control} /></div>
 			</div>
 
 			<div class="feature">
 				<div class="feature-meta">
-					<h3 class="feature-title">Behaviours</h3>
+					<h3 class="feature-title">Interfaces</h3>
 					<p class="feature-desc">
-						A behaviour declares a set of method signatures. Any type whose methods
-						cover those signatures satisfies it — no <code>implements</code> declaration
-						needed. Dispatch is static, monomorphised at each call site.
+						An interface declares a set of method signatures. Any type whose methods cover
+						them satisfies it, with no <code>implements</code> declaration. Use one as a constraint
+						for static dispatch, or as a type for dynamic dispatch.
 					</p>
 				</div>
-				<div class="feature-code"><CodeBlock code={snippets.behaviours} /></div>
+				<div class="feature-code"><CodeBlock code={snippets.interfaces} /></div>
 			</div>
 
 			<div class="feature">
 				<div class="feature-meta">
 					<h3 class="feature-title">Patterns everywhere</h3>
 					<p class="feature-desc">
-						Patterns destructure values and works in any declaration. Patterns slot directly into
+						Patterns destructure values in any declaration. Patterns slot directly into
 						<code>if</code>, <code>while</code>, and <code>for</code> — no nested
 						<code>match</code> required.
 					</p>
@@ -154,9 +151,9 @@ end`
 				<div class="feature-meta">
 					<h3 class="feature-title">Built-in testing</h3>
 					<p class="feature-desc">
-						<code>test</code> declarations live alongside the code they test and can call
-						<code>local</code> declarations directly. They are compiled out entirely in
-						release builds — no runtime cost in production.
+						<code>test</code> blocks live alongside the code they test and can use
+						<code>private</code> declarations directly. They are compiled out entirely in release
+						builds — no runtime cost in production.
 					</p>
 				</div>
 				<div class="feature-code"><CodeBlock code={snippets.testing} /></div>

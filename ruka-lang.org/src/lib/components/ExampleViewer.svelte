@@ -1,76 +1,24 @@
 <script lang="ts">
 	import { untrack } from "svelte";
-	import Editor from "$lib/components/editor/index.svelte";
-	import Terminal from "$lib/components/terminal/index.svelte";
 	import { Card, Select } from "$lib/components/ui";
-	import { runSource } from "$lib/playground/driver";
-	import type { LandingExample } from "$lib/playground/landingExamples";
+	import CodeBlock from "$lib/components/ui/codeBlock.svelte";
+	import type { Example } from "$lib/examples";
 
 	type Props = {
-		examples: LandingExample[];
-		// Editor height is fixed but configurable per consumer — landing wants a
-		// taller window than an inline doc snippet would.
+		examples: Example[];
+		// Fixed pane height so switching examples doesn't shift the page.
 		height?: string;
 	};
 
 	let { examples, height = "20rem" }: Props = $props();
 
-	// Initial selection is the first example; subsequent changes are driven
-	// by `loadAndRun`. `untrack` tells Svelte we deliberately want only the
-	// initial prop value, not a reactive subscription.
+	// Only the initial prop value matters here; later changes come from the select.
 	let selectedId = $state(untrack(() => examples[0]?.id ?? ""));
-	let source = $state(untrack(() => examples[0]?.source ?? ""));
-	let status: "idle" | "running" | "error" | "ok" = $state("idle");
-	let terminal: Terminal | undefined = $state();
 
-	const options = $derived(examples.map((ex) => ({ value: ex.id, label: ex.label })));
-
-	function loadAndRun(id: string) {
-		const example = examples.find((ex) => ex.id === id);
-		if (!example) return;
-
-		selectedId = id;
-		source = example.source;
-
-		runExample();
-	}
-
-	async function runExample() {
-		if (!terminal) return;
-
-		status = "running";
-		terminal.clear();
-
-		// Featured examples are curated to be non-interactive; if one happens to
-		// request input we resolve with an empty string and let any subsequent
-		// runtime error surface in the terminal rather than hanging the UI.
-		const result = await runSource(source, {
-			onStdout: (text) => terminal?.write(text),
-			onStderr: (text) => terminal?.writeErr(text),
-			requestInput: () => Promise.resolve("")
-		});
-
-		if (result.ok) {
-			status = "ok";
-		} else {
-			status = "error";
-			terminal.writeErr(
-				"Error" +
-					(result.line ? ` (line ${result.line})` : "") +
-					": " +
-					result.message +
-					"\n"
-			);
-		}
-	}
-
-	$effect(() => {
-		// Auto-run once the terminal mounts, using whatever example is currently
-		// selected. Subsequent selections route through `loadAndRun` directly.
-		if (terminal && status === "idle" && source) {
-			runExample();
-		}
-	});
+	const options = $derived(
+		examples.map((example) => ({ value: example.id, label: example.label }))
+	);
+	const selected = $derived(examples.find((example) => example.id === selectedId));
 </script>
 
 <div class="example-viewer">
@@ -79,19 +27,26 @@
 			ariaLabel="Select example"
 			value={selectedId}
 			{options}
-			onChange={loadAndRun}
+			onChange={(id: string) => (selectedId = id)}
 		/>
 	</header>
 
-	<div class="split">
-		<Card padded={false}>
-			<Editor value={source} readonly {height} ariaLabel="Example source" />
-		</Card>
+	{#if selected}
+		<div class="split" style:--pane-height={height}>
+			<Card padded={false}>
+				<div class="pane">
+					<CodeBlock code={selected.source} />
+				</div>
+			</Card>
 
-		<Card padded={false}>
-			<Terminal bind:this={terminal} {status} maxHeight={height} />
-		</Card>
-	</div>
+			<Card padded={false}>
+				<div class="pane output" aria-label="Program output">
+					<div class="output-title">Output</div>
+					<pre>{selected.output}</pre>
+				</div>
+			</Card>
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -113,8 +68,40 @@
 		align-items: stretch;
 	}
 
-	/* Stack the panes on narrow screens — side-by-side becomes unreadable
-	 * once each column drops below ~360px. */
+	.pane {
+		height: var(--pane-height);
+		overflow: auto;
+	}
+
+	/* Let the code block fill its card instead of drawing a second frame. */
+	.pane :global(.ruka-code) {
+		margin: 0;
+		border: none;
+		border-radius: 0;
+		min-height: 100%;
+	}
+
+	.output {
+		padding: 16px;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.output-title {
+		font-size: var(--fs-sm);
+		color: var(--fg-muted);
+	}
+
+	.output pre {
+		margin: 0;
+		font-family: var(--font-mono);
+		white-space: pre-wrap;
+		color: var(--fg);
+	}
+
+	/* Stack the panes on narrow screens; side by side is unreadable once each
+	 * column drops below ~360px. */
 	@media (max-width: 800px) {
 		.split {
 			grid-template-columns: 1fr;

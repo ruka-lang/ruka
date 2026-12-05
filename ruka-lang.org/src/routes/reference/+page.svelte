@@ -1,1430 +1,1195 @@
+<!-- Generated from docs/reference.md by scripts/generate-docs.ts. Do not edit by hand. -->
 <script lang="ts">
 	import DocsShell, { type TocSection } from "$lib/components/DocsShell.svelte";
 	import CodeBlock from "$lib/components/ui/codeBlock.svelte";
 
 	const sections: TocSection[] = [
-		{ id: "comments", title: "Comments" },
-		{ id: "names", title: "Names" },
-		{ id: "declarations", title: "Declarations" },
-		{ id: "modes", title: "Modes" },
-		{ id: "literals", title: "Literals" },
-		{ id: "builtin-types", title: "Built-in types" },
-		{ id: "operators", title: "Operators" },
-		{ id: "casting", title: "Casting" },
-		{ id: "patterns", title: "Patterns" },
-		{ id: "control-flow", title: "Control flow" },
-		{ id: "match", title: "Match" },
-		{ id: "functions", title: "Functions" },
-		{ id: "closures", title: "Closures" },
-		{ id: "named-params", title: "Named parameters" },
-		{ id: "records-variants", title: "Records & variants" },
-		{ id: "methods", title: "Methods & members" },
-		{ id: "inference", title: "Type inference" },
-		{ id: "behaviours", title: "Behaviours" },
-		{ id: "comprehensions", title: "Comprehensions" },
-		{ id: "files", title: "Files & imports" },
-		{ id: "bouquets", title: "Bouquets" },
-		{ id: "tests", title: "Tests" },
-		{ id: "comptime", title: "Compile-time evaluation" },
-		{ id: "ruka-module", title: "The ruka module" }
+		{
+			"id": "comments",
+			"title": "Comments",
+			"children": [
+				{
+					"id": "doc-comments",
+					"title": "Doc comments"
+				}
+			]
+		},
+		{
+			"id": "names",
+			"title": "Names"
+		},
+		{
+			"id": "builtins",
+			"title": "Builtins"
+		},
+		{
+			"id": "declarations",
+			"title": "Declarations",
+			"children": [
+				{
+					"id": "file-scope",
+					"title": "File scope"
+				},
+				{
+					"id": "compile-time-values-in-runtime-code",
+					"title": "Compile-time values in runtime code"
+				},
+				{
+					"id": "visibility",
+					"title": "Visibility"
+				}
+			]
+		},
+		{
+			"id": "literals",
+			"title": "Literals",
+			"children": [
+				{
+					"id": "numbers",
+					"title": "Numbers"
+				},
+				{
+					"id": "characters",
+					"title": "Characters"
+				},
+				{
+					"id": "strings",
+					"title": "Strings"
+				},
+				{
+					"id": "multiline-strings",
+					"title": "Multiline strings"
+				},
+				{
+					"id": "booleans-and-void",
+					"title": "Booleans and void"
+				},
+				{
+					"id": "data-literals",
+					"title": "Data literals"
+				}
+			]
+		},
+		{
+			"id": "built-in-types",
+			"title": "Built-in types",
+			"children": [
+				{
+					"id": "numeric-conversions",
+					"title": "Numeric conversions"
+				},
+				{
+					"id": "arrays",
+					"title": "Arrays"
+				},
+				{
+					"id": "strings-1",
+					"title": "Strings"
+				},
+				{
+					"id": "option-and-result",
+					"title": "Option and result"
+				},
+				{
+					"id": "ranges",
+					"title": "Ranges"
+				},
+				{
+					"id": "maps-and-sets",
+					"title": "Maps and sets"
+				}
+			]
+		},
+		{
+			"id": "memory-model",
+			"title": "Memory model",
+			"children": [
+				{
+					"id": "values-and-handles",
+					"title": "Values and handles"
+				},
+				{
+					"id": "mutability-is-deep",
+					"title": "Mutability is deep"
+				},
+				{
+					"id": "var-parameters",
+					"title": "var parameters"
+				},
+				{
+					"id": "shared-references",
+					"title": "Shared references"
+				},
+				{
+					"id": "stack-storage-with-local",
+					"title": "Stack storage with local"
+				},
+				{
+					"id": "moving-ownership",
+					"title": "Moving ownership"
+				},
+				{
+					"id": "qualifier-order",
+					"title": "Qualifier order"
+				}
+			]
+		},
+		{
+			"id": "operators",
+			"title": "Operators",
+			"children": [
+				{
+					"id": "integer-arithmetic",
+					"title": "Integer arithmetic"
+				},
+				{
+					"id": "assignment",
+					"title": "Assignment"
+				}
+			]
+		},
+		{
+			"id": "casting",
+			"title": "Casting"
+		},
+		{
+			"id": "blocks",
+			"title": "Blocks"
+		},
+		{
+			"id": "control-flow",
+			"title": "Control flow",
+			"children": [
+				{
+					"id": "if",
+					"title": "If"
+				},
+				{
+					"id": "while-and-for",
+					"title": "While and for"
+				},
+				{
+					"id": "pattern-conditions",
+					"title": "Pattern conditions"
+				},
+				{
+					"id": "labels-break-and-continue",
+					"title": "Labels, break, and continue"
+				},
+				{
+					"id": "return",
+					"title": "Return"
+				},
+				{
+					"id": "defer-and-errdefer",
+					"title": "Defer and errdefer"
+				}
+			]
+		},
+		{
+			"id": "patterns",
+			"title": "Patterns",
+			"children": [
+				{
+					"id": "destructuring",
+					"title": "Destructuring"
+				},
+				{
+					"id": "as",
+					"title": "as"
+				},
+				{
+					"id": "alternatives-wildcards-and-guards",
+					"title": "Alternatives, wildcards, and guards"
+				},
+				{
+					"id": "mutability-in-patterns",
+					"title": "Mutability in patterns"
+				}
+			]
+		},
+		{
+			"id": "match",
+			"title": "Match"
+		},
+		{
+			"id": "functions",
+			"title": "Functions",
+			"children": [
+				{
+					"id": "parameters",
+					"title": "Parameters"
+				},
+				{
+					"id": "named-parameters",
+					"title": "Named parameters"
+				},
+				{
+					"id": "trailing-functions",
+					"title": "Trailing functions"
+				},
+				{
+					"id": "function-types",
+					"title": "Function types"
+				}
+			]
+		},
+		{
+			"id": "closures",
+			"title": "Closures"
+		},
+		{
+			"id": "records",
+			"title": "Records",
+			"children": [
+				{
+					"id": "building-records",
+					"title": "Building records"
+				},
+				{
+					"id": "inline-records",
+					"title": "Inline records"
+				}
+			]
+		},
+		{
+			"id": "variants",
+			"title": "Variants",
+			"children": [
+				{
+					"id": "tag-values",
+					"title": "Tag values"
+				}
+			]
+		},
+		{
+			"id": "methods-and-associated-functions",
+			"title": "Methods and associated functions",
+			"children": [
+				{
+					"id": "method-values",
+					"title": "Method values"
+				},
+				{
+					"id": "extending-types",
+					"title": "Extending types"
+				},
+				{
+					"id": "files-as-types",
+					"title": "Files as types"
+				}
+			]
+		},
+		{
+			"id": "interfaces",
+			"title": "Interfaces",
+			"children": [
+				{
+					"id": "static-and-dynamic-use",
+					"title": "Static and dynamic use"
+				},
+				{
+					"id": "built-in-interfaces",
+					"title": "Built-in interfaces"
+				},
+				{
+					"id": "derived-methods",
+					"title": "Derived methods"
+				},
+				{
+					"id": "iteration",
+					"title": "Iteration"
+				}
+			]
+		},
+		{
+			"id": "errors",
+			"title": "Errors",
+			"children": [
+				{
+					"id": "propagation",
+					"title": "Propagation"
+				},
+				{
+					"id": "fallbacks",
+					"title": "Fallbacks"
+				},
+				{
+					"id": "unwrapping",
+					"title": "Unwrapping"
+				},
+				{
+					"id": "panics",
+					"title": "Panics"
+				}
+			]
+		},
+		{
+			"id": "type-inference",
+			"title": "Type inference",
+			"children": [
+				{
+					"id": "inferred-compile-time-arguments",
+					"title": "Inferred compile-time arguments"
+				},
+				{
+					"id": "lazy-analysis",
+					"title": "Lazy analysis"
+				}
+			]
+		},
+		{
+			"id": "compile-time-evaluation",
+			"title": "Compile-time evaluation",
+			"children": [
+				{
+					"id": "compile-time-code",
+					"title": "Compile-time code"
+				},
+				{
+					"id": "generics",
+					"title": "Generics"
+				},
+				{
+					"id": "building-types",
+					"title": "Building types"
+				},
+				{
+					"id": "const-if-and-const-for",
+					"title": "const if and const for"
+				},
+				{
+					"id": "reflection",
+					"title": "Reflection"
+				},
+				{
+					"id": "compile-errors",
+					"title": "Compile errors"
+				}
+			]
+		},
+		{
+			"id": "files-imports-and-packages",
+			"title": "Files, imports, and packages",
+			"children": [
+				{
+					"id": "packages",
+					"title": "Packages"
+				}
+			]
+		},
+		{
+			"id": "tests",
+			"title": "Tests"
+		},
+		{
+			"id": "builtin-reference",
+			"title": "Builtin reference"
+		},
+		{
+			"id": "prelude-and-std",
+			"title": "Prelude and std"
+		},
+		{
+			"id": "future-extensions",
+			"title": "Future extensions"
+		}
 	];
 </script>
 
 <svelte:head><title>Reference 💐 Ruka Programming Language</title></svelte:head>
 
 <DocsShell title="Reference" {sections}>
-	<h1>Reference</h1>
-	<p>
-		This page is the language specification. It describes the surface syntax, semantics,
-		and the contract every implementation should satisfy. This document serves as the
-		defacto source of truth when it comes to langauge functionality.
-	</p>
-	<p>
-		Ruka is an opinionated, statically typed programming language. Ruka is garbage
-		collected by default, with modes allowing control over reference lifetimes and
-		mutability; even allowing stack allocation. Ruka uses aggressive bi-directional type
-		inferrence, only requiring explicit annotations to clear up ambiguity. Examples in
-		this document omit type annotations except where the annotation is the point of the
-		example.
-	</p>
+<h1>Reference</h1>
+<p>This page is the language specification. It describes the surface syntax, the semantics, and the contract every implementation must satisfy. It is the source of truth for language behaviour; the <a href="/grammar">grammar</a> is the source of truth for syntax.</p>
+<p>Ruka is a statically typed, garbage-collected language. It aims to be simple to write by default, with more control available when you opt in:</p>
+<ul>
+<li><strong>Garbage collected by default.</strong> Values live wherever the compiler decides. Stack storage (<code>local</code>) is an opt-in, compiler-checked guarantee.</li>
+<li><strong>Inference first.</strong> Types come from how values are used and from the <em>result location</em>, the type the surrounding code expects. Annotations are only needed to resolve ambiguity.</li>
+<li><strong>Types are compile-time values.</strong> Generics are functions with compile-time (<code>const</code>) parameters, and a function that returns a type can be used wherever a type is expected.</li>
+<li><strong>Everything is a record or a variant.</strong> Built-in and user types alike have methods, associated functions, and interface implementations. Type definitions list only data; behaviour is attached separately.</li>
+<li><strong>Opt-in power.</strong> Mutability (<code>var</code>), stack storage (<code>local</code>), ownership transfer (<code>move</code>), and compile-time evaluation (<code>const</code>) are each one keyword, used only where needed.</li>
+</ul>
+<p>Examples omit type annotations except where the annotation is the point of the example.</p>
+<section id="comments">
+<h2 id="comments">Comments</h2>
+<p>Line comments begin with <code>//</code> and run to the end of the line. Block comments are delimited by <code>/*</code> and <code>*/</code> and nest, so code that already contains block comments can be commented out as a whole.</p>
+<CodeBlock code={`// a line comment
+let x = 1   // trailing comments are fine
 
-	<section id="comments">
-		<h2>Comments</h2>
-		<p>
-			Line comments begin with <code>//</code> and run to the end of the line. There are no
-			block comments.
-		</p>
-		<CodeBlock
-			code={`// this is a comment
-let x = 1   // trailing comments are fine`}
-		/>
-	</section>
+/* a block comment
+   /* nested inside another */
+   still commented out */`} />
+<h3 id="doc-comments">Doc comments</h3>
+<p>A <code>/** … */</code> comment documents the declaration that follows it. A <code>/*! … */</code> comment before the first declaration of a file documents the file itself. Doc comments are ignored by the compiler and attached to declarations by tooling.</p>
+<CodeBlock code={`/*! Vector math for 2D points. */
 
-	<section id="names">
-		<h2>Names</h2>
-		<p>
-			Names consist of letters, digits, and underscores; they cannot start with a digit.
-			Casing carries no semantic weight.
-		</p>
-		<CodeBlock
-			code={`let point = record { x: f64, y: f64 }      // type declaration
-let Math  = ruka.import("Math.ruka")       // imported file`}
-		/>
-	</section>
-
-	<section id="declarations">
-		<h2>Declarations</h2>
-		<p>
-			<code>let</code> declarations introduce a name for a variable (runtime) or a constant
-			(compile-time). The right-hand side drives type inference; an explicit annotation is
-			only needed when inference cannot reach the type you want. Names can be shadowed by
-			reusing the same name.
-		</p>
-		<p>
-			By default a declaration may escape its scope: at file scope it is exported as part
-			of the file's public record, and at function scope it may be captured by a closure.
-			Prefixing the name with <code>@</code> makes the name <em>local</em> — non-escaping:
-			at file scope it is private to the file (importers cannot see it), and at function
-			scope it cannot be captured by a closure that outlives the declaring function. See
-			<a href="#closures">Closures</a> for the capture rule.
-		</p>
-		<CodeBlock
-			code={`let answer = 42
-let pi     = 3.14159
-let name   = "Ruka"
-let count: u32 = 0      // annotation pins the integer type
-
-let @cache = ruka.sqrt(2.0)   // file-private; escaping disallowed`}
-		/>
-		<p>
-			<code>let</code>-less declarations are also available to be used as conditionals
-			within <code>if</code> and <code>while</code> expressions, typically used with
-			destructuring.
-		</p>
-		<CodeBlock
-			code={`if some(x) = optional do
-    ...
-end`}
-		/>
-		<p>
-			Runtime variables — those introduced inside a function or block — are mutable by
-			default. File-scope constants are immutable (file scope is declarative and
-			compile-time). To change how values are stored, captured, or evaluated, use a
-			<em>mode prefix</em> directly before the name (no space). See <a href="#modes">Modes</a>.
-		</p>
-		<CodeBlock
-			code={`let fn = () do
-    let count = 0
-    count = count + 1
-end`}
-		/>
-		<h3>Destructuring</h3>
-		<p>
-			A declaration may take any irrefutable <a href="#patterns">pattern</a> on the
-			left-hand side. Destructuring patterns reuse the same shapes as value literals — a
-			tuple pattern is <code>(a, b)</code>, a record pattern is
-			<code>&#123; a, b &#125;</code>.
-		</p>
-		<CodeBlock
-			code={`let (x, y) = (1, 2)         // tuple pattern
-let {x, y} = origin       // record pattern; names must match record fields`}
-		/>
-		<h3>File scope is declarative</h3>
-		<p>
-			A Ruka file's top level holds declarations only — <code>let</code> declarations used
-			for: type definitions, methods, members, behaviours; and <code>test</code>
-			declarations. There are no executable statements at file scope. Every top-level
-			right-hand side is therefore evaluated at compile time.
-		</p>
-	</section>
-
-	<section id="modes">
-		<h2>Modes</h2>
-		<p>
-			Mode prefixes adjust how a value is stored, captured, or evaluated. The same five
-			prefixes apply in declaration, parameter and receiver positions, on record fields,
-			and within patterns.
-		</p>
-		<table>
-			<thead><tr><th>Prefix</th><th>Meaning</th></tr></thead>
-			<tbody>
-				<tr><td><code>*</code></td><td>Borrow. The value may be modified. At function scope, variables are mutable by default — <code>*</code> is only required to allow modification within a following closure, or on parameters and receivers which are immutable by default.</td></tr>
-				<tr><td><code>&amp;</code></td><td>Move + mutable. Ownership transfers into the function; the original declaration is invalid after the call.</td></tr>
-				<tr><td><code>$</code></td><td>Stack + mutable. Stack-allocated; when on a parameter the argument is copied into its stack memory.</td></tr>
-				<tr><td><code>@</code></td><td>Local + mutable. Non-escaping: at file scope the declaration is private to the file; at function scope it cannot be captured by a closure that outlives the declaring function.</td></tr>
-				<tr><td><code>#</code></td><td>Compile-time. The value must be known at compile time. See <a href="#comptime">Compile-time evaluation</a>.</td></tr>
-			</tbody>
-		</table>
-		<CodeBlock
-			code={`let @cache   = ruka.sqrt(2.0)       // local/private
-let consume  = (&buf) do ...        // takes ownership of buf
-let hash     = ($data) do ...       // stack copy
-let repeat   = (*n: uint, msg) do . // n is borrowed and mutable
-let evaluate = (#n: uint, msg) do . // n must be comptime`}
-		/>
-		<p>
-			The <code>#</code> prefix must always be written explicitly when compile-time
-			evaluation is required inside a function body. At file scope, compile-time evaluation
-			is already implicit (every file-scope right-hand side runs at compile time), so
-			<code>#</code> is redundant there and may be omitted.
-		</p>
-		<p>
-			Method receivers follow the same rules as parameters. A plain <code>(self)</code>
-			receiver is immutable — the method cannot modify the receiver. <code>*self</code> is
-			a borrowed receiver; <code>&amp;self</code> consumes the receiver (a destructor-like
-			method) and allows mutation. The other modes are tentatively included:
-			<code>$self</code> and <code>@self</code> are stack-bound and local receivers
-			respectively, both allowing mutation; <code>#self</code> is a compile-time receiver;
-			but are probably not useful. See <a href="#methods">Methods &amp; members</a>.
-		</p>
-
-		<h3>Modes on record fields</h3>
-		<p>
-			Mode prefixes may appear on field declarations in records, variant tags, and behaviour
-			method signatures.
-		</p>
-		<CodeBlock
-			code={`let config = record {
-    width: u32
-    height: u32
-    @cache: f64        // local — private to the declaring file
-    $buf: [u8]         // stack — this field is stack-allocated,
-                       // would require configs to be stored in a stack declaration
-                       // The following are included tentatively; they are probably not useful
-    #max_size: uint    // compile-time — a constant field
-    &handle: resource  // move — accessing this field transfers ownership
-}`}
-		/>
-
-		<h3>Modes in patterns</h3>
-		<p>
-			A mode prefix in a pattern adjusts how a declared name is introduced. The prefix may
-			be written <em>per name</em>:
-		</p>
-		<CodeBlock
-			code={`let (@x, y) = pair           // x is local, y is not
-for (@x, y) in positions do ...`}
-		/>
-		<p>
-			Or written before the <em>pattern as a whole</em>, which distributes the mode to
-			every name in the pattern:
-		</p>
-		<CodeBlock code={`let $(x, y) = pair           // both are stack allocated`} />
-		<p>A per-name mode overrides the distributed mode for that position.</p>
-
-		<h3>Mode composability</h3>
-		<p>
-			Whether multiple mode prefixes may be combined on a single declaration is an
-			<strong>open design question</strong>. A composable system would allow forms such as
-			<code>let *@x = 0</code> (a borrowable local declaration); a single-mode system would
-			require choosing one. This document treats the question as unresolved — examples use
-			at most one mode per declaration.
-		</p>
-	</section>
-
-	<section id="literals">
-		<h2>Literals</h2>
-
-		<h3>Numbers</h3>
-		<p>
-			Integer literals default to <code>int</code>; literals containing a <code>.</code>
-			default to <code>float</code>. The literal text is preserved — <code>2</code> and
-			<code>2.0</code> are different literals. An explicit annotation pins a more specific type.
-		</p>
-		<CodeBlock
-			code={`let a = 42
-let b = 0.5
-let c: u8 = 255   // annotated when a smaller integer type is needed`}
-		/>
-
-		<h3>Characters</h3>
-		<p>
-			A character literal is a single byte wrapped in single quotes; it has type <code>u8</code>.
-			There is no separate <code>char</code> type. Escapes:
-			<code>\n</code>, <code>\t</code>, <code>\r</code>, <code>\\</code>, <code>\'</code>,
-			<code>\"</code>, <code>\0</code>.
-		</p>
-		<CodeBlock
-			code={`let nl = '\\n'
-let q  = '\\''`}
-		/>
-
-		<h3>Strings</h3>
-		<p>
-			Strings are double-quoted and may interpolate any expression with
-			<code>&#36;&#123;…&#125;</code>. Escapes match the character literal set.
-		</p>
-		<CodeBlock
-			code={`let name = "Ruka"
-let s = "hello, \${name}!"`}
-		/>
-
-		<h3>Multiline strings</h3>
-		<p>
-			A multiline string opens with <code>|"</code> on its own line and closes with
-			<code>|"</code> on its own line. Interior lines begin with <code>|</code>; one optional
-			space after the bar is stripped. Interpolation works the same as in single-line strings.
-		</p>
-		<CodeBlock
-			code={`let report =
-    |"
-    | hello \${name}!
-    | line two
-    |"`}
-		/>
-
-		<h3>Booleans &amp; unit</h3>
-		<CodeBlock
-			code={`let yes = true
-let no  = false
-let nothing = ()    // the unit value, type ()`}
-		/>
-
-		<h3>Tuples and arrays</h3>
-		<p>
-			Tuples are heterogeneous fixed-arity; arrays are homogeneous and variable-length.
-			Both literals share the brace/paren shapes used by their type annotations: arrays use
-			<code>&#123; … &#125;</code>, tuples use <code>( …, … )</code>. Tuple literals always
-			contain at least one comma; a single parenthesised expression is just a grouping.
-		</p>
-		<CodeBlock
-			code={`let pair = (1, "one")           // tuple, inferred (int, string)
-let xs   = {1, 2, 3}          // array, inferred [int]
-let prefixed = [u8] {0, 1, 2} // type prefix pins the element type
-let typed: [u8] = {0, 1, 2}   // annotation does the same`}
-		/>
-		<p>
-			In multi-line literals, members may be separated by newlines instead of commas.
-			Commas are only required when two members share a single line.
-		</p>
-		<CodeBlock
-			code={`let xs = {
-    1
-    2
-    3
-}`}
-		/>
-
-		<h3>Records</h3>
-		<p>
-			A record literal is <code>&#123; field = value, … &#125;</code> and the record type
-			is inferred from context. Prefix the literal with the type name when no context is
-			available to drive inference. See <a href="#records-variants">Records &amp; variants</a>
-			for declaration syntax.
-		</p>
-		<CodeBlock
-			code={`let point = record {
-    x: f64
-    y: f64
+/** A point in 2D space. */
+const point = record { x: f64, y: f64 }`} />
+</section>
+<section id="names">
+<h2 id="names">Names</h2>
+<p>Names consist of letters, digits, and underscores and cannot start with a digit. Casing carries no meaning. A name beginning with <code>_</code>, or <code>_</code> alone, marks a value as intentionally unused.</p>
+<p>Keywords cannot be used as names:</p>
+<p><code>and</code> <code>break</code> <code>catch</code> <code>const</code> <code>continue</code> <code>defer</code> <code>else</code> <code>errdefer</code> <code>false</code> <code>for</code> <code>if</code> <code>in</code> <code>interface</code> <code>let</code> <code>local</code> <code>match</code> <code>move</code> <code>not</code> <code>or</code> <code>override</code> <code>private</code> <code>record</code> <code>return</code> <code>self</code> <code>test</code> <code>true</code> <code>var</code> <code>variant</code> <code>while</code></p>
+<p>The built-in type names (<code>int</code>, <code>uint</code>, <code>float</code>, <code>i8</code> … <code>i128</code>, <code>u8</code> … <code>u128</code>, any <code>iN</code>/<code>uN</code>, <code>f32</code>, <code>f64</code>, <code>bool</code>, <code>rune</code>, <code>string</code>, <code>void</code>, <code>never</code>, <code>type</code>) and the constructors <code>some</code>, <code>none</code>, <code>ok</code>, and <code>err</code> are also reserved and cannot be redeclared.</p>
+</section>
+<section id="builtins">
+<h2 id="builtins">Builtins</h2>
+<p>Builtins are functions provided by the compiler, written <code>@name(…)</code>. They cover only what Ruka code cannot express itself: importing, reflection, compile-time file access, and compiler diagnostics. Where it makes sense, a builtin takes its type argument from the result location.</p>
+<CodeBlock code={`const math = @import("math.ruka")
+let small: u8 = @cast(300 / 2)`} />
+<p>The full list is in <a href="#builtin-reference">Builtin reference</a>.</p>
+</section>
+<section id="declarations">
+<h2 id="declarations">Declarations</h2>
+<p>Names are introduced by declarations, parameters, and patterns. There are three declaration keywords:</p>
+<table>
+<thead><tr><th>Keyword</th><th>Evaluated</th><th>Mutable</th></tr></thead>
+<tbody>
+<tr><td><code>const</code></td><td>at compile time</td><td>no</td></tr>
+<tr><td><code>let</code></td><td>at runtime</td><td>no</td></tr>
+<tr><td><code>var</code></td><td>at runtime</td><td>yes</td></tr>
+</tbody>
+</table>
+<CodeBlock code={`const limit = 64              // compile-time constant
+let name = "Ruka"             // runtime, immutable
+var count = 0                 // runtime, mutable
+count = count + 1`} />
+<p>Every declaration must have an initial value. The right-hand side drives inference; an annotation is only needed when inference cannot reach the intended type.</p>
+<CodeBlock code={`let small: u8 = 12
+var total: f64 = 0`} />
+<p>Names may be shadowed anywhere, including in the same block. This is useful for transforming a value through steps.</p>
+<CodeBlock code={`let line = read_line()
+let line = line.trim()`} />
+<p>Unused locals and parameters, and <code>var</code>s that are never mutated, produce warnings, not errors.</p>
+<h3 id="file-scope">File scope</h3>
+<p>A file's top level contains only compile-time declarations and tests: <code>const</code> declarations (or the <code>private</code> and <code>override</code> modifiers, which stand in for <code>const</code>) and <code>test</code> blocks. There are no runtime globals and no executable statements at file scope.</p>
+<CodeBlock code={`const pi_squared = 9.8696
+private cache_size = 256          // private implies const`} />
+<h3 id="compile-time-values-in-runtime-code">Compile-time values in runtime code</h3>
+<p>Values that exist only at compile time, such as types and imported files, must be declared with <code>const</code> inside runtime code. <code>let t = i32</code> in a runtime function is an error. Code that itself runs at compile time (a <code>const</code> initialiser or a compile-time function body) uses <code>let</code> and <code>var</code> normally, and those may hold types. See <a href="#compile-time-evaluation">Compile-time evaluation</a>.</p>
+<h3 id="visibility">Visibility</h3>
+<p>File-scope declarations and record fields are public by default. <code>private</code> makes them visible only within the declaring file. It replaces <code>const</code> on declarations and prefixes field names.</p>
+<CodeBlock code={`const inventory = record {
+    name: string
+    private counts: std.map(string, int)
 }
 
-let make = (p: point) do p
-let p = make({ x = 1.0, y = 2.0 })   // inferred from parameter type
-let q = point { x = 1.0, y = 2.0 }   // explicit when there is no context`}
-		/>
-		<p>
-			A record literal disambiguates from an array literal by the <code>=</code> in each
-			field initialiser. A single-element shape such as <code>&#123; x &#125;</code> is treated
-			as a record shorthand when an enclosing record type is expected, and as an array literal
-			when an array type is expected; if neither context is available it is a compile error.
-		</p>
+private helper = (x: int): int => x * 2`} />
+<p><code>let</code> and <code>var</code> are never visible outside their function, so <code>private</code> does not apply to them.</p>
+</section>
+<section id="literals">
+<h2 id="literals">Literals</h2>
+<h3 id="numbers">Numbers</h3>
+<p>Integers may be written in decimal, hexadecimal (<code>0x</code>), octal (<code>0o</code>), or binary (<code>0b</code>). Floats have a fractional part, an exponent, or both. A single <code>_</code> may separate any two digits.</p>
+<CodeBlock code={`let a = 42
+let million = 1_000_000
+let mask = 0b1111_0000
+let perms = 0o755
+let colour = 0xff_80_00
+let half = 0.5
+let avogadro = 6.022e23
+let tiny = 1e-9`} />
+<p>An integer literal with no other context is an <code>int</code>; a float literal is a <code>float</code>. A literal adapts to its result location when its value fits exactly: <code>1</code> in a float location becomes <code>1.0</code>, while <code>1.5</code> in an integer location or <code>300</code> in a <code>u8</code> location is an error. The same applies to compile-time-known constants.</p>
+<h3 id="characters">Characters</h3>
+<p>A character literal is one Unicode scalar value in single quotes. Its type is <code>rune</code>, unless the result location is an integer type and the value fits, in which case it takes that type.</p>
+<p>Escapes: <code>\n</code>, <code>\t</code>, <code>\r</code>, <code>\\</code>, <code>\'</code>, <code>\"</code>, <code>\0</code>, and <code>\u&#123;…&#125;</code> with one to six hex digits.</p>
+<CodeBlock code={`let newline = '\\n'          // rune
+let smile = '\\u{1F600}'     // rune
+let byte: u8 = 'a'          // u8, since 'a' fits in a byte`} />
+<h3 id="strings">Strings</h3>
+<p>Strings are double-quoted UTF-8 text. Any expression may be interpolated with <code>&#123;…&#125;</code>; the value is converted with its <code>format</code> method (see <a href="#interfaces">Interfaces</a>). A literal brace is written <code>\&#123;</code> or <code>\&#125;</code>. The escapes are those of character literals plus <code>\&#123;</code> and <code>\&#125;</code>.</p>
+<CodeBlock code={`let name = "Ruka"
+let greeting = "hello, {name}!"
+let braces = "\\{not interpolated\\}"`} />
+<h3 id="multiline-strings">Multiline strings</h3>
+<p>A multiline string opens with <code>|"</code> on its own line and closes with <code>|"</code> on its own line. Each line in between begins with <code>|</code>; one space after the bar is stripped. Interpolation works as in ordinary strings.</p>
+<CodeBlock code={`let report =
+    |"
+    | hello {name}!
+    | line two
+    |"`} />
+<h3 id="booleans-and-void">Booleans and void</h3>
+<p><code>true</code> and <code>false</code> are the <code>bool</code> values. <code>void</code> is both the empty type and its only value.</p>
+<h3 id="data-literals">Data literals</h3>
+<p>Records and arrays are written with <code>.&#123; … &#125;</code>. The leading <code>.</code> keeps data visually distinct from blocks (<code>&#123; … &#125;</code>) and from argument lists and grouping (<code>( … )</code>). Items are separated by commas or newlines.</p>
+<CodeBlock code={`let xs = .{1, 2, 3}                       // dynamic array [..]int
+let p: point = .{x = 1.0, y = 2.0}        // record, typed by the result location
+let q = point.{x = 3.0, y = 4.0}          // record, typed by its prefix`} />
+<p>A type prefix in front of <code>.&#123;</code> gives the literal's type when the result location cannot. See <a href="#arrays">Arrays</a> and <a href="#records">Records</a> for the forms each accepts.</p>
+</section>
+<section id="built-in-types">
+<h2 id="built-in-types">Built-in types</h2>
+<table>
+<thead><tr><th>Group</th><th>Types</th></tr></thead>
+<tbody>
+<tr><td>Signed integers</td><td><code>i8 i16 i32 i64 i128</code>, any width <code>iN</code>, <code>int</code> (pointer-sized)</td></tr>
+<tr><td>Unsigned integers</td><td><code>u8 u16 u32 u64 u128</code>, any width <code>uN</code>, <code>uint</code> (pointer-sized)</td></tr>
+<tr><td>Floats</td><td><code>f32 f64</code>, <code>float</code> (always <code>f64</code>)</td></tr>
+<tr><td>Other primitives</td><td><code>bool</code>, <code>rune</code>, <code>string</code>, <code>void</code>, <code>never</code>, <code>type</code></td></tr>
+<tr><td>Arrays</td><td><code>[..]T</code> (dynamic), <code>[N]T</code> (fixed), <code>[]T</code> (view)</td></tr>
+<tr><td>Prelude generics</td><td><code>?T</code> (option), <code>!T</code> / <code>T!E</code> (result), <code>ref(T)</code>, <code>range(T)</code></td></tr>
+</tbody>
+</table>
+<p>Integer widths may be any size from 1 bit, such as <code>u3</code> or <code>i17</code>.</p>
+<p>From the developer's point of view every built-in type is an ordinary record or variant with methods defined in the <a href="#prelude-and-std">prelude</a>. Operators, equality, interpolation, iteration, and casts on built-in types go through the same <a href="#interfaces">interfaces</a> as user types.</p>
+<h3 id="numeric-conversions">Numeric conversions</h3>
+<p>Only lossless conversions happen implicitly: to a wider integer of the same signedness, from unsigned to a wider signed integer (<code>u8</code> to <code>i16</code>), to a wider float, and from an integer to a float that represents every value exactly (<code>i16</code> to <code>f32</code>, <code>i32</code> to <code>f64</code>). Every other conversion uses <a href="#casting"><code>@cast</code></a>.</p>
+<h3 id="arrays">Arrays</h3>
+<p>There are three array types.</p>
+<table>
+<thead><tr><th>Type</th><th>Kind</th><th>Semantics</th></tr></thead>
+<tbody>
+<tr><td><code>[..]T</code></td><td>dynamic</td><td>Growable (<code>push</code>, <code>pop</code>). A handle to GC memory; assignment shares it.</td></tr>
+<tr><td><code>[N]T</code></td><td>fixed</td><td>Exactly <code>N</code> elements. A value; assignment copies it. <code>N</code> is any compile-time expression.</td></tr>
+<tr><td><code>[]T</code></td><td>view</td><td>A window into another array's memory. Fixed length, no <code>push</code>.</td></tr>
+</tbody>
+</table>
+<p>An array literal with no result location is dynamic. A prefix pins the type, and parts of the prefix may be left out to be inferred:</p>
+<CodeBlock code={`let xs = .{1, 2, 3}                   // [..]int
+let bytes = [..]u8.{1, 2}             // [..]u8
+let inferred = [..].{1}               // [..]int: element type inferred
+let rgb: [3]u8 = .{255, 128, 0}       // [3]u8
+let pair = [].{1, 2}                  // [2]int: length inferred
+let ints = []int.{1, 2, 3}            // [3]int
+let empty: [..]string = .{}           // empty collections need a type
+let grid: [4][4]f32 = ...             // nested fixed arrays`} />
+<p><code>.&#123;1&#125;</code> is a one-element array; <code>(1)</code> is just the number <code>1</code> in parentheses.</p>
+<p>Views come only from slicing. <code>xs[a..b]</code> produces a <code>[]T</code> sharing the original memory; writes through a <code>var</code> view are visible in the original. Fixed and dynamic arrays convert to a view automatically when passed, so functions that only read or write elements take <code>[]T</code>:</p>
+<CodeBlock code={`const sum = (values: []int): int {
+    var total = 0
+    for v in values => total = total + v
+    total
+}
 
-		<h3>Variant constructors</h3>
-		<p>
-			A variant value is constructed by writing the tag name like a function call:
-			<code>tag(value)</code> for a tag with payload, <code>tag</code> for a payloadless
-			tag. The constructor resolves against context — if an in-scope declaration shares the
-			name, that declaration wins; otherwise the compiler searches in-scope variant types for
-			a tag of that name. Use a type-prefixed form <code>type.tag(value)</code> to
-			disambiguate or to read more explicitly.
-		</p>
-		<CodeBlock
-			code={`let report = (h: hit) do
-    match h with
-        critical(d) do ...
-        miss        do ...
-    end
-end
+sum(xs)
+sum(rgb)
+sum(xs[1..3])`} />
+<p><code>xs[i]</code> returns the element and panics when <code>i</code> is out of bounds; <code>xs.get(i)</code> returns <code>?T</code>. A constant out-of-range index into a fixed array is a compile error.</p>
+<h3 id="strings-1">Strings</h3>
+<p>Strings are immutable UTF-8 values indexed by byte. <code>s.len()</code> counts bytes, <code>s[i]</code> is a <code>u8</code>, and <code>s[a..b]</code> is a substring that panics if it would split a character. <code>s.runes()</code> iterates over runes and <code>s.rune_count()</code> counts them. <code>+</code> concatenates strings; <code>std</code> provides a string builder for loops.</p>
+<h3 id="option-and-result">Option and result</h3>
+<p><code>?T</code> is either <code>some(value)</code> or <code>none</code>. <code>!T</code> is either <code>ok(value)</code> or <code>err(error)</code>, where the error type is inferred from the function body; <code>T!E</code> names the error type explicitly. Parentheses group when needed: <code>?(record &#123; a: int &#125;)</code>. See <a href="#errors">Errors</a>.</p>
+<CodeBlock code={`let found: ?int = some(3)
+let missing: ?int = none
+const parse = (text: string): int!string => ...`} />
+<h3 id="ranges">Ranges</h3>
+<p><code>a..b</code> is half-open and <code>a..=b</code> is inclusive. Ranges are values of type <code>range(T)</code> and are iterable. Either end may be omitted in patterns and slices (<code>..5</code>, <code>3..</code>).</p>
+<CodeBlock code={`for i in 0..10 => println("{i}")
+let r: range(int) = 1..=5`} />
+<h3 id="maps-and-sets">Maps and sets</h3>
+<p>Maps and sets are standard library types, <code>std.map(K, V)</code> and <code>std.set(T)</code>, not built-in syntax. A map can be built from an array of key/value records, or from a record whose field names are the (string) keys. <code>m[k]</code> returns <code>?V</code>. Iteration order is unspecified.</p>
+<CodeBlock code={`let ages = std.map(string, int).from(.{
+    .{key = "ana", value = 31}
+    .{key = "bo", value = 27}
+})
+let ana: ?int = ages["ana"]`} />
+</section>
+<section id="memory-model">
+<h2 id="memory-model">Memory model</h2>
+<h3 id="values-and-handles">Values and handles</h3>
+<p>Records, variants, fixed arrays, and numbers are <strong>values</strong>: assignment and argument passing copy them. Strings are immutable values. Dynamic arrays, views, <code>ref(T)</code>, and standard-library collections are <strong>handles</strong> to garbage-collected memory: assignment shares the underlying data, and <code>.clone()</code> makes an independent copy.</p>
+<CodeBlock code={`var a = point.{x = 1.0, y = 2.0}
+var b = a
+b.x = 9.0          // a.x is still 1.0
 
-report(critical(20))      // resolved against hit
-report(miss)
-report(hit.critical(20))  // type-prefixed; always unambiguous`}
-		/>
+var xs = .{1, 2}
+var ys = xs
+ys.push(3)         // xs also sees 3`} />
+<p>The compiler keeps values inline or on the stack unless they escape; values that escape are managed by the garbage collector. Recursive types are stored behind a GC pointer automatically while keeping value semantics.</p>
+<h3 id="mutability-is-deep">Mutability is deep</h3>
+<p>Mutability flows through the binding. Through a <code>let</code> or a plain parameter, nothing can be changed, including the contents of a dynamic array or <code>ref</code>. Copying a handle from an immutable binding into a <code>var</code> requires <code>.clone()</code>, so data reached through a <code>let</code> cannot change behind its back.</p>
+<CodeBlock code={`let xs = .{1, 2, 3}
+xs.push(4)          // error: xs is immutable
+var ys = xs         // error: use xs.clone()
+var zs = xs.clone() // fine`} />
+<h3 id="var-parameters"><code>var</code> parameters</h3>
+<p>A plain parameter is read-only. A <code>var</code> parameter is <em>in-out</em>: it refers to the caller's variable, so changes are visible to the caller. The argument must itself be mutable and is marked <code>var</code> at the call site. A method with a <code>var self</code> receiver is called without a marker.</p>
+<CodeBlock code={`const bump = (var p: point) => p.x = p.x + 1
 
-		<h3>Maps</h3>
-		<p>
-			A map is a homogeneous key→value collection. The type annotation is
-			<code>[K =&gt; V]</code>; the literal is <code>&#123; k =&gt; v, … &#125;</code> or
-			<code>[K =&gt; V] &#123; k =&gt; v, … &#125;</code> when context is unavailable.
-		</p>
-		<CodeBlock
-			code={`let scores: [string => int] = { "alice" => 91, "bob" => 84 }
-let prefixed = [string => int] { "alice" => 91 }`}
-		/>
-		<p>
-			Multi-line map literals separate entries with newlines like every other braced literal;
-			commas are only needed on a single line.
-		</p>
+var q = point.{x = 0.0, y = 0.0}
+bump(var q)                       // q.x is now 1.0`} />
+<p>For a mutable local copy, shadow the parameter: <code>var p = p</code>.</p>
+<h3 id="shared-references">Shared references</h3>
+<p><code>ref(T)</code> is a garbage-collected, never-null handle to a shared value, created with <code>ref(value)</code>. Field access and method calls go through it automatically. Use it when two places must see the same mutable value.</p>
+<CodeBlock code={`var shared = ref(point.{x = 0.0, y = 0.0})
+var alias = shared
+alias.x = 5.0                     // shared.x is 5.0`} />
+<h3 id="stack-storage-with-local">Stack storage with <code>local</code></h3>
+<p><code>local</code> guarantees that a value lives in its stack frame. Code that would make it escape, such as capture by an escaping closure, is a compile error. <code>local</code> applies only to fixed-size values: records, variants, and fixed arrays. It is an error on a dynamic array, view, string, or <code>ref</code>, with a hint to use a fixed array. Without <code>local</code>, the compiler may still place values on the stack; <code>local</code> makes it a guarantee.</p>
+<CodeBlock code={`local var scratch: [256]u8 = ...
+const checksum = (local data: [64]u8): u32 { ... }`} />
+<p>A view of a <code>local</code> fixed array cannot escape either.</p>
+<h3 id="moving-ownership">Moving ownership</h3>
+<p>A <code>move</code> parameter or receiver consumes its argument: the caller's variable cannot be used afterwards. The call site marks it with <code>move</code>; method calls do not need the marker. A <code>move</code> parameter is owned, so the function may change it without <code>var</code>.</p>
+<CodeBlock code={`const close (move self) = () { ... }
+const consume = (move buf: [..]u8) { ... }
 
-		<h3>Option &amp; result</h3>
-		<p>
-			Option and result are ordinary variants in the prelude with shorthand type syntax:
-			<code>?(T)</code> for option, <code>!(T, E)</code> for result. Constructors are
-			<code>some(v)</code> / <code>none</code> and <code>ok(v)</code> / <code>err(e)</code>.
-		</p>
+let f = std.fs.open(path)!
+f.close()
+f.read()              // error: f was moved by close
 
-		<h3>Ranges</h3>
-		<p>
-			<code>a..b</code> is half-open; <code>a..=b</code> is inclusive. Both are
-			first-class values of type <code>[T..]</code> and double as iterators.
-		</p>
-		<CodeBlock
-			code={`for i in 0..10 do ruka.println("\${i}")
-let r: [int..] = 1..=5`}
-		/>
-	</section>
+consume(move data)`} />
+<p>Moves are checked conservatively:</p>
+<ul>
+<li>A variable moved on any path cannot be used after the paths join.</li>
+<li>Moving an outer variable inside a loop is an error unless it is reassigned before the next iteration.</li>
+<li>Reassigning a moved <code>var</code> makes it usable again.</li>
+<li>A deferred consuming call (<code>defer f.close()</code>) moves at block exit, so <code>f</code> stays usable until then, but cannot be moved elsewhere after the <code>defer</code>.</li>
+</ul>
+<p>Ruka has no destructors and does not require resources to be consumed; <code>defer f.close()</code> is the convention for cleanup.</p>
+<h3 id="qualifier-order">Qualifier order</h3>
+<p>Qualifiers come before the name, storage and ownership first, then mutability: <code>local var buf</code>, <code>(local var buf: [64]u8)</code>, <code>(move self)</code>, <code>(const t: type)</code>. A named parameter puts <code>~</code> first: <code>~const t: type</code>. <code>move</code> and <code>var</code> never combine.</p>
+</section>
+<section id="operators">
+<h2 id="operators">Operators</h2>
+<p>From lowest to highest precedence:</p>
+<table>
+<thead><tr><th>Level</th><th>Operators</th><th>Associativity</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>|&gt;</code></td><td>left</td></tr>
+<tr><td>2</td><td><code>or</code> <code>catch</code></td><td>left</td></tr>
+<tr><td>3</td><td><code>and</code></td><td>left</td></tr>
+<tr><td>4</td><td><code>==</code> <code>!=</code></td><td>none</td></tr>
+<tr><td>5</td><td><code>&lt;</code> <code>&lt;=</code> <code>&gt;</code> <code>&gt;=</code></td><td>none</td></tr>
+<tr><td>6</td><td><code>..</code> <code>..=</code></td><td>none</td></tr>
+<tr><td>7</td><td><code>|</code></td><td>left</td></tr>
+<tr><td>8</td><td><code>^</code></td><td>left</td></tr>
+<tr><td>9</td><td><code>&amp;</code></td><td>left</td></tr>
+<tr><td>10</td><td><code>&lt;&lt;</code> <code>&gt;&gt;</code></td><td>left</td></tr>
+<tr><td>11</td><td><code>+</code> <code>-</code> <code>+%</code> <code>-%</code></td><td>left</td></tr>
+<tr><td>12</td><td><code>*</code> <code>/</code> <code>%</code> <code>*%</code></td><td>left</td></tr>
+<tr><td>13</td><td><code>**</code></td><td>right</td></tr>
+<tr><td>14</td><td><code>not</code> <code>-</code> (prefix)</td><td>prefix</td></tr>
+<tr><td>15</td><td>call <code>f(x)</code>, field <code>x.f</code>, index <code>x[i]</code>, typed literal <code>T.&#123;…&#125;</code>, <code>?</code>, <code>!</code></td><td>postfix</td></tr>
+</tbody>
+</table>
+<ul>
+<li><code>and</code> and <code>or</code> short-circuit. <code>or</code> with an option on the left is the <a href="#errors">option fallback</a>.</li>
+<li><code>not</code> is logical on <code>bool</code> and bitwise complement on integers.</li>
+<li><code>x |&gt; f(y)</code> is <code>f(x, y)</code>; chains compose left to right.</li>
+<li>Every operator dispatches through an interface method (see <a href="#operator-interfaces">Operator interfaces</a>), on built-in and user types alike.</li>
+</ul>
+<h3 id="integer-arithmetic">Integer arithmetic</h3>
+<p>Integer overflow panics in every build mode. Wrapping arithmetic is explicit with <code>+%</code>, <code>-%</code>, and <code>*%</code>. Saturating and checked arithmetic are methods: <code>a.saturating_add(b)</code>, <code>a.checked_mul(b)</code> (returning <code>?T</code>).</p>
+<p><code>/</code> truncates toward zero and <code>%</code> takes the sign of the dividend; division by zero panics. Floored modulo is <code>a.mod(b)</code>. Shifting by at least the bit width panics. <code>&gt;&gt;</code> is arithmetic on signed integers and logical on unsigned ones.</p>
+<h3 id="assignment">Assignment</h3>
+<p>Assignment is a statement, not an expression: <code>x = value</code> has no value, so <code>a = b = 0</code> and assignments inside conditions are errors. The target must be mutable: a <code>var</code>, or a field or element reached through one. There is no compound assignment; write <code>x = x + 1</code>.</p>
+</section>
+<section id="casting">
+<h2 id="casting">Casting</h2>
+<p><code>@cast(T, value)</code> converts <code>value</code> to <code>T</code>. The target may come from the result location instead: <code>let n: u8 = @cast(big)</code>. <code>@cast</code> calls the value's <code>cast</code> method from the <code>castable</code> interface. The prelude defines casts between numeric types; the compiler derives casts for structural conversions:</p>
+<ul>
+<li>a <a href="#extending-types">type copy</a> and its original</li>
+<li>records whose public fields have the same names and types</li>
+<li>a variant with tag values and its backing integer type</li>
+</ul>
+<p>Invalid casts are compile errors, reported through <code>@error</code>.</p>
+</section>
+<section id="blocks">
+<h2 id="blocks">Blocks</h2>
+<p><code>=&gt; expr</code> is a single-expression body; it may also hold a single statement such as an assignment, in which case its value is <code>void</code>. <code>&#123; … &#125;</code> is a block of statements whose value is its last expression. Both forms follow every construct that takes a body: functions, <code>if</code> and <code>else</code>, <code>while</code>, <code>for</code>, <code>match</code> arms, <code>catch</code>, and trailing functions. A block is itself an expression; a bare <code>&#123; … &#125;</code> inside a function is a scoping block.</p>
+<CodeBlock code={`const double = (x: int): int => x * 2
 
-	<section id="builtin-types">
-		<h2>Built-in types</h2>
-		<p>The following types are always in scope.</p>
-		<table>
-			<thead><tr><th>Group</th><th>Types</th></tr></thead>
-			<tbody>
-				<tr><td>Signed integers</td><td><code>i8 i16 i32 i64 i128</code>, <code>int</code> (target word size)</td></tr>
-				<tr><td>Unsigned integers</td><td><code>u8 u16 u32 u64 u128</code>, <code>uint</code></td></tr>
-				<tr><td>Floats</td><td><code>f32 f64</code>, <code>float</code> (target word size)</td></tr>
-				<tr><td>Other primitives</td><td><code>bool</code>, <code>string</code>, <code>()</code> (unit)</td></tr>
-				<tr><td>Collections</td><td><code>[T]</code> (array), <code>(T, U, …)</code> (tuple), <code>[T..]</code> (range), <code>[K =&gt; V]</code> (map)</td></tr>
-				<tr><td>Generic prelude</td><td><code>?(T)</code> (option), <code>!(T, E)</code> (result)</td></tr>
-				<tr><td>Compile-time</td><td><code>type</code> (the type of types)</td></tr>
-			</tbody>
-		</table>
-		<p>
-			Every type in Ruka — primitive, built-in generic, or user-defined — supports methods,
-			members, and behaviour satisfaction. There is no privileged class of types that cannot
-			be extended. <code>i32</code> can have methods; <code>[T]</code> can satisfy a
-			behaviour; <code>bool</code> can have members. At runtime each type uses its natural
-			representation (an integer is a machine integer, not an object), but at the language
-			level the rules are uniform.
-		</p>
-		<CodeBlock
-			code={`// attaching a method to i32 is legal anywhere
-let is_positive (self) = () -> bool do self > 0
+const describe = (n: int): string {
+    let kind = if n % 2 == 0 => "even" else => "odd"
+    "{n} is {kind}"
+}`} />
+</section>
+<section id="control-flow">
+<h2 id="control-flow">Control flow</h2>
+<h3 id="if">If</h3>
+<p><code>if</code> is an expression. Each branch body is <code>=&gt; expr</code> or a block, and <code>else if</code> chains. Forms may be mixed per branch.</p>
+<CodeBlock code={`let sign = if n > 0 => 1 else if n < 0 => -1 else => 0
 
-let n: i32 = 42
-ruka.println("\${n.is_positive()}")   // true`}
-		/>
-		<h3>Type annotations</h3>
-		<p>
-			A type appears after <code>:</code> on a declaration or parameter, and after
-			<code>-&gt;</code> on a function return.
-		</p>
-		<CodeBlock
-			code={`let count: u32 = 0
-let pair: (int, string) = (1, "one")
-let lookup = (key: string) -> ?(int) do ...`}
-		/>
-		<h3>Implicit numeric widening</h3>
-		<p>
-			An integer or float value may be implicitly converted to a larger type of the same
-			family — <code>i32</code> to <code>i64</code>, <code>f32</code> to <code>f64</code>,
-			<code>u8</code> to <code>u32</code>, and so on. Narrowing or cross-family
-			conversions (signed↔unsigned, int↔float) require an explicit
-			<a href="#casting">cast</a>.
-		</p>
-	</section>
-
-	<section id="operators">
-		<h2>Operators</h2>
-		<p>From lowest to highest precedence:</p>
-		<table>
-			<thead><tr><th>Tier</th><th>Operators</th></tr></thead>
-			<tbody>
-				<tr><td>Pipeline</td><td><code>|&gt;</code></td></tr>
-				<tr><td>Logical or</td><td><code>or</code></td></tr>
-				<tr><td>Logical and</td><td><code>and</code></td></tr>
-				<tr><td>Equality</td><td><code>==</code> <code>!=</code></td></tr>
-				<tr><td>Comparison</td><td><code>&lt;</code> <code>&lt;=</code> <code>&gt;</code> <code>&gt;=</code></td></tr>
-				<tr><td>Range</td><td><code>..</code> <code>..=</code></td></tr>
-				<tr><td>Bitwise</td><td><code>|</code> <code>^</code> <code>&amp;</code> <code>&lt;&lt;</code> <code>&gt;&gt;</code></td></tr>
-				<tr><td>Additive</td><td><code>+</code> <code>-</code></td></tr>
-				<tr><td>Multiplicative</td><td><code>*</code> <code>/</code> <code>%</code></td></tr>
-				<tr><td>Exponent</td><td><code>**</code> (right-assoc)</td></tr>
-				<tr><td>Unary</td><td><code>not</code> <code>-</code></td></tr>
-				<tr><td>Cast</td><td><code>as</code></td></tr>
-				<tr><td>Postfix</td><td>call <code>f(x)</code>, member <code>x.f</code>, index <code>x[i]</code></td></tr>
-			</tbody>
-		</table>
-		<p>
-			<code>and</code> / <code>or</code> short-circuit. The pipeline
-			<code>x |&gt; f</code> rewrites to <code>f(x)</code>; chains compose left-to-right.
-		</p>
-		<CodeBlock
-			code={`let n = nums 
-	|> filter(~pred=(x) do x % 2 == 0)
-    |> map(~f=(x) do x * x)
-    |> sum()`}
-		/>
-		<p>
-			Operators on user-defined types are dispatched via
-			<a href="#behaviours">operator behaviours</a>: defining a method named
-			<code>add</code> makes <code>+</code> available for the type.
-		</p>
-	</section>
-
-	<section id="casting">
-		<h2>Casting</h2>
-		<p>
-			The <code>as</code> operator converts a value to a target type:
-			<code>value as Type</code>. Implicit widening (see
-			<a href="#builtin-types">Built-in types</a>) is the only conversion the compiler
-			performs without an explicit cast — every other conversion goes through
-			<code>as</code>.
-		</p>
-		<p>
-			<code>as</code> is a behaviour-driven operator. It dispatches on
-			<code>ruka.cast</code>: any type that defines a <code>cast</code> method satisfying
-			the behaviour can be the source of an <code>as</code> conversion to whichever
-			target types its <code>cast</code> method enumerates. The prelude provides casts
-			between numeric types, between numeric types and characters, and between numeric
-			types and strings.
-		</p>
-		<CodeBlock
-			code={`let n: i64 = 10
-let m = n as i32       // explicit narrowing
-let s = n as string    // numeric → string
-let c = 65 as u8       // implicit (u8 is wider for an unsigned literal here)`}
-		/>
-		<p>
-			A type customises <code>as</code> by defining a <code>cast</code> member that
-			matches the <a href="#rukacast"><code>ruka.cast</code></a> behaviour. Casting source
-			code is checked at compile time; if the conversion is invalid for the source/target
-			pair, the program fails to compile.
-		</p>
-	</section>
-
-	<section id="patterns">
-		<h2>Patterns</h2>
-		<p>
-			The same pattern syntax is used in every position —
-			<code>let</code> destructuring, <code>match</code> arms,
-			<code>for</code> loop patterns, and the
-			<a href="#conditional-pattern-declaration">conditional pattern forms</a> of
-			<code>if</code> and <code>while</code>. There is no separate destructuring syntax per
-			construct. Whether a pattern is <em>refutable</em> (may not match) or
-			<em>irrefutable</em> (always matches) determines where it is allowed, but the forms
-			themselves are identical everywhere.
-		</p>
-		<table>
-			<thead><tr><th>Form</th><th>Example</th><th>Refutable?</th></tr></thead>
-			<tbody>
-				<tr><td>Name</td><td><code>x</code></td><td>no</td></tr>
-				<tr><td>Tuple</td><td><code>(a, b)</code></td><td>no (when arity matches)</td></tr>
-				<tr><td>Record</td><td><code>&#123;x, y&#125;</code></td><td>no</td></tr>
-				<tr><td>Literal</td><td><code>0</code>, <code>"yes"</code></td><td>yes</td></tr>
-				<tr><td>Range</td><td><code>1..=9</code></td><td>yes</td></tr>
-				<tr><td>Variant</td><td><code>some(x)</code>, <code>miss</code></td><td>yes</td></tr>
-				<tr><td>Guard</td><td><code>x if x &gt; 0</code></td><td>yes</td></tr>
-			</tbody>
-		</table>
-		<p>
-			Inside variant patterns the payload may itself be a tuple or declaration pattern —
-			<code>ok((a, b))</code>, <code>some(value)</code>.
-		</p>
-	</section>
-
-	<section id="control-flow">
-		<h2>Control flow</h2>
-		<p>
-			Every block in Ruka follows one rule, regardless of whether it belongs to a
-			function, an <code>if</code>, a loop, or a <code>match</code> arm.
-			<code>do expr</code> on a single line is a single-expression body closed by the
-			newline. <code>do</code> followed by a newline opens a multi-statement block closed
-			by <code>end</code>. The two forms are interchangeable; pick whichever reads better.
-		</p>
-
-		<h3>If / else</h3>
-		<p>
-			<code>if</code> is an expression. The condition is followed by <code>do</code>;
-			<code>else</code> is optional and may chain with another <code>if</code>. A
-			multi-statement branch uses <code>do … end</code>. The ternary form swaps the
-			leading <code>do</code> with <code>if</code>:
-			<code>value if condition else other</code>.
-		</p>
-		<CodeBlock
-			code={`let sign = if n > 0 do 1 else if n < 0 do -1 else 0
-let label = if score >= 60 do "pass" else "fail"
-let bucket = "larger" if x >= 100 else "smaller"`}
-		/>
-
-		<h3>While</h3>
-		<CodeBlock
-			code={`let i = 0
-while i < 10 do
-    ruka.println("\${i}")
+if ready {
+    start()
+} else if waiting {
+    wait()
+} else => stop()`} />
+<p>An <code>if</code> without <code>else</code> has type <code>void</code> and cannot be used as a value.</p>
+<h3 id="while-and-for">While and for</h3>
+<CodeBlock code={`var i = 0
+while i < 10 {
+    println("{i}")
     i = i + 1
-end`}
-		/>
+}
 
-		<h3>For</h3>
-		<p>
-			<code>for x in iter do … end</code> — <code>iter</code> must satisfy
-			<code>ruka.iterable</code>. The loop variable is immutable by default; use modes to
-			adjust this. The <code>x in</code> clause may be omitted when the body does not need
-			the iterated value, useful for "do this N times".
-		</p>
-		<CodeBlock
-			code={`for n in 0..5 do ruka.println("\${n}")
-for (k, v) in pairs do ruka.println("\${k}=\${v}")
+for name in names => println(name)
+for 0..3 => println("tick")       // no pattern: repeat`} />
+<p><code>for</code> iterates anything <a href="#iteration">iterable</a>. The loop pattern is immutable unless written <code>var</code> (<code>for var x in xs</code>).</p>
+<h3 id="pattern-conditions">Pattern conditions</h3>
+<p><code>if</code>, <code>while</code>, and <code>for</code> accept refutable patterns:</p>
+<ul>
+<li><code>if pattern = expr</code> runs the branch only if the pattern matches, with its names in scope.</li>
+<li><code>while pattern = expr</code> re-evaluates <code>expr</code> each iteration and stops at the first mismatch.</li>
+<li><code>for pattern in iter</code> skips elements that don't match.</li>
+</ul>
+<CodeBlock code={`if some(name) = lookup(id) => println("hello, {name}") else => println("unknown")
 
-for 0..3 do ruka.println("tick")    // no declaration — runs 3 times`}
-		/>
+while some(line) = stream.next() => process(line)
 
-		<h4>Nested for with <code>with</code></h4>
-		<p>
-			A common shape is "repeat a body N times, each time iterating over a collection".
-			Writing this as two nested <code>for</code> loops works, but reads heavily because the
-			outer loop has no useful declaration. The
-			<code>for outer with pattern in inner do …</code> form is sugar for that nesting:
-		</p>
-		<CodeBlock
-			code={`for 0..epochs with (input, target) in training do
-    self.fit(input, target)
-end
+for ok(row) in rows => handle(row)`} />
+<h3 id="labels-break-and-continue">Labels, break, and continue</h3>
+<p><code>break</code> and <code>continue</code> apply to the innermost loop, or to a labelled loop. A label is a name and <code>:</code> before the loop. <code>break value</code> makes the loop produce a value: a loop that breaks with a value has type <code>?T</code>, which is <code>some(value)</code> when broken and <code>none</code> when the loop finishes normally. Other loops have type <code>void</code>.</p>
+<CodeBlock code={`let first_negative = outer: for row in grid {
+    for x in row {
+        if x < 0 => break outer x
+    }
+}                                    // ?int`} />
+<p>If the name after <code>break</code> is an enclosing loop's label, it is the label; otherwise it is the value.</p>
+<h3 id="return">Return</h3>
+<p><code>return value</code> exits the enclosing function. A bare <code>return</code> is allowed in functions returning <code>void</code>.</p>
+<h3 id="defer-and-errdefer">Defer and errdefer</h3>
+<p><code>defer expr</code> runs <code>expr</code> when the enclosing block exits, whether by reaching its end, <code>return</code>, <code>break</code>, or <code>?</code>. Multiple defers run in reverse order. <code>errdefer expr</code> runs only when the function is returning an error; <code>errdefer e =&gt; …</code> binds the error.</p>
+<CodeBlock code={`const save = (path: string, data: string): !void {
+    let file = std.fs.create(path)?
+    defer file.close()
+    errdefer std.fs.remove(path)
+    file.write(data)?
+}`} />
+<p>Deferred expressions see variables as they are when the block exits.</p>
+</section>
+<section id="patterns">
+<h2 id="patterns">Patterns</h2>
+<p>Patterns appear in declarations, parameters, <code>match</code> arms, <code>for</code> loops, and pattern conditions. The same forms are used everywhere; whether a pattern is <em>refutable</em> (may fail to match) decides where it is allowed.</p>
+<table>
+<thead><tr><th>Form</th><th>Example</th><th>Refutable</th></tr></thead>
+<tbody>
+<tr><td>Name</td><td><code>x</code>, <code>var x</code>, <code>local x</code></td><td>no</td></tr>
+<tr><td>Wildcard</td><td><code>_</code></td><td>no</td></tr>
+<tr><td>Record</td><td><code>.&#123;x, y&#125;</code>, <code>.&#123;x as px&#125;</code></td><td>no</td></tr>
+<tr><td>Fixed array</td><td><code>.&#123;a, b&#125;</code></td><td>no</td></tr>
+<tr><td>Dynamic array</td><td><code>.&#123;first, second&#125;</code></td><td>no (each name is <code>?T</code>)</td></tr>
+<tr><td>Literal</td><td><code>0</code>, <code>"yes"</code>, <code>'a'</code></td><td>yes</td></tr>
+<tr><td>Range</td><td><code>1..=9</code>, <code>..0</code>, <code>100..</code></td><td>yes</td></tr>
+<tr><td>Variant</td><td><code>some(x)</code>, <code>none</code>, <code>rect(.&#123;w, h&#125;)</code>, <code>rect</code></td><td>yes</td></tr>
+<tr><td>Alternatives</td><td><code>'a' or 'e'</code></td><td>yes</td></tr>
+<tr><td>Binding</td><td><code>some(n) as opt</code></td><td>as the left side</td></tr>
+</tbody>
+</table>
+<p>Patterns never carry type annotations; annotate the whole declaration instead: <code>let .&#123;x, y&#125;: point = …</code>.</p>
+<h3 id="destructuring">Destructuring</h3>
+<p><code>.&#123; … &#125;</code> destructures records and arrays:</p>
+<ul>
+<li><strong>Records:</strong> names select fields by name, in any order. Fields not named are ignored.</li>
+<li><strong>Fixed arrays:</strong> names bind elements in order. More names than the length is a compile error; fewer is fine.</li>
+<li><strong>Dynamic arrays and views:</strong> names bind elements in order, each as <code>?T</code>. Names past the end are <code>none</code>.</li>
+</ul>
+<CodeBlock code={`let .{x, y} = p
+let .{y as py} = p                    // rename
+let .{origin as .{x, y}} = segment    // nested
+let .{r, g} = rgb                     // first two of a [3]u8
+let .{first, second} = xs             // ?int, ?int
+let .{quot, rem} = divmod(7, 2)`} />
+<h3 id="as"><code>as</code></h3>
+<p><code>A as B</code> matches the value against <code>A</code>, then matches the same value against <code>B</code>. It works like a reversed assignment. A bare name on the left of <code>as</code> is not bound itself; names inside either side are. So <code>x as px</code> binds <code>px</code> (a rename inside a record pattern), <code>origin as .&#123;x, y&#125;</code> binds <code>x</code> and <code>y</code>, and <code>some(n) as opt</code> binds both <code>n</code> and <code>opt</code>.</p>
+<h3 id="alternatives-wildcards-and-guards">Alternatives, wildcards, and guards</h3>
+<p><code>or</code> separates alternatives; each alternative must bind the same names. <code>_</code> matches anything. A variant tag written without a payload pattern matches regardless of the payload.</p>
+<h3 id="mutability-in-patterns">Mutability in patterns</h3>
+<p>Names bound by a pattern are immutable unless written <code>var</code>. <code>var .&#123;a, b&#125; = pair</code> makes every name mutable; <code>let .&#123;var a, b&#125; = pair</code> makes only <code>a</code> mutable. <code>local</code> may also appear per name.</p>
+</section>
+<section id="match">
+<h2 id="match">Match</h2>
+<p><code>match value &#123; … &#125;</code> dispatches on a value. Each arm is a pattern, an optional guard, and a body (<code>=&gt; expr</code> or a block). <code>else</code> is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.</p>
+<CodeBlock code={`let label = match c {
+    'a' or 'e' or 'i' or 'o' or 'u' => "vowel"
+    'a'..='z' => "consonant"
+    n if n == ' ' or n == '\\t' => "space"
+    else => "other"
+}`} />
+<p>In an arm, everything before <code>if</code> is pattern syntax and everything between <code>if</code> and the body is an ordinary expression; the same word <code>or</code> is pattern alternation before the <code>if</code> and logical <em>or</em> after it. A guard applies to all alternatives of its arm.</p>
+</section>
+<section id="functions">
+<h2 id="functions">Functions</h2>
+<p>A function literal is a parameter list, an optional return type after <code>:</code>, and a body:</p>
+<CodeBlock code={`const add = (a: int, b: int): int => a + b
 
-// equivalent to:
-for 0..epochs do
-    for (input, target) in training do
-        self.fit(input, target)
-    end
-end`}
-		/>
-		<p>
-			The outer iterator never binds a name (use a plain nested
-			<code>for x in … do for y in …</code> if you need the outer value).
-			<code>break</code> and <code>continue</code> apply to the <em>inner</em> loop.
-		</p>
+const greet = (name: string) {
+    let message = "hello, {name}"
+    println(message)
+}`} />
+<p><code>-&gt;</code> appears only in function <em>types</em>: <code>(int, int) -&gt; int</code>.</p>
+<h3 id="parameters">Parameters</h3>
+<p>Parameter types are inferred from the function's call sites within the same file, and each parameter must have one type across all calls. A public (non-<code>private</code>) function's parameters must be annotated unless calls in its own file determine them, so a file's API never depends on its users. Return types are inferred from the body; recursion may need an annotation.</p>
+<p>Parameters are read-only unless qualified: <code>var</code> (in-out), <code>move</code> (consumed), <code>local</code> (stack-guaranteed), or <code>const</code> (compile-time). See <a href="#memory-model">Memory model</a> and <a href="#compile-time-evaluation">Compile-time evaluation</a>.</p>
+<h3 id="named-parameters">Named parameters</h3>
+<p>A parameter declared with <code>~</code> is named. Named arguments are passed as <code>name = value</code>, after the positional arguments and in any order. Arguments fill positional parameters first; once those are filled, a bare name matching a named parameter is shorthand for <code>name = name</code>.</p>
+<CodeBlock code={`const greet = (message: string, ~name: string): string => "{message}, {name}!"
 
-		<h3 id="conditional-pattern-declaration">Conditional pattern declaration</h3>
-		<p>
-			<code>if</code>, <code>while</code>, and <code>for</code> accept a <em>refutable</em>
-			pattern in place of a plain condition or declaration. Each construct interprets a
-			non-match differently:
-		</p>
-		<ul>
-			<li>
-				<code>if pattern = expr do …</code> — evaluates <code>expr</code>, runs the block
-				(with the declarations introduced by <code>pattern</code>) only if the pattern
-				matches. May chain with <code>else if</code> / <code>else</code>.
-			</li>
-			<li>
-				<code>while pattern = expr do …</code> — re-evaluates <code>expr</code> each
-				iteration; terminates the first time the pattern fails to match.
-			</li>
-			<li>
-				<code>for pattern in iter do …</code> — silently skips elements that fail to match.
-				Useful for filtering by shape.
-			</li>
-		</ul>
-		<CodeBlock
-			code={`if some(name) = lookup(id) do
-    ruka.println("hello, \${name}")
-else
-    ruka.println("unknown")
-end
+let name = "Ruka"
+greet("Hello", name = "World")
+greet("Hello", name)                 // shorthand`} />
+<p>A named parameter of type <code>?T</code> is optional: omitted, it is <code>none</code>; given a plain value, the value is wrapped in <code>some</code>. There are no other default values.</p>
+<CodeBlock code={`const label = (~name: string, ~title: ?string): string =>
+    if some(t) = title => "{t} {name}" else => name
 
-while some(line) = stream.next() do
-    process(line)
-end
+label(name = "Ruka")
+label(name = "Ruka", title = "Dr.")`} />
+<h3 id="trailing-functions">Trailing functions</h3>
+<p>The final function-typed argument may be written after the call's parentheses. A trailing function with no parameters may be written as a bare block.</p>
+<CodeBlock code={`let doubled = xs.map() (x) => x * 2
 
-for ok(row) in rows do
-    handle(row)    // err(_) elements are skipped
-end`}
-		/>
-		<p>
-			Use the form whose semantics match the intent: <code>if</code> for opportunistic
-			action, <code>while</code> to drain matching values until the first non-match,
-			<code>for</code> to filter as you iterate.
-		</p>
+xs.each() (x) {
+    println("{x}")
+}
 
-		<h3>Break, continue, return</h3>
-		<p>
-			<code>break</code> and <code>continue</code> apply to the nearest enclosing loop.
-			<code>return</code> exits the enclosing function with the given value.
-		</p>
-
-		<h3>Defer</h3>
-		<p>
-			<code>defer expr</code> schedules <code>expr</code> to run when the enclosing
-			<code>do…end</code> block exits — by reaching the end, by <code>return</code>, or by
-			<code>break</code>. Multiple <code>defer</code>s in the same block run in LIFO order.
-		</p>
-		<CodeBlock
-			code={`let read_file = (path) do
-    let f = open(path)
-    defer f.close()
-    // ... use f
-end   // f.close() runs here`}
-		/>
-		<p>
-			A deferred expression captures variables by reference; it observes their values at
-			the moment the block exits, not at declaration.
-		</p>
-	</section>
-
-	<section id="match">
-		<h2>Match</h2>
-		<p>
-			<code>match e with</code> dispatches on a value using
-			<a href="#patterns">patterns</a>. Each arm is
-			<code>pattern do expression</code>. Match is an expression — every arm must produce
-			a value of the same type.
-		</p>
-		<CodeBlock
-			code={`let report = (h) do
-    match h with
-        critical(d) do "critical for \${d}"
-        normal(d)   do "hit for \${d}"
-        miss        do "missed"
-    end
-end`}
-		/>
-		<p>
-			Match must be <em>exhaustive</em>: the patterns together must cover every possible
-			value of the subject's type. A trailing <code>else</code> arm covers anything not
-			matched explicitly.
-		</p>
-		<CodeBlock
-			code={`match n with
-    0..=9   do "small"
-    10..=99 do "medium"
-    else       "large"
-end`}
-		/>
-	</section>
-
-	<section id="functions">
-		<h2>Functions</h2>
-		<p>
-			A function literal is <code>(params) do body end</code>. The empty parameter list is
-			<code>()</code>. Body forms:
-		</p>
-		<ul>
-			<li><strong>Single expression:</strong> <code>(x) do x + 1</code>.</li>
-			<li>
-				<strong>Block:</strong> <code>(x) do … end</code> — multiple statements; the value of
-				the block is its last expression.
-			</li>
-		</ul>
-		<p>Bind a function with <code>let</code> like any other value:</p>
-		<CodeBlock
-			code={`let inc = (x) do x + 1
-let main = () do
-    ruka.println("\${inc(41)}")
-end`}
-		/>
-		<p>
-			Parameter and return types are inferred from use. Annotate a parameter or return
-			only when inference cannot reach the type you need, or when the annotation is
-			documentation. Parameter modes follow the <a href="#modes">mode</a> rules.
-		</p>
-	</section>
-
-	<section id="closures">
-		<h2>Closures</h2>
-		<p>
-			A <em>closure</em> is a runtime function value that references runtime declarations
-			from an enclosing scope. Its <em>capture set</em> is exactly those referenced
-			declarations — every name the body uses that is not one of the function's parameters
-			and not a top-level (compile-time) value. The compiler infers the set from the body.
-			Functions defined at file scope are <em>not</em> closures: file scope is compile-time,
-			so there is no runtime state to close over.
-		</p>
-		<p>Two rules constrain capture:</p>
-		<ol>
-			<li>
-				<strong>Only declarations without <code>@</code> mode may be captured.</strong> An
-				<code>@</code>-named runtime declaration cannot escape its declaring function, so a
-				closure that outlives that function cannot reference it.
-			</li>
-			<li>
-				<strong><code>&amp;</code>-annotated declarations transfer ownership on capture.</strong>
-				A declaration declared <code>let &amp;name = …</code> <em>moves</em> into the first
-				closure that captures it; the original declaration is invalid afterwards. Without
-				<code>&amp;</code>, capture is by reference.
-			</li>
-		</ol>
-		<CodeBlock
-			code={`let make_counter = () do
-    let n = 0
-    () do
+timed() {
+    heavy_work()
+}`} />
+<p>The call's own <code>()</code> is always required. In the condition or iterator of <code>if</code>, <code>while</code>, <code>for</code>, and <code>match</code>, a <code>&#123;</code> always starts the body; wrap a call in parentheses to pass it a trailing block there.</p>
+<h3 id="function-types">Function types</h3>
+<p>A function type lists parameter types and the return type. Named parameters keep their labels because they are part of how the function is called.</p>
+<CodeBlock code={`const apply = (f: (int) -> int, x: int): int => f(x)
+const join: ([]string, ~sep: string) -> string = ...`} />
+<p>Ruka has no overloading (one name, one function) and no variadic parameters (pass an array).</p>
+</section>
+<section id="closures">
+<h2 id="closures">Closures</h2>
+<p>A closure is a function value that refers to variables from an enclosing scope. Captures are by reference: the closure sees and may change the variable, which moves to the GC heap if the closure escapes. An escaping closure may not capture <code>local</code> variables or <code>var</code> (in-out) parameters. Prefixing a closure with <code>move</code> transfers ownership of what it captures.</p>
+<CodeBlock code={`const make_counter = (): () -> int {
+    var n = 0
+    () {
         n = n + 1
         n
-    end
-end
+    }
+}
 
 let counter = make_counter()
-ruka.println("\${counter()}")   // 1
-ruka.println("\${counter()}")   // 2`}
-		/>
-		<p>
-			In the example above, the inner function captures <code>n</code> (a declaration
-			without <code>@</code> mode) from <code>make_counter</code>. If <code>n</code> had been
-			declared with the <code>@</code> (local) mode, the inner closure could not have
-			escaped <code>make_counter</code> and the program would fail to compile.
-		</p>
-	</section>
+counter()     // 1
+counter()     // 2
 
-	<section id="named-params">
-		<h2>Named parameters</h2>
-		<p>
-			Prefixing a parameter with <code>~</code> makes it <em>named</em>. Named arguments
-			are passed as <code>~label=value</code> at the call site and may appear in any order.
-			Positional and named parameters can be mixed; positional arguments come first.
-		</p>
-		<CodeBlock
-			code={`let greet = (~name, ~greeting) do
-    "\${greeting}, \${name}!"
-end
-
-greet(~name="Ruka", ~greeting="Hello")
-greet(~greeting="Hi", ~name="World")`}
-		/>
-
-		<h3>Label shorthand</h3>
-		<p>If a local variable shares the label name, the <code>=value</code> may be omitted.</p>
-		<CodeBlock
-			code={`let name = "Ruka"
-let greeting = "Hello"
-greet(~name, ~greeting)`}
-		/>
-
-		<h3>Optional named parameters</h3>
-		<p>
-			A named parameter typed <code>?(T)</code> is optional. When omitted, it receives
-			<code>none</code>; when given a bare value, the value is automatically wrapped in
-			<code>some(...)</code>. This is the one place where annotating a named parameter is
-			required — the <code>?(T)</code> annotation is what marks it optional.
-		</p>
-		<CodeBlock
-			code={`let greet = (~name, ~title: ?(string)) do
-    match title with
-        some(t) do "\${t} \${name}"
-        none    do name
-    end
-end
-
-greet(~name="Ruka")                  // "Ruka"
-greet(~name="Ruka", ~title="Dr.")    // "Dr. Ruka"`}
-		/>
-
-		<h3>Trailing block syntax</h3>
-		<p>
-			A single named argument may follow the closing parenthesis. This reads naturally for
-			higher-order functions whose closure parameter is named and placed last. When a named
-			parameter also carries a mode prefix, <code>~</code> comes first:
-			<code>~#t</code>, <code>~*buf</code>, <code>~&amp;handle</code>.
-		</p>
-		<CodeBlock
-			code={`let map = (xs: [t], ~#t: type, ~f) do ...
-
-let doubled = map(nums) ~f=(x) do x * 2
-let squared = map(nums) ~f=(x) do
-    let s = x * x
-    s
-end`}
-		/>
-
-		<h3>Compile-time argument inference from result location</h3>
-		<p>
-			When the final parameter of a function has type <code>type</code>, the compiler may
-			infer its value at the call site from the <em>result location</em> — the type of the
-			declaration, parameter, or field that will receive the call's result. This works
-			whether the parameter is positional or named. The <code>#</code> mode must still be
-			written explicitly in the declaration; only the argument value is inferred.
-		</p>
-		<CodeBlock
-			code={`let empty = (#t: type) -> [t] do [t] {}
-
-let xs: [i32] = empty()    // t=i32 inferred from the declaration's type
-let ys: [string] = empty() // t=string inferred similarly`}
-		/>
-		<p>If no result-location type is available, ambiguity is a compile error.</p>
-	</section>
-
-	<section id="records-variants">
-		<h2>Records &amp; variants</h2>
-
-		<h3>Records</h3>
-		<p>
-			A record is a fixed set of named, typed fields. Declare with
-			<code>record &#123; … &#125;</code>. In a multi-line declaration the fields are
-			separated by newlines; commas are only needed when fields share a single line.
-			Fields prefixed with <code>@</code> are local — private to the declaring file.
-		</p>
-		<CodeBlock
-			code={`let point = record {
-    x: f64
-    y: f64
-    @cache: f64
+let cleanup = move () => file.close()`} />
+</section>
+<section id="records">
+<h2 id="records">Records</h2>
+<p>A record is a fixed set of named, typed fields. Fields may have compile-time default values and may be <code>private</code>. A record definition lists only fields; methods and associated functions are declared separately.</p>
+<CodeBlock code={`const config = record {
+    width: u32 = 800
+    height: u32 = 600
+    title: string
+    private retries: int = 3
+}`} />
+<p><code>record &#123;&#125;</code> with no fields is an error; files are Ruka's namespaces, and <code>void</code> is the empty type.</p>
+<h3 id="building-records">Building records</h3>
+<p>A record literal names its fields in any order. With a type prefix it is <code>config.&#123;…&#125;</code>; without one, its type comes from the result location. Fields with defaults may be omitted.</p>
+<CodeBlock code={`let c = config.{title = "app"}
+let p: point = .{y = 2.0, x = 1.0}`} />
+<p>Shorthand <code>.&#123;x, y&#125;</code> uses local variables whose names match the fields, and may be mixed with <code>name = value</code>:</p>
+<CodeBlock code={`const new (point) = (x: f64, y: f64): point => .{x, y}
+let p: point = .{x, y = 0.0}`} />
+<p>Another file may build a record literally only if every private field has a default; otherwise it must use a public associated function.</p>
+<h3 id="inline-records">Inline records</h3>
+<p>A record type may be written inline wherever a type is expected. Inline records with the same field names and types are the same type, which makes them suited to grouping values and to multiple returns. A named record is always its own type, distinct from any inline record; converting between them uses <code>@cast</code>. Methods are never attached to inline records.</p>
+<CodeBlock code={`const divmod = (a: int, b: int): record { quot: int, rem: int } {
+    let quot = a / b
+    let rem = a % b
+    .{quot, rem}
 }
 
-let inline = record { x: f64, y: f64 }   // commas required on one line`}
-		/>
-		<p>
-			Construct a record with <code>&#123; field = value, … &#125;</code>; the type is
-			inferred from context, or written as a type-name prefix when not. Records destructure
-			with the same field names — <code>&#123; a, b &#125;</code>.
-		</p>
-		<CodeBlock
-			code={`let move = (p: point) do { x = p.x + 1.0, y = p.y, cache = p.cache }
-
-let { x, y } = move({ x = 0.0, y = 0.0, cache = 0.0 })`}
-		/>
-		<p>
-			A record type with <strong>no fields</strong> cannot be instantiated — there is no
-			value to construct, since there are no fields to give. An empty
-			<code>record &#123; &#125;</code> is reserved for use as a type-level marker (a
-			declaration that exists only to attach members to). To express "no information",
-			use the unit type <code>()</code>.
-		</p>
-
-		<h3>Variants</h3>
-		<p>
-			A variant (tagged union) names a fixed set of cases, each with an optional payload
-			type. Cases are separated by newlines in a multi-line declaration; commas are only
-			needed on a single line.
-		</p>
-		<CodeBlock
-			code={`let hit = variant {
-    critical: int
-    normal:   int
-    miss
-}`}
-		/>
-		<p>
-			Construct a variant with <code>tag</code> or <code>tag(payload)</code> (resolved
-			against context, with a declaration of the same name winning over a tag — see
-			<a href="#literals">Variant constructors</a>) and consume it with
-			<a href="#match"><code>match</code></a>.
-		</p>
-	</section>
-
-	<section id="methods">
-		<h2>Methods &amp; members</h2>
-		<p>
-			Methods and <em>members</em> are declared with the same <code>let</code> form,
-			distinguished by what appears in parentheses after the name. (Members are constants
-			attached to a type — what other languages call statics. Reserve "fields" for the
-			runtime data of a record.)
-		</p>
-		<ul>
-			<li>
-				<code>let name (type) = …</code> — <strong>member</strong> on <code>type</code>,
-				called as <code>type.name(...)</code>.
-			</li>
-			<li>
-				<code>let name (self) = …</code> — <strong>method</strong>, called as
-				<code>value.name(...)</code>.
-			</li>
-			<li>
-				<code>let name (*self) = …</code> — <strong>mutating method</strong>.
-			</li>
-			<li>
-				<code>let name (&amp;self) = …</code> — <strong>consuming method</strong>;
-				ownership of the receiver moves into the method (the destructor-style form). The
-				receiver is invalid after the call.
-			</li>
-		</ul>
-		<CodeBlock
-			code={`let counter = record {
-    count: int
+let .{quot, rem} = divmod(7, 2)`} />
+</section>
+<section id="variants">
+<h2 id="variants">Variants</h2>
+<p>A variant (tagged union) is a fixed set of tags, each with an optional payload type. A tag without a payload has payload type <code>void</code>.</p>
+<CodeBlock code={`const shape = variant {
+    circle: f64
+    rect: record { w: f64, h: f64 }
+    empty
+}`} />
+<p>A tag is constructed like a call, <code>circle(2.0)</code>, or written bare when it has no payload, <code>empty</code>. A record payload is an ordinary record literal: <code>rect(.&#123;w = 2.0, h = 3.0&#125;)</code>. The tag resolves against the result location; <code>shape.circle(2.0)</code> names the type explicitly.</p>
+<CodeBlock code={`const area = (s: shape): f64 => match s {
+    circle(r) => 3.14159 * r * r
+    rect(.{w, h}) => w * h
+    empty => 0.0
+}`} />
+<h3 id="tag-values">Tag values</h3>
+<p>A variant whose tags have no payloads may declare a backing integer type and give each tag a value. <code>@cast</code> converts between the variant and the integer; casting an integer to the variant is checked.</p>
+<CodeBlock code={`const opcode = variant(u8) {
+    load = 0x01
+    store = 0x02
+    halt = 0xFF
 }
 
-// members — accessed as counter.zero, counter.new(...)
-let zero (counter) = { count = 0 }
-let new  (counter) = (start) do { count = start }
+let byte: u8 = @cast(opcode.halt)`} />
+</section>
+<section id="methods-and-associated-functions">
+<h2 id="methods-and-associated-functions">Methods and associated functions</h2>
+<p>Behaviour is attached to a type with a <em>receiver clause</em> between the declaration's name and <code>=</code>:</p>
+<ul>
+<li><code>const name (self) = …</code> declares a <strong>method</strong>, called as <code>value.name(…)</code>.</li>
+<li><code>const name (var self) = …</code> declares a method that may change its receiver.</li>
+<li><code>const name (move self) = …</code> declares a method that consumes its receiver.</li>
+<li><code>const name (point) = …</code> declares an <strong>associated function or constant</strong> on <code>point</code>, used as <code>point.name</code>.</li>
+</ul>
+<CodeBlock code={`const point = record { x: f64, y: f64 }
 
-// method — accessed as c.bump()
-let bump (self) = () do { count = self.count + 1 }
+const origin (point) = point.{x = 0.0, y = 0.0}
+const new (point) = (x: f64, y: f64): point => .{x, y}
 
-// mutating method
-let inc (*self) = () do
-    self.count = self.count + 1
-end`}
-		/>
-		<p>
-			Ruka has no concept of constructors or destructors. By convention, a <em>constructor</em>
-			is a function that returns a value of the type and a <em>destructor</em> is a method
-			declared <code>(&amp;self)</code> that consumes the receiver, disallowing its further use.
-		</p>
+const length (self) = (): f64 => (self.x * self.x + self.y * self.y).sqrt()
 
-		<h3>Type receivers vs file-as-type</h3>
-		<p>
-			A type receiver (<code>let name (type) = …</code>) is most useful for
-			<em>extending</em> foreign types — primitives, prelude generics, or types imported
-			from another file. For first-party types, the cleanest pattern is a file-per-type:
-			declare the type as <code>t</code> at the top of its file, define members and methods
-			alongside it, and consumers refer to it through the imported file.
-		</p>
-		<CodeBlock
-			code={`// Vector.ruka
-let t = record {
-    x: f64
-    y: f64
-}
+const scale (var self) = (factor: f64) {
+    self.x = self.x * factor
+    self.y = self.y * factor
+}`} />
+<p>Methods and associated functions must be declared in the same scope as their type: its file, or the body of the function that builds it. The type of <code>self</code> is inferred from how it is used, among the types in that scope; when more than one type (or none) fits, write it: <code>(self: point)</code>.</p>
+<p>The terms used in this document: <strong>fields</strong> are a record's runtime data, <strong>methods</strong> take <code>self</code>, and <strong>associated functions</strong> and <strong>associated constants</strong> belong to a type without <code>self</code>.</p>
+<h3 id="method-values">Method values</h3>
+<p><code>p.length</code> without a call is a bound function value of type <code>() -&gt; f64</code>. <code>point.length</code> is the unbound function, taking the receiver as its first argument.</p>
+<CodeBlock code={`let lengths = points.map(point.length)`} />
+<h3 id="extending-types">Extending types</h3>
+<p>A type from another file, or a built-in type, is extended by naming it in your file. <code>const meters = f64</code> is an alias, the same type as <code>f64</code>, until the file attaches a method or associated function to <code>meters</code>. Then <code>meters</code> becomes a distinct type (a <em>copy</em>) with the same data. A copy keeps every method, associated function, and operator of the original and adds its own. Converting between a copy and its original uses <code>@cast</code> and costs nothing at runtime.</p>
+<CodeBlock code={`const meters = f64
+const to_feet (self) = (): f64 => @cast(f64, self) * 3.28084`} />
+<p>Redefining something a copy inherited requires <code>override</code>, which stands in for <code>const</code>. Using <code>override</code> when nothing is inherited is an error, and <code>private override</code> is not allowed.</p>
+<CodeBlock code={`override format (self) = (): string => "{@cast(f64, self)} m"`} />
+<h3 id="files-as-types">Files as types</h3>
+<p>By convention a file defines its main type as <code>t</code>, alongside its methods and associated functions, and is used through the import:</p>
+<CodeBlock code={`// vector.ruka
+const t = record { x: f64, y: f64 }
+const new (t) = (x: f64, y: f64): t => .{x, y}
+const length (self) = (): f64 => (self.x * self.x + self.y * self.y).sqrt()`} />
+<CodeBlock code={`// main.ruka
+const vector = @import("vector.ruka")
 
-let new = (x: f64, y: f64) -> t do { x, y }
-
-let length (self) = () do ruka.sqrt(self.x * self.x + self.y * self.y)`}
-		/>
-		<CodeBlock
-			code={`// main.ruka
-let @Vector = ruka.import("Vector.ruka")
-
-let main = () do
-    let v: Vector.t = Vector.new(3.0, 4.0)
-    ruka.println("\${v.length()}")
-end`}
-		/>
-		<p>
-			Type receivers remain available for genuine extension — adding a method to
-			<code>i32</code>, to a third-party record, or to a prelude type — where the
-			file-per-type pattern is not possible.
-		</p>
-	</section>
-
-	<section id="inference">
-		<h2>Type inference</h2>
-		<p>
-			Type inference in Ruka is <em>resolution</em>, not <em>synthesis</em>. Every value's
-			type must already exist somewhere in scope; inference figures out which one.
-			Bidirectional flow lets a known type drive the shape of an expression, and the shape
-			of an expression narrows which in-scope type matches it. Annotations are needed only
-			when more than one in-scope type fits — ambiguity is always a compile error, never an
-			excuse to invent an anonymous type.
-		</p>
-
-		<h3>Numeric defaults</h3>
-		<p>
-			An integer literal with no contextual type takes <code>int</code>; a literal
-			containing <code>.</code> takes <code>float</code>. A type-annotated declaration or
-			parameter pulls the literal toward a more specific numeric type. Implicit widening
-			between numeric types of the same family is allowed; everything else needs an
-			explicit <a href="#casting">cast</a>.
-		</p>
-
-		<h3>Record literals</h3>
-		<p>
-			A <code>&#123; … &#125;</code> record literal first looks for an expected type from
-			context — a declaration annotation, a parameter type, the field type of an enclosing
-			record. If context exists, that type wins and the literal is checked against it.
-		</p>
-		<p>
-			With no context, the compiler searches the surrounding scope for record types whose
-			field set matches the literal exactly. If exactly one type fits, the literal infers
-			to that type. If two or more types fit, the literal is ambiguous and a type-name
-			prefix or annotation is required.
-		</p>
-		<CodeBlock
-			code={`let point = record { x: f64, y: f64 }
-
-let p = { x = 1.0, y = 2.0 }       // ok — only point matches in scope
-let q = point { x = 1.0, y = 2.0 } // explicit prefix when ambiguous`}
-		/>
-
-		<h3>Variant constructors</h3>
-		<p>
-			A constructor written <code>tag</code> or <code>tag(value)</code> is first resolved
-			as an ordinary name — if a declaration of that name is in scope, it wins.
-			Otherwise the compiler searches in-scope variant types for a tag of that name with a
-			compatible payload. If exactly one variant matches, the constructor infers to that
-			type; ambiguity requires a <code>type.tag</code> prefix.
-		</p>
-
-		<h3>Record parameters</h3>
-		<p>
-			A parameter that is used only as a record (field access, record destructuring) but
-			has no annotation is inferred structurally. The compiler collects every field the
-			body reads and searches scope for record types whose declared fields are a superset
-			of that set. If exactly one type fits, the parameter takes that type; otherwise the
-			function is ambiguous and the parameter must be annotated.
-		</p>
-		<CodeBlock
-			code={`let point = record { x: f64, y: f64 }
-
-// uses .x and .y — only point has both → param inferred as point
-let length = (p) do ruka.sqrt(p.x * p.x + p.y * p.y)`}
-		/>
-
-		<h3>Variant parameters</h3>
-		<p>
-			The same rule applies to a parameter used only by <code>match</code>: the compiler
-			collects the tags the arms require, and if exactly one variant in scope declares
-			those tags (with compatible payload arities), the parameter infers to that variant.
-		</p>
-
-		<h3>Method receivers</h3>
-		<p>
-			On a method declared <code>let name (self) = …</code>, the receiver type is inferred
-			by the same record-or-variant structural rule against the body's field accesses,
-			mutations, and pattern arms.
-		</p>
-
-		<h3>Return types</h3>
-		<p>
-			A function's return type is inferred from its body. Recursive functions and mutually
-			recursive groups infer through their call graph; an annotation is only needed to
-			break a cycle the checker cannot resolve.
-		</p>
-
-		<h3>Behaviours never infer</h3>
-		<p>
-			A behaviour-typed parameter is <strong>never</strong> inferred. The behaviour must
-			be written explicitly as the parameter annotation. This is what distinguishes a
-			structurally-inferred record parameter (concrete type, monomorphic) from a behaviour
-			parameter (polymorphic over every type that satisfies the behaviour, monomorphised
-			per call site).
-		</p>
-		<CodeBlock
-			code={`let area = (s) do s.area()             // inferred to a single concrete type
-let area = (s: shape) do s.area()      // polymorphic over shape`}
-		/>
-	</section>
-
-	<section id="behaviours">
-		<h2>Behaviours</h2>
-		<p>
-			A behaviour declares a set of method signatures. Any type whose methods cover those
-			signatures <em>satisfies</em> the behaviour — no <code>implements</code> declaration
-			is required. Like records and variants, signatures are separated by newlines in a
-			multi-line declaration; commas are only needed on a single line.
-		</p>
-		<CodeBlock
-			code={`let shape = behaviour {
-    area(self):      () -> f64
+const main = () {
+    let v = vector.new(3.0, 4.0)
+    println("{v.length()}")
+}`} />
+</section>
+<section id="interfaces">
+<h2 id="interfaces">Interfaces</h2>
+<p>An interface lists method signatures. A type <em>satisfies</em> an interface when its methods match; no declaration is needed. <code>@satisfies(point, shape)</code> in a type's file checks it at the definition, which gives clearer errors.</p>
+<CodeBlock code={`const shape = interface {
+    area(self): () -> f64
     perimeter(self): () -> f64
-}`}
-		/>
-
-		<h3>Using a behaviour</h3>
-		<p>
-			A behaviour may appear as a parameter type. Each call site monomorphises against the
-			concrete argument type — this is static dispatch, not virtual.
-		</p>
-		<CodeBlock
-			code={`let describe = (s: shape) do
-    ruka.println("area: \${s.area()}")
-end`}
-		/>
-		<p>
-			Behaviour types may only appear in parameter position. Using one as a return type,
-			field type, or declaration type is a compile error — behaviours describe behaviour,
-			not storage.
-		</p>
-
-		<h3>Builtin behaviours</h3>
-		<p>The compiler recognises four families of behaviours specially.</p>
-
-		<h4><code>ruka.printable</code></h4>
-		<p>
-			A type satisfying <code>printable</code> may appear inside
-			<code>&#36;&#123;…&#125;</code> string interpolation and may be passed to
-			<code>ruka.print</code> / <code>ruka.println</code>.
-		</p>
-		<CodeBlock
-			code={`let printable = behaviour {
-    format(self): () -> string
+}`} />
+<p>Interfaces list only methods taking <code>self</code>. An interface may embed others by name, and constraints may combine interfaces with <code>and</code>:</p>
+<CodeBlock code={`const drawable = interface {
+    shape
+    draw(self): (ref(canvas)) -> void
+}`} />
+<h3 id="static-and-dynamic-use">Static and dynamic use</h3>
+<p>An interface used as the type of a <code>const</code> type parameter is a <strong>constraint</strong>: the function is compiled separately for each type, with static dispatch.</p>
+<CodeBlock code={`const total_area = (const t: shape, items: []t): f64 {
+    var total = 0.0
+    for item in items => total = total + item.area()
+    total
+}`} />
+<p>An interface used as an ordinary type is a <strong>runtime value</strong> carrying a method table, so values of different types can be mixed:</p>
+<CodeBlock code={`const describe_all = (items: []shape) {
+    for item in items => println("{item.area()}")
 }
 
-let format (self) = () do "(\${self.x}, \${self.y})"   // makes point printable`}
-		/>
+let shapes: [..]shape = .{circle_a, square_b}`} />
+<h3 id="built-in-interfaces">Built-in interfaces</h3>
+<p>The prelude defines the interfaces the language itself uses:</p>
+<table>
+<thead><tr><th>Interface</th><th>Method</th><th>Used by</th></tr></thead>
+<tbody>
+<tr><td><code>printable</code></td><td><code>format(self): () -&gt; string</code></td><td>string interpolation, <code>print</code>, <code>println</code></td></tr>
+<tr><td><code>equatable</code></td><td><code>eq(self): (other) -&gt; bool</code></td><td><code>==</code>, <code>!=</code></td></tr>
+<tr><td><code>comparable</code></td><td><code>compare(self): (other) -&gt; ordering</code></td><td><code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td></tr>
+<tr><td><code>castable</code></td><td><code>cast(self): (const t: type) -&gt; t</code></td><td><code>@cast</code></td></tr>
+<tr><td><code>iterable(item)</code></td><td><code>iter(self): () -&gt; iterator(item)</code></td><td><code>for</code></td></tr>
+<tr><td><code>iterator(item)</code></td><td><code>next(var self): () -&gt; ?item</code></td><td><code>for</code></td></tr>
+</tbody>
+</table>
+<p><code>ordering</code> is the prelude variant <code>less</code>, <code>equal</code>, <code>greater</code>.</p>
+<h4 id="operator-interfaces">Operator interfaces</h4>
+<table>
+<thead><tr><th>Operators</th><th>Methods</th></tr></thead>
+<tbody>
+<tr><td><code>+ - * / % **</code> and prefix <code>-</code></td><td><code>add sub mul div rem pow neg</code></td></tr>
+<tr><td><code>+% -% *%</code></td><td><code>wrapping_add wrapping_sub wrapping_mul</code></td></tr>
+<tr><td><code>&amp; | ^ &lt;&lt; &gt;&gt;</code> and integer <code>not</code></td><td><code>bit_and bit_or bit_xor shl shr bit_not</code></td></tr>
+<tr><td><code>x[i]</code>, <code>x[i] = v</code></td><td><code>index set_index</code></td></tr>
+</tbody>
+</table>
+<p>Each operator method belongs to its own interface, named as an adjective: <code>addable</code>, <code>subtractable</code>, <code>indexable</code>, and so on.</p>
+<h3 id="derived-methods">Derived methods</h3>
+<p>When a type's file does not define <code>eq</code> or <code>format</code>, the compiler derives them from the type's data:</p>
+<ul>
+<li>Derived <code>eq</code> compares field by field; arrays compare element-wise and <code>ref</code> fields compare by identity. A type with function fields gets no derived <code>eq</code>, and using <code>==</code> on it is an error asking you to write one.</li>
+<li>Derived <code>format</code> prints the runtime data, such as <code>point.&#123;x = 1.0, y = 2.0&#125;</code>, <code>circle(2.0)</code>, or <code>.&#123;1, 2, 3&#125;</code>. Function fields print as <code>&lt;fn&gt;</code>, and private fields print as <code>..</code> outside the type's file.</li>
+</ul>
+<p><code>compare</code> is never derived. Type copies keep their original's derived methods.</p>
+<h3 id="iteration">Iteration</h3>
+<p><code>for x in c</code> calls <code>c.iter()</code> once (unless <code>c</code> is already an iterator), then <code>next()</code> until it returns <code>none</code>. Collections are not changed by being iterated.</p>
+</section>
+<section id="errors">
+<h2 id="errors">Errors</h2>
+<p>Ruka has no exceptions. A function that can fail returns <code>!T</code>, which holds either <code>ok(value)</code> or <code>err(error)</code>. The error type can be any type; for <code>!T</code> it is inferred from the body, and every error the body produces must have the same type. <code>T!E</code> states it explicitly.</p>
+<CodeBlock code={`const parse_port = (text: string): !u16 {
+    let n = text.parse_int()?
+    if n < 1 or n > 65535 => return err("port out of range: {n}")
+    ok(@cast(n))
+}`} />
+<h3 id="propagation">Propagation</h3>
+<p>Postfix <code>?</code> unwraps a value or returns early: from a <code>!T</code> it returns the <code>err</code>, and from a <code>?T</code> it returns <code>none</code> (in a function returning an option). When the caller's error type differs, <code>?</code> converts the error through its <code>cast</code> method; if there is no conversion it is a compile error suggesting <code>catch</code>.</p>
+<CodeBlock code={`let text = std.fs.open(path)?.read_all()?`} />
+<h3 id="fallbacks">Fallbacks</h3>
+<p><code>opt or fallback</code> gives a fallback for an option; the right side is evaluated only on <code>none</code>. <code>res catch e =&gt; …</code> (or <code>catch e &#123; … &#125;</code>, or <code>catch =&gt; …</code> without binding the error) handles a result.</p>
+<CodeBlock code={`let port = config.find("port") or 8080
+let n = parse_port(text) catch e {
+    println("bad port: {e}")
+    8080
+}`} />
+<p><code>return</code>, <code>break</code>, <code>continue</code>, and <code>@panic(…)</code> are expressions of type <code>never</code>, which fits any type, so they can be used as fallbacks:</p>
+<CodeBlock code={`let line = lines.next() or return
+let value = parse(s) catch => continue`} />
+<h3 id="unwrapping">Unwrapping</h3>
+<p>Postfix <code>!</code> unwraps an option or result and panics on <code>none</code> or <code>err</code>: <code>opt!</code>, <code>res!</code>.</p>
+<h3 id="panics">Panics</h3>
+<p>A panic (overflow, out-of-bounds index, failed <code>!</code>, division by zero, <code>@panic("…")</code>) prints its message and a stack trace and exits the program with a non-zero code. Panics cannot be caught and do not run <code>defer</code>s. Expected failures should be results; panics are for bugs.</p>
+</section>
+<section id="type-inference">
+<h2 id="type-inference">Type inference</h2>
+<p>Inference works from two directions: from how a value is used, and from its <strong>result location</strong>, the type expected where the value ends up (a declaration's annotation, a parameter's type, a field, a return type).</p>
+<ul>
+<li>A literal, record literal, or variant tag takes its type from the result location.</li>
+<li>A local's type may be determined by any later use in the same function: <code>var xs = .&#123;&#125;</code> followed by <code>xs.push(1)</code> makes <code>xs</code> a <code>[..]int</code>.</li>
+<li>Parameter types come from call sites in the same file.</li>
+<li>The compiler never searches scope for "some type with these fields". If nothing determines a type, it is an error asking for an annotation, and the error says what to write.</li>
+</ul>
+<CodeBlock code={`const make = (): point => .{x = 0.0, y = 0.0}   // typed by the return type
+let ys: [..]i32 = .{}                           // typed by the annotation`} />
+<h3 id="inferred-compile-time-arguments">Inferred compile-time arguments</h3>
+<p>A <code>const</code> argument may be left out when the other arguments or the result location determine it. The remaining arguments fill the other parameters in order. Passing it explicitly forces it.</p>
+<CodeBlock code={`const max = (const t: comparable, a: t, b: t): t => if a > b => a else => b
+const empty = (const t: type): [..]t => .{}
 
-		<h4><code>ruka.iterable</code></h4>
-		<p>
-			A type satisfying <code>iterable</code> may be used in a <code>for</code> loop. The
-			compiler calls <code>next</code> per iteration; <code>none</code> ends the loop.
-		</p>
-		<CodeBlock
-			code={`let iterable = behaviour {
-    next(*self): () -> ?(T)
-}`}
-		/>
-
-		<h4 id="rukacast"><code>ruka.cast</code></h4>
-		<p>
-			A type satisfying <code>cast</code> is the source type of
-			<code>value as Target</code>. The behaviour declares which target types are reachable
-			from the source; the operator dispatches to the matching overload at compile time.
-		</p>
-		<CodeBlock
-			code={`let cast = behaviour {
-    cast(self): (~#t: type) -> t
-}`}
-		/>
-
-		<h4>Operator behaviours</h4>
-		<p>
-			Methods with names like <code>UNDECIDED</code> are recognised
-			as operator implementations. Defining one of these enables the corresponding operator
-			on the type.
-		</p>
-	</section>
-
-	<section id="comprehensions">
-		<h2>Comprehensions</h2>
-		<p>
-			A comprehension builds a collection from an iterator. Two forms are recognised —
-			they share the same outer brace shape used by every braced literal, and disambiguate
-			by what their body expression looks like.
-		</p>
-		<p><strong>Array comprehension</strong> — body is a single expression:</p>
-		<CodeBlock
-			code={`let squares = { x * x for x in 0..10 }
-let evens   = { x for x in 0..100 if x % 2 == 0 }
-let pairs   = { (k, v) for (k, v) in scores if v >= 90 }`}
-		/>
-		<p><strong>Map comprehension</strong> — body is a <code>key =&gt; value</code> pair:</p>
-		<CodeBlock
-			code={`let lookup  = { name => id for (name, id) in roster }
-let squares = { n => n * n for n in 1..=10 }
-let passing = { name => score for (name, score) in scores if score >= 60 }`}
-		/>
-		<p>
-			The pattern follows the same rules as a <code>for</code> loop pattern — refutable
-			patterns silently skip non-matching elements, so
-			<code>&#123; x for some(x) in maybes &#125;</code> extracts the values of every
-			<code>some</code> element.
-		</p>
-		<p>
-			The element type is inferred from the body expression and may be pinned by a type
-			prefix or surrounding annotation:
-			<code>[u32] &#123; f(x) for x in src &#125;</code>,
-			<code>[string =&gt; i32] &#123; k =&gt; f(k) for k in keys &#125;</code>.
-		</p>
-	</section>
-
-	<section id="files">
-		<h2>Files &amp; imports</h2>
-		<p>
-			A Ruka file <em>is</em> a record — a record type whose only constituents are members
-			(constants attached at compile time), with no runtime fields. Every top-level
-			<code>let</code> declaration becomes a member of that record;
-			<code>@</code>-mode declarations are private — the file uses them internally but they
-			are not exported. There is no separate "module" concept.
-		</p>
-		<p>
-			<code>ruka.import("path")</code> evaluates at compile time and returns the imported
-			file as that record value. Access members through it, or destructure to bring names
-			into scope.
-		</p>
-		<CodeBlock
-			code={`let Math = ruka.import("Math.ruka")
-let r = Math.sqrt(2.0)
-
-// destructuring import
-let { sqrt, pow } = ruka.import("Math.ruka")`}
-		/>
-		<p>
-			Because the result is compile-time known, an imported type may be passed to a
-			<code>type</code>-typed parameter directly:
-		</p>
-		<CodeBlock
-			code={`let Animals = ruka.import("Animals.ruka")
-let describe = (t: type) do ruka.println("\${t}")
-describe(Animals.dog)`}
-		/>
-	</section>
-
-	<section id="bouquets">
-		<h2>Bouquets</h2>
-		<p>
-			A <em>bouquet</em> is Ruka's package unit. Bouquets are created and managed through
-			the <code>ruka</code> CLI:
-		</p>
-		<pre><code>ruka bouquet new my-package</code></pre>
-		<p>
-			Every bouquet has an <em>index</em> file conventionally called
-			<code>petal.ruka</code>. The index file is the entry point: it is what
-			<code>ruka.import("bouquet-name")</code> returns. Library-only bouquets place their
-			petal at <code>src/petal.ruka</code> to keep the project root uncluttered; binary
-			bouquets typically place it at the root and accompany it with an executable entry.
-		</p>
-		<p>
-			A bouquet may import other bouquets; the resolver looks them up by name against the
-			project's manifest and returns each one's petal as a record.
-		</p>
-	</section>
-
-	<section id="tests">
-		<h2>Tests</h2>
-		<p>
-			A <code>test</code> declaration declares a zero-argument function that runs as part
-			of the test suite. Tests are compiled in <em>debug</em> and <em>test</em> builds and
-			elided entirely in <em>release</em> — assertions inside a <code>test</code> have no
-			runtime cost in production.
-		</p>
-		<CodeBlock
-			code={`let add = (a, b) do a + b
-
-test addition = () do
-    ruka.expect_eq(add(1, 2), 3)
-    ruka.expect_eq(add(0, 0), 0)
-end`}
-		/>
-		<p>
-			Tests live in their declaring file's scope and can therefore call
-			<code>@</code>-mode declarations directly. There is no separate test-visibility
-			mechanism.
-		</p>
-	</section>
-
-	<section id="comptime">
-		<h2>Compile-time evaluation</h2>
-		<p>
-			Ruka has a compile-time interpreter. Functions with <code>#</code>-prefixed
-			parameters run at compile time; their results are compile-time constants. Types,
-			functions, and records-of-members are first-class values in compile-time contexts.
-		</p>
-		<p>
-			<strong>Type values are compile-time only.</strong> Any code that <em>creates</em>,
-			<em>inspects</em>, or <em>passes around</em> a <code>type</code> value must run at
-			compile time. There is no runtime reflection — <code>ruka.type_of</code>,
-			<code>ruka.fields_of</code>, <code>ruka.record_of</code>, and friends are all
-			compile-time.
-		</p>
-
-		<h3>No mode inference</h3>
-		<p>
-			Modes are never inferred — they must be written explicitly. A parameter typed
-			<code>type</code> does not gain <code>#</code> automatically; you must write
-			<code>#</code> to make it compile-time.
-		</p>
-		<CodeBlock
-			code={`// correct: # is explicit
-let min = (#t: type, a: t, b: t) do if a < b do a else b
-
-// compile error: t of type \`type\` requires an explicit # prefix
-let min = (t: type, a: t, b: t) do if a < b do a else b`}
-		/>
-
-		<h3>Generics</h3>
-		<p>
-			Each unique compile-time argument set produces a distinct specialisation, much like
-			monomorphisation in Rust or <code>comptime</code> in Zig. All <code>#</code>-prefixed
-			parameters must be written explicitly at the declaration site.
-		</p>
-		<CodeBlock
-			code={`let x = min(i32, 3, 7)      // i32 instantiation
-let y = min(f64, 1.5, 2.0)  // f64 instantiation`}
-		/>
-
-		<h3>Generating types</h3>
-		<p>
-			A compile-time function may return a type. All compile-time parameters require an
-			explicit <code>#</code>.
-		</p>
-		<CodeBlock
-			code={`let fixed_array = (#t: type, #cap: uint) do
-    record {
-        data: [t]
-        len:  uint
+max(4, 9)                 // t = int
+max(f64, 4, 9)            // t = f64
+let xs: [..]i32 = empty() // t = i32`} />
+<h3 id="lazy-analysis">Lazy analysis</h3>
+<p>Only declarations reachable from <code>main</code>, tests, or a package's public API are fully analysed. Unreferenced declarations are parsed and produce an "unused" warning.</p>
+</section>
+<section id="compile-time-evaluation">
+<h2 id="compile-time-evaluation">Compile-time evaluation</h2>
+<p>Ruka has a compile-time interpreter. <code>const</code> declarations, <code>const</code> parameters, and code they call run at compile time. Types, functions, and imported files are compile-time values.</p>
+<h3 id="compile-time-code">Compile-time code</h3>
+<p>A <code>const</code> initialiser runs at compile time, including blocks, loops, and function calls. Code that runs at compile time uses <code>let</code>, <code>var</code>, <code>if</code>, and <code>for</code> normally.</p>
+<CodeBlock code={`const squares = {
+    var table: [..]int = .{}
+    for i in 0..16 => table.push(i * i)
+    table
+}`} />
+<p>Compile-time code may run any Ruka code, and may read files and list directories within the package (<code>@read_file</code>, <code>@list_dir</code>, <code>@embed</code>). The compiler records every path read and rebuilds when they change. It may not write files, use the network, read clocks, or generate random numbers. A configurable step limit stops runaway evaluation.</p>
+<h3 id="generics">Generics</h3>
+<p>A <code>const</code> parameter makes a function generic. Each distinct set of compile-time arguments produces a separate compiled function.</p>
+<CodeBlock code={`const swap = (const t: type, var a: t, var b: t) {
+    let tmp = a
+    a = b
+    b = tmp
+}`} />
+<p>The annotation of a <code>const</code> parameter may be omitted when its use determines it; in <code>(const t, x: t)</code>, <code>t</code> is a <code>type</code>.</p>
+<h3 id="building-types">Building types</h3>
+<p>A function that returns <code>type</code> builds types. A type builder declares the type and its methods in its own body and returns the type, so all per-argument work happens at compile time.</p>
+<CodeBlock code={`const list = (const t: type): type {
+    const list = record {
+        items: [..]t
+        private count: uint = 0
     }
-end
 
-let int_buf   = fixed_array(i32, 64)
-let float_buf = fixed_array(f64, 16)`}
-		/>
+    const empty (list) = (): list => .{items = .{}}
 
-		<h3>Storing compile-time results</h3>
-		<p>
-			At file scope, <code>let</code> already evaluates its right-hand side at compile
-			time, so no prefix is needed. Inside a function body, prefix the declaration with
-			<code>#</code> to force compile-time storage.
-		</p>
-		<CodeBlock
-			code={`let sqrt_2 = ruka.sqrt(2.0)    // top level — comptime by default
+    const push (var self) = (item: t) {
+        self.items.push(item)
+        self.count = self.count + 1
+    }
 
-let run = () do
-    let #table = build_lookup_table(256)   // forced to comptime
-    let rows   = fetch_rows()              // runtime
-end`}
-		/>
-
-		<h3>Reflection</h3>
-		<p>
-			<code>ruka.type_of(e)</code> returns the type of <code>e</code> as a compile-time
-			value. <code>ruka.fields_of</code>, <code>ruka.methods_of</code>, and
-			<code>ruka.members_of</code> return the structural pieces of a type.
-			<code>ruka.record_of(fields)</code> constructs a new record type from a list of
-			field descriptors. All four take <code>#</code>-prefixed type arguments and run at
-			compile time — there is no runtime reflection.
-		</p>
-		<CodeBlock
-			code={`// derive: produce an option-of-every-field version of any record
-let partial = (#t: type) do
-    let fs = ruka.fields_of(t)
-        |> map((f) do { name = f.name, type = ?(f.type) })
-    ruka.record_of(fs)
-end
-
-let user = record {
-    id: i32
-    name: string
+    list
 }
-let partial_user = partial(user)
-// partial_user ≡ record { id: ?(i32), name: ?(string) }`}
-		/>
-	</section>
 
-	<section id="ruka-module">
-		<h2>The <code>ruka</code> module</h2>
-		<p>
-			<code>ruka</code> is the prelude — always in scope, never imported. The members below
-			are referenced throughout this document.
-		</p>
+let numbers: list(int) = list(int).empty()`} />
+<p>Compile-time calls are cached by their arguments, so <code>list(int)</code> is the same type everywhere. Type builders must be deterministic. A call returning a type may be used directly as an annotation.</p>
+<h3 id="const-if-and-const-for"><code>const if</code> and <code>const for</code></h3>
+<p>Inside runtime code, <code>const if</code> evaluates its condition at compile time and compiles only the taken branch, and <code>const for</code> runs at compile time and copies its body once per item, so each iteration may work with a different type. A plain <code>if</code> or <code>for</code> is always runtime and type-checks every branch on every target.</p>
+<CodeBlock code={`const to_text = (const t: type, value: t): string {
+    var out = ""
+    const if record_info(info) = @type_info(t) {
+        const for field in info.fields {
+            out = out + "{field.name} = {@field(value, field.name)} "
+        }
+    } else {
+        out = "{value}"
+    }
+    out
+}`} />
+<h3 id="reflection">Reflection</h3>
+<p><code>@type_of(e)</code> gives the type of an expression. <code>@type_info(t)</code> returns a variant describing a type (record, variant, interface, integer, array, …), and <code>@type(info)</code> builds a type from such a description. <code>@field(value, name)</code> reads or writes a field by a compile-time name. There is no runtime reflection.</p>
+<h3 id="compile-errors">Compile errors</h3>
+<p><code>@error("message")</code> reports a compile error from compile-time code. Builtins such as <code>@cast</code> report their own checks the same way.</p>
+</section>
+<section id="files-imports-and-packages">
+<h2 id="files-imports-and-packages">Files, imports, and packages</h2>
+<p>A file is a record of its compile-time declarations. <code>@import("path")</code> returns that record, relative to the importing file. Destructuring brings names into scope.</p>
+<CodeBlock code={`const math = @import("math.ruka")
+const .{clamp, lerp} = @import("math.ruka")`} />
+<p>Files may import each other in cycles; only a definition that depends on itself is an error.</p>
+<h3 id="packages">Packages</h3>
+<p>A package is a directory with a <code>package.ruka</code> manifest, a compile-time record literal:</p>
+<CodeBlock code={`.{
+    name = "shapes"
+    version = "0.1.0"
+    dependencies = .{
+        .{name = "geometry", version = "1.2"}
+    }
+}`} />
+<p>A library's entry file is <code>src/lib.ruka</code>; an executable's is <code>src/main.ruka</code>. A package may have both, plus extra executables in <code>src/bin/</code>. Other packages can only <code>@import("shapes")</code>, which returns <code>lib.ruka</code>'s public declarations; files within a package import each other by relative path.</p>
+<p><code>main</code> returns <code>void</code> or <code>!void</code>. An error returned from <code>main</code> is printed and the program exits with code 1.</p>
+<p>Packages are managed with the <code>ruka</code> tool: <code>ruka new</code>, <code>ruka add</code>, <code>ruka build</code>, <code>ruka run</code>, <code>ruka test</code>.</p>
+</section>
+<section id="tests">
+<h2 id="tests">Tests</h2>
+<p>A test is a description and a block. Tests are compiled only in debug and test builds, and can use the file's private declarations.</p>
+<CodeBlock code={`const add = (a: int, b: int): int => a + b
 
-		<h3>I/O</h3>
-		<table>
-			<thead><tr><th>Member</th><th>Purpose</th></tr></thead>
-			<tbody>
-				<tr><td><code>print(printable)</code></td><td>Write an argument implementing <code>ruka.printable</code> to stdout, no newline.</td></tr>
-				<tr><td><code>println(printable)</code></td><td>Like <code>print</code>, appends a newline.</td></tr>
-				<tr><td><code>readln()</code></td><td>Read a single line of input from stdin and return it as a <code>string</code>.</td></tr>
-				<tr><td><code>read()</code></td><td>Like <code>readln()</code> but continues until user terminates with a ctrl-d.</td></tr>
-			</tbody>
-		</table>
-
-		<h3>Behaviours</h3>
-		<table>
-			<tbody>
-				<tr><td><code>printable</code> driving string interpolation.</td></tr>
-				<tr><td><code>iterable</code> driving for loops.</td></tr>
-				<tr><td><code>cast</code> driving the <a href="#casting"><code>as</code> operator</a>.</td></tr>
-				<tr><td>There are also behaviours driving mathematical, indexing, and bitwise operators.</td></tr>
-			</tbody>
-		</table>
-
-		<h3>Math</h3>
-		<p>
-			<code>abs</code>, <code>sqrt</code>, <code>pow</code>, <code>exp</code>,
-			<code>floor</code>, <code>ceil</code>, <code>min</code>, <code>max</code>,
-			<code>sin</code>, <code>cos</code>, <code>tan</code>, <code>random</code>.
-		</p>
-
-		<h3>Testing</h3>
-		<p><code>expect_eq(a, b)</code> returns an <code>!((), string)</code>.</p>
-
-		<h3>File import</h3>
-		<p><code>import("path")</code> — see <a href="#files">Files &amp; imports</a>.</p>
-
-		<h3>Compile-time</h3>
-		<p>
-			<code>type_of</code>, <code>fields_of</code>, <code>methods_of</code>,
-			<code>members_of</code>, <code>record_of</code>, <code>compile_error(msg)</code>. See
-			<a href="#comptime">Compile-time evaluation</a>.
-		</p>
-	</section>
+test "add combines two numbers" {
+    std.testing.expect_eq(add(1, 2), 3)
+    std.testing.expect_eq(add(0, 0), 0)
+}`} />
+</section>
+<section id="builtin-reference">
+<h2 id="builtin-reference">Builtin reference</h2>
+<table>
+<thead><tr><th>Builtin</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>@import(path)</code></td><td>Import a file or package.</td></tr>
+<tr><td><code>@cast(T, value)</code></td><td>Convert a value; <code>T</code> may come from the result location.</td></tr>
+<tr><td><code>@type_of(e)</code></td><td>The type of an expression.</td></tr>
+<tr><td><code>@type_info(t)</code></td><td>A description of a type.</td></tr>
+<tr><td><code>@type(info)</code></td><td>Build a type from a description.</td></tr>
+<tr><td><code>@field(value, name)</code></td><td>Read or write a field by compile-time name.</td></tr>
+<tr><td><code>@satisfies(t, interface)</code></td><td>Check at compile time that a type satisfies an interface.</td></tr>
+<tr><td><code>@error(message)</code></td><td>Report a compile error.</td></tr>
+<tr><td><code>@panic(message)</code></td><td>Panic at runtime.</td></tr>
+<tr><td><code>@embed(path)</code></td><td>A file's contents as a compile-time string.</td></tr>
+<tr><td><code>@read_file(path)</code></td><td>Read a file at compile time.</td></tr>
+<tr><td><code>@list_dir(path)</code></td><td>List a directory at compile time.</td></tr>
+<tr><td><code>@target()</code></td><td>The target's operating system and architecture.</td></tr>
+<tr><td><code>@size_of(t)</code>, <code>@align_of(t)</code></td><td>Size and alignment of a type.</td></tr>
+<tr><td><code>@location()</code></td><td>The current file and line.</td></tr>
+</tbody>
+</table>
+</section>
+<section id="prelude-and-std">
+<h2 id="prelude-and-std">Prelude and std</h2>
+<p>The <strong>prelude</strong> is Ruka source shipped with the compiler and available in every file without importing. It contains the built-in types and their methods (<code>x.sqrt()</code>, <code>n.abs()</code>, <code>a.min(b)</code>, <code>s.trim()</code>, …), <code>?T</code> with <code>some</code>/<code>none</code>, <code>!T</code> with <code>ok</code>/<code>err</code>, <code>ref</code>, <code>range</code>, <code>ordering</code>, the <a href="#built-in-interfaces">built-in interfaces</a>, and <code>print</code> and <code>println</code>.</p>
+<p>The <strong>standard library</strong> is always available as <code>std</code> (it may be shadowed). It holds everything else, including <code>std.io</code>, <code>std.math</code> (constants such as <code>pi</code>, random numbers), <code>std.map</code>, <code>std.set</code>, <code>std.fs</code>, and <code>std.testing</code>. Other packages must be imported.</p>
+</section>
+<section id="future-extensions">
+<h2 id="future-extensions">Future extensions</h2>
+<p>Two extensions are planned on top of the base language and are not part of this specification:</p>
+<ul>
+<li><strong>Web:</strong> an HTML-focused component framework in the style of Svelte, with components declared and instantiated using Ruka syntax.</li>
+<li><strong>Hardware description:</strong> components written in Ruka syntax, instantiated like UI components, and synthesised for FPGAs by a bundled tool. Software running on a board such as the Xilinx Zynq would load the hardware, send it inputs, and wait on its outputs from ordinary Ruka functions.</li>
+</ul>
+<p>The base language keeps these possible through compile-time evaluation, arbitrary-width integers, and variants with backing integer types.</p>
+</section>
 </DocsShell>
 
 <style>
@@ -1461,8 +1226,7 @@ let partial_user = partial(user)
 		margin-bottom: 8px;
 	}
 
-	ul,
-	ol {
+	ul {
 		margin: 0 0 16px 24px;
 		color: var(--fg);
 		max-width: 70ch;

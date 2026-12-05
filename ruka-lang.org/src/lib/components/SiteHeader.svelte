@@ -8,7 +8,6 @@
 	type NavLink = { href: string; label: string };
 
 	const links: NavLink[] = [
-		{ href: "/playground", label: "Playground" },
 		{ href: "/reference", label: "Reference" },
 		{ href: "/grammar", label: "Grammar" }
 	];

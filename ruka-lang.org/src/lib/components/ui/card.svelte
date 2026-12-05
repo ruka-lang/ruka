@@ -4,7 +4,7 @@
 	type Props = {
 		children: Snippet;
 		// Disable the inner padding when the card holds an element that owns its
-		// own padding (e.g. the editor or terminal panes on /playground).
+		// own padding (e.g. the code and output panes of the example viewer).
 		padded?: boolean;
 	};
 
