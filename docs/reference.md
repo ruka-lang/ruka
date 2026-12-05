@@ -42,7 +42,7 @@ Names consist of letters, digits, and underscores and cannot start with a digit.
 
 Keywords cannot be used as names:
 
-`and` `as` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
+`and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `select` `self` `test` `true` `var` `variant` `while`
 
 The built-in type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the constructors `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared.
 
@@ -196,9 +196,9 @@ A type prefix in front of `.{` gives the literal's type when the result location
 | Floats | `f32 f64`, `float` (always `f64`) |
 | Other primitives | `bool`, `rune`, `string`, `void`, `never`, `type` |
 | Arrays | `[..]T` (dynamic), `[N]T` (fixed), `[]T` (view) |
-| Prelude generics | `?T` (option), `!T` / `T!E` (result), `ref(T)`, `range(T)` |
+| Prelude generics | `?T` (option), `!T` / `T!E` (result), `ref(T)`, `range(T)`, `task(T)` |
 
-Integer widths may be any size from 1 bit, such as `u3` or `i17`.
+Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time is written with the builtins `@uint(width)` and `@int(width)`: `@uint(8)` is `u8`, and `@int(n + 1)` is a signed integer one bit wider than `n`.
 
 From the developer's point of view every built-in type is an ordinary record or variant with methods defined in the [prelude](#prelude-and-std). Operators, equality, interpolation, iteration, and casts on built-in types go through the same [interfaces](#interfaces) as user types.
 
@@ -236,7 +236,11 @@ Views come only from slicing. `xs[a..b]` produces a `[]T` sharing the original m
 ```ruka
 const sum = (values: []int): int {
     var total = 0
-    for v in values => total = total + v
+
+    for (v in values) {
+        total = total + v
+    }
+
     total
 }
 
@@ -266,7 +270,7 @@ const parse = (text: string): int!string => ...
 `a..b` is half-open and `a..=b` is inclusive. Ranges are values of type `range(T)` and are iterable. Either end may be omitted in patterns and slices (`..5`, `3..`).
 
 ```ruka
-for i in 0..10 => println("{i}")
+for (i in 0..10) println("{i}")
 let r: range(int) = 1..=5
 ```
 
@@ -320,7 +324,9 @@ var zs = xs.clone() // fine
 A plain parameter is read-only. A `var` parameter is *in-out*: it refers to the caller's variable, so changes are visible to the caller. The argument must itself be mutable and is marked `var` at the call site. A method with a `var self` receiver is called without a marker.
 
 ```ruka
-const bump = (var p: point) => p.x = p.x + 1
+const bump = (var p: point) {
+    p.x = p.x + 1
+}
 
 var q = point.{x = 0.0, y = 0.0}
 bump(var q)                       // q.x is now 1.0
@@ -396,8 +402,8 @@ From lowest to highest precedence:
 | 11 | `+` `-` `+%` `-%` | left |
 | 12 | `*` `/` `%` `*%` | left |
 | 13 | `**` | right |
-| 14 | `not` `-` (prefix) | prefix |
-| 15 | call `f(x)`, field `x.f`, index `x[i]`, typed literal `T.{…}`, `?`, `!` | postfix |
+| 14 | `not` `-` `async` (prefix) | prefix |
+| 15 | call `f(x)`, field `x.f`, index `x[i]`, typed literal `T.{…}`, `.await`, `?`, `!` | postfix |
 
 - `and` and `or` short-circuit. `or` with an option on the left is the [option fallback](#errors).
 - `not` is logical on `bool` and bitwise complement on integers.
@@ -426,13 +432,18 @@ Invalid casts are compile errors, reported through `@error`.
 
 ## Blocks
 
-`=> expr` is a single-expression body; it may also hold a single statement such as an assignment, in which case its value is `void`. `{ … }` is a block of statements whose value is its last expression. Both forms follow every construct that takes a body: functions, `if` and `else`, `while`, `for`, `match` arms, `catch`, and trailing functions. A block is itself an expression; a bare `{ … }` inside a function is a scoping block.
+`{ … }` is a block of statements whose value is its last expression. A block is itself an expression; a bare `{ … }` inside a function is a scoping block.
+
+Functions, closures, `match` and `select` arms, `catch`, and trailing functions take either a block or `=> expr`, a single-expression body. A `=>` body may also hold a single statement such as an assignment, in which case its value is `void`. It suits short bodies, such as a function that only returns an expression or a type; anything that does more is clearer as a block.
+
+`if`, `while`, and `for` put their head in parentheses, so their branches need no marker: each branch is a block or a single expression (see [Control flow](#control-flow)).
 
 ```ruka
 const double = (x: int): int => x * 2
 
 const describe = (n: int): string {
-    let kind = if n % 2 == 0 => "even" else => "odd"
+    let kind = if (n % 2 == 0) "even" else "odd"
+
     "{n} is {kind}"
 }
 ```
@@ -441,49 +452,64 @@ const describe = (n: int): string {
 
 ### If
 
-`if` is an expression. Each branch body is `=> expr` or a block, and `else if` chains. Forms may be mixed per branch.
+`if` is an expression. Its condition is in parentheses, and each branch is a block or a single expression; `else if` chains. Within one chain, either every branch is a block or every branch is a single expression: mixing them is a compile error.
 
 ```ruka
-let sign = if n > 0 => 1 else if n < 0 => -1 else => 0
+let sign = if (n > 0) 1 else if (n < 0) -1 else 0
 
-if ready {
+if (ready) {
     start()
-} else if waiting {
+} else if (waiting) {
     wait()
-} else => stop()
+} else {
+    stop()
+}
 ```
 
-An `if` without `else` has type `void` and cannot be used as a value.
+A single-expression branch extends as far as an expression can, so `if (a) b else c + 1` is `if (a) b else (c + 1)`. An `if` without `else` has type `void` and cannot be used as a value.
 
 ### While and for
 
+`while` takes a condition and `for` takes a loop header, both in parentheses. Like `if`, a loop body is a block or a single expression.
+
 ```ruka
 var i = 0
-while i < 10 {
+while (i < 10) {
     println("{i}")
     i = i + 1
 }
 
-for name in names => println(name)
-for 0..3 => println("tick")       // no pattern: repeat
+for (name in names) {
+    println(name)
+}
+
+for (0..3) println("tick")       // no pattern: repeat
 ```
 
-`for` iterates anything [iterable](#iteration). The loop pattern is immutable unless written `var` (`for var x in xs`).
+`for` iterates anything [iterable](#iteration). The loop pattern is immutable unless written `var` (`for (var x in xs)`).
 
 ### Pattern conditions
 
 `if`, `while`, and `for` accept refutable patterns:
 
-- `if pattern = expr` runs the branch only if the pattern matches, with its names in scope.
-- `while pattern = expr` re-evaluates `expr` each iteration and stops at the first mismatch.
-- `for pattern in iter` skips elements that don't match.
+- `if (pattern = expr)` runs the branch only if the pattern matches, with its names in scope.
+- `while (pattern = expr)` re-evaluates `expr` each iteration and stops at the first mismatch.
+- `for (pattern in iter)` skips elements that don't match.
 
 ```ruka
-if some(name) = lookup(id) => println("hello, {name}") else => println("unknown")
+if (some(name) = lookup(id)) {
+    println("hello, {name}")
+} else {
+    println("unknown")
+}
 
-while some(line) = stream.next() => process(line)
+while (some(line) = stream.next()) {
+    process(line)
+}
 
-for ok(row) in rows => handle(row)
+for (ok(row) in rows) {
+    handle(row)
+}
 ```
 
 ### Labels, break, and continue
@@ -491,9 +517,9 @@ for ok(row) in rows => handle(row)
 `break` and `continue` apply to the innermost loop, or to a labelled loop. A label is a name and `:` before the loop. `break value` makes the loop produce a value: a loop that breaks with a value has type `?T`, which is `some(value)` when broken and `none` when the loop finishes normally. Other loops have type `void`.
 
 ```ruka
-let first_negative = outer: for row in grid {
-    for x in row {
-        if x < 0 => break outer x
+let first_negative = outer: for (row in grid) {
+    for (x in row) {
+        if (x < 0) break outer x
     }
 }                                    // ?int
 ```
@@ -569,10 +595,10 @@ Names bound by a pattern are immutable unless written `var`. `var .{a, b} = pair
 
 ## Match
 
-`match value { … }` dispatches on a value. Each arm is a pattern, an optional guard, and a body (`=> expr` or a block). `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
+`match (value) { … }` dispatches on a value. Each arm is a pattern, an optional guard, and a body (`=> expr` or a block). `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
 
 ```ruka
-let label = match c {
+let label = match (c) {
     'a' or 'e' or 'i' or 'o' or 'u' => "vowel"
     'a'..='z' => "consonant"
     n if n == ' ' or n == '\t' => "space"
@@ -618,8 +644,9 @@ greet("Hello", name)                 // shorthand
 A named parameter of type `?T` is optional: omitted, it is `none`; given a plain value, the value is wrapped in `some`. There are no other default values.
 
 ```ruka
-const label = (~name: string, ~title: ?string): string =>
-    if some(t) = title => "{t} {name}" else => name
+const label = (~name: string, ~title: ?string): string {
+    if (some(t) = title) "{t} {name}" else name
+}
 
 label(name = "Ruka")
 label(name = "Ruka", title = "Dr.")
@@ -641,7 +668,7 @@ timed() {
 }
 ```
 
-The call's own `()` is always required. In the condition or iterator of `if`, `while`, `for`, and `match`, a `{` always starts the body; wrap a call in parentheses to pass it a trailing block there.
+The call's own `()` is always required. Trailing functions work anywhere a call does, including inside the parenthesized head of an `if` or loop: `if (items.any() (x) => x > 3) { … }`.
 
 ### Function types
 
@@ -736,7 +763,7 @@ const shape = variant {
 A tag is constructed like a call, `circle(2.0)`, or written bare when it has no payload, `empty`. A record payload is an ordinary record literal: `rect(.{w = 2.0, h = 3.0})`. The tag resolves against the result location; `shape.circle(2.0)` names the type explicitly.
 
 ```ruka
-const area = (s: shape): f64 => match s {
+const area = (s: shape): f64 => match (s) {
     circle(r) => 3.14159 * r * r
     rect(.{w, h}) => w * h
     empty => 0.0
@@ -855,7 +882,11 @@ An interface used as the type of a `const` type parameter is a **constraint**: t
 ```ruka
 const total_area = (const t: shape, items: []t): f64 {
     var total = 0.0
-    for item in items => total = total + item.area()
+
+    for (item in items) {
+        total = total + item.area()
+    }
+
     total
 }
 ```
@@ -864,7 +895,9 @@ An interface used as an ordinary type is a **runtime value** carrying a method t
 
 ```ruka
 const describe_all = (items: []shape) {
-    for item in items => println("{item.area()}")
+    for (item in items) {
+        println("{item.area()}")
+    }
 }
 
 let shapes: [..]shape = .{circle_a, square_b}
@@ -916,7 +949,11 @@ Ruka has no exceptions. A function that can fail returns `!T`, which holds eithe
 ```ruka
 const parse_port = (text: string): !u16 {
     let n = text.parse_int()?
-    if n < 1 or n > 65535 => return err("port out of range: {n}")
+
+    if (n < 1 or n > 65535) {
+        return err("port out of range: {n}")
+    }
+
     ok(@cast(n))
 }
 ```
@@ -956,6 +993,68 @@ Postfix `!` unwraps an option or result and panics on `none` or `err`: `opt!`, `
 
 A panic (overflow, out-of-bounds index, failed `!`, division by zero, `@panic("…")`) prints its message and a stack trace and exits the program with a non-zero code. Panics cannot be caught and do not run `defer`s. Expected failures should be results; panics are for bugs.
 
+## Asynchronous code
+
+Any call can run as a task. `async f(x)` starts the call and gives a `task(T)`, where `T` is the function's return type, and the caller carries on. Postfix `.await` waits for a task and gives its value. A plain call `f(x)` runs the call and waits for it. Functions are not marked as asynchronous, so every function can be called either way.
+
+```ruka
+const fetch_both = (a: string, b: string): !record { first: page, second: page } {
+    let first = async fetch_page(a)
+    let second = async fetch_page(b)
+
+    .{first = first.await?, second = second.await?}
+}
+```
+
+`async` applies to the call it precedes, so `async f(x)?` is an error: the task is not a result. To use a task's value, await it: `t.await?`. A task may be awaited more than once; once it has finished, `.await` gives its value immediately.
+
+### Concurrency
+
+Tasks are concurrent on one thread: one task runs at a time, and another can run only while it waits, at an `.await` or inside a waiting operation such as file or network I/O. Shared handles therefore have no data races. A program's `main` runs as its first task. Running work on several threads in parallel is a separate feature, not yet designed.
+
+### Lifetime and cancellation
+
+Tasks are structured: a task cannot outlive the block that started it. It cannot be returned from that block, stored somewhere that outlives it, or captured by an escaping closure. A task that is still unfinished when its block exits is cancelled.
+
+A cancelled task stops at the wait it is parked on and unwinds, running its `defer`s and `errdefer`s; a task that has not started yet never runs. The wait never returns, and the task cannot catch the cancellation. Unlike a [panic](#panics), cancellation runs cleanup, and it ends only the cancelled task, whatever that task's return type.
+
+```ruka
+const warm_cache = (urls: []string) {
+    let first = async fetch_page(urls[0])
+    let second = async fetch_page(urls[1])
+
+    cache.put(first.await!)
+}   // second is cancelled here if it is still running
+```
+
+### Select
+
+`select { … }` waits for whichever of several tasks finishes first. Each arm names a task, optionally matching its result with a pattern condition (`pattern = task`), and has a body. The first task to finish runs the first of its arms whose pattern matches, or the `else` arm. Like `match`, a `select` is an expression, and it must be exhaustive: each task's arms together cover all of its results, unless there is an `else` arm. An arm without a pattern covers every result of its task.
+
+```ruka
+const fetch_with_timeout = (url: string): !page {
+    let request = async fetch_page(url)
+
+    select {
+        result = request => result
+        timeout(5000) => err("timed out after five seconds")
+    }
+}
+
+const fetch_mirrored = (url: string, mirror_url: string): !page {
+    let primary = async fetch_page(url)
+    let mirror = async fetch_page(mirror_url)
+
+    select {
+        ok(page) = primary => ok(page)
+        ok(page) = mirror => ok(page)
+        else => err("a server failed")
+    }
+}
+```
+
+When an arm runs, tasks that the `select` started itself, such as `timeout(5000)` above, are cancelled. Tasks named in its arms keep running under their own block's lifetime: in `fetch_mirrored`, the slower request is cancelled when the function returns.
+
 ## Type inference
 
 Inference works from two directions: from how a value is used, and from its **result location**, the type expected where the value ends up (a declaration's annotation, a parameter's type, a field, a return type).
@@ -975,7 +1074,10 @@ let ys: [..]i32 = .{}                           // typed by the annotation
 A `const` argument may be left out when the other arguments or the result location determine it. The remaining arguments fill the other parameters in order. Passing it explicitly forces it.
 
 ```ruka
-const max = (const t: comparable, a: t, b: t): t => if a > b => a else => b
+const max = (const t: comparable, a: t, b: t): t {
+    if (a > b) a else b
+}
+
 const empty = (const t: type): [..]t => .{}
 
 max(4, 9)                 // t = int
@@ -993,8 +1095,8 @@ This is how a function accepts records of any shape. It inspects the inferred ty
 const from (map) = (const t: type, values: t): map {
     var result = map.empty()
 
-    const if record_info(info) = @type_info(t) {
-        const for field in info.fields {
+    const if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
             result.set(field.name, @field(values, field.name))
         }
     } else {
@@ -1024,7 +1126,10 @@ A `const` initialiser runs at compile time, including blocks, loops, and functio
 ```ruka
 const squares = {
     var table: [..]int = .{}
-    for i in 0..16 => table.push(i * i)
+    for (i in 0..16) {
+        table.push(i * i)
+    }
+
     table
 }
 ```
@@ -1078,8 +1183,8 @@ Inside runtime code, `const if` evaluates its condition at compile time and comp
 ```ruka
 const to_text = (const t: type, value: t): string {
     var out = ""
-    const if record_info(info) = @type_info(t) {
-        const for field in info.fields {
+    const if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
             out = out + "{field.name} = {@field(value, field.name)} "
         }
     } else {
@@ -1159,19 +1264,28 @@ test "add combines two numbers" {
 | `@list_dir(path)` | List a directory at compile time. |
 | `@target()` | The target's operating system and architecture. |
 | `@size_of(t)`, `@align_of(t)` | Size and alignment of a type. |
+| `@uint(width)`, `@int(width)` | An unsigned or signed integer type with a compile-time width. |
 | `@location()` | The current file and line. |
 
 ## Prelude and std
 
-The **prelude** is Ruka source shipped with the compiler and available in every file without importing. It contains the built-in types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `ref`, `range`, `ordering`, the [built-in interfaces](#built-in-interfaces), and `print` and `println`.
+The **prelude** is Ruka source shipped with the compiler and available in every file without importing. It contains the built-in types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `ref`, `range`, `task` and `timeout(milliseconds)`, `ordering`, the [built-in interfaces](#built-in-interfaces), and `print` and `println`.
 
 The **standard library** is always available as `std` (it may be shadowed). It holds everything else, including `std.io`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.fs`, and `std.testing`. Other packages must be imported.
 
-## Future extensions
+## Extensions
 
-Two extensions are planned on top of the base language and are not part of this specification:
+Extensions add language features for a domain. They are part of the compiler, not libraries: an extension can add syntax, builtins, and prelude items, and nothing of it lives in `std`. A package enables extensions in its manifest, and every file in the package can then use them:
 
-- **Web:** an HTML-focused component framework in the style of Svelte, with components declared and instantiated using Ruka syntax.
-- **Hardware description:** components written in Ruka syntax, instantiated like UI components, and synthesised for FPGAs by a bundled tool. Software running on a board such as the Xilinx Zynq would load the hardware, send it inputs, and wait on its outputs from ordinary Ruka functions.
+```ruka
+.{
+    name = "todo-app"
+    version = "0.1.0"
+    extensions = .{"bloom"}
+}
+```
 
-The base language keeps these possible through compile-time evaluation, arbitrary-width integers, and variants with backing integer types.
+Two extensions are planned, and each has its own page:
+
+- **[Bloom](./web.md):** a web framework. Components are Ruka functions returning HTML-like markup, with fine-grained reactivity, scoped CSS, file-based routing, and server functions.
+- **[Root](./hdl.md):** hardware description. Logic blocks are Ruka functions composed like components, synthesised for FPGAs, and loaded from software, which uses their ports like a record's fields.

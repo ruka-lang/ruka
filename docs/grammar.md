@@ -60,7 +60,7 @@ identifier    ::=  letter ( letter | digit )*
 
 Keywords:
 
-`and` `as` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
+`and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `select` `self` `test` `true` `var` `variant` `while`
 
 Reserved names, which are identifiers that cannot be declared:
 
@@ -199,12 +199,16 @@ type-annot    ::=  ":" type
 
 ### Bodies
 
-Every construct that takes a body accepts either form.
+Functions, closures, `match` and `select` arms, and `catch` take a `body`. `if`, `while`, and `for` delimit their heads with parentheses instead, so their bodies are a `branch` with no marker.
 
 ```ebnf
 body          ::=  "=>" ( expr | assignment )
                    -- a single expression; an assignment body has type void
                |   block
+
+branch        ::=  block
+               |   expr
+               |   assignment                           -- an assignment branch has type void
 ```
 
 ### Types
@@ -293,6 +297,8 @@ mul-expr      ::=  pow-expr ( ( "*" | "/" | "%" | "*%" ) pow-expr )*
 pow-expr      ::=  unary-expr ( "**" pow-expr )?
 
 unary-expr    ::=  ( "not" | "-" ) unary-expr
+               |   "async" postfix-expr
+                   -- the operand must end in a call, which starts as a task
                |   postfix-expr
 ```
 
@@ -311,10 +317,10 @@ unary-expr    ::=  ( "not" | "-" ) unary-expr
 | 11 | `+` `-` `+%` `-%` | left |
 | 12 | `*` `/` `%` `*%` | left |
 | 13 | `**` | right |
-| 14 | `not` `-` | prefix |
-| 15 (highest) | call, field, index, typed literal, `?`, `!` | postfix |
+| 14 | `not` `-` `async` | prefix |
+| 15 (highest) | call, field, index, typed literal, `.await`, `?`, `!` | postfix |
 
-A `=>` body extends as far as an expression can, so `x catch => 0 + 1` is `x catch => (0 + 1)`.
+A `=>` body or a single-expression branch extends as far as an expression can, so `x catch => 0 + 1` is `x catch => (0 + 1)`, and `if (a) b else c + 1` is `if (a) b else (c + 1)`.
 
 ### Postfix expressions
 
@@ -323,6 +329,7 @@ postfix-expr  ::=  primary postfix-op*
 
 postfix-op    ::=  "(" arg-list? ")" trailing-fn?       -- call
                |   "." identifier                       -- field, method, tag, or associated name
+               |   "." "await"                          -- wait for a task
                |   "[" expr "]"                         -- index or slice
                |   data-lit                             -- typed literal: point.{…}
                |   "?"                                  -- propagate
@@ -334,7 +341,6 @@ arg           ::=  ( "var" | "move" )? expr             -- positional; marker fo
 
 trailing-fn   ::=  function-expr
                |   block                                -- zero-parameter trailing function
-                   -- not recognised inside the condition or iterator of if/while/for/match
 ```
 
 A bare identifier argument after all positional parameters are filled is shorthand for `name = name`; this is resolved by the type checker.
@@ -353,6 +359,7 @@ primary       ::=  literal
                |   block
                |   if-expr
                |   match-expr
+               |   select-expr
                |   loop-expr
                |   return-expr
                |   break-expr
@@ -398,13 +405,14 @@ param-qual    ::=  "local" | "var" | "move" | "const"
 ### Control flow
 
 ```ebnf
-if-expr       ::=  "const"? "if" condition body ( "else" ( if-expr | body ) )?
+if-expr       ::=  "const"? "if" "(" condition ")" branch ( "else" ( if-expr | branch ) )?
+                   -- in one if / else if / else chain, either every branch is a block or none is
 
 condition     ::=  expr
                |   pattern "=" expr                     -- pattern condition
 
-loop-expr     ::=  label? "while" condition body
-               |   label? "const"? "for" ( pattern "in" )? expr body
+loop-expr     ::=  label? "while" "(" condition ")" branch
+               |   label? "const"? "for" "(" ( pattern "in" )? expr ")" branch
 
 label         ::=  identifier ":"
 
@@ -414,12 +422,24 @@ break-expr    ::=  "break" identifier? expr?
                    -- an identifier naming an enclosing label is the label; otherwise it is the value
 ```
 
+A head ends at its closing parenthesis, and whatever follows is the branch: in `if (a) (b)`, `(b)` is the branch. So `if (a).ready { … }` is an error; write `if ((a).ready) { … }`.
+
 ### Match
 
 ```ebnf
-match-expr    ::=  "match" expr "{" arm ( newline arm )* "}"
+match-expr    ::=  "match" "(" expr ")" "{" arm ( newline arm )* "}"
 
 arm           ::=  pattern ( "if" expr )? body
+               |   "else" body
+```
+
+### Select
+
+```ebnf
+select-expr   ::=  "select" "{" select-arm ( newline select-arm )* "}"
+
+select-arm    ::=  ( pattern "=" )? expr body
+                   -- expr is a task; an arm without a pattern covers all of its results
                |   "else" body
 ```
 
