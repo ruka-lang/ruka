@@ -60,7 +60,7 @@ identifier    ::=  letter ( letter | digit )*
 
 Keywords:
 
-`and` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
+`and` `as` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
 
 Reserved names, which are identifiers that cannot be declared:
 
