@@ -280,7 +280,11 @@ let ages = std.map(string, int).from(.{
     .{key = "bo", value = 27}
 })
 let ana: ?int = ages["ana"]
+
+let scores = std.map(string, int).from(.{dave = 35, george = 27})
 ```
+
+The record form works because `from` takes its argument's type as an inferred `const` parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)).
 
 ## Memory model
 
@@ -687,7 +691,7 @@ const config = record {
 
 ### Building records
 
-A record literal names its fields in any order. With a type prefix it is `config.{…}`; without one, its type comes from the result location. Fields with defaults may be omitted.
+A record literal names its fields in any order. With a type prefix it is `config.{…}`; without one, its type comes from the result location, or from its own fields when it is passed to an inferred type parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)). Fields with defaults may be omitted.
 
 ```ruka
 let c = config.{title = "app"}
@@ -978,6 +982,32 @@ max(4, 9)                 // t = int
 max(f64, 4, 9)            // t = f64
 let xs: [..]i32 = empty() // t = i32
 ```
+
+### Record literals in generic arguments
+
+A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, there is no type to take, so the literal gets an inline record type built from its own fields: `.{dave = 35, george = 27}` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
+
+This is how a function accepts records of any shape. It inspects the inferred type with `@type_info` and reads the fields with `@field`, and anything it cannot handle is a compile error:
+
+```ruka
+const from (map) = (const t: type, values: t): map {
+    var result = map.empty()
+
+    const if record_info(info) = @type_info(t) {
+        const for field in info.fields {
+            result.set(field.name, @field(values, field.name))
+        }
+    } else {
+        @error("map.from expects a record, got {t}")
+    }
+
+    result
+}
+
+let scores = std.map(string, int).from(.{dave = 35, george = 27})   // t inferred
+```
+
+Everywhere else a record literal with no result location is an error: `let p = .{x = 1}` asks for an annotation or a type prefix.
 
 ### Lazy analysis
 
