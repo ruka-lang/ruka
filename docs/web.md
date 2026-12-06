@@ -6,13 +6,13 @@ This page describes the design with examples. It is not a detailed specification
 
 ## Enabling Bloom
 
-Extensions are opt-in per package, in the `package.ruka` manifest. Every file in the package can then use Bloom's syntax, builtins, and prelude. Nothing of Bloom lives in `std`.
+Extensions are opt-in per package, in the `package.ruka` manifest. Every file in the package can then use Bloom's syntax and its additions to the prelude. Nothing of Bloom lives in `std`.
 
 ```ruka
-.{
-    name = "todo-app"
-    version = "0.1.0"
-    extensions = .{"bloom"}
+{
+    name = "todo-app",
+    version = "0.1.0",
+    extensions = {"bloom"}
 }
 ```
 
@@ -21,14 +21,17 @@ Extensions are opt-in per package, in the `package.ruka` manifest. Every file in
 A component is a function that returns a `view`. Markup tags are Ruka expressions, and `{…}` holes inside them take any expression. A block whose result is a `view` collects each tag it contains, one per line, so a component may return several elements without a wrapper.
 
 ```ruka
-const greeting = (name: string): view => <p>Hello, {name}!</p>
+const greeting = (name: string): view {
+    <p>Hello, {name}!</p>
+}
 ```
 
 Parameters are the component's props. A tag fills them by name from its attributes; tags have no positional form. Quoted attribute values are strings with interpolation, and braces take any expression. `<badge {label} />` is shorthand for `label={label}`.
 
 ```ruka
-const badge = (label: string, ~tone: ?string): view =>
+const badge = (label: string, ~tone: ?string): view {
     <span class="badge {tone or "plain"}">{label}</span>
+}
 
 const header = (user: string): view {
     let label = "admin"
@@ -52,7 +55,7 @@ Every `var` in a component body is state. Bloom tracks changes through the mutat
 const counter = (): view {
     var count = 0
 
-    <button onclick={() => count = count + 1}>
+    <button onclick={() { count = count + 1 }}>
         clicked {count} times
     </button>
 }
@@ -62,27 +65,30 @@ A component-level `let` that reads state is derived: it recomputes when that sta
 
 ```ruka
 const cart = (): view {
-    var items: [..]item = .{}
-    let total = sum(items.map() (i) => i.price)
+    var items: [..]item = {}
+    let total = sum(items.map() (i) { i.price })
 
     <p>{items.len()} items, total {total}</p>
 }
 ```
 
-`@effect() { … }` runs side effects. It reruns whenever the state it reads changes; its dependencies are inferred. A function it returns runs as cleanup before the next run and when the component is removed.
+`@effect() () { … }` runs side effects: it takes a function, usually written as a trailing function. It reruns whenever the state it reads changes; its dependencies are inferred. A function it returns runs as cleanup before the next run and when the component is removed.
 
 ```ruka
 const inbox = (): view {
     var unread = 0
-    var width = window.inner_width
+    var width = @window.inner_width
 
-    @effect() {
-        document.title = "{unread} unread"
+    @effect() () {
+        @document.title = "{unread} unread"
     }
 
-    @effect() {
-        let listener = window.add_event_listener("resize") () => width = window.inner_width
-        () => listener.remove()
+    @effect() () {
+        let listener = @window.add_event_listener("resize") () {
+            width = @window.inner_width
+        }
+
+        () { listener.remove() }
     }
 
     <p>{unread} unread, window is {width}px wide</p>
@@ -104,7 +110,7 @@ const app = (): view {
 const theme_toggle = (): view {
     var current = @context(ref(theme))
 
-    <button onclick={() => current.toggle()}>{current.name()}</button>
+    <button onclick={() { current.toggle() }}>{current.name()}</button>
 }
 ```
 
@@ -121,9 +127,9 @@ const stepper = (value: int, ~on_change: ?(int) -> void): view {
     }
 
     <div>
-        <button onclick={() => change(-1)}>-</button>
+        <button onclick={() { change(-1) }}>-</button>
         {value}
-        <button onclick={() => change(1)}>+</button>
+        <button onclick={() { change(1) }}>+</button>
     </div>
 }
 ```
@@ -131,8 +137,9 @@ const stepper = (value: int, ~on_change: ?(int) -> void): view {
 Two-way binding reuses Ruka's call-site `var` marker. On an element, `value={var name}` keeps the element and the variable in sync. A component that takes a `var` parameter can update its caller's state directly.
 
 ```ruka
-const slider = (var value: int, max: int): view =>
+const slider = (var value: int, max: int): view {
     <input type="range" {max} value={var value} />
+}
 
 const mixer = (): view {
     var name = ""
@@ -168,7 +175,7 @@ const item_list = (const t: type, items: []t, children: (t) -> view): view {
 const page = (todos: []todo): view {
     <card title="Today" footer={<p>{todos.len()} left</p>}>
         <item_list items={todos}>
-            {(todo) => <span>{todo.text}</span>}
+            {(todo) { <span>{todo.text}</span> }}
         </item_list>
     </card>
 }
@@ -185,14 +192,14 @@ const todo_list = (todos: []todo, filter: filter): view {
     </ul>
 
     {match (filter) {
-        all => <p>Showing everything</p>
-        done => <p>Showing finished items</p>
+        all => <p>Showing everything</p>,
+        done => <p>Showing finished items</p>,
         open => <p>Showing open items</p>
     }}
 }
 ```
 
-A hole renders nothing for `void` (an `if` without `else`) and for `none`, and renders the payload of `some(view)`, so an optional section is simply `{footer}`. There is no fragment syntax: inside markup, a `{ … }` body collects each tag it contains as a child, one per line.
+A hole renders nothing for `void` (an `if` without `else`) and for `none`, and renders the payload of `some(view)`, so an optional section is simply `{footer}`. There is no fragment syntax: inside markup, a block body collects each tag it contains as a child, one per line.
 
 ```ruka
 {if (signed_in) {
@@ -224,14 +231,14 @@ const progress = (percent: u8): view {
 `class` takes a list of strings. Conditional entries use `if`, and entries that are `void` or `none` drop out.
 
 ```ruka
-<li class={.{"item", if (todo.done) "done"}}>{todo.text}</li>
+<li class={{"item", if (todo.done) "done"}}>{todo.text}</li>
 ```
 
 App-wide stylesheets (resets, fonts, theme variables) are plain `.css` files, included with `@stylesheet("app.css")`, usually in the root layout.
 
 ## Asynchronous work
 
-Bloom uses the base language's tasks (see [Asynchronous code](./reference.md#asynchronous-code)). `async f(x)` starts a call as a `task(T)`, and markup shows a task with an `{await (task) { … }}` hole, shaped like `match`. Its arms are `pending` and patterns on the task's result, and it re-renders when the task finishes.
+Bloom uses the base language's tasks (see [Asynchronous code](./reference.md#asynchronous-code)). `async f(x)` starts a call as a `task(T)`, and markup shows a task with an `{await (task) { … }}` hole, shaped like `match`. Its arms are `pending` and patterns on the task's result, separated by commas like `match` arms, and it re-renders when the task finishes.
 
 ```ruka
 const todos = @import("todos.server.ruka")
@@ -240,8 +247,8 @@ const todo_page = (): view {
     let loading = async todos.list_todos()
 
     {await (loading) {
-        pending => <spinner />
-        ok(items) => <todo_list todos={items} filter={all} />
+        pending => <spinner />,
+        ok(items) => <todo_list todos={items} filter={all} />,
         err(e) => <p class="error">Could not load: {e}</p>
     }}
 }
@@ -286,8 +293,13 @@ Everything in a `*.server.ruka` file is server-only and never ships to the brows
 // src/routes/blog/blog.server.ruka
 const db = @import("../../db.server.ruka")
 
-const find_post = (slug: string): !post => db.posts.find(slug)
-const add_comment = (slug: string, text: string): !void => db.comments.insert(slug, text)
+const find_post = (slug: string): !post {
+    db.posts.find(slug)
+}
+
+const add_comment = (slug: string, text: string): !void {
+    db.comments.insert(slug, text)
+}
 ```
 
 ### Loading data
@@ -298,14 +310,18 @@ A route may declare a `load` function. It runs before the page renders, and its 
 // src/routes/blog/[slug]/page.ruka
 const blog = @import("../blog.server.ruka")
 
-const load = (slug: string): !post => blog.find_post(slug)
+const load = (slug: string): !post {
+    blog.find_post(slug)
+}
 
 const page = (data: post): view {
     var comment = ""
     var status = ""
 
     let send = () {
-        blog.add_comment(data.slug, comment) catch e => status = "Could not send: {e}"
+        blog.add_comment(data.slug, comment) catch (e) {
+            status = "Could not send: {e}"
+        }
     }
 
     <article>
@@ -323,13 +339,16 @@ const page = (data: post): view {
 
 - **Browser:** components compile to WebAssembly, using the browser's built-in garbage collector, plus a small JavaScript runtime for DOM access. A JavaScript target is also available.
 - **Server:** server code compiles to a native Ruka server binary. Pages render to HTML on the server and then hydrate in the browser, so the first load is fast and works before the WebAssembly arrives. A route can opt out to render only in the browser.
-- **Browser APIs:** Bloom's prelude has typed bindings generated from the browser's WebIDL descriptions, such as `window.inner_width` and `local_storage.set("theme", "dark")`. There is no raw JavaScript escape hatch; APIs that are missing are added to the bindings.
+- **Browser APIs:** Bloom's prelude has typed bindings generated from the browser's WebIDL descriptions, such as `@window.inner_width` and `@local_storage.set("theme", "dark")`. Like every prelude value, they are written with `@`. There is no raw JavaScript escape hatch; APIs that are missing are added to the bindings.
 
-## Builtins
+## Prelude additions
 
-| Builtin | Purpose |
+Bloom adds the type `view` and the functions and values below to the prelude.
+
+| Name | Purpose |
 | --- | --- |
-| `@effect() { … }` | Run a side effect, again whenever the state it reads changes. |
+| `@effect() () { … }` | Run a side effect, again whenever the state it reads changes. |
 | `@provide(value)` | Offer a value to every descendant component. |
 | `@context(T)` | Receive the nearest provided value of type `T`. |
 | `@stylesheet(path)` | Include a plain CSS file. |
+| `@window`, `@document`, `@local_storage`, … | Typed bindings to the browser's APIs. |

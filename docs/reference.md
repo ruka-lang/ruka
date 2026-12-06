@@ -7,22 +7,26 @@ Ruka is a statically typed, garbage-collected language. It aims to be simple to 
 - **Garbage collected by default.** Values live wherever the compiler decides. Stack storage (`local`) is an opt-in, compiler-checked guarantee.
 - **Inference first.** Types come from how values are used and from the *result location*, the type the surrounding code expects. Annotations are only needed to resolve ambiguity.
 - **Types are compile-time values.** Generics are functions with compile-time (`const`) parameters, and a function that returns a type can be used wherever a type is expected.
-- **Everything is a record or a variant.** Built-in and user types alike have methods, associated functions, and interface implementations. Type definitions list only data; behaviour is attached separately.
+- **Everything is a record or a variant.** Prelude and user types alike have methods, associated functions, and interface implementations. Type definitions list only data; behaviour is attached separately.
 - **Opt-in power.** Mutability (`var`), stack storage (`local`), ownership transfer (`move`), and compile-time evaluation (`const`) are each one keyword, used only where needed.
 
 Examples omit type annotations except where the annotation is the point of the example.
 
 ## Comments
 
-Line comments begin with `//` and run to the end of the line. Block comments are delimited by `/*` and `*/` and nest, so code that already contains block comments can be commented out as a whole.
+Line comments begin with `//` and run to the end of the line. Block comments are delimited by `/*` and `*/` and nest, so code that already contains block comments can be commented out as a whole. By convention a block comment of several lines puts `/*` and `*/` on their own lines and starts each line between with an aligned ` * `; the one-line form is for a comment in the middle of code.
 
 ```ruka
 // a line comment
 let x = 1   // trailing comments are fine
 
-/* a block comment
-   /* nested inside another */
-   still commented out */
+/*
+ * A block comment,
+ * /* with another nested inside it, */
+ * still commented out.
+ */
+
+let total = add(/* first */ 1, /* second */ 2)
 ```
 
 ### Doc comments
@@ -30,9 +34,13 @@ let x = 1   // trailing comments are fine
 A `/** … */` comment documents the declaration that follows it. A `/*! … */` comment before the first declaration of a file documents the file itself. Doc comments are ignored by the compiler and attached to declarations by tooling.
 
 ```ruka
-/*! Vector math for 2D points. */
+/*!
+ * Vector math for 2D points.
+ */
 
-/** A point in 2D space. */
+/**
+ * A point in 2D space.
+ */
 const point = record { x: f64, y: f64 }
 ```
 
@@ -42,20 +50,27 @@ Names consist of letters, digits, and underscores and cannot start with a digit.
 
 Keywords cannot be used as names:
 
-`and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `select` `self` `test` `true` `var` `variant` `while`
+`and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
 
-The built-in type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the constructors `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared.
+The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the constructors `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared.
 
-## Builtins
+## The prelude
 
-Builtins are functions provided by the compiler, written `@name(…)`. They cover only what Ruka code cannot express itself: importing, reflection, compile-time file access, and compiler diagnostics. Where it makes sense, a builtin takes its type argument from the result location.
+The prelude is everything the compiler provides. It is available in every file without an import.
+
+- Prelude **types** are ordinary reserved names: `int`, `string`, `ref`, `task`. Their constructors (`some`, `none`, `ok`, `err`, `ref(value)`) are part of those types and are also written bare.
+- Prelude **functions and values** are written with a leading `@`: `@println`, `@import`, `@cast`. No user declaration can begin with `@`, so prelude functions never collide with user names.
+
+Where it makes sense, a prelude function takes its type argument from the result location.
 
 ```ruka
 const math = @import("math.ruka")
 let small: u8 = @cast(300 / 2)
+
+@println("loaded {small}")
 ```
 
-The full list is in [Builtin reference](#builtin-reference).
+The full list is in [Prelude reference](#prelude-reference). The standard library is not part of the prelude; it is the package `std` (see [Prelude and std](#prelude-and-std)).
 
 ## Declarations
 
@@ -68,9 +83,14 @@ Names are introduced by declarations, parameters, and patterns. There are three 
 | `var` | at runtime | yes |
 
 ```ruka
-const limit = 64              // compile-time constant
-let name = "Ruka"             // runtime, immutable
-var count = 0                 // runtime, mutable
+// compile-time constant
+const limit = 64
+
+// runtime, immutable
+let name = "Ruka"
+
+// runtime, mutable
+var count = 0
 count = count + 1
 ```
 
@@ -96,7 +116,9 @@ A file's top level contains only compile-time declarations and tests: `const` de
 
 ```ruka
 const pi_squared = 9.8696
-private cache_size = 256          // private implies const
+
+// private implies const
+private cache_size = 256
 ```
 
 ### Compile-time values in runtime code
@@ -109,11 +131,13 @@ File-scope declarations and record fields are public by default. `private` makes
 
 ```ruka
 const inventory = record {
-    name: string
+    name: string,
     private counts: std.map(string, int)
 }
 
-private helper = (x: int): int => x * 2
+private helper = (x: int) {
+    x * 2
+}
 ```
 
 `let` and `var` are never visible outside their function, so `private` does not apply to them.
@@ -144,9 +168,14 @@ A character literal is one Unicode scalar value in single quotes. Its type is `r
 Escapes: `\n`, `\t`, `\r`, `\\`, `\'`, `\"`, `\0`, and `\u{…}` with one to six hex digits.
 
 ```ruka
-let newline = '\n'          // rune
-let smile = '\u{1F600}'     // rune
-let byte: u8 = 'a'          // u8, since 'a' fits in a byte
+// rune
+let newline = '\n'
+
+// rune
+let smile = '\u{1F600}'
+
+// u8, since 'a' fits in a byte
+let byte: u8 = 'a'
 ```
 
 ### Strings
@@ -177,17 +206,24 @@ let report =
 
 ### Data literals
 
-Records and arrays are written with `.{ … }`. The leading `.` keeps data visually distinct from blocks (`{ … }`) and from argument lists and grouping (`( … )`). Items are separated by commas or newlines.
+Records and arrays are written with `{ … }`. Items are separated by commas, on one line or several; a trailing comma is allowed and never required.
 
 ```ruka
-let xs = .{1, 2, 3}                       // dynamic array [..]int
-let p: point = .{x = 1.0, y = 2.0}        // record, typed by the result location
-let q = point.{x = 3.0, y = 4.0}          // record, typed by its prefix
+// dynamic array [..]int
+let xs = {1, 2, 3}
+
+// record, typed by the result location
+let p: point = {x = 1.0, y = 2.0}
+
+// record, typed by its prefix
+let q = point {x = 3.0, y = 4.0}
 ```
 
-A type prefix in front of `.{` gives the literal's type when the result location cannot. See [Arrays](#arrays) and [Records](#records) for the forms each accepts.
+A type prefix in front of `{` gives the literal's type when the result location cannot. Spaces may separate the prefix from the `{`, but both must be on the same line. See [Arrays](#arrays) and [Records](#records) for the forms each accepts.
 
-## Built-in types
+Braces also delimit [blocks](#blocks). Which one a `{` starts is decided by where it appears; the rules are given there.
+
+## Prelude types
 
 | Group | Types |
 | --- | --- |
@@ -198,9 +234,9 @@ A type prefix in front of `.{` gives the literal's type when the result location
 | Arrays | `[..]T` (dynamic), `[N]T` (fixed), `[]T` (view) |
 | Prelude generics | `?T` (option), `!T` / `T!E` (result), `ref(T)`, `range(T)`, `task(T)` |
 
-Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time is written with the builtins `@uint(width)` and `@int(width)`: `@uint(8)` is `u8`, and `@int(n + 1)` is a signed integer one bit wider than `n`.
+Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time is written with the prelude functions `@uint(width)` and `@int(width)`: `@uint(8)` is `u8`, and `@int(n + 1)` is a signed integer one bit wider than `n`.
 
-From the developer's point of view every built-in type is an ordinary record or variant with methods defined in the [prelude](#prelude-and-std). Operators, equality, interpolation, iteration, and casts on built-in types go through the same [interfaces](#interfaces) as user types.
+From the developer's point of view every prelude type is an ordinary record or variant with methods defined in the [prelude](#prelude-and-std). Operators, equality, interpolation, iteration, and casts on prelude types go through the same [interfaces](#interfaces) as user types.
 
 ### Numeric conversions
 
@@ -219,17 +255,32 @@ There are three array types.
 An array literal with no result location is dynamic. A prefix pins the type, and parts of the prefix may be left out to be inferred:
 
 ```ruka
-let xs = .{1, 2, 3}                   // [..]int
-let bytes = [..]u8.{1, 2}             // [..]u8
-let inferred = [..].{1}               // [..]int: element type inferred
-let rgb: [3]u8 = .{255, 128, 0}       // [3]u8
-let pair = [].{1, 2}                  // [2]int: length inferred
-let ints = []int.{1, 2, 3}            // [3]int
-let empty: [..]string = .{}           // empty collections need a type
-let grid: [4][4]f32 = ...             // nested fixed arrays
+// [..]int
+let xs = {1, 2, 3}
+
+// [..]u8
+let bytes = [..]u8 {1, 2}
+
+// [..]int: element type inferred
+let inferred = [..] {1}
+
+// [3]u8
+let rgb: [3]u8 = {255, 128, 0}
+
+// [2]int: length inferred
+let pair = [] {1, 2}
+
+// [3]int
+let ints = []int {1, 2, 3}
+
+// empty collections need a type
+let empty: [..]string = {}
+
+// nested fixed arrays
+let grid: [4][4]f32 = ...
 ```
 
-`.{1}` is a one-element array; `(1)` is just the number `1` in parentheses.
+`{1}` is a one-element array; `(1)` is just the number `1` in parentheses.
 
 Views come only from slicing. `xs[a..b]` produces a `[]T` sharing the original memory; writes through a `var` view are visible in the original. Fixed and dynamic arrays convert to a view automatically when passed, so functions that only read or write elements take `[]T`:
 
@@ -262,7 +313,7 @@ Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes, `s[i
 ```ruka
 let found: ?int = some(3)
 let missing: ?int = none
-const parse = (text: string): int!string => ...
+const parse = (text: string): int!string { ... }
 ```
 
 ### Ranges
@@ -270,22 +321,22 @@ const parse = (text: string): int!string => ...
 `a..b` is half-open and `a..=b` is inclusive. Ranges are values of type `range(T)` and are iterable. Either end may be omitted in patterns and slices (`..5`, `3..`).
 
 ```ruka
-for (i in 0..10) println("{i}")
+for (i in 0..10) @println("{i}")
 let r: range(int) = 1..=5
 ```
 
 ### Maps and sets
 
-Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not built-in syntax. A map can be built from an array of key/value records, or from a record whose field names are the (string) keys. `m[k]` returns `?V`. Iteration order is unspecified.
+Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not special syntax. A map can be built from an array of key/value records, or from a record whose field names are the (string) keys. `m[k]` returns `?V`. Iteration order is unspecified.
 
 ```ruka
-let ages = std.map(string, int).from(.{
-    .{key = "ana", value = 31}
-    .{key = "bo", value = 27}
+let ages = std.map(string, int).from({
+    {key = "ana", value = 31},
+    {key = "bo", value = 27}
 })
 let ana: ?int = ages["ana"]
 
-let scores = std.map(string, int).from(.{dave = 35, george = 27})
+let scores = std.map(string, int).from({dave = 35, george = 27})
 ```
 
 The record form works because `from` takes its argument's type as an inferred `const` parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)).
@@ -297,13 +348,17 @@ The record form works because `from` takes its argument's type as an inferred `c
 Records, variants, fixed arrays, and numbers are **values**: assignment and argument passing copy them. Strings are immutable values. Dynamic arrays, views, `ref(T)`, and standard-library collections are **handles** to garbage-collected memory: assignment shares the underlying data, and `.clone()` makes an independent copy.
 
 ```ruka
-var a = point.{x = 1.0, y = 2.0}
+var a = point {x = 1.0, y = 2.0}
 var b = a
-b.x = 9.0          // a.x is still 1.0
 
-var xs = .{1, 2}
+// a.x is still 1.0
+b.x = 9.0
+
+var xs = {1, 2}
 var ys = xs
-ys.push(3)         // xs also sees 3
+
+// xs also sees 3
+ys.push(3)
 ```
 
 The compiler keeps values inline or on the stack unless they escape; values that escape are managed by the garbage collector. Recursive types are stored behind a GC pointer automatically while keeping value semantics.
@@ -313,10 +368,16 @@ The compiler keeps values inline or on the stack unless they escape; values that
 Mutability flows through the binding. Through a `let` or a plain parameter, nothing can be changed, including the contents of a dynamic array or `ref`. Copying a handle from an immutable binding into a `var` requires `.clone()`, so data reached through a `let` cannot change behind its back.
 
 ```ruka
-let xs = .{1, 2, 3}
-xs.push(4)          // error: xs is immutable
-var ys = xs         // error: use xs.clone()
-var zs = xs.clone() // fine
+let xs = {1, 2, 3}
+
+// error: xs is immutable
+xs.push(4)
+
+// error: use xs.clone()
+var ys = xs
+
+// fine: an independent copy
+var zs = xs.clone()
 ```
 
 ### `var` parameters
@@ -328,8 +389,10 @@ const bump = (var p: point) {
     p.x = p.x + 1
 }
 
-var q = point.{x = 0.0, y = 0.0}
-bump(var q)                       // q.x is now 1.0
+var q = point {x = 0.0, y = 0.0}
+
+// q.x is now 1.0
+bump(var q)
 ```
 
 For a mutable local copy, shadow the parameter: `var p = p`.
@@ -339,9 +402,11 @@ For a mutable local copy, shadow the parameter: `var p = p`.
 `ref(T)` is a garbage-collected, never-null handle to a shared value, created with `ref(value)`. Field access and method calls go through it automatically. Use it when two places must see the same mutable value.
 
 ```ruka
-var shared = ref(point.{x = 0.0, y = 0.0})
+var shared = ref(point {x = 0.0, y = 0.0})
 var alias = shared
-alias.x = 5.0                     // shared.x is 5.0
+
+// shared.x is 5.0
+alias.x = 5.0
 ```
 
 ### Stack storage with `local`
@@ -365,7 +430,9 @@ const consume = (move buf: [..]u8) { ... }
 
 let f = std.fs.open(path)!
 f.close()
-f.read()              // error: f was moved by close
+
+// error: f was moved by close
+f.read()
 
 consume(move data)
 ```
@@ -403,12 +470,12 @@ From lowest to highest precedence:
 | 12 | `*` `/` `%` `*%` | left |
 | 13 | `**` | right |
 | 14 | `not` `-` `async` (prefix) | prefix |
-| 15 | call `f(x)`, field `x.f`, index `x[i]`, typed literal `T.{…}`, `.await`, `?`, `!` | postfix |
+| 15 | call `f(x)`, field `x.f`, index `x[i]`, typed literal `T {…}`, `.await`, `?`, `!` | postfix |
 
 - `and` and `or` short-circuit. `or` with an option on the left is the [option fallback](#errors).
 - `not` is logical on `bool` and bitwise complement on integers.
 - `x |> f(y)` is `f(x, y)`; chains compose left to right.
-- Every operator dispatches through an interface method (see [Operator interfaces](#operator-interfaces)), on built-in and user types alike.
+- Every operator dispatches through an interface method (see [Operator interfaces](#operator-interfaces)), on prelude and user types alike.
 
 ### Integer arithmetic
 
@@ -432,21 +499,62 @@ Invalid casts are compile errors, reported through `@error`.
 
 ## Blocks
 
-`{ … }` is a block of statements whose value is its last expression. A block is itself an expression; a bare `{ … }` inside a function is a scoping block.
+`{ … }` is a block: statements separated by newlines, whose value is its last expression. A block is not an expression. It appears only as a body:
 
-Functions, closures, `match` and `select` arms, `catch`, and trailing functions take either a block or `=> expr`, a single-expression body. A `=>` body may also hold a single statement such as an assignment, in which case its value is `void`. It suits short bodies, such as a function that only returns an expression or a type; anything that does more is clearer as a block.
+- A function body is always a block.
+- A branch of `if`, `while`, or `for`, and the body of `catch`, is a block or a single expression. These constructs delimit their head with parentheses, so a branch needs no marker (see [Control flow](#control-flow)).
+- A `match` arm's body follows `=>` and is a block, a single expression, or a single assignment.
+- A `test` body is a block.
 
-`if`, `while`, and `for` put their head in parentheses, so their branches need no marker: each branch is a block or a single expression (see [Control flow](#control-flow)).
+A single assignment used as a branch or arm body has the value `void`.
+
+### Statements and lines
+
+Statements are separated by newlines. An expression continues onto the next line when that line starts with a binary operator or with `.` (a field, method, or `.await`). A line that starts with `(`, `[`, or `{` always begins a new statement: the `(` of a call, the `[` of an index, the `{` of a typed literal, and a trailing function start on the same line as the expression they follow.
 
 ```ruka
-const double = (x: int): int => x * 2
+let length = text
+    .trim()
+    .len()
 
-const describe = (n: int): string {
+var n = 0
+
+// a new statement, not a call of `0`
+(n + 1).abs()
+```
+
+```ruka
+const double = (x: int) {
+    x * 2
+}
+
+const describe = (n: int) {
     let kind = if (n % 2 == 0) "even" else "odd"
 
     "{n} is {kind}"
 }
 ```
+
+### Blocks and literals
+
+Braces write both blocks and [data literals](#data-literals). Where a `{` appears decides which it starts:
+
+- After a function signature, after the head of `if`, `while`, or `for`, after `else`, and after `catch`, a `{` starts a block.
+- After the `=>` of a match arm, braces that contain a top-level comma are a literal; otherwise they are a block. A one-item literal there takes a trailing comma (`=> {x,}`) or a type prefix (`=> point {x}`).
+- Everywhere else, including at the start of a statement, a `{` starts a literal.
+
+`{}` is both the empty block and the empty literal. There are no bare scoping blocks: a `{` that begins a statement is a literal, so a function can end with one.
+
+```ruka
+const divmod = (a: int, b: int) {
+    let quot = a / b
+    let rem = a % b
+
+    {quot, rem}
+}
+```
+
+A literal used directly as a branch must be parenthesized or carry a type prefix, since a `{` after a head starts a block: `if (flipped) point {x = y, y = x} else p`.
 
 ## Control flow
 
@@ -475,15 +583,16 @@ A single-expression branch extends as far as an expression can, so `if (a) b els
 ```ruka
 var i = 0
 while (i < 10) {
-    println("{i}")
+    @println("{i}")
     i = i + 1
 }
 
 for (name in names) {
-    println(name)
+    @println(name)
 }
 
-for (0..3) println("tick")       // no pattern: repeat
+// no pattern: repeat
+for (0..3) @println("tick")
 ```
 
 `for` iterates anything [iterable](#iteration). The loop pattern is immutable unless written `var` (`for (var x in xs)`).
@@ -498,9 +607,9 @@ for (0..3) println("tick")       // no pattern: repeat
 
 ```ruka
 if (some(name) = lookup(id)) {
-    println("hello, {name}")
+    @println("hello, {name}")
 } else {
-    println("unknown")
+    @println("unknown")
 }
 
 while (some(line) = stream.next()) {
@@ -517,11 +626,12 @@ for (ok(row) in rows) {
 `break` and `continue` apply to the innermost loop, or to a labelled loop. A label is a name and `:` before the loop. `break value` makes the loop produce a value: a loop that breaks with a value has type `?T`, which is `some(value)` when broken and `none` when the loop finishes normally. Other loops have type `void`.
 
 ```ruka
+// first_negative is a ?int
 let first_negative = outer: for (row in grid) {
     for (x in row) {
         if (x < 0) break outer x
     }
-}                                    // ?int
+}
 ```
 
 If the name after `break` is an enclosing loop's label, it is the label; otherwise it is the value.
@@ -532,7 +642,7 @@ If the name after `break` is an enclosing loop's label, it is the label; otherwi
 
 ### Defer and errdefer
 
-`defer expr` runs `expr` when the enclosing block exits, whether by reaching its end, `return`, `break`, or `?`. Multiple defers run in reverse order. `errdefer expr` runs only when the function is returning an error; `errdefer e => …` binds the error.
+`defer expr` runs `expr` when the enclosing block exits, whether by reaching its end, `return`, `break`, or `?`. Multiple defers run in reverse order. `errdefer expr` runs only when the function is returning an error; `errdefer (e) expr` binds the error.
 
 ```ruka
 const save = (path: string, data: string): !void {
@@ -553,37 +663,45 @@ Patterns appear in declarations, parameters, `match` arms, `for` loops, and patt
 | --- | --- | --- |
 | Name | `x`, `var x`, `local x` | no |
 | Wildcard | `_` | no |
-| Record | `.{x, y}`, `.{x as px}` | no |
-| Fixed array | `.{a, b}` | no |
-| Dynamic array | `.{first, second}` | no (each name is `?T`) |
+| Record | `{x, y}`, `{x as px}` | no |
+| Fixed array | `{a, b}` | no |
+| Dynamic array | `{first, second}` | no (each name is `?T`) |
 | Literal | `0`, `"yes"`, `'a'` | yes |
 | Range | `1..=9`, `..0`, `100..` | yes |
-| Variant | `some(x)`, `none`, `rect(.{w, h})`, `rect` | yes |
+| Variant | `some(x)`, `none`, `rect({w, h})`, `rect` | yes |
 | Alternatives | `'a' or 'e'` | yes |
 | Binding | `some(n) as opt` | as the left side |
 
-Patterns never carry type annotations; annotate the whole declaration instead: `let .{x, y}: point = …`.
+Patterns never carry type annotations; annotate the whole declaration instead: `let {x, y}: point = …`.
 
 ### Destructuring
 
-`.{ … }` destructures records and arrays:
+`{ … }` destructures records and arrays:
 
 - **Records:** names select fields by name, in any order. Fields not named are ignored.
 - **Fixed arrays:** names bind elements in order. More names than the length is a compile error; fewer is fine.
 - **Dynamic arrays and views:** names bind elements in order, each as `?T`. Names past the end are `none`.
 
 ```ruka
-let .{x, y} = p
-let .{y as py} = p                    // rename
-let .{origin as .{x, y}} = segment    // nested
-let .{r, g} = rgb                     // first two of a [3]u8
-let .{first, second} = xs             // ?int, ?int
-let .{quot, rem} = divmod(7, 2)
+let {x, y} = p
+
+// rename
+let {y as py} = p
+
+// nested
+let {origin as {x, y}} = segment
+
+// first two of a [3]u8
+let {r, g} = rgb
+
+// ?int, ?int
+let {first, second} = xs
+let {quot, rem} = divmod(7, 2)
 ```
 
 ### `as`
 
-`A as B` matches the value against `A`, then matches the same value against `B`. It works like a reversed assignment. A bare name on the left of `as` is not bound itself; names inside either side are. So `x as px` binds `px` (a rename inside a record pattern), `origin as .{x, y}` binds `x` and `y`, and `some(n) as opt` binds both `n` and `opt`.
+`A as B` matches the value against `A`, then matches the same value against `B`. It works like a reversed assignment. A bare name on the left of `as` is not bound itself; names inside either side are. So `x as px` binds `px` (a rename inside a record pattern), `origin as {x, y}` binds `x` and `y`, and `some(n) as opt` binds both `n` and `opt`.
 
 ### Alternatives, wildcards, and guards
 
@@ -591,33 +709,46 @@ let .{quot, rem} = divmod(7, 2)
 
 ### Mutability in patterns
 
-Names bound by a pattern are immutable unless written `var`. `var .{a, b} = pair` makes every name mutable; `let .{var a, b} = pair` makes only `a` mutable. `local` may also appear per name.
+Names bound by a pattern are immutable unless written `var`. `var {a, b} = pair` makes every name mutable; `let {var a, b} = pair` makes only `a` mutable. `local` may also appear per name.
 
 ## Match
 
-`match (value) { … }` dispatches on a value. Each arm is a pattern, an optional guard, and a body (`=> expr` or a block). `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
+`match (value) { … }` dispatches on a value. Each arm is a pattern, an optional guard, `=>`, and a body: a single expression, a single assignment, or a block. Arms are separated by commas; a trailing comma is allowed. `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
 
 ```ruka
 let label = match (c) {
-    'a' or 'e' or 'i' or 'o' or 'u' => "vowel"
-    'a'..='z' => "consonant"
-    n if n == ' ' or n == '\t' => "space"
+    'a' or 'e' or 'i' or 'o' or 'u' => "vowel",
+    'a'..='z' => "consonant",
+    n if n == ' ' or n == '\t' => "space",
     else => "other"
+}
+
+match (command) {
+    start => engine.start(),
+    stop => {
+        engine.save()
+        engine.stop()
+    },
+    else => @println("unknown command")
 }
 ```
 
-In an arm, everything before `if` is pattern syntax and everything between `if` and the body is an ordinary expression; the same word `or` is pattern alternation before the `if` and logical *or* after it. A guard applies to all alternatives of its arm.
+`=>` appears nowhere else in the language. Braces after it are a block unless they contain a top-level comma (see [Blocks and literals](#blocks-and-literals)).
+
+In an arm, everything before `if` is pattern syntax and everything between `if` and `=>` is an ordinary expression; the same word `or` is pattern alternation before the `if` and logical *or* after it. A guard applies to all alternatives of its arm.
 
 ## Functions
 
-A function literal is a parameter list, an optional return type after `:`, and a body:
+A function literal is a parameter list, an optional return type after `:`, and a block. The block's last expression is the function's result.
 
 ```ruka
-const add = (a: int, b: int): int => a + b
+const add = (a: int, b: int): int {
+    a + b
+}
 
 const greet = (name: string) {
     let message = "hello, {name}"
-    println(message)
+    @println(message)
 }
 ```
 
@@ -625,7 +756,7 @@ const greet = (name: string) {
 
 ### Parameters
 
-Parameter types are inferred from the function's call sites within the same file, and each parameter must have one type across all calls. A public (non-`private`) function's parameters must be annotated unless calls in its own file determine them, so a file's API never depends on its users. Return types are inferred from the body; recursion may need an annotation.
+A parameter without an annotation takes its type from how the function's body uses it. Call sites never decide a parameter's type, so a function's types do not depend on its callers. The rules are in [Parameter inference](#parameter-inference). Return types are inferred from the body; recursion may need an annotation.
 
 Parameters are read-only unless qualified: `var` (in-out), `move` (consumed), `local` (stack-guaranteed), or `const` (compile-time). See [Memory model](#memory-model) and [Compile-time evaluation](#compile-time-evaluation).
 
@@ -634,11 +765,15 @@ Parameters are read-only unless qualified: `var` (in-out), `move` (consumed), `l
 A parameter declared with `~` is named. Named arguments are passed as `name = value`, after the positional arguments and in any order. Arguments fill positional parameters first; once those are filled, a bare name matching a named parameter is shorthand for `name = name`.
 
 ```ruka
-const greet = (message: string, ~name: string): string => "{message}, {name}!"
+const greet = (message: string, ~name: string) {
+    "{message}, {name}!"
+}
 
 let name = "Ruka"
 greet("Hello", name = "World")
-greet("Hello", name)                 // shorthand
+
+// shorthand
+greet("Hello", name)
 ```
 
 A named parameter of type `?T` is optional: omitted, it is `none`; given a plain value, the value is wrapped in `some`. There are no other default values.
@@ -654,28 +789,31 @@ label(name = "Ruka", title = "Dr.")
 
 ### Trailing functions
 
-The final function-typed argument may be written after the call's parentheses. A trailing function with no parameters may be written as a bare block.
+The final function-typed argument may be written after the call's parentheses. A trailing function always writes its parameter list, even when it is empty.
 
 ```ruka
-let doubled = xs.map() (x) => x * 2
+let doubled = xs.map() (x) { x * 2 }
 
 xs.each() (x) {
-    println("{x}")
+    @println("{x}")
 }
 
-timed() {
+timed() () {
     heavy_work()
 }
 ```
 
-The call's own `()` is always required. Trailing functions work anywhere a call does, including inside the parenthesized head of an `if` or loop: `if (items.any() (x) => x > 3) { … }`.
+The call's own `()` is always required. Trailing functions work anywhere a call does, including inside the parenthesized head of an `if` or loop: `if (items.any() (x) { x > 3 }) { … }`.
 
 ### Function types
 
 A function type lists parameter types and the return type. Named parameters keep their labels because they are part of how the function is called.
 
 ```ruka
-const apply = (f: (int) -> int, x: int): int => f(x)
+const apply = (f: (int) -> int, x: int) {
+    f(x)
+}
+
 const join: ([]string, ~sep: string) -> string = ...
 ```
 
@@ -688,6 +826,7 @@ A closure is a function value that refers to variables from an enclosing scope. 
 ```ruka
 const make_counter = (): () -> int {
     var n = 0
+
     () {
         n = n + 1
         n
@@ -695,10 +834,14 @@ const make_counter = (): () -> int {
 }
 
 let counter = make_counter()
-counter()     // 1
-counter()     // 2
 
-let cleanup = move () => file.close()
+// gives 1
+counter()
+
+// gives 2
+counter()
+
+let cleanup = move () { file.close() }
 ```
 
 ## Records
@@ -707,9 +850,9 @@ A record is a fixed set of named, typed fields. Fields may have compile-time def
 
 ```ruka
 const config = record {
-    width: u32 = 800
-    height: u32 = 600
-    title: string
+    width: u32 = 800,
+    height: u32 = 600,
+    title: string,
     private retries: int = 3
 }
 ```
@@ -718,18 +861,21 @@ const config = record {
 
 ### Building records
 
-A record literal names its fields in any order. With a type prefix it is `config.{…}`; without one, its type comes from the result location, or from its own fields when it is passed to an inferred type parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)). Fields with defaults may be omitted.
+A record literal names its fields in any order, separated by commas. With a type prefix it is `config {…}`; without one, its type comes from the result location, or from its own fields when it is passed to an inferred type parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)). Fields with defaults may be omitted.
 
 ```ruka
-let c = config.{title = "app"}
-let p: point = .{y = 2.0, x = 1.0}
+let c = config {title = "app"}
+let p: point = {y = 2.0, x = 1.0}
 ```
 
-Shorthand `.{x, y}` uses local variables whose names match the fields, and may be mixed with `name = value`:
+Shorthand `{x, y}` uses local variables whose names match the fields, and may be mixed with `name = value`:
 
 ```ruka
-const new (point) = (x: f64, y: f64): point => .{x, y}
-let p: point = .{x, y = 0.0}
+const new (point) = (x: f64, y: f64): point {
+    {x, y}
+}
+
+let p: point = {x, y = 0.0}
 ```
 
 Another file may build a record literally only if every private field has a default; otherwise it must use a public associated function.
@@ -742,31 +888,34 @@ A record type may be written inline wherever a type is expected. Inline records 
 const divmod = (a: int, b: int): record { quot: int, rem: int } {
     let quot = a / b
     let rem = a % b
-    .{quot, rem}
+
+    {quot, rem}
 }
 
-let .{quot, rem} = divmod(7, 2)
+let {quot, rem} = divmod(7, 2)
 ```
 
 ## Variants
 
-A variant (tagged union) is a fixed set of tags, each with an optional payload type. A tag without a payload has payload type `void`.
+A variant (tagged union) is a fixed set of tags, separated by commas, each with an optional payload type. A tag without a payload has payload type `void`.
 
 ```ruka
 const shape = variant {
-    circle: f64
-    rect: record { w: f64, h: f64 }
+    circle: f64,
+    rect: record { w: f64, h: f64 },
     empty
 }
 ```
 
-A tag is constructed like a call, `circle(2.0)`, or written bare when it has no payload, `empty`. A record payload is an ordinary record literal: `rect(.{w = 2.0, h = 3.0})`. The tag resolves against the result location; `shape.circle(2.0)` names the type explicitly.
+A tag is constructed like a call, `circle(2.0)`, or written bare when it has no payload, `empty`. A record payload is an ordinary record literal: `rect({w = 2.0, h = 3.0})`. The tag resolves against the result location; `shape.circle(2.0)` names the type explicitly.
 
 ```ruka
-const area = (s: shape): f64 => match (s) {
-    circle(r) => 3.14159 * r * r
-    rect(.{w, h}) => w * h
-    empty => 0.0
+const area = (s: shape): f64 {
+    match (s) {
+        circle(r) => 3.14159 * r * r,
+        rect({w, h}) => w * h,
+        empty => 0.0
+    }
 }
 ```
 
@@ -776,8 +925,8 @@ A variant whose tags have no payloads may declare a backing integer type and giv
 
 ```ruka
 const opcode = variant(u8) {
-    load = 0x01
-    store = 0x02
+    load = 0x01,
+    store = 0x02,
     halt = 0xFF
 }
 
@@ -796,10 +945,15 @@ Behaviour is attached to a type with a *receiver clause* between the declaration
 ```ruka
 const point = record { x: f64, y: f64 }
 
-const origin (point) = point.{x = 0.0, y = 0.0}
-const new (point) = (x: f64, y: f64): point => .{x, y}
+const origin (point) = point {x = 0.0, y = 0.0}
 
-const length (self) = (): f64 => (self.x * self.x + self.y * self.y).sqrt()
+const new (point) = (x: f64, y: f64): point {
+    {x, y}
+}
+
+const length (self) = (): f64 {
+    (self.x * self.x + self.y * self.y).sqrt()
+}
 
 const scale (var self) = (factor: f64) {
     self.x = self.x * factor
@@ -821,17 +975,22 @@ let lengths = points.map(point.length)
 
 ### Extending types
 
-A type from another file, or a built-in type, is extended by naming it in your file. `const meters = f64` is an alias, the same type as `f64`, until the file attaches a method or associated function to `meters`. Then `meters` becomes a distinct type (a *copy*) with the same data. A copy keeps every method, associated function, and operator of the original and adds its own. Converting between a copy and its original uses `@cast` and costs nothing at runtime.
+A type from another file, or a prelude type, is extended by naming it in your file. `const meters = f64` is an alias, the same type as `f64`, until the file attaches a method or associated function to `meters`. Then `meters` becomes a distinct type (a *copy*) with the same data. A copy keeps every method, associated function, and operator of the original and adds its own. Converting between a copy and its original uses `@cast` and costs nothing at runtime.
 
 ```ruka
 const meters = f64
-const to_feet (self) = (): f64 => @cast(f64, self) * 3.28084
+
+const to_feet (self) = (): f64 {
+    @cast(f64, self) * 3.28084
+}
 ```
 
 Redefining something a copy inherited requires `override`, which stands in for `const`. Using `override` when nothing is inherited is an error, and `private override` is not allowed.
 
 ```ruka
-override format (self) = (): string => "{@cast(f64, self)} m"
+override format (self) = (): string {
+    "{@cast(f64, self)} m"
+}
 ```
 
 ### Files as types
@@ -841,8 +1000,14 @@ By convention a file defines its main type as `t`, alongside its methods and ass
 ```ruka
 // vector.ruka
 const t = record { x: f64, y: f64 }
-const new (t) = (x: f64, y: f64): t => .{x, y}
-const length (self) = (): f64 => (self.x * self.x + self.y * self.y).sqrt()
+
+const new (t) = (x: f64, y: f64): t {
+    {x, y}
+}
+
+const length (self) = (): f64 {
+    (self.x * self.x + self.y * self.y).sqrt()
+}
 ```
 
 ```ruka
@@ -851,17 +1016,17 @@ const vector = @import("vector.ruka")
 
 const main = () {
     let v = vector.new(3.0, 4.0)
-    println("{v.length()}")
+    @println("{v.length()}")
 }
 ```
 
 ## Interfaces
 
-An interface lists method signatures. A type *satisfies* an interface when its methods match; no declaration is needed. `@satisfies(point, shape)` in a type's file checks it at the definition, which gives clearer errors.
+An interface lists method signatures, separated by commas. A type *satisfies* an interface when its methods match; no declaration is needed. `@satisfies(point, shape)` in a type's file checks it at the definition, which gives clearer errors.
 
 ```ruka
 const shape = interface {
-    area(self): () -> f64
+    area(self): () -> f64,
     perimeter(self): () -> f64
 }
 ```
@@ -870,7 +1035,7 @@ Interfaces list only methods taking `self`. An interface may embed others by nam
 
 ```ruka
 const drawable = interface {
-    shape
+    shape,
     draw(self): (ref(canvas)) -> void
 }
 ```
@@ -896,20 +1061,20 @@ An interface used as an ordinary type is a **runtime value** carrying a method t
 ```ruka
 const describe_all = (items: []shape) {
     for (item in items) {
-        println("{item.area()}")
+        @println("{item.area()}")
     }
 }
 
-let shapes: [..]shape = .{circle_a, square_b}
+let shapes: [..]shape = {circle_a, square_b}
 ```
 
-### Built-in interfaces
+### Prelude interfaces
 
 The prelude defines the interfaces the language itself uses:
 
 | Interface | Method | Used by |
 | --- | --- | --- |
-| `printable` | `format(self): () -> string` | string interpolation, `print`, `println` |
+| `printable` | `format(self): () -> string` | string interpolation, `@print`, `@println` |
 | `equatable` | `eq(self): (other) -> bool` | `==`, `!=` |
 | `comparable` | `compare(self): (other) -> ordering` | `<`, `<=`, `>`, `>=` |
 | `castable` | `cast(self): (const t: type) -> t` | `@cast` |
@@ -934,13 +1099,13 @@ Each operator method belongs to its own interface, named as an adjective: `addab
 When a type's file does not define `eq` or `format`, the compiler derives them from the type's data:
 
 - Derived `eq` compares field by field; arrays compare element-wise and `ref` fields compare by identity. A type with function fields gets no derived `eq`, and using `==` on it is an error asking you to write one.
-- Derived `format` prints the runtime data, such as `point.{x = 1.0, y = 2.0}`, `circle(2.0)`, or `.{1, 2, 3}`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
+- Derived `format` prints the runtime data, such as `point {x = 1.0, y = 2.0}`, `circle(2.0)`, or `{1, 2, 3}`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
 
 `compare` is never derived. Type copies keep their original's derived methods.
 
 ### Iteration
 
-`for x in c` calls `c.iter()` once (unless `c` is already an iterator), then `next()` until it returns `none`. Collections are not changed by being iterated.
+`for (x in c)` calls `c.iter()` once (unless `c` is already an iterator), then `next()` until it returns `none`. Collections are not changed by being iterated.
 
 ## Errors
 
@@ -968,21 +1133,25 @@ let text = std.fs.open(path)?.read_all()?
 
 ### Fallbacks
 
-`opt or fallback` gives a fallback for an option; the right side is evaluated only on `none`. `res catch e => …` (or `catch e { … }`, or `catch => …` without binding the error) handles a result.
+`opt or fallback` gives a fallback for an option; the right side is evaluated only on `none`. `res catch fallback` handles a result: the fallback is a single expression or a block, evaluated only on `err`. `catch (e)` binds the error for the fallback.
 
 ```ruka
 let port = config.find("port") or 8080
-let n = parse_port(text) catch e {
-    println("bad port: {e}")
+let retries = parse_int(text) catch 3
+
+let n = parse_port(text) catch (e) {
+    @println("bad port: {e}")
     8080
 }
 ```
+
+`catch (name)` followed by a fallback is always a binding. A fallback that itself begins with a parenthesized name needs another pair of parentheses: `res catch ((limit) + 1)`.
 
 `return`, `break`, `continue`, and `@panic(…)` are expressions of type `never`, which fits any type, so they can be used as fallbacks:
 
 ```ruka
 let line = lines.next() or return
-let value = parse(s) catch => continue
+let value = parse(s) catch continue
 ```
 
 ### Unwrapping
@@ -1002,7 +1171,7 @@ const fetch_both = (a: string, b: string): !record { first: page, second: page }
     let first = async fetch_page(a)
     let second = async fetch_page(b)
 
-    .{first = first.await?, second = second.await?}
+    ok({first = first.await?, second = second.await?})
 }
 ```
 
@@ -1024,50 +1193,126 @@ const warm_cache = (urls: []string) {
     let second = async fetch_page(urls[1])
 
     cache.put(first.await!)
-}   // second is cancelled here if it is still running
+
+    // second is cancelled here if it is still running
+}
 ```
 
-### Select
+### Awaiting several tasks
 
-`select { … }` waits for whichever of several tasks finishes first. Each arm names a task, optionally matching its result with a pattern condition (`pattern = task`), and has a body. The first task to finish runs the first of its arms whose pattern matches, or the `else` arm. Like `match`, a `select` is an expression, and it must be exhaustive: each task's arms together cover all of its results, unless there is an `else` arm. An arm without a pattern covers every result of its task.
+Three prelude functions wait on more than one task. Each waits and returns its result directly, so it can be used in a condition or matched on; `async @all(…)` gives a task when one is wanted.
+
+| Function | Argument | Result |
+| --- | --- | --- |
+| `@all(tasks)` | an array of `task(T)` | an array of `T`, in the same order |
+| `@all(tasks)` | a record of tasks | a record with the same field names, each holding its task's result |
+| `@first(tasks)` | an array of `task(T)` | `T`, the result of the first task to finish |
+| `@first(tasks)` | a record of tasks | a variant with one tag per field, carrying that task's result |
+| `@timeout(task, milliseconds)` | a `task(T)` | `?T`: `some(result)` if the task finished in time, `none` otherwise |
+
+The record forms take tasks of different types. The record is written with `name = task` fields; `{a, b}` on its own is an array.
 
 ```ruka
-const fetch_with_timeout = (url: string): !page {
-    let request = async fetch_page(url)
+const fetch_all = (urls: []string) {
+    var requests = {}
 
-    select {
-        result = request => result
-        timeout(5000) => err("timed out after five seconds")
+    for (url in urls) {
+        requests.push(async fetch_page(url))
     }
+
+    @all(requests)
 }
 
+const load_profile = (id: int): !profile {
+    let user_request = async fetch_user(id)
+    let posts_request = async fetch_posts(id)
+
+    let loaded = @all({user = user_request, posts = posts_request})
+
+    ok({user = loaded.user?, posts = loaded.posts?})
+}
+```
+
+`@first` with an array fits a pattern condition; with a record it gives a variant for `match`.
+
+```ruka
 const fetch_mirrored = (url: string, mirror_url: string): !page {
     let primary = async fetch_page(url)
     let mirror = async fetch_page(mirror_url)
 
-    select {
-        ok(page) = primary => ok(page)
-        ok(page) = mirror => ok(page)
-        else => err("a server failed")
+    if (ok(page) = @first({primary, mirror})) {
+        return ok(page)
     }
+
+    err("the fastest server failed")
+}
+
+const next_event = (socket: ref(connection), keyboard: ref(input)) {
+    let incoming = async socket.receive()
+    let typed = async keyboard.read_key()
+
+    match (@first({message = incoming, key = typed})) {
+        message(text) => handle_message(text),
+        key(pressed) => handle_key(pressed)
+    }
+}
+
+const fetch_with_timeout = (url: string): !page {
+    let request = async fetch_page(url)
+
+    @timeout(request, 5000) or err("timed out after five seconds")
 }
 ```
 
-When an arm runs, tasks that the `select` started itself, such as `timeout(5000)` above, are cancelled. Tasks named in its arms keep running under their own block's lifetime: in `fetch_mirrored`, the slower request is cancelled when the function returns.
+These functions do not cancel the tasks they are given. A task that was not first, or that outlasted its timeout, keeps running under its own block's lifetime: in `fetch_mirrored`, the slower request is cancelled when the function returns.
 
 ## Type inference
 
 Inference works from two directions: from how a value is used, and from its **result location**, the type expected where the value ends up (a declaration's annotation, a parameter's type, a field, a return type).
 
 - A literal, record literal, or variant tag takes its type from the result location.
-- A local's type may be determined by any later use in the same function: `var xs = .{}` followed by `xs.push(1)` makes `xs` a `[..]int`.
-- Parameter types come from call sites in the same file.
-- The compiler never searches scope for "some type with these fields". If nothing determines a type, it is an error asking for an annotation, and the error says what to write.
+- A local's type may be determined by any later use in the same function: `var xs = {}` followed by `xs.push(1)` makes `xs` a `[..]int`.
+- A parameter's type comes from the function's body, never from its call sites (see [Parameter inference](#parameter-inference)).
+- A record literal is never typed by searching scope for "some type with these fields". If nothing determines a literal's type, it is an error asking for an annotation, and the error says what to write.
 
 ```ruka
-const make = (): point => .{x = 0.0, y = 0.0}   // typed by the return type
-let ys: [..]i32 = .{}                           // typed by the annotation
+const make = (): point {
+    // typed by the return type
+    {x = 0.0, y = 0.0}
+}
+
+// typed by the annotation
+let ys: [..]i32 = {}
 ```
+
+### Parameter inference
+
+A parameter without an annotation is typed from the function's body alone, so a function's types never depend on who calls it. In order:
+
+1. **Typed uses.** A use that requires one type gives the parameter that type: passing it to a parameter of known type, an operation with a value of known type, or returning it through an annotated return type.
+2. **Methods and fields.** When exactly one type in scope has every method and field the body uses on the parameter, the parameter has that type. This is the rule that types `self`.
+3. **Numeric defaults.** A use that is only numeric defaults as a literal would: `n + 1` makes `n` an `int`, and `x * 1.5` makes `x` a `float`.
+
+A parameter that none of these determine has the type `unknown`, which is an error asking for an annotation. Generics are never inferred: a function is generic only through explicit `const` parameters.
+
+```ruka
+const double = (n) {
+    // n: int
+    n * 2
+}
+
+const shout = (text) {
+    // text: string, the one type in scope with to_upper
+    text.to_upper() + "!"
+}
+
+const area = (w, h) {
+    // error: w and h are unknown; annotate them
+    w * h
+}
+```
+
+`unknown` does not stop analysis. Everything that does not depend on the unknown type is still checked, and tooling shows `unknown` where a type could not be determined.
 
 ### Inferred compile-time arguments
 
@@ -1078,16 +1323,23 @@ const max = (const t: comparable, a: t, b: t): t {
     if (a > b) a else b
 }
 
-const empty = (const t: type): [..]t => .{}
+const empty = (const t: type): [..]t {
+    {}
+}
 
-max(4, 9)                 // t = int
-max(f64, 4, 9)            // t = f64
-let xs: [..]i32 = empty() // t = i32
+// t = int
+max(4, 9)
+
+// t = f64
+max(f64, 4, 9)
+
+// t = i32
+let xs: [..]i32 = empty()
 ```
 
 ### Record literals in generic arguments
 
-A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, there is no type to take, so the literal gets an inline record type built from its own fields: `.{dave = 35, george = 27}` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
+A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, there is no type to take, so the literal gets an inline record type built from its own fields: `{dave = 35, george = 27}` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
 
 This is how a function accepts records of any shape. It inspects the inferred type with `@type_info` and reads the fields with `@field`, and anything it cannot handle is a compile error:
 
@@ -1106,14 +1358,17 @@ const from (map) = (const t: type, values: t): map {
     result
 }
 
-let scores = std.map(string, int).from(.{dave = 35, george = 27})   // t inferred
+// t inferred
+let scores = std.map(string, int).from({dave = 35, george = 27})
 ```
 
-Everywhere else a record literal with no result location is an error: `let p = .{x = 1}` asks for an annotation or a type prefix.
+Everywhere else a record literal with no result location is an error: `let p = {x = 1}` asks for an annotation or a type prefix.
 
-### Lazy analysis
+### Analysis
 
-Only declarations reachable from `main`, tests, or a package's public API are fully analysed. Unreferenced declarations are parsed and produce an "unused" warning.
+Every declaration is analysed, whether or not anything refers to it: its types are inferred and its errors reported. Code does not need a caller to be checked. A private declaration that nothing refers to is checked like any other and also produces an "unused" warning.
+
+An implementation may skip unreferenced declarations when it only builds a binary. Tooling such as the language server analyses everything.
 
 ## Compile-time evaluation
 
@@ -1121,17 +1376,20 @@ Ruka has a compile-time interpreter. `const` declarations, `const` parameters, a
 
 ### Compile-time code
 
-A `const` initialiser runs at compile time, including blocks, loops, and function calls. Code that runs at compile time uses `let`, `var`, `if`, and `for` normally.
+A `const` initialiser runs at compile time, including the loops and function calls it reaches. Code that runs at compile time uses `let`, `var`, `if`, and `for` normally. A block is not an expression, so an initialiser that needs several statements calls a function.
 
 ```ruka
-const squares = {
-    var table: [..]int = .{}
+const build_squares = () {
+    var table = {}
+
     for (i in 0..16) {
         table.push(i * i)
     }
 
     table
 }
+
+const squares = build_squares()
 ```
 
 Compile-time code may run any Ruka code, and may read files and list directories within the package (`@read_file`, `@list_dir`, `@embed`). The compiler records every path read and rebuilds when they change. It may not write files, use the network, read clocks, or generate random numbers. A configurable step limit stops runaway evaluation.
@@ -1157,11 +1415,13 @@ A function that returns `type` builds types. A type builder declares the type an
 ```ruka
 const list = (const t: type): type {
     const list = record {
-        items: [..]t
+        items: [..]t,
         private count: uint = 0
     }
 
-    const empty (list) = (): list => .{items = .{}}
+    const empty (list) = (): list {
+        {items = {}}
+    }
 
     const push (var self) = (item: t) {
         self.items.push(item)
@@ -1183,6 +1443,7 @@ Inside runtime code, `const if` evaluates its condition at compile time and comp
 ```ruka
 const to_text = (const t: type, value: t): string {
     var out = ""
+
     const if (record_info(info) = @type_info(t)) {
         const for (field in info.fields) {
             out = out + "{field.name} = {@field(value, field.name)} "
@@ -1190,6 +1451,7 @@ const to_text = (const t: type, value: t): string {
     } else {
         out = "{value}"
     }
+
     out
 }
 ```
@@ -1200,7 +1462,7 @@ const to_text = (const t: type, value: t): string {
 
 ### Compile errors
 
-`@error("message")` reports a compile error from compile-time code. Builtins such as `@cast` report their own checks the same way.
+`@error("message")` reports a compile error from compile-time code. Prelude functions such as `@cast` report their own checks the same way.
 
 ## Files, imports, and packages
 
@@ -1208,7 +1470,7 @@ A file is a record of its compile-time declarations. `@import("path")` returns t
 
 ```ruka
 const math = @import("math.ruka")
-const .{clamp, lerp} = @import("math.ruka")
+const {clamp, lerp} = @import("math.ruka")
 ```
 
 Files may import each other in cycles; only a definition that depends on itself is an error.
@@ -1218,11 +1480,11 @@ Files may import each other in cycles; only a definition that depends on itself 
 A package is a directory with a `package.ruka` manifest, a compile-time record literal:
 
 ```ruka
-.{
-    name = "shapes"
-    version = "0.1.0"
-    dependencies = .{
-        .{name = "geometry", version = "1.2"}
+{
+    name = "shapes",
+    version = "0.1.0",
+    dependencies = {
+        {name = "geometry", version = "1.2"}
     }
 }
 ```
@@ -1238,7 +1500,11 @@ Packages are managed with the `ruka` tool: `ruka new`, `ruka add`, `ruka build`,
 A test is a description and a block. Tests are compiled only in debug and test builds, and can use the file's private declarations.
 
 ```ruka
-const add = (a: int, b: int): int => a + b
+const std = @import("std")
+
+const add = (a: int, b: int) {
+    a + b
+}
 
 test "add combines two numbers" {
     std.testing.expect_eq(add(1, 2), 3)
@@ -1246,11 +1512,17 @@ test "add combines two numbers" {
 }
 ```
 
-## Builtin reference
+## Prelude reference
 
-| Builtin | Purpose |
+The prelude's functions and values. Its types are listed in [Prelude types](#prelude-types) and its interfaces in [Prelude interfaces](#prelude-interfaces).
+
+| Function | Purpose |
 | --- | --- |
 | `@import(path)` | Import a file or package. |
+| `@print(value)`, `@println(value)` | Write a value to standard output, without or with a newline. |
+| `@all(tasks)` | Wait for every task; gives all the results. |
+| `@first(tasks)` | Wait for the first task to finish; gives its result. |
+| `@timeout(task, milliseconds)` | Wait for a task for a limited time; gives `?T`. |
 | `@cast(T, value)` | Convert a value; `T` may come from the result location. |
 | `@type_of(e)` | The type of an expression. |
 | `@type_info(t)` | A description of a type. |
@@ -1269,19 +1541,25 @@ test "add combines two numbers" {
 
 ## Prelude and std
 
-The **prelude** is Ruka source shipped with the compiler and available in every file without importing. It contains the built-in types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `ref`, `range`, `task` and `timeout(milliseconds)`, `ordering`, the [built-in interfaces](#built-in-interfaces), and `print` and `println`.
+The **prelude** is everything the compiler provides, available in every file without importing. It contains the prelude types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `ref`, `range`, `task`, `ordering`, the [prelude interfaces](#prelude-interfaces), and the `@` functions in the [Prelude reference](#prelude-reference).
 
-The **standard library** is always available as `std` (it may be shadowed). It holds everything else, including `std.io`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.fs`, and `std.testing`. Other packages must be imported.
+The **standard library** is the package `std`. It is imported like any other package and is not in scope until it is:
+
+```ruka
+const std = @import("std")
+```
+
+It holds everything that is not in the prelude, including `std.io`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.fs`, and `std.testing`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
 
 ## Extensions
 
-Extensions add language features for a domain. They are part of the compiler, not libraries: an extension can add syntax, builtins, and prelude items, and nothing of it lives in `std`. A package enables extensions in its manifest, and every file in the package can then use them:
+Extensions add language features for a domain. They are part of the compiler, not libraries: an extension can add syntax and prelude items, and nothing of it lives in `std`. A package enables extensions in its manifest, and every file in the package can then use them:
 
 ```ruka
-.{
-    name = "todo-app"
-    version = "0.1.0"
-    extensions = .{"bloom"}
+{
+    name = "todo-app",
+    version = "0.1.0",
+    extensions = {"bloom"}
 }
 ```
 

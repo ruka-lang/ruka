@@ -38,7 +38,9 @@ whitespace    ::=  ( " " | "\t" | "\r" | "\n" )+
 
 comment       ::=  line-comment | block-comment | doc-comment | file-doc
 line-comment  ::=  "//" <any char except "\n">* "\n"?
-block-comment ::=  "/*" ( block-comment | <any chars not containing "/*" or "*/"> )* "*/"
+block-comment ::=  "/*" block-body* "*/"
+block-body    ::=  block-comment
+               |   <any chars not containing "/*" or "*/">
                    -- nests; does not begin with "/**" or "/*!"
 doc-comment   ::=  "/**" <block-comment body> "*/"
                    -- documents the following declaration
@@ -60,17 +62,19 @@ identifier    ::=  letter ( letter | digit )*
 
 Keywords:
 
-`and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `select` `self` `test` `true` `var` `variant` `while`
+`and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
 
 Reserved names, which are identifiers that cannot be declared:
 
 `int` `uint` `float` `i8` `i16` `i32` `i64` `i128` `u8` `u16` `u32` `u64` `u128` `f32` `f64` `bool` `rune` `string` `void` `never` `type` `some` `none` `ok` `err`, and every `i` or `u` followed by decimal digits (`u3`, `i17`).
 
-### Builtin names
+### Prelude names
+
+Functions and values provided by the compiler are written with `@`. Prelude types are ordinary reserved names.
 
 ```ebnf
-builtin-name  ::=  "@" identifier
-                   -- no whitespace between "@" and the name; only valid when called
+prelude-name  ::=  "@" identifier
+                   -- no whitespace between "@" and the name
 ```
 
 ### Integer literals
@@ -90,7 +94,8 @@ integer-lit   ::=  decimal-digits
                |   "0x" hex-digit ( "_"? hex-digit )*
                |   "0o" octal-digit ( "_"? octal-digit )*
                |   "0b" binary-digit ( "_"? binary-digit )*
-                   -- a leading minus is the unary operator, not part of the literal
+                   -- a leading minus is the unary operator, not part of the
+                   -- literal
 ```
 
 ### Float literals
@@ -112,7 +117,8 @@ bool-lit      ::=  "true" | "false"
 
 ```ebnf
 unicode-escape
-              ::=  "\\u{" hex-digit hex-digit? hex-digit? hex-digit? hex-digit? hex-digit? "}"
+              ::=  "\\u{" hex-digit hex-digit? hex-digit?
+                           hex-digit? hex-digit? hex-digit? "}"
                    -- must name a Unicode scalar value
 
 char-escape   ::=  "\\" ( "n" | "t" | "r" | "\\" | "'" | '"' | "0" )
@@ -129,7 +135,10 @@ char-lit      ::=  "'" ( <any char except "'", "\\", "\n"> | char-escape ) "'"
 ```ebnf
 str-escape    ::=  char-escape | "\\{" | "\\}"
 str-interp    ::=  "{" expr "}"
-str-content   ::=  ( <any char except '"', "\\", "{", "}", "\n"> | str-escape | str-interp )*
+str-content   ::=  str-part*
+str-part      ::=  <any char except '"', "\\", "{", "}", "\n">
+               |   str-escape
+               |   str-interp
 string-lit    ::=  '"' str-content '"'
 ```
 
@@ -165,8 +174,10 @@ file-decl     ::=  decl-head pattern type-annot? "=" expr
 decl-head     ::=  "const" | "private" | "override"
                    -- "override" only on methods and associated functions
 
-receiver      ::=  "(" receiver-qual? "self" type-annot? ")"     -- method
-               |   "(" type ")"                                  -- associated function or constant
+receiver      ::=  "(" receiver-qual? "self" type-annot? ")"
+                   -- method
+               |   "(" type ")"
+                   -- associated function or constant
 
 receiver-qual ::=  "var" | "move"
 
@@ -177,7 +188,10 @@ test-decl     ::=  "test" string-lit block
 
 ```ebnf
 block         ::=  "{" stmt* "}"
-                   -- statements separated by newlines; the value is the last expression
+                   -- statements separated by newlines; the value is the last
+                   -- expression.
+                   -- A block is not an expression: it appears only as a body or
+                   -- branch.
 
 stmt          ::=  local-decl
                |   assignment
@@ -185,31 +199,42 @@ stmt          ::=  local-decl
                |   errdefer-stmt
                |   expr
 
-local-decl    ::=  "local"? ( "const" | "let" | "var" ) pattern type-annot? "=" expr
+local-decl    ::=  "local"? decl-keyword pattern type-annot? "=" expr
+decl-keyword  ::=  "const" | "let" | "var"
 
 assignment    ::=  place "=" expr
                    -- a statement with no value
-place         ::=  identifier | postfix-expr "." identifier | postfix-expr "[" expr "]"
+place         ::=  identifier
+               |   postfix-expr "." identifier
+               |   postfix-expr "[" expr "]"
 
 defer-stmt    ::=  "defer" expr
-errdefer-stmt ::=  "errdefer" ( identifier "=>" )? expr
+errdefer-stmt ::=  "errdefer" binding? expr
+
+binding       ::=  "(" identifier ")"
+                   -- names the error in "errdefer" and "catch"
 
 type-annot    ::=  ":" type
 ```
 
-### Bodies
+### Bodies and braces
 
-Functions, closures, `match` and `select` arms, and `catch` take a `body`. `if`, `while`, and `for` delimit their heads with parentheses instead, so their bodies are a `branch` with no marker.
+A function body is always a block. `if`, `while`, `for`, and `catch` take a `branch`. `=>` appears only in match arms.
 
 ```ebnf
-body          ::=  "=>" ( expr | assignment )
-                   -- a single expression; an assignment body has type void
-               |   block
-
 branch        ::=  block
                |   expr
-               |   assignment                           -- an assignment branch has type void
+               |   assignment
+                   -- an assignment branch has type void
 ```
+
+Braces are a block or a data literal, decided by where they appear:
+
+- After a function signature, after the head of `if`, `while`, or `for`, after `else`, and after `catch`, a `{` starts a block.
+- After the `=>` of a match arm, braces that contain a top-level comma are a data literal; otherwise they are a block.
+- Everywhere else, including at the start of a statement, a `{` starts a data literal.
+
+`{}` is both the empty block and the empty literal.
 
 ### Types
 
@@ -224,15 +249,24 @@ type-and      ::=  type-result ( "and" type-result )*
 type-result   ::=  type-prefix ( "!" type-prefix )?
                    -- T!E: result with an explicit error type
 
-type-prefix   ::=  "?" type-prefix                -- option
-               |   "!" type-prefix                -- result with an inferred error type
-               |   "[" ".." "]" type-prefix       -- dynamic array
-               |   "[" expr "]" type-prefix       -- fixed array; expr is compile-time
-               |   "[" "]" type-prefix            -- view
+type-prefix   ::=  "?" type-prefix
+                   -- option
+               |   "!" type-prefix
+                   -- result with an inferred error type
+               |   "[" ".." "]" type-prefix
+                   -- dynamic array
+               |   "[" expr "]" type-prefix
+                   -- fixed array; expr is compile-time
+               |   "[" "]" type-prefix
+                   -- view
                |   type-primary
 
-type-primary  ::=  identifier ( "." identifier )*  -- named type, possibly qualified
-               |   type-primary "(" arg-list? ")" -- type-building call
+type-primary  ::=  identifier ( "." identifier )*
+                   -- named type, possibly qualified
+               |   type-primary "(" arg-list? ")"
+                   -- type-building call
+               |   prelude-name "(" arg-list? ")"
+                   -- prelude type-building call: @uint(8)
                |   function-type
                |   record-type
                |   variant-type
@@ -247,21 +281,23 @@ fn-type-param ::=  type | "~" identifier ":" type
 
 ### Type definitions
 
-```ebnf
-member-sep    ::=  newline | ","
+Members are separated by commas, on one line or several. A trailing comma is allowed.
 
-record-type   ::=  "record" "{" field ( member-sep field )* member-sep? "}"
+```ebnf
+record-type   ::=  "record" "{" field ( "," field )* ","? "}"
                    -- at least one field
 field         ::=  "private"? identifier ":" type ( "=" expr )?
 
-variant-type  ::=  "variant" ( "(" type ")" )? "{" tag ( member-sep tag )* member-sep? "}"
+variant-type  ::=  "variant" ( "(" type ")" )? "{" tag ( "," tag )* ","? "}"
 tag           ::=  identifier ( ":" type )? ( "=" expr )?
-                   -- "= expr" only with a backing type and only on payload-less tags
+                   -- "= expr" only with a backing type and only on payload-less
+                   -- tags
 
 interface-type
-              ::=  "interface" "{" iface-member ( member-sep iface-member )* member-sep? "}"
+              ::=  "interface" "{" iface-member ( "," iface-member )* ","? "}"
 iface-member  ::=  identifier "(" receiver-qual? "self" ")" ":" function-type
-               |   type                                        -- embedded interface
+               |   type
+                   -- embedded interface
 ```
 
 ### Expressions
@@ -277,7 +313,10 @@ pipe-expr     ::=  or-expr ( "|>" or-expr )*
 or-expr       ::=  and-expr ( "or" and-expr | catch-clause )*
                    -- "or" on bool is logical or; on an option, the fallback
 
-catch-clause  ::=  "catch" identifier? body
+catch-clause  ::=  "catch" binding? branch
+                   -- "catch (name)" followed by a branch is a binding; a
+                   -- fallback that starts with a parenthesized name needs its own
+                   -- parentheses
 
 and-expr      ::=  eq-expr ( "and" eq-expr )*
 
@@ -320,30 +359,42 @@ unary-expr    ::=  ( "not" | "-" ) unary-expr
 | 14 | `not` `-` `async` | prefix |
 | 15 (highest) | call, field, index, typed literal, `.await`, `?`, `!` | postfix |
 
-A `=>` body or a single-expression branch extends as far as an expression can, so `x catch => 0 + 1` is `x catch => (0 + 1)`, and `if (a) b else c + 1` is `if (a) b else (c + 1)`.
+A single-expression branch extends as far as an expression can, so `x catch 0 + 1` is `x catch (0 + 1)`, and `if (a) b else c + 1` is `if (a) b else (c + 1)`.
 
 ### Postfix expressions
 
 ```ebnf
 postfix-expr  ::=  primary postfix-op*
 
-postfix-op    ::=  "(" arg-list? ")" trailing-fn?       -- call
-               |   "." identifier                       -- field, method, tag, or associated name
-               |   "." "await"                          -- wait for a task
-               |   "[" expr "]"                         -- index or slice
-               |   data-lit                             -- typed literal: point.{…}
-               |   "?"                                  -- propagate
-               |   "!"                                  -- unwrap or panic
+postfix-op    ::=  "(" arg-list? ")" trailing-fn?
+                   -- call
+               |   "." identifier
+                   -- field, method, tag, or associated name
+               |   "." "await"
+                   -- wait for a task
+               |   "[" expr "]"
+                   -- index or slice
+               |   data-lit
+                   -- typed literal: point {…}
+               |   "?"
+                   -- propagate
+               |   "!"
+                   -- unwrap or panic
 
-arg-list      ::=  arg ( "," arg )*
-arg           ::=  ( "var" | "move" )? expr             -- positional; marker for in-out / move params
-               |   identifier "=" expr                  -- named argument
+arg-list      ::=  arg ( "," arg )* ","?
+arg           ::=  ( "var" | "move" )? expr
+                   -- positional; marker for in-out / move params
+               |   identifier "=" expr
+                   -- named argument
 
 trailing-fn   ::=  function-expr
-               |   block                                -- zero-parameter trailing function
+                   -- a trailing function with no parameters still writes them:
+                   -- f() () { … }
 ```
 
 A bare identifier argument after all positional parameters are filled is shorthand for `name = name`; this is resolved by the type checker.
+
+A postfix operator that opens with a bracket must start on the same line as the expression it follows: the `(` of a call, the `[` of an index, the `{` of a typed literal, and a trailing function. A `(`, `[`, or `{` at the start of a line begins a new statement. The other postfix operators (`.name`, `.await`, `?`, `!`) and binary operators may start a line and continue the expression above.
 
 ### Primary expressions
 
@@ -351,15 +402,15 @@ A bare identifier argument after all positional parameters are filled is shortha
 primary       ::=  literal
                |   identifier
                |   "self"
-               |   builtin-name "(" arg-list? ")"
+               |   prelude-name
+                   -- usually called: @println("hi")
                |   type-prefix-lit
                |   data-lit
                |   function-expr
-               |   "move" function-expr                 -- closure that takes ownership of its captures
-               |   block
+               |   "move" function-expr
+                   -- closure that takes ownership of its captures
                |   if-expr
                |   match-expr
-               |   select-expr
                |   loop-expr
                |   return-expr
                |   break-expr
@@ -367,35 +418,46 @@ primary       ::=  literal
                |   record-type | variant-type | interface-type
                |   "(" expr ")"
 
-literal       ::=  integer-lit | float-lit | bool-lit | char-lit | string-lit | multiline-lit
+literal       ::=  integer-lit
+               |   float-lit
+               |   bool-lit
+               |   char-lit
+               |   string-lit
+               |   multiline-lit
 ```
 
 ### Data literals
 
 ```ebnf
-data-lit      ::=  ".{" data-items? "}"
+data-lit      ::=  "{" data-items? "}"
 
-data-items    ::=  data-item ( member-sep data-item )* member-sep?
-data-item     ::=  identifier "=" expr                  -- record field
-               |   expr                                 -- array element, or record shorthand
-                   -- a literal is a record or an array; which is decided by its type prefix
-                   -- or result location. A bare identifier item is a field shorthand in a
-                   -- record literal and an element in an array literal.
+data-items    ::=  data-item ( "," data-item )* ","?
+data-item     ::=  identifier "=" expr
+                   -- record field
+               |   expr
+                   -- an array element, or a record field shorthand
+                   -- a literal is a record or an array; which is decided by its
+                   -- type prefix or result location. A bare identifier item is a
+                   -- field shorthand in a record literal and an element in an
+                   -- array literal.
 
 type-prefix-lit
-              ::=  "[" ".." "]" type-prefix? data-lit    -- [..]u8.{…}, [..].{…}
-               |   "[" expr? "]" type-prefix? data-lit   -- [3]int.{…}, [].{…}, []int.{…}
-                   -- an empty "[]" prefix on a literal is a fixed array with inferred length
+              ::=  "[" ".." "]" type-prefix? data-lit
+                   -- [..]u8 {…}, [..] {…}
+               |   "[" expr? "]" type-prefix? data-lit
+                   -- [3]int {…}, [] {…}, []int {…}
+                   -- an empty "[]" prefix on a literal is a fixed array with
+                   -- inferred length
 ```
 
-A record type prefix is a postfix `data-lit` on a type expression: `point.{x = 1.0}`, `list(int).{…}`.
+A record type prefix is a postfix `data-lit` on a type expression: `point {x = 1.0}`, `list(int) {…}`. Spaces may separate the prefix from its literal, but the `{` must be on the same line: a `{` on a new line starts a new statement.
 
 ### Function expressions
 
 ```ebnf
-function-expr ::=  "(" param-list? ")" type-annot? body
+function-expr ::=  "(" param-list? ")" type-annot? block
 
-param-list    ::=  param ( "," param )*
+param-list    ::=  param ( "," param )* ","?
 param         ::=  "~"? param-qual* identifier type-annot?
 
 param-qual    ::=  "local" | "var" | "move" | "const"
@@ -405,11 +467,14 @@ param-qual    ::=  "local" | "var" | "move" | "const"
 ### Control flow
 
 ```ebnf
-if-expr       ::=  "const"? "if" "(" condition ")" branch ( "else" ( if-expr | branch ) )?
-                   -- in one if / else if / else chain, either every branch is a block or none is
+if-expr       ::=  "const"? "if" "(" condition ")" branch else-clause?
+else-clause   ::=  "else" ( if-expr | branch )
+                   -- in one if / else if / else chain, either every branch is a
+                   -- block or none is
 
 condition     ::=  expr
-               |   pattern "=" expr                     -- pattern condition
+               |   pattern "=" expr
+                   -- pattern condition
 
 loop-expr     ::=  label? "while" "(" condition ")" branch
                |   label? "const"? "for" "(" ( pattern "in" )? expr ")" branch
@@ -419,7 +484,8 @@ label         ::=  identifier ":"
 return-expr   ::=  "return" expr?
 
 break-expr    ::=  "break" identifier? expr?
-                   -- an identifier naming an enclosing label is the label; otherwise it is the value
+                   -- an identifier naming an enclosing label is the label;
+                   -- otherwise it is the value
 ```
 
 A head ends at its closing parenthesis, and whatever follows is the branch: in `if (a) (b)`, `(b)` is the branch. So `if (a).ready { … }` is an error; write `if ((a).ready) { … }`.
@@ -427,20 +493,14 @@ A head ends at its closing parenthesis, and whatever follows is the branch: in `
 ### Match
 
 ```ebnf
-match-expr    ::=  "match" "(" expr ")" "{" arm ( newline arm )* "}"
+match-expr    ::=  "match" "(" expr ")" "{" arm ( "," arm )* ","? "}"
 
-arm           ::=  pattern ( "if" expr )? body
-               |   "else" body
-```
+arm           ::=  pattern ( "if" expr )? "=>" arm-body
+               |   "else" "=>" arm-body
 
-### Select
-
-```ebnf
-select-expr   ::=  "select" "{" select-arm ( newline select-arm )* "}"
-
-select-arm    ::=  ( pattern "=" )? expr body
-                   -- expr is a task; an arm without a pattern covers all of its results
-               |   "else" body
+arm-body      ::=  expr | assignment | block
+                   -- braces here are a literal when they contain a top-level
+                   -- comma
 ```
 
 ### Patterns
@@ -451,19 +511,24 @@ pattern       ::=  alt-pattern ( "as" alt-pattern )*
 alt-pattern   ::=  simple-pattern ( "or" simple-pattern )*
 
 simple-pattern
-              ::=  pattern-qual* identifier              -- binds a name
-               |   "_"                                   -- wildcard
+              ::=  pattern-qual* identifier
+                   -- binds a name
+               |   "_"
+                   -- wildcard
                |   literal
                |   range-pattern
-               |   pattern-qual? ".{" pattern-items? "}" -- record or array; a qualifier distributes
+               |   pattern-qual? "{" pattern-items? "}"
+                   -- record or array; a qualifier distributes
                |   identifier ( "." identifier )* ( "(" pattern ")" )?
-                                                         -- variant tag with optional payload
+                                                         -- variant tag with
+                                                         -- optional payload
                |   "(" pattern ")"
 
 pattern-qual  ::=  "var" | "local"
 
-pattern-items ::=  pattern ( member-sep pattern )* member-sep?
-                   -- in a record pattern a bare name selects the field of that name,
+pattern-items ::=  pattern ( "," pattern )* ","?
+                   -- in a record pattern a bare name selects the field of that
+                   -- name,
                    -- and "name as p" matches that field against p
 
 range-pattern ::=  literal? ( ".." | "..=" ) literal?
