@@ -194,6 +194,17 @@ const second: register = 10
 const third: register = 11
 const fourth: register = 12
 
+/**
+ * The registers a long copy counts in: where it reads, where it writes, and where
+ * it stops reading. Nothing else uses them, so a copy can be made at any point.
+ */
+const copy_from: register = 13
+const copy_to: register = 14
+const copy_end: register = 15
+
+/** The most bytes that are copied without a loop. */
+const most_copied_singly: u64 = 64
+
 /** How many arguments are passed in registers. */
 const register_arguments = 8
 
@@ -363,7 +374,79 @@ const fail (var self: emitter) = (message: string) {
 
 /** Adds an instruction to the function. */
 const add (var self: emitter) = (made: code) {
-    self.lines.push(line.code(made))
+    self.lines.push(line.code(self.within_reach(made)))
+}
+
+/**
+ * An instruction that reads, writes or takes an address, with an offset that one
+ * instruction reaches. A frame of many values, or a large record, puts things
+ * further off than that: then the whole units of 4096 are added in an instruction
+ * of their own, into the register kept for this, and the rest is the offset.
+ */
+const within_reach (var self: emitter) = (made: code): code {
+    let page = arm.reach + 1
+
+    match (made) {
+        load(parts) => {
+            if (parts.offset <= arm.reach) return made
+
+            self.lines.push(line.code(code.address({
+                target = arm.far,
+                base = parts.base,
+                offset = parts.offset - parts.offset % page
+            })))
+
+            code.load({
+                target = parts.target,
+                base = arm.far,
+                offset = parts.offset % page,
+                size = parts.size,
+                is_signed = parts.is_signed
+            })
+        },
+        store(parts) => {
+            if (parts.offset <= arm.reach) return made
+
+            self.lines.push(line.code(code.address({
+                target = arm.far,
+                base = parts.base,
+                offset = parts.offset - parts.offset % page
+            })))
+
+            code.store({
+                source = parts.source,
+                base = arm.far,
+                offset = parts.offset % page,
+                size = parts.size
+            })
+        },
+        address(parts) => {
+            if (parts.offset <= arm.reach) return made
+
+            self.lines.push(line.code(code.address({
+                target = parts.target,
+                base = parts.base,
+                offset = parts.offset - parts.offset % page
+            })))
+
+            code.address({
+                target = parts.target,
+                base = parts.target,
+                offset = parts.offset % page
+            })
+        },
+        adjust_stack(parts) => {
+            if (parts.amount <= arm.reach) return made
+
+            self.lines.push(line.code(code.adjust_stack({
+                amount = parts.amount - parts.amount % page,
+                makes_room = parts.makes_room
+            })))
+
+            code.adjust_stack({amount = parts.amount % page, makes_room = parts.makes_room})
+        },
+        else => made
+    }
 }
 
 /** A label nothing else in the function has. */
@@ -568,10 +651,9 @@ const place_slots (var self: emitter) = () {
     // The stack pointer is always a multiple of 16.
     self.frame = layout.rounded(offset, 16)
 
-    // An instruction reaches only so far from the stack pointer; a larger frame
-    // needs its offsets built in a register, which is not done yet.
-    if (self.frame > 4095) {
-        self.fail("it has more values than one stack frame holds so far")
+    // An amount is given in at most 4095 units of 4096.
+    if (self.frame > arm.reach * (arm.reach + 1)) {
+        self.fail("it has more values than one stack frame holds")
     }
 }
 
@@ -678,6 +760,32 @@ const store_word (var self: emitter) = (source: register, to: location) {
  */
 const copy_bytes (var self: emitter) = (from: location, to: location, size: u64) {
     var done: u64 = 0
+
+    // Many words are copied in a loop, and what is left after them one by one.
+    if (size > most_copied_singly) {
+        let again = self.new_label()
+
+        done = size - size % layout.word
+
+        self.add(code.address({target = copy_from, base = from.base, offset = from.offset}))
+        self.add(code.address({target = copy_to, base = to.base, offset = to.offset}))
+        self.add(code.address({target = copy_end, base = copy_from, offset = done}))
+        self.lines.push(line.label(again))
+
+        self.add(code.load({
+            target = fourth,
+            base = copy_from,
+            offset = 0,
+            size = layout.word,
+            is_signed = false
+        }))
+
+        self.add(code.store({source = fourth, base = copy_to, offset = 0, size = layout.word}))
+        self.add(code.address({target = copy_from, base = copy_from, offset = layout.word}))
+        self.add(code.address({target = copy_to, base = copy_to, offset = layout.word}))
+        self.add(code.compare({left = copy_from, right = copy_end}))
+        self.add(code.jump_if({condition = condition.not_equal, target = again}))
+    }
 
     while (done < size) {
         let reads_at = from.offset + done
@@ -3805,6 +3913,98 @@ test "an array that grows is a pointer: its items and length are read through it
             "    strh w9, [sp, #66]\n" +
             "    b L2\n" +
             "L6:\n" +
+            "    brk #1"
+    )?
+}
+
+test "a value far from the stack pointer is reached in two steps" {
+    let source =
+        |"
+        | const far = (place: int): u8 \{
+        |     var cells: [5000]u8 = @fill(7)
+        |
+        |     cells[place] = 9
+        |
+        |     cells[place]
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_far:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #2, lsl #12\n" +
+            "    sub sp, sp, #1856\n" +
+            "    str x0, [sp]\n" +
+            "L0:\n" +
+            "    add x10, sp, #8\n" +
+            "    movz x11, #5000\n" +
+            "    add x11, x10, x11\n" +
+            "L1:\n" +
+            "    cmp x10, x11\n" +
+            "    b.eq L2\n" +
+            "    movz x9, #7\n" +
+            "    strb w9, [x10]\n" +
+            "    add x10, x10, #1\n" +
+            "    b L1\n" +
+            "L2:\n" +
+            "    add x13, sp, #8\n" +
+            "    add x14, sp, #1, lsl #12\n" +
+            "    add x14, x14, #912\n" +
+            "    add x15, x13, #1, lsl #12\n" +
+            "    add x15, x15, #904\n" +
+            "L3:\n" +
+            "    ldr x12, [x13]\n" +
+            "    str x12, [x14]\n" +
+            "    add x13, x13, #8\n" +
+            "    add x14, x14, #8\n" +
+            "    cmp x13, x15\n" +
+            "    b.ne L3\n" +
+            "    movz x9, #5000\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    str x9, [x17, #1816]\n" +
+            "    ldr x9, [sp]\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    ldr x10, [x17, #1816]\n" +
+            "    cmp x9, x10\n" +
+            "    b.hs L4\n" +
+            "    add x9, sp, #1, lsl #12\n" +
+            "    add x9, x9, #912\n" +
+            "    ldr x10, [sp]\n" +
+            "    add x9, x9, x10\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    str x9, [x17, #1824]\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    ldr x10, [x17, #1824]\n" +
+            "    movz x9, #9\n" +
+            "    strb w9, [x10]\n" +
+            "    movz x9, #5000\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    str x9, [x17, #1832]\n" +
+            "    ldr x9, [sp]\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    ldr x10, [x17, #1832]\n" +
+            "    cmp x9, x10\n" +
+            "    b.hs L4\n" +
+            "    add x9, sp, #1, lsl #12\n" +
+            "    add x9, x9, #912\n" +
+            "    ldr x10, [sp]\n" +
+            "    add x9, x9, x10\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    str x9, [x17, #1840]\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    ldr x10, [x17, #1840]\n" +
+            "    ldrb w9, [x10]\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    strb w9, [x17, #1848]\n" +
+            "    add x17, sp, #2, lsl #12\n" +
+            "    ldrb w0, [x17, #1848]\n" +
+            "    add sp, sp, #2, lsl #12\n" +
+            "    add sp, sp, #1856\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L4:\n" +
             "    brk #1"
     )?
 }

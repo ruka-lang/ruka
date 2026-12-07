@@ -2706,11 +2706,16 @@ const lower_raw_call (var self: lowerer) = (
     match (which) {
         // A number that is an address is the pointer.
         types.raw_member.from_address => self.copied(self.lower(value), self.found_types[id]),
-        // The address of a fixed array is the address of its first item, and an
-        // array that grows keeps the address of its items.
+        // The address of a fixed array is the address of its first item, and a
+        // view or an array that grows keeps the address of its items.
         types.raw_member.items => match (self.store.kind_of(self.node_types[value])) {
             fixed_array(parts) => self.copied(self.lower_address(value), self.found_types[id]),
             dynamic_array(element) => {
+                let first = operand.whole({magnitude = 0, is_negative = false})
+
+                self.item_address(self.lower(value), first, element)
+            },
+            view(element) => {
                 let first = operand.whole({magnitude = 0, is_negative = false})
 
                 self.item_address(self.lower(value), first, element)
@@ -4640,5 +4645,26 @@ test "a main that can fail is run by a function that prints the error it gives" 
     std.check.equal(
         last_lowered("const main = (): int \{\n    7\n\}"),
         "function main(): int\nblock0:\n    return 7"
+    )?
+}
+
+test "raw.items of a view or of an array that grows is the address of its first item" {
+    let source =
+        |"
+        | const starts = (shown: []u16, grown: [..]string) \{
+        |     let first = raw.items(shown)
+        |     let second = raw.items(grown)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(raw_source + source),
+        "function starts(t0: []u16, t1: [..]string): void\n" +
+            "block0:\n" +
+            "    t2 = item_address t0, 0\n" +
+            "    t3 = copy t2\n" +
+            "    t4 = item_address t1, 0\n" +
+            "    t5 = copy t4\n" +
+            "    return"
     )?
 }

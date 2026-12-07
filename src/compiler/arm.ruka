@@ -271,6 +271,35 @@ const print_label = (found: label): string {
     "L{found}"
 }
 
+/**
+ * The most an instruction adds or takes away as it is. A larger amount is a whole
+ * number of this many and one more, and is given in those units.
+ */
+const reach: u64 = 4095
+
+/** Another register a function may use as it likes, for an address that is far. */
+const far: register = 17
+
+/** An amount that is added or taken away, as it is written. */
+const print_amount = (amount: u64): string {
+    if (amount > reach) return "#{amount / (reach + 1)}, lsl #12"
+
+    "#{amount}"
+}
+
+/** The bits of an amount that is added or taken away: the amount, and its unit. */
+const amount_bits = (amount: u64): u32 {
+    if (amount > reach) {
+        let units: u32 = @cast(amount / (reach + 1))
+
+        return 0x00400000 | (units << 10)
+    }
+
+    let small: u32 = @cast(amount)
+
+    small << 10
+}
+
 /** One instruction as it is written in assembly. */
 const print = (found: code): string {
     match (found) {
@@ -280,7 +309,7 @@ const print = (found: code): string {
         adjust_stack(parts) => {
             let word = if (parts.makes_room) "sub" else "add"
 
-            "{word} sp, sp, #{parts.amount}"
+            "{word} sp, sp, {print_amount(parts.amount)}"
         },
         move_wide(parts) => {
             let word = if (parts.keeps_rest) "movk" else "movz"
@@ -314,7 +343,8 @@ const print = (found: code): string {
 
             "ldr{letter} w{parts.target}, {slot}"
         },
-        address(parts) => "add x{parts.target}, {print_base(parts.base)}, #{parts.offset}",
+        address(parts) =>
+            "add x{parts.target}, {print_base(parts.base)}, {print_amount(parts.offset)}",
         outside_page(parts) => "adrp x{parts.target}, {parts.name}@GOTPAGE",
         outside_address(parts) =>
             "ldr x{parts.target}, [x{parts.target}, {parts.name}@GOTPAGEOFF]",
@@ -418,9 +448,7 @@ const encode = (found: code, distance: int): u32 {
         code.frame_pointer => 0x910003FD,
         adjust_stack(parts) => {
             let base: u32 = if (parts.makes_room) 0xD10003FF else 0x910003FF
-            let amount: u32 = @cast(parts.amount)
-
-            base | (amount << 10)
+            base | amount_bits(parts.amount)
         },
         move_wide(parts) => {
             let base: u32 = if (parts.keeps_rest) 0xF2800000 else 0xD2800000
@@ -499,9 +527,7 @@ const encode = (found: code, distance: int): u32 {
         address(parts) => {
             let target: u32 = parts.target
             let from: u32 = parts.base
-            let offset: u32 = @cast(parts.offset)
-
-            0x91000000 | (offset << 10) | (from << 5) | target
+            0x91000000 | amount_bits(parts.offset) | (from << 5) | target
         },
         // A shift by a fixed amount is the machine's instruction for moving a run
         // of bits: all of them for a shift right, and those that stay for one left.
@@ -865,4 +891,19 @@ test "a function from outside is called through the slot that holds its address"
     std.check.equal(print(page), "adrp x16, _putchar@GOTPAGE")?
     std.check.equal(print(slot), "ldr x16, [x16, _putchar@GOTPAGEOFF]")?
     std.check.equal(print(code.call_register(16)), "blr x16")?
+}
+
+test "an amount past what one instruction reaches is given in units of 4096" {
+    let far_slot = code.address({target = 17, base = stack, offset = 4096})
+    let far_field = code.address({target = 17, base = 10, offset = 12288})
+    let room = code.adjust_stack({amount = 8192, makes_room = true})
+    let back = code.adjust_stack({amount = 8192, makes_room = false})
+
+    std.check.equal(encode(far_slot, 0), 0x914007F1)?
+    std.check.equal(encode(far_field, 0), 0x91400D51)?
+    std.check.equal(encode(room, 0), 0xD1400BFF)?
+    std.check.equal(encode(back, 0), 0x91400BFF)?
+
+    std.check.equal(print(far_slot), "add x17, sp, #1, lsl #12")?
+    std.check.equal(print(room), "sub sp, sp, #2, lsl #12")?
 }
