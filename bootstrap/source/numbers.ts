@@ -237,7 +237,32 @@ export function cast(value: Value, type: RuntimeType, node: Node): Value {
 		return { kind: "rune", value: Number(value.value), isLiteral: false };
 	}
 
-	if (type.kind === "unknown" || type.kind === value.kind) return value;
+	if (type.kind === "variant" && type.backing !== undefined && value.kind === "int") {
+		const tag = type.tags.find((candidate) => candidate.value === value.value);
+
+		if (tag === undefined) {
+			throw new RuntimeError(`${value.value} is not a value of ${type.name}`, node);
+		}
+
+		return { kind: "variant", type, tag: tag.name, payload: undefined };
+	}
+
+	if (
+		type.kind === "int" &&
+		value.kind === "variant" &&
+		value.type.backing !== undefined
+	) {
+		const tag = value.type.tags.find((candidate) => candidate.name === value.tag);
+		const whole = integer(tag?.value ?? 0n, type);
+		if (!fits(whole.value, type)) throw doesNotFit(whole, type, node);
+
+		return whole;
+	}
+
+	const isSameVariant = value.kind === "variant" && value.type === type;
+	const isSameKind = type.kind === value.kind && type.kind !== "variant";
+
+	if (type.kind === "unknown" || isSameKind || isSameVariant) return value;
 
 	throw new RuntimeError(
 		`${describe(value)} cannot be cast to ${describeType(type)}`,

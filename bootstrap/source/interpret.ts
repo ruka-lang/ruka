@@ -13,14 +13,20 @@ import { parseExpression, parseFile } from "./parse.ts";
 import {
 	callIntegerMethod,
 	cast,
-	compare,
 	integerType,
-	numberOperation,
 	numberUnary,
 	preludeType
 } from "./numbers.ts";
-import type { Argument, Condition, Node, SourceError, TypeNode } from "./syntax.ts";
+import type {
+	Argument,
+	Condition,
+	Node,
+	Pattern,
+	SourceError,
+	TypeNode
+} from "./syntax.ts";
 import {
+	binaryOperation,
 	callArrayMethod,
 	callStringMethod,
 	changingMethods,
@@ -29,9 +35,13 @@ import {
 	fieldType,
 	indexValue,
 	makeArray,
+	operatorError,
 	store,
-	typeOf
+	tagOfType,
+	typeOf,
+	unknownName
 } from "./data.ts";
+import { matchPattern } from "./patterns.ts";
 import {
 	describe,
 	float,
@@ -45,7 +55,8 @@ import {
 	type RecordType,
 	type RuntimeType,
 	type Scope,
-	type Value
+	type Value,
+	type VariantType
 } from "./values.ts";
 
 /** How many steps a program may take unless told otherwise. */
@@ -205,6 +216,7 @@ function prelude(interpreter: Interpreter, name: string, node: Node): Value {
 			return {
 				kind: "builtin",
 				name,
+				takesTags: true,
 				call: (callArguments) => castCall(callArguments, node)
 			};
 
@@ -212,6 +224,7 @@ function prelude(interpreter: Interpreter, name: string, node: Node): Value {
 			return {
 				kind: "builtin",
 				name,
+				takesTags: true,
 				call: (callArguments) => {
 					const [value] = callArguments;
 
@@ -317,6 +330,11 @@ function resolveType(
 	}
 
 	if (type.kind === "record") return recordType(interpreter, type, scope, node);
+	if (type.kind === "variant") return variantType(interpreter, type, scope, node);
+
+	if (type.kind === "option") {
+		return { kind: "option", inner: resolveType(interpreter, type.inner, scope, node) };
+	}
 
 	return unknown;
 }
@@ -341,6 +359,42 @@ function recordType(
 	return { kind: "record", name: undefined, fields };
 }
 
+/** Makes a variant type from its definition. */
+function variantType(
+	interpreter: Interpreter,
+	type: Extract<TypeNode, { kind: "variant" }>,
+	scope: Scope,
+	node: Node
+): VariantType {
+	const backing = type.backing && resolveType(interpreter, type.backing, scope, node);
+
+	if (backing !== undefined && backing.kind !== "int") {
+		throw new RuntimeError(
+			"the tags of a variant can only be stored as an integer type",
+			node
+		);
+	}
+
+	const tags = type.tags.map((tag) => {
+		let resolved: RuntimeType | undefined;
+		const value = tag.value && evaluate(interpreter, tag.value, scope);
+
+		if (value !== undefined && value.kind !== "int") {
+			throw new RuntimeError("the value of a tag must be an integer", tag.value!);
+		}
+
+		const held = tag.type;
+
+		return {
+			name: tag.name,
+			type: () => held && (resolved ??= resolveType(interpreter, held, scope, node)),
+			value: value?.value
+		};
+	});
+
+	return { kind: "variant", name: undefined, backing, tags };
+}
+
 /** The values and functions of the prelude that are written without an `@`. */
 function preludeConstructor(name: string, node: Node): Value | undefined {
 	switch (name) {
@@ -351,10 +405,13 @@ function preludeConstructor(name: string, node: Node): Value | undefined {
 			return {
 				kind: "builtin",
 				name,
+				takesTags: true,
 				call: ([value]) => {
 					if (value === undefined) throw new RuntimeError("some takes a value", node);
 
-					return { kind: "option", value: store(value, undefined, node) };
+					// What it holds is kept as given, so that a tag or a literal inside
+					// can still take its type from the place the option goes to.
+					return { kind: "option", value };
 				}
 			};
 
@@ -381,6 +438,10 @@ function dereference(value: Value): Value {
 
 /** Reads a field of a record, through a `ref` if there is one. */
 function readField(target: Value, name: string, node: Node): Value {
+	if (target.kind === "type" && target.type.kind === "variant") {
+		return tagOfType(target.type, name, node);
+	}
+
 	const record = dereference(target);
 	const field = record.kind === "record" ? record.fields.get(name) : undefined;
 
@@ -611,7 +672,7 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 
 		case "string": {
 			const parts = node.parts.map((part) =>
-				typeof part === "string" ? part : show(evaluate(interpreter, part, scope))
+				typeof part === "string" ? part : show(evaluateKnown(interpreter, part, scope))
 			);
 
 			return { kind: "string", value: parts.join("") };
@@ -628,7 +689,9 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 			const constructor = preludeConstructor(node.name, node);
 			if (constructor !== undefined) return constructor;
 
-			throw new RuntimeError(`there is no ${node.name} here`, node);
+			// A name that nothing declares may be a tag of a variant, which is known
+			// only when the value reaches a place with a variant type.
+			return { kind: "tag", name: node.name, payload: undefined, isCalled: false, node };
 		}
 
 		case "prelude_name":
@@ -662,12 +725,12 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 			return evaluateCall(interpreter, node, scope);
 
 		case "field":
-			return readField(evaluate(interpreter, node.target, scope), node.name, node);
+			return readField(evaluateKnown(interpreter, node.target, scope), node.name, node);
 
 		case "index":
 			return indexValue(
-				dereference(evaluate(interpreter, node.target, scope)),
-				evaluate(interpreter, node.index, scope),
+				dereference(evaluateKnown(interpreter, node.target, scope)),
+				evaluateKnown(interpreter, node.index, scope),
 				node
 			);
 
@@ -687,14 +750,17 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 			return evaluateAssignment(interpreter, node, scope);
 
 		case "if": {
-			const isTrue = evaluateCondition(interpreter, node.condition, scope);
+			const branchScope = evaluateCondition(interpreter, node.condition, scope);
 
-			if (isTrue) return evaluate(interpreter, node.then, scope);
+			if (branchScope !== undefined) return evaluate(interpreter, node.then, branchScope);
 			if (node.otherwise !== undefined)
 				return evaluate(interpreter, node.otherwise, scope);
 
 			return voidValue;
 		}
+
+		case "match":
+			return evaluateMatch(interpreter, node, scope);
 
 		case "while":
 			return evaluateWhile(interpreter, node, scope);
@@ -731,16 +797,22 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 	}
 }
 
+/**
+ * Works out the value of a node that has to be a value in its own right: not a tag
+ * that is still waiting for its type, which here is only a name nothing declares.
+ */
+function evaluateKnown(interpreter: Interpreter, node: Node, scope: Scope): Value {
+	const value = evaluate(interpreter, node, scope);
+
+	if (value.kind === "tag") throw unknownName(value);
+	if (value.kind === "cast") throw castWithoutType(node);
+
+	return value;
+}
+
 /** The error for a part of the language that a later step of the plan adds. */
 function notBuilt(what: string, node: Node): RuntimeError {
 	return new RuntimeError(`${what} is not built into the interpreter yet`, node);
-}
-
-/** The error for an operator used on values it does not work on. */
-function operatorError(operator: string, operands: Value[], node: Node): RuntimeError {
-	const kinds = operands.map(describe).join(" and ");
-
-	return new RuntimeError(`${operator} cannot be used on ${kinds}`, node);
 }
 
 /** Works out `-value` and `not value`. */
@@ -749,8 +821,7 @@ function evaluateUnary(
 	node: Extract<Node, { kind: "unary" }>,
 	scope: Scope
 ): Value {
-	const operand = evaluate(interpreter, node.operand, scope);
-	if (operand.kind === "cast") throw castWithoutType(node.operand);
+	const operand = evaluateKnown(interpreter, node.operand, scope);
 
 	if (node.operator === "not" && operand.kind === "bool") {
 		return { kind: "bool", value: !operand.value };
@@ -769,46 +840,28 @@ function evaluateBinary(
 	scope: Scope
 ): Value {
 	const { operator } = node;
-	const left = evaluate(interpreter, node.left, scope);
-	if (left.kind === "cast") throw castWithoutType(node.left);
 
 	if (operator === "and" || operator === "or") {
+		const left = evaluateKnown(interpreter, node.left, scope);
 		if (left.kind !== "bool") throw operatorError(operator, [left], node);
 
 		const isDecided = left.value === (operator === "or");
 		if (isDecided) return left;
 
-		const right = evaluate(interpreter, node.right, scope);
+		const right = evaluateKnown(interpreter, node.right, scope);
 		if (right.kind !== "bool") throw operatorError(operator, [left, right], node);
 
 		return right;
 	}
 
+	// A tag is let through, because beside a variant it takes the variant's type.
+	const left = evaluate(interpreter, node.left, scope);
+	if (left.kind === "cast") throw castWithoutType(node.left);
+
 	const right = evaluate(interpreter, node.right, scope);
 	if (right.kind === "cast") throw castWithoutType(node.right);
 
-	const number = numberOperation(operator, left, right, node);
-	if (number !== undefined) return number;
-
-	if (left.kind === "string" && right.kind === "string") {
-		if (operator === "+") return { kind: "string", value: left.value + right.value };
-
-		const compared = compare(operator, left.value, right.value);
-		if (compared !== undefined) return compared;
-	}
-
-	if (left.kind === "rune" && right.kind === "rune") {
-		const compared = compare(operator, left.value, right.value);
-		if (compared !== undefined) return compared;
-	}
-
-	const areBools = left.kind === "bool" && right.kind === "bool";
-
-	if (areBools && (operator === "==" || operator === "!=")) {
-		return { kind: "bool", value: (left.value === right.value) === (operator === "==") };
-	}
-
-	throw operatorError(operator, [left, right], node);
+	return binaryOperation(operator, left, right, node);
 }
 
 /** Runs the statements of a block in `scope`. Its value is that of a last expression. */
@@ -835,8 +888,6 @@ function evaluateDeclaration(
 	scope: Scope
 ): Value {
 	if (node.receiver !== undefined) throw notBuilt("a method", node);
-	if (node.pattern.kind !== "bind") throw notBuilt("a pattern in a declaration", node);
-
 	const type = node.type && resolveType(interpreter, node.type, scope, node);
 	const evaluated = evaluate(interpreter, node.value, scope);
 
@@ -845,13 +896,29 @@ function evaluateDeclaration(
 	const staysLiteral = node.keyword === "const" && type === undefined && isNumber;
 
 	const value = staysLiteral ? evaluated : store(evaluated, type, node.value);
+	const isMutable = node.keyword === "var";
+
+	if (node.pattern.kind !== "bind") {
+		if (!bindPattern(interpreter, node.pattern, value, scope, isMutable, node.value)) {
+			throw new RuntimeError(`this pattern does not fit ${show(value)}`, node.value);
+		}
+
+		return voidValue;
+	}
+
 	const { name } = node.pattern;
 
 	if (value.kind === "function" && value.name === undefined) value.name = name;
 
-	if (value.kind === "type" && value.type.kind === "record") value.type.name ??= name;
+	if (value.kind === "type") {
+		const declared = value.type;
+		const isNamedType = declared.kind === "record" || declared.kind === "variant";
 
-	scope.bindings.set(name, { value, isMutable: node.keyword === "var", type });
+		if (isNamedType) declared.name ??= name;
+	}
+
+	const isVar = isMutable || node.pattern.qualifiers.includes("var");
+	scope.bindings.set(name, { value, isMutable: isVar, type });
 
 	return voidValue;
 }
@@ -879,12 +946,30 @@ function evaluateAssignment(
 	return voidValue;
 }
 
-/** Works out the test of an `if` or a `while`. */
-function evaluateCondition(interpreter: Interpreter, condition: Condition, scope: Scope) {
-	if (condition.pattern !== undefined)
-		throw notBuilt("a pattern condition", condition.value);
+/**
+ * Works out the test of an `if` or a `while`. Gives the scope to run the branch in
+ * when the test holds, which has the names of a pattern in it, and nothing otherwise.
+ */
+function evaluateCondition(
+	interpreter: Interpreter,
+	condition: Condition,
+	scope: Scope
+): Scope | undefined {
+	const value = evaluateKnown(interpreter, condition.value, scope);
 
-	const value = evaluate(interpreter, condition.value, scope);
+	if (condition.pattern !== undefined) {
+		const branchScope = createScope(scope);
+		const fits = bindPattern(
+			interpreter,
+			condition.pattern,
+			value,
+			branchScope,
+			false,
+			condition.value
+		);
+
+		return fits ? branchScope : undefined;
+	}
 
 	if (value.kind !== "bool") {
 		throw new RuntimeError(
@@ -893,7 +978,69 @@ function evaluateCondition(interpreter: Interpreter, condition: Condition, scope
 		);
 	}
 
-	return value.value;
+	return value.value ? scope : undefined;
+}
+
+/** Matches a value against a pattern, putting the pattern's names in `scope`. */
+function bindPattern(
+	interpreter: Interpreter,
+	pattern: Pattern,
+	value: Value,
+	scope: Scope,
+	isMutable: boolean,
+	node: Node
+): boolean {
+	return matchPattern(pattern, value, {
+		evaluate: (inner) => evaluate(interpreter, inner, scope),
+		bindings: scope.bindings,
+		isMutable,
+		node
+	});
+}
+
+/** Runs the first arm of a `match` that the value fits. */
+function evaluateMatch(
+	interpreter: Interpreter,
+	node: Extract<Node, { kind: "match" }>,
+	scope: Scope
+): Value {
+	const subject = evaluate(interpreter, node.subject, scope);
+	if (subject.kind === "cast") throw castWithoutType(node.subject);
+
+	for (const arm of node.arms) {
+		const armScope = createScope(scope);
+
+		if (arm.pattern !== undefined) {
+			const fits = bindPattern(
+				interpreter,
+				arm.pattern,
+				subject,
+				armScope,
+				false,
+				node.subject
+			);
+			if (!fits) continue;
+		}
+
+		if (arm.guard !== undefined) {
+			const guard = evaluateKnown(interpreter, arm.guard, armScope);
+
+			if (guard.kind !== "bool") {
+				throw new RuntimeError(
+					`a guard must be a bool, and this is ${describe(guard)}`,
+					arm.guard
+				);
+			}
+
+			if (!guard.value) continue;
+		}
+
+		const value = evaluate(interpreter, arm.body, armScope);
+
+		return arm.body.kind === "assignment" ? voidValue : value;
+	}
+
+	throw new RuntimeError(`no arm of this match fits ${show(subject)}`, node.subject);
 }
 
 /**
@@ -928,11 +1075,14 @@ function evaluateWhile(
 	node: Extract<Node, { kind: "while" }>,
 	scope: Scope
 ): Value {
-	while (evaluateCondition(interpreter, node.condition, scope)) {
+	for (;;) {
+		const turnScope = evaluateCondition(interpreter, node.condition, scope);
+		if (turnScope === undefined) break;
+
 		// An empty body evaluates nothing, so the turn itself has to count.
 		interpreter.stepsLeft--;
 
-		if (runLoopBody(interpreter, node.body, scope, node.label)) break;
+		if (runLoopBody(interpreter, node.body, turnScope, node.label)) break;
 	}
 
 	return voidValue;
@@ -944,21 +1094,18 @@ function evaluateFor(
 	node: Extract<Node, { kind: "for" }>,
 	scope: Scope
 ): Value {
-	const iterable = dereference(evaluate(interpreter, node.iterable, scope));
-
-	if (node.pattern !== undefined && node.pattern.kind !== "bind") {
-		throw notBuilt("a pattern in a for loop", node);
-	}
-
-	const name = node.pattern?.name;
+	const iterable = dereference(evaluateKnown(interpreter, node.iterable, scope));
+	const { pattern } = node;
 
 	/** Runs one turn with `value` under the loop's name, and says whether to stop. */
 	const runTurn = (value: Value): boolean => {
 		const turnScope = createScope(scope);
 
-		if (name !== undefined) {
-			turnScope.bindings.set(name, { value, isMutable: false, type: undefined });
-		}
+		// An item the pattern does not fit is skipped.
+		const fits =
+			pattern === undefined ||
+			bindPattern(interpreter, pattern, value, turnScope, false, node.iterable);
+		if (!fits) return false;
 
 		interpreter.stepsLeft--;
 
@@ -970,7 +1117,7 @@ function evaluateFor(
 		for (let index = 0; index < lengthOf(iterable); index++) {
 			const item = iterable.store[iterable.offset + index]!;
 
-			if (runTurn(store(item, undefined, node))) break;
+			if (runTurn(item)) break;
 		}
 
 		return voidValue;
@@ -1009,14 +1156,7 @@ function evaluateCall(
 	}
 
 	if (node.callee.kind === "field") {
-		const method = evaluateMethodCall(
-			interpreter,
-			node.callee,
-			callArguments,
-			scope,
-			node
-		);
-		if (method !== undefined) return method;
+		return evaluateMethodCall(interpreter, node.callee, callArguments, scope, node);
 	}
 
 	const callee = evaluate(interpreter, node.callee, scope);
@@ -1025,8 +1165,8 @@ function evaluateCall(
 }
 
 /**
- * Calls a built-in method of a number, an array or a string. Gives nothing when what
- * is called is a function kept in a field of a record, which is an ordinary call.
+ * Works out a call written with a dot: a built-in method of a number, an array or a
+ * string, a function kept in a field of a record, or a tag named through its type.
  */
 function evaluateMethodCall(
 	interpreter: Interpreter,
@@ -1034,17 +1174,26 @@ function evaluateMethodCall(
 	callArguments: Argument[],
 	scope: Scope,
 	node: Node
-): Value | undefined {
-	const target = dereference(evaluate(interpreter, callee.target, scope));
+): Value {
+	const target = dereference(evaluateKnown(interpreter, callee.target, scope));
 
-	if (target.kind === "record") {
-		if (target.fields.has(callee.name)) return undefined;
+	if (
+		target.kind === "type" ||
+		(target.kind === "record" && target.fields.has(callee.name))
+	) {
+		const called = readField(target, callee.name, callee);
 
-		throw notBuilt(`a method of ${describe(target)}`, node);
+		return evaluateCallee(interpreter, called, callArguments, scope, node);
 	}
 
+	// What is pushed takes the type of the array's items, so a tag or a cast that is
+	// still waiting for its type is let through to find it there.
+	const findsTypeLater = target.kind === "array" && callee.name === "push";
+
 	const values = callArguments.map((argument) =>
-		evaluate(interpreter, argument.value, scope)
+		findsTypeLater
+			? evaluate(interpreter, argument.value, scope)
+			: evaluateKnown(interpreter, argument.value, scope)
 	);
 
 	switch (target.kind) {
@@ -1074,10 +1223,23 @@ function evaluateCallee(
 	scope: Scope,
 	node: Node
 ): Value {
-	if (callee.kind === "builtin") {
-		return callee.call(
-			callArguments.map((argument) => evaluate(interpreter, argument.value, scope))
+	// A tag is given what it holds as a call is given an argument, and what it
+	// holds may itself be a tag. So may what `some` and a few others are given.
+	const takesTags =
+		callee.kind === "tag" || (callee.kind === "builtin" && callee.takesTags === true);
+
+	if (callee.kind === "builtin" || callee.kind === "tag") {
+		const values = callArguments.map((argument) =>
+			takesTags
+				? evaluate(interpreter, argument.value, scope)
+				: evaluateKnown(interpreter, argument.value, scope)
 		);
+
+		if (callee.kind === "builtin") return callee.call(values);
+
+		if (callee.isCalled || values.length !== 1) throw unknownName(callee);
+
+		return { ...callee, payload: values[0], isCalled: true };
 	}
 
 	if (callee.kind !== "function") {
@@ -1215,12 +1377,20 @@ function callFunction(
 	const returnType =
 		callee.returnType && resolveType(interpreter, callee.returnType, callee.scope, node);
 
+	/** What the function gives back, in its return type if it has one. */
+	const finish = (value: Value): Value => {
+		// With no return type there is nothing to say what variant a tag is of.
+		if (returnType === undefined && value.kind === "tag") throw unknownName(value);
+
+		return enter(value, returnType, node);
+	};
+
 	interpreter.depth++;
 
 	try {
-		return enter(evaluateBlock(interpreter, callee.body, scope), returnType, node);
+		return finish(evaluateBlock(interpreter, callee.body, scope));
 	} catch (signal) {
-		if (signal instanceof ReturnSignal) return enter(signal.value, returnType, node);
+		if (signal instanceof ReturnSignal) return finish(signal.value);
 
 		if (signal instanceof BreakSignal || signal instanceof ContinueSignal) {
 			const word = signal instanceof BreakSignal ? "break" : "continue";

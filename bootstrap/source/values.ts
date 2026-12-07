@@ -36,7 +36,25 @@ export type RuntimeType =
 	| FloatType
 	| ArrayType
 	| RecordType
+	| VariantType
+	| { kind: "option"; inner: RuntimeType }
 	| { kind: "bool" | "rune" | "string" | "void" | "unknown" };
+
+/** A variant type. Two variant types are the same only if they are the same object. */
+export type VariantType = {
+	kind: "variant";
+	/** The name it was declared under. */
+	name: string | undefined;
+	/** The integer type its tags are stored as, when its tags are given numbers. */
+	backing: IntegerType | undefined;
+	tags: {
+		name: string;
+		/** The type of what the tag holds, or nothing when it holds nothing. */
+		type: () => RuntimeType | undefined;
+		/** The number the tag is stored as, in a variant with a backing type. */
+		value: bigint | undefined;
+	}[];
+};
 
 /** An array type. A fixed array whose length is left to its literal has none here. */
 export type ArrayType = {
@@ -128,6 +146,29 @@ export type RecordValue = {
 	isLiteral: boolean;
 };
 
+/** A value of a variant type: one of its tags, and what the tag holds. */
+export type VariantValue = {
+	kind: "variant";
+	type: VariantType;
+	tag: string;
+	payload: Value | undefined;
+};
+
+/**
+ * A name that nothing declares, which may be a tag: `empty`, or `circle(2.0)` once it
+ * is called. It becomes a variant when it reaches a place with a variant type, and is
+ * an unknown name if it never does.
+ */
+export type TagValue = {
+	kind: "tag";
+	name: string;
+	payload: Value | undefined;
+	/** Whether the tag was called, which is how it is given what it holds. */
+	isCalled: boolean;
+	/** Where the name was written, for the error if it turns out to be no tag. */
+	node: Node;
+};
+
 /** A string. Its UTF-8 bytes are worked out the first time something asks for them. */
 export type StringValue = { kind: "string"; value: string; bytes?: Uint8Array };
 
@@ -163,6 +204,8 @@ export type Value =
 			kind: "option";
 			value: Value | undefined;
 	  }
+	| VariantValue
+	| TagValue
 	| {
 			/** `@fill(value)` before it reaches the fixed array type it fills. */
 			kind: "fill";
@@ -180,6 +223,11 @@ export type Value =
 			/** A function of the prelude, written in TypeScript. */
 			kind: "builtin";
 			name: string;
+			/**
+			 * Whether an argument may be a tag that has not found its type, which
+			 * the function then passes on to the place that gives it one.
+			 */
+			takesTags?: boolean;
 			call: (callArguments: Value[]) => Value;
 	  }
 	| { kind: "type"; type: RuntimeType }
@@ -233,6 +281,8 @@ export function typeName(type: RuntimeType): string {
 	if (type.kind === "int") return type.name;
 	if (type.kind === "float") return type.bits === 32 ? "f32" : "float";
 	if (type.kind === "record") return type.name ?? "record";
+	if (type.kind === "variant") return type.name ?? "variant";
+	if (type.kind === "option") return `?${typeName(type.inner)}`;
 
 	if (type.kind === "array") {
 		const brackets =
@@ -281,6 +331,9 @@ export function describe(value: Value): string {
 
 		case "fill":
 			return "@fill";
+
+		case "variant":
+			return describeType(value.type);
 
 		default:
 			return `a ${value.kind}`;
@@ -361,5 +414,12 @@ export function show(value: Value): string {
 
 		case "fill":
 			return "<fill>";
+
+		case "variant":
+		case "tag": {
+			const name = value.kind === "variant" ? value.tag : value.name;
+
+			return value.payload === undefined ? name : `${name}(${showInside(value.payload)})`;
+		}
 	}
 }

@@ -8,7 +8,7 @@
  * Created: 2026-12-06
  */
 
-import { enterNumber, numberType } from "./numbers.ts";
+import { cast, compare, enterNumber, numberOperation, numberType } from "./numbers.ts";
 import type { Node } from "./syntax.ts";
 import {
 	describe,
@@ -26,7 +26,9 @@ import {
 	type RecordValue,
 	type RuntimeType,
 	type StringValue,
-	type Value
+	type TagValue,
+	type Value,
+	type VariantType
 } from "./values.ts";
 
 const u8Type: IntegerType = { kind: "int", bits: 8, isSigned: false, name: "u8" };
@@ -54,7 +56,7 @@ function isFresh(value: Value): boolean {
 	const isLiteralData =
 		(value.kind === "array" || value.kind === "record") && value.isLiteral;
 
-	return isLiteralData || value.kind === "fill";
+	return isLiteralData || value.kind === "fill" || value.kind === "tag";
 }
 
 /**
@@ -74,6 +76,14 @@ export function copy(value: Value): Value {
 
 	if (value.kind === "array" && value.form === "fixed") {
 		return makeArray("fixed", value.store.map(copy), value.element);
+	}
+
+	if (value.kind === "variant" && value.payload !== undefined) {
+		return { ...value, payload: copy(value.payload) };
+	}
+
+	if (value.kind === "option" && value.value !== undefined) {
+		return { kind: "option", value: copy(value.value) };
 	}
 
 	return value;
@@ -104,6 +114,36 @@ export function enter(
 ): Value {
 	if (value.kind === "fill") return enterFill(value.value, type, node);
 
+	if (value.kind === "cast" && type !== undefined && type.kind !== "unknown") {
+		return cast(value.value, type, node);
+	}
+
+	if (value.kind === "tag") {
+		if (type?.kind === "variant") return buildVariant(type, value, node);
+
+		// A type the interpreter does not follow may still be a variant, so the tag
+		// is left to be looked at by name.
+		const mayStillFindType = type === undefined ? !settles : type.kind === "unknown";
+		if (mayStillFindType) return value;
+
+		throw unknownName(value);
+	}
+
+	if (type?.kind === "variant") {
+		if (value.kind === "variant" && value.type !== type)
+			throw cannotBeUsedAs(value, type, node);
+
+		return value;
+	}
+
+	if (value.kind === "option" && value.value !== undefined) {
+		const inner =
+			type?.kind === "option" ? type.inner : type?.kind === "unknown" ? type : undefined;
+		if (inner === undefined && !settles) return value;
+
+		return { kind: "option", value: store(value.value, inner, node) };
+	}
+
 	if (type?.kind === "array" && value.kind === "array")
 		return enterArray(value, type, node);
 
@@ -126,6 +166,182 @@ export function enter(
 	if (settles) settle(value, node);
 
 	return enterNumber(value, type, node, settles);
+}
+
+/** The error for a name that nothing declares and that turned out to be no tag. */
+export function unknownName(tag: TagValue): RuntimeError {
+	return new RuntimeError(`there is no ${tag.name} here`, tag.node);
+}
+
+/** Makes the variant a tag stands for, once the variant type it belongs to is known. */
+function buildVariant(type: VariantType, tag: TagValue, node: Node): Value {
+	const name = typeName(type);
+	const declared = type.tags.find((candidate) => candidate.name === tag.name);
+
+	if (declared === undefined) {
+		throw new RuntimeError(`${name} has no tag named ${tag.name}`, tag.node);
+	}
+
+	const payloadType = declared.type();
+
+	if (payloadType === undefined) {
+		if (!tag.isCalled)
+			return { kind: "variant", type, tag: tag.name, payload: undefined };
+
+		throw new RuntimeError(`the tag ${tag.name} of ${name} holds no value`, tag.node);
+	}
+
+	if (tag.payload === undefined) {
+		throw new RuntimeError(`the tag ${tag.name} of ${name} holds a value`, tag.node);
+	}
+
+	const payload = store(tag.payload, payloadType, node);
+
+	return { kind: "variant", type, tag: tag.name, payload };
+}
+
+/** A variant made by naming its type: `shape.circle`, which may then be called. */
+export function tagOfType(type: VariantType, name: string, node: Node): Value {
+	const declared = type.tags.find((candidate) => candidate.name === name);
+
+	if (declared === undefined) {
+		throw new RuntimeError(`${typeName(type)} has no tag named ${name}`, node);
+	}
+
+	if (declared.type() === undefined) {
+		return { kind: "variant", type, tag: name, payload: undefined };
+	}
+
+	return {
+		kind: "builtin",
+		name,
+		takesTags: true,
+		call: (callArguments) => {
+			const tag: TagValue = {
+				kind: "tag",
+				name,
+				payload: callArguments[0],
+				isCalled: true,
+				node
+			};
+
+			return buildVariant(type, tag, node);
+		}
+	};
+}
+
+/** The error for an operator used on values it does not work on. */
+export function operatorError(
+	operator: string,
+	operands: Value[],
+	node: Node
+): RuntimeError {
+	const kinds = operands.map(describe).join(" and ");
+
+	return new RuntimeError(`${operator} cannot be used on ${kinds}`, node);
+}
+
+/**
+ * Whether two values are the same all the way down, as the `eq` the compiler derives
+ * for a type says. Gives nothing for two values that cannot be compared.
+ */
+function isEqual(left: Value, right: Value): boolean | undefined {
+	/** Whether every pair is equal; nothing if any pair cannot be compared. */
+	const areAllEqual = (lefts: Value[], rights: Value[]): boolean | undefined => {
+		if (lefts.length !== rights.length) return false;
+
+		let result: boolean | undefined = true;
+
+		for (let index = 0; index < lefts.length; index++) {
+			const pair = isEqual(lefts[index]!, rights[index]!);
+			if (pair === undefined) return undefined;
+
+			result = result && pair;
+		}
+
+		return result;
+	};
+
+	if (left.kind === "int" && right.kind === "int") return left.value === right.value;
+	if (left.kind === "float" && right.kind === "float") return left.value === right.value;
+	if (left.kind === "bool" && right.kind === "bool") return left.value === right.value;
+	if (left.kind === "string" && right.kind === "string")
+		return left.value === right.value;
+	if (left.kind === "rune" && right.kind === "rune") return left.value === right.value;
+	if (left.kind === "void" && right.kind === "void") return true;
+	if (left.kind === "ref" && right.kind === "ref") return left.cell === right.cell;
+	if (left.kind === "type" && right.kind === "type") return left.type === right.type;
+
+	if (left.kind === "array" && right.kind === "array") {
+		return areAllEqual(itemsOf(left), itemsOf(right));
+	}
+
+	if (left.kind === "record" && right.kind === "record") {
+		if (left.type !== right.type) return undefined;
+
+		return areAllEqual([...left.fields.values()], [...right.fields.values()]);
+	}
+
+	if (left.kind === "option" && right.kind === "option") {
+		if (left.value === undefined || right.value === undefined)
+			return left.value === right.value;
+
+		return isEqual(left.value, right.value);
+	}
+
+	if (left.kind === "variant" && right.kind === "variant") {
+		if (left.type !== right.type) return undefined;
+		if (left.tag !== right.tag) return false;
+		if (left.payload === undefined || right.payload === undefined) return true;
+
+		return isEqual(left.payload, right.payload);
+	}
+
+	return undefined;
+}
+
+/**
+ * Works out a binary operator on two values. `and` and `or` are not here, because
+ * they do not always work out their right side.
+ */
+export function binaryOperation(
+	operator: string,
+	left: Value,
+	right: Value,
+	node: Node
+): Value {
+	// A tag beside a variant is a tag of that variant's type.
+	if (left.kind === "variant" && right.kind === "tag")
+		right = buildVariant(left.type, right, node);
+	if (right.kind === "variant" && left.kind === "tag")
+		left = buildVariant(right.type, left, node);
+
+	if (left.kind === "tag") throw unknownName(left);
+	if (right.kind === "tag") throw unknownName(right);
+
+	const number = numberOperation(operator, left, right, node);
+	if (number !== undefined) return number;
+
+	if (left.kind === "string" && right.kind === "string") {
+		if (operator === "+") return { kind: "string", value: left.value + right.value };
+
+		const compared = compare(operator, left.value, right.value);
+		if (compared !== undefined) return compared;
+	}
+
+	if (left.kind === "rune" && right.kind === "rune") {
+		const compared = compare(operator, left.value, right.value);
+		if (compared !== undefined) return compared;
+	}
+
+	if (operator === "==" || operator === "!=") {
+		const areEqual = isEqual(left, right);
+
+		if (areEqual !== undefined)
+			return { kind: "bool", value: areEqual === (operator === "==") };
+	}
+
+	throw operatorError(operator, [left, right], node);
 }
 
 /** The error for a value going to a typed place it does not belong in. */

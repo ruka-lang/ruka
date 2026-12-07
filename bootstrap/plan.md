@@ -29,6 +29,7 @@ bootstrap/
         interpret.ts    runs a syntax tree
         numbers.ts      number types, their operators and methods, and `@cast`
         data.ts         records, arrays and strings, and which values copy or share
+        patterns.ts     whether a value fits a pattern, and the names it binds
         prelude.ts      the `@` functions and built-in methods
         library.ts      the bottom of `std`: files, arguments, testing
         report.ts       the test report
@@ -46,6 +47,8 @@ The compiler's source keeps to these rules so that running without inference giv
 | `{a, b}` | An array of `a` and `b`, unless a written type says record. | Use field shorthand only under a prefix or a direct annotation. |
 | `{}` | An empty dynamic array, unless a written type says otherwise. | Annotate or prefix an empty record or fixed array. |
 | Fixed or dynamic array | A literal is dynamic unless a written type says fixed. This decides whether assignment copies or shares. | Annotate or prefix every fixed array. |
+| Variant tags | A tag written without its type (`empty`, `circle(2.0)`) becomes a variant when it reaches a place with a written variant type, or meets a variant in `==`. Until then it is only a name, and an unknown one if it never gets there. | Build a variant under an annotation, a typed parameter, field, item or return type, or name the type: `shape.circle(2.0)`. |
+| Names in patterns | A bare name in a pattern is a tag when the value matched has a tag of that name, and a new name otherwise. | Do not give a pattern's name the name of a tag of the value it matches. |
 | Methods | Looked up on the type the value carries. A record that passed through no annotation has none. | A record that has methods called on it is made under a prefix or an annotation. |
 | Mutability, visibility, unused results | Not checked. | The compiler checks its own source once it runs. |
 
@@ -109,11 +112,13 @@ Records, fixed arrays as values that copy, dynamic arrays as handles that share,
 
 **Done when:** the copying and sharing examples in the reference's *Memory model* section behave as it says.
 
-### 9. Interpreter: variants, patterns and match
+### 9. Interpreter: variants, patterns and match (done)
 
 Variant values and tags, destructuring in declarations and parameters, `match` with alternatives and guards, pattern conditions in `if` and `while`, and refutable patterns in `for`.
 
 **Done when:** a small expression tree, written as a recursive variant, can be built, printed and evaluated.
+
+Left out: patterns in parameters, which the parser does not read yet, and `break` with a value.
 
 ### 10. Interpreter: errors
 
