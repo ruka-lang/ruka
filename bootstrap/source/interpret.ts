@@ -49,6 +49,7 @@ import {
 	lengthOf,
 	RuntimeError,
 	show,
+	showInside,
 	voidValue,
 	type Binding,
 	type FunctionValue,
@@ -138,13 +139,13 @@ export function runFile(source: string, options?: Options): Run {
 			});
 		}
 
-		callFunction(interpreter, main, [], parsed.node);
+		callFunction(interpreter, main, [], parsed.node, true);
 	} catch (error) {
 		if (!(error instanceof RuntimeError)) throw error;
 
-		const { message, start, length } = error;
+		const { message, start, length, trace } = error;
 
-		return { output: interpreter.output, errors: [{ message, start, length }] };
+		return { output: interpreter.output, errors: [{ message, start, length, trace }] };
 	}
 
 	return { output: interpreter.output, errors: [] };
@@ -233,6 +234,15 @@ function prelude(interpreter: Interpreter, name: string, node: Node): Value {
 					}
 
 					return { kind: "fill", value };
+				}
+			};
+
+		case "panic":
+			return {
+				kind: "builtin",
+				name,
+				call: ([message]) => {
+					throw new RuntimeError(message === undefined ? "panic" : show(message), node);
 				}
 			};
 
@@ -336,6 +346,14 @@ function resolveType(
 		return { kind: "option", inner: resolveType(interpreter, type.inner, scope, node) };
 	}
 
+	if (type.kind === "result") {
+		return {
+			kind: "result",
+			value: resolveType(interpreter, type.value, scope, node),
+			error: type.error && resolveType(interpreter, type.error, scope, node)
+		};
+	}
+
 	return unknown;
 }
 
@@ -400,6 +418,19 @@ function preludeConstructor(name: string, node: Node): Value | undefined {
 	switch (name) {
 		case "none":
 			return { kind: "option", value: undefined };
+
+		case "ok":
+		case "err":
+			return {
+				kind: "builtin",
+				name,
+				takesTags: true,
+				call: ([value]) => ({
+					kind: "result",
+					isOk: name === "ok",
+					value: value ?? voidValue
+				})
+			};
 
 		case "some":
 			return {
@@ -762,6 +793,32 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 		case "match":
 			return evaluateMatch(interpreter, node, scope);
 
+		case "catch":
+			return evaluateCatch(interpreter, node, scope);
+
+		case "propagate": {
+			const operand = evaluateKnown(interpreter, node.operand, scope);
+			const held = heldValue(operand, node);
+
+			// With nothing to give, the function gives back the `none` or `err` itself.
+			if (held === undefined) throw new ReturnSignal(operand);
+
+			return held;
+		}
+
+		case "unwrap": {
+			const operand = evaluateKnown(interpreter, node.operand, scope);
+			const held = heldValue(operand, node);
+			if (held !== undefined) return held;
+
+			throw new RuntimeError(
+				operand.kind === "result"
+					? `unwrapped a result that is an error: ${showInside(operand.value)}`
+					: "unwrapped an option that is none",
+				node
+			);
+		}
+
 		case "while":
 			return evaluateWhile(interpreter, node, scope);
 
@@ -843,6 +900,12 @@ function evaluateBinary(
 
 	if (operator === "and" || operator === "or") {
 		const left = evaluateKnown(interpreter, node.left, scope);
+
+		// `or` after an option is its fallback, worked out only for `none`.
+		if (operator === "or" && left.kind === "option") {
+			return left.value ?? evaluate(interpreter, node.right, scope);
+		}
+
 		if (left.kind !== "bool") throw operatorError(operator, [left], node);
 
 		const isDecided = left.value === (operator === "or");
@@ -864,18 +927,92 @@ function evaluateBinary(
 	return binaryOperation(operator, left, right, node);
 }
 
-/** Runs the statements of a block in `scope`. Its value is that of a last expression. */
-function evaluateBlock(interpreter: Interpreter, node: Node, scope: Scope): Value {
+/** The error a function is giving back, if what it gives back is `err`. */
+function errorOf(value: Value): Value | undefined {
+	return value.kind === "result" && !value.isOk ? value.value : undefined;
+}
+
+/**
+ * Runs what a block deferred, last one first. An `errdefer` runs only when `error` is
+ * given, which is when the function is giving back an error.
+ */
+function runDeferred(
+	interpreter: Interpreter,
+	deferred: Extract<Node, { kind: "defer" | "errdefer" }>[],
+	scope: Scope,
+	error: Value | undefined
+): void {
+	for (const statement of deferred.toReversed()) {
+		if (statement.kind === "defer") {
+			evaluate(interpreter, statement.body, scope);
+
+			continue;
+		}
+
+		if (error === undefined) continue;
+
+		const errorScope = createScope(scope);
+
+		if (statement.binding !== undefined) {
+			errorScope.bindings.set(statement.binding, {
+				value: error,
+				isMutable: false,
+				type: undefined
+			});
+		}
+
+		evaluate(interpreter, statement.body, errorScope);
+	}
+}
+
+/**
+ * Runs the statements of a block in `scope`. Its value is that of a last expression.
+ * What the block deferred runs when it is left by its end, `return`, `break`,
+ * `continue` or `?`, but not by a panic.
+ */
+function evaluateBlock(
+	interpreter: Interpreter,
+	node: Node,
+	scope: Scope,
+	isFunctionBody = false
+): Value {
 	if (node.kind !== "block") return evaluate(interpreter, node, scope);
 
+	const deferred: Extract<Node, { kind: "defer" | "errdefer" }>[] = [];
 	let last: Value = voidValue;
 
-	for (const statement of node.statements) {
-		const value = evaluate(interpreter, statement, scope);
-		const hasNoValue =
-			statement.kind === "declaration" || statement.kind === "assignment";
+	try {
+		for (const statement of node.statements) {
+			if (statement.kind === "defer" || statement.kind === "errdefer") {
+				deferred.push(statement);
+				last = voidValue;
 
-		last = hasNoValue ? voidValue : value;
+				continue;
+			}
+
+			const value = evaluate(interpreter, statement, scope);
+			const hasNoValue =
+				statement.kind === "declaration" || statement.kind === "assignment";
+
+			last = hasNoValue ? voidValue : value;
+		}
+	} catch (signal) {
+		const isLeaving =
+			signal instanceof ReturnSignal ||
+			signal instanceof BreakSignal ||
+			signal instanceof ContinueSignal;
+
+		if (isLeaving && deferred.length > 0) {
+			const error = signal instanceof ReturnSignal ? errorOf(signal.value) : undefined;
+
+			runDeferred(interpreter, deferred, scope, error);
+		}
+
+		throw signal;
+	}
+
+	if (deferred.length > 0) {
+		runDeferred(interpreter, deferred, scope, isFunctionBody ? errorOf(last) : undefined);
 	}
 
 	return last;
@@ -996,6 +1133,47 @@ function bindPattern(
 		isMutable,
 		node
 	});
+}
+
+/**
+ * What an option or an `ok` result holds, or nothing for `none` and `err`. Anything
+ * else is an error, since `?` and `!` are only for those two.
+ */
+function heldValue(value: Value, node: Node): Value | undefined {
+	if (value.kind === "option") return value.value;
+	if (value.kind === "result") return value.isOk ? value.value : undefined;
+
+	throw new RuntimeError(`${describe(value)} is not an option or a result`, node);
+}
+
+/** Works out `result catch fallback`: the fallback only when the result is an error. */
+function evaluateCatch(
+	interpreter: Interpreter,
+	node: Extract<Node, { kind: "catch" }>,
+	scope: Scope
+): Value {
+	const operand = evaluateKnown(interpreter, node.operand, scope);
+
+	if (operand.kind !== "result") {
+		throw new RuntimeError(
+			`catch needs a result, and this is ${describe(operand)}`,
+			node.operand
+		);
+	}
+
+	if (operand.isOk) return operand.value;
+
+	const fallbackScope = createScope(scope);
+
+	if (node.binding !== undefined) {
+		fallbackScope.bindings.set(node.binding, {
+			value: operand.value,
+			isMutable: false,
+			type: undefined
+		});
+	}
+
+	return evaluate(interpreter, node.body, fallbackScope);
 }
 
 /** Runs the first arm of a `match` that the value fits. */
@@ -1347,7 +1525,8 @@ function callFunction(
 	interpreter: Interpreter,
 	callee: FunctionValue,
 	callArguments: Passed[],
-	node: Node
+	node: Node,
+	isEntry = false
 ): Value {
 	if (interpreter.depth >= depthLimit) {
 		throw new RuntimeError(`calls are nested more than ${depthLimit} deep`, node);
@@ -1388,7 +1567,7 @@ function callFunction(
 	interpreter.depth++;
 
 	try {
-		return finish(evaluateBlock(interpreter, callee.body, scope));
+		return finish(evaluateBlock(interpreter, callee.body, scope, true));
 	} catch (signal) {
 		if (signal instanceof ReturnSignal) return finish(signal.value);
 
@@ -1396,6 +1575,13 @@ function callFunction(
 			const word = signal instanceof BreakSignal ? "break" : "continue";
 
 			throw new RuntimeError(`${word} is not inside a loop`, signal.node);
+		}
+
+		if (signal instanceof RuntimeError) {
+			signal.trace.push({
+				name: functionName(callee),
+				calledAt: isEntry ? undefined : node.start
+			});
 		}
 
 		throw signal;

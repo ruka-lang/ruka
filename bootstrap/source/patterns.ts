@@ -136,6 +136,10 @@ function fitsTag(
 		if ((name === "some") !== (value.value !== undefined)) return false;
 
 		held = value.value;
+	} else if (value.kind === "result" && (name === "ok" || name === "err")) {
+		if ((name === "ok") !== value.isOk) return false;
+
+		held = value.value;
 	} else if (value.kind === "variant") {
 		if (!value.type.tags.some((tag) => tag.name === name)) {
 			throw new RuntimeError(

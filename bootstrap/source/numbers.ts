@@ -559,6 +559,13 @@ const integerMethods: Record<
 	saturating_mul: (left, right, type) => clamp(left * right, type)
 };
 
+/** The methods of integers that give `none` when the answer does not fit. */
+const checkedMethods: Record<string, (left: bigint, right: bigint) => bigint> = {
+	checked_add: (left, right) => left + right,
+	checked_sub: (left, right) => left - right,
+	checked_mul: (left, right) => left * right
+};
+
 /** `value`, or the edge of the type it went past. */
 function clamp(value: bigint, type: IntegerType): bigint {
 	if (value < minimum(type)) return minimum(type);
@@ -598,7 +605,11 @@ export function callIntegerMethod(
 	}
 
 	const argument = callArguments[0];
-	const isKnown = name === "truncate" || name === "mod" || name in integerMethods;
+	const isKnown =
+		name === "truncate" ||
+		name === "mod" ||
+		name in integerMethods ||
+		name in checkedMethods;
 
 	if (!isKnown) {
 		throw new RuntimeError(`${describe(target)} has no method named ${name}`, node);
@@ -625,6 +636,17 @@ export function callIntegerMethod(
 
 	const [left, right] = unified as [IntegerValue, IntegerValue];
 	const isLiteral = left.isLiteral && right.isLiteral;
+
+	const checkedMethod = checkedMethods[name];
+
+	if (checkedMethod !== undefined) {
+		const value = checkedMethod(left.value, right.value);
+
+		return {
+			kind: "option",
+			value: fits(value, left.type) ? integer(value, left.type) : undefined
+		};
+	}
 
 	if (name === "mod") {
 		if (right.value === 0n) throw new RuntimeError("division by zero", node);

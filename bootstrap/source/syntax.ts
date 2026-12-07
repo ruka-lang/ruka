@@ -127,6 +127,11 @@ export type SourceError = {
 	length: number;
 	/** A suggested fix, when there is an obvious one. */
 	help?: string;
+	/**
+	 * For an error found while running: the calls that led to it, innermost first.
+	 * `calledAt` is where the call was written; the program's entry has none.
+	 */
+	trace?: { name: string; calledAt: number | undefined }[];
 };
 
 /** An argument of a call: positional, named, or marked `var` or `move`. */

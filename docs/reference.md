@@ -722,7 +722,7 @@ Deferred expressions see variables as they are when the block exits.
 
 ## Patterns
 
-Patterns appear in declarations, parameters, `match` arms, `for` loops, and pattern conditions. The same forms are used everywhere; whether a pattern is *refutable* (may fail to match) decides where it is allowed.
+Patterns appear in declarations, `match` arms, `for` loops, and pattern conditions. A parameter is always a single name. The same forms are used everywhere; whether a pattern is *refutable* (may fail to match) decides where it is allowed.
 
 | Form | Example | Refutable |
 | --- | --- | --- |
@@ -1187,6 +1187,8 @@ const parse_port = (text: string): !u16 {
     ok(@cast(n))
 }
 ```
+
+A function returning `!void` that reaches its end returns `ok(void)`; it does not have to be written. Every other result is written out with `ok(…)` or `err(…)`.
 
 ### Propagation
 

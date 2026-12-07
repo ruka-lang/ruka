@@ -11,6 +11,17 @@ import type { SourceError } from "./syntax.ts";
 /** How many columns a tab is shown as. */
 const tabWidth = 4;
 
+/** How many of the calls that led to an error are shown before the rest are counted. */
+const shownCalls = 8;
+
+/** A place in `source` as `line:column`, both counted from one. */
+function position(source: string, offset: number): string {
+	const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
+	const lineNumber = source.slice(0, lineStart).split("\n").length;
+
+	return `${lineNumber}:${offset - lineStart + 1}`;
+}
+
 /** `text` with each tab replaced by spaces, so that columns can be counted. */
 function expandTabs(text: string): string {
 	return text.replaceAll("\t", " ".repeat(tabWidth));
@@ -44,6 +55,22 @@ export function renderError(path: string, source: string, error: SourceError): s
 	];
 
 	if (error.help !== undefined) lines.push(`${margin} |`, `help: ${error.help}`);
+
+	if (error.trace !== undefined && error.trace.length > 0) {
+		lines.push(`${margin} |`);
+
+		for (const call of error.trace.slice(0, shownCalls)) {
+			const place =
+				call.calledAt === undefined
+					? ""
+					: `, called at ${path}:${position(source, call.calledAt)}`;
+
+			lines.push(`${margin} = in ${call.name}${place}`);
+		}
+
+		const hidden = error.trace.length - shownCalls;
+		if (hidden > 0) lines.push(`${margin} = and ${hidden} more calls`);
+	}
 
 	return lines.join("\n");
 }

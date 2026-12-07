@@ -448,7 +448,12 @@ describe("whole programs", () => {
 
 		expect(run.output).toBe("before\n");
 		expect(run.errors).toEqual([
-			{ message: "division by zero", start: source.indexOf("1 / 0"), length: 5 }
+			{
+				message: "division by zero",
+				start: source.indexOf("1 / 0"),
+				length: 5,
+				trace: [{ name: "main", calledAt: undefined }]
+			}
 		]);
 	});
 

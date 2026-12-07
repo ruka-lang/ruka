@@ -120,7 +120,7 @@ Variant values and tags, destructuring in declarations and parameters, `match` w
 
 Left out: patterns in parameters, which the parser does not read yet, and `break` with a value.
 
-### 10. Interpreter: errors
+### 10. Interpreter: errors (done)
 
 Options and results, `?`, `!`, `or`, `catch` with and without a binding, `defer` and `errdefer` on every way out of a block, and panics with a message and a trace of Ruka calls.
 

@@ -86,6 +86,8 @@ export function copy(value: Value): Value {
 		return { kind: "option", value: copy(value.value) };
 	}
 
+	if (value.kind === "result") return { ...value, value: copy(value.value) };
+
 	return value;
 }
 
@@ -134,6 +136,32 @@ export function enter(
 			throw cannotBeUsedAs(value, type, node);
 
 		return value;
+	}
+
+	if (type?.kind === "result") {
+		if (value.kind === "result") {
+			const inner = value.isOk ? type.value : type.error;
+
+			return { ...value, value: store(value.value, inner, node) };
+		}
+
+		// A function that gives `!void` and reaches its end gives `ok(void)`.
+		if (value.kind === "void" && type.value.kind === "void") {
+			return { kind: "result", isOk: true, value };
+		}
+
+		throw new RuntimeError(
+			`${describe(value)} cannot be used as a result; write ok(…) or err(…)`,
+			node
+		);
+	}
+
+	if (value.kind === "result") {
+		if (!settles) return value;
+
+		const inner = type?.kind === "unknown" ? type : undefined;
+
+		return { ...value, value: store(value.value, inner, node) };
 	}
 
 	if (value.kind === "option" && value.value !== undefined) {
@@ -287,6 +315,10 @@ function isEqual(left: Value, right: Value): boolean | undefined {
 			return left.value === right.value;
 
 		return isEqual(left.value, right.value);
+	}
+
+	if (left.kind === "result" && right.kind === "result") {
+		return left.isOk === right.isOk ? isEqual(left.value, right.value) : false;
 	}
 
 	if (left.kind === "variant" && right.kind === "variant") {
@@ -619,13 +651,13 @@ export function callArrayMethod(
 	node: Node
 ): Value {
 	const isDynamicOnly = changingMethods.has(name);
-	const isKnown = ["len", "is_empty", "clone"].includes(name) || isDynamicOnly;
+	const isKnown = ["len", "is_empty", "clone", "get"].includes(name) || isDynamicOnly;
 
 	if (!isKnown || (isDynamicOnly && target.form !== "dynamic")) {
 		throw new RuntimeError(`${describe(target)} has no method named ${name}`, node);
 	}
 
-	expectArguments(name, callArguments, name === "push" ? 1 : 0, node);
+	expectArguments(name, callArguments, name === "push" || name === "get" ? 1 : 0, node);
 
 	switch (name) {
 		case "len":
@@ -633,6 +665,16 @@ export function callArrayMethod(
 
 		case "is_empty":
 			return { kind: "bool", value: lengthOf(target) === 0 };
+
+		case "get": {
+			const position = indexNumber(callArguments[0]!, node);
+			const isInside = position >= 0 && position < lengthOf(target);
+
+			return {
+				kind: "option",
+				value: isInside ? target.store[target.offset + position] : undefined
+			};
+		}
 
 		case "clone": {
 			const form = target.form === "fixed" ? "fixed" : "dynamic";

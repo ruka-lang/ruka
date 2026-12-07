@@ -12,6 +12,8 @@ import type { Node, Parameter, TypeNode } from "./syntax.ts";
 export class RuntimeError extends Error {
 	start: number;
 	length: number;
+	/** The calls the error passed through on its way out, innermost first. */
+	trace: { name: string; calledAt: number | undefined }[] = [];
 
 	constructor(message: string, node: { start: number; end: number }) {
 		super(message);
@@ -38,6 +40,12 @@ export type RuntimeType =
 	| RecordType
 	| VariantType
 	| { kind: "option"; inner: RuntimeType }
+	| {
+			/** `!T` leaves the type of the error to be worked out; `T!E` writes it. */
+			kind: "result";
+			value: RuntimeType;
+			error: RuntimeType | undefined;
+	  }
 	| { kind: "bool" | "rune" | "string" | "void" | "unknown" };
 
 /** A variant type. Two variant types are the same only if they are the same object. */
@@ -207,6 +215,12 @@ export type Value =
 	| VariantValue
 	| TagValue
 	| {
+			/** `ok(value)` or `err(error)`. */
+			kind: "result";
+			isOk: boolean;
+			value: Value;
+	  }
+	| {
 			/** `@fill(value)` before it reaches the fixed array type it fills. */
 			kind: "fill";
 			value: Value;
@@ -284,6 +298,12 @@ export function typeName(type: RuntimeType): string {
 	if (type.kind === "variant") return type.name ?? "variant";
 	if (type.kind === "option") return `?${typeName(type.inner)}`;
 
+	if (type.kind === "result") {
+		return type.error === undefined
+			? `!${typeName(type.value)}`
+			: `${typeName(type.value)}!${typeName(type.error)}`;
+	}
+
 	if (type.kind === "array") {
 		const brackets =
 			type.form === "dynamic"
@@ -341,7 +361,7 @@ export function describe(value: Value): string {
 }
 
 /** A value as it is shown inside an array or a record, where text is put in quotes. */
-function showInside(value: Value): string {
+export function showInside(value: Value): string {
 	if (value.kind === "string") return JSON.stringify(value.value);
 	if (value.kind === "rune") return `'${String.fromCodePoint(value.value)}'`;
 
@@ -414,6 +434,9 @@ export function show(value: Value): string {
 
 		case "fill":
 			return "<fill>";
+
+		case "result":
+			return `${value.isOk ? "ok" : "err"}(${showInside(value.value)})`;
 
 		case "variant":
 		case "tag": {
