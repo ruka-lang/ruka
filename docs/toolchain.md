@@ -385,6 +385,37 @@ Turns the linear form into aarch64 instructions. At first every temporary lives 
 
 A call to another function, or to a function in `libSystem`, cannot be finished until every function has a place. Emit leaves such a spot blank and records a fixup for it.
 
+Emit's instructions are values (`src/compiler/arm.ruka`), not bytes, and each prints as a line of assembly. The tests compare that text, and it is what is read when debugging:
+
+```
+_f:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #32
+    str x0, [sp]
+    str x1, [sp, #8]
+L0:
+    ldr x9, [sp]
+    ldr x10, [sp, #8]
+    adds x9, x9, x10
+    b.vs L1
+    str x9, [sp, #16]
+    ldr x0, [sp, #16]
+    add sp, sp, #32
+    ldp x29, x30, [sp], #16
+    ret
+L1:
+    brk #1
+```
+
+- **A frame is the temporaries' slots,** widest first, made up to a multiple of 16 bytes. A slot is found by its offset from the stack pointer.
+- **`x9` to `x12` are the working registers.** An instruction of the linear form loads what it reads into them and stores its result; nothing stays in a register between two instructions.
+- **A block is a label** with the block's number. Labels are numbered within a function, and the labels Emit adds for its own tests come after the blocks'.
+- **A checked instruction tests the flags** and branches to one label at the end of the function where the program stops. Signed addition and subtraction test the overflow flag, and unsigned ones the carry. A product is tested through its upper 64 bits. Division tests for a zero divisor in every mode, and a checked signed division for the smallest number divided by -1. A checked shift tests that the amount is under 64.
+- **A panic is `brk #1`** until there is a runtime to print its message.
+
+Built so far: functions over 64-bit integers and booleans, with arithmetic in its checked and wrapping modes, bit operations, shifts, comparisons, `not`, branches, and calls with up to eight arguments. A function that uses anything else is reported by name and left out. Instructions are not encoded as bytes yet.
+
 ### Write
 
 Lays the functions and data out in the executable, fills in the fixups, and writes the file. The first target is aarch64 macOS. Two rules of that platform shape this stage:

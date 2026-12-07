@@ -1,0 +1,297 @@
+/*!
+ * The aarch64 instructions Emit writes, and how each is printed.
+ *
+ * This is a small part of the machine's instructions: only the ones Emit has a use
+ * for, each in the one form Emit uses it in. Every instruction here works on whole
+ * 64-bit registers; a narrower value is narrowed when it is loaded and stored.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+
+/**
+ * A general register, by its number: 0 to 30. The number 31 is the stack pointer
+ * where an address is wanted, and a register that is always zero elsewhere.
+ */
+const register = u8
+
+/** The register that is always zero, where an instruction reads a value. */
+const zero: register = 31
+
+/** What a conditional instruction tests, of the flags the last comparison left. */
+const condition = variant {
+    equal,
+    not_equal,
+    signed_less,
+    signed_less_equal,
+    signed_greater,
+    signed_greater_equal,
+    unsigned_less,
+    unsigned_less_equal,
+    unsigned_greater,
+    unsigned_greater_equal,
+    /** A signed result did not fit. */
+    overflowed
+}
+
+/** What an instruction of three registers does with the two it reads. */
+const operation = variant {
+    add,
+    subtract,
+    /** As `add`, and sets the flags. */
+    add_flags,
+    /** As `subtract`, and sets the flags. */
+    subtract_flags,
+    bit_and,
+    bit_or,
+    bit_xor,
+    multiply,
+    signed_divide,
+    unsigned_divide,
+    shift_left,
+    shift_right,
+    /** A shift right that keeps the sign. */
+    shift_right_signed,
+    /** The upper 64 bits of a signed product. */
+    signed_high,
+    /** The upper 64 bits of an unsigned product. */
+    unsigned_high
+}
+
+/** A place in a function that a branch goes to, numbered within the function. */
+const label = u32
+
+/** One instruction. */
+const code = variant {
+    /** Saves the caller's frame pointer and the return address on the stack. */
+    push_frame,
+    /** Takes them back, which undoes `push_frame`. */
+    pop_frame,
+    /** Makes the frame pointer the stack pointer, which starts a frame. */
+    frame_pointer,
+    /** Moves the stack pointer down by `amount` bytes to make room, or back up. */
+    adjust_stack: record {
+        amount: u64,
+        makes_room: bool
+    },
+    /**
+     * Puts 16 bits in a register, `shift` bits up. The rest of the register becomes
+     * zero, or is kept when `keeps_rest` is set.
+     */
+    move_wide: record {
+        target: register,
+        value: u16,
+        shift: u8,
+        keeps_rest: bool
+    },
+    three: record {
+        operation: operation,
+        target: register,
+        left: register,
+        right: register
+    },
+    /** `from` less the product of the other two. */
+    multiply_subtract: record {
+        target: register,
+        first: register,
+        second: register,
+        from: register
+    },
+    /** Every bit turned round. */
+    invert: record {
+        target: register,
+        source: register
+    },
+    compare: record {
+        left: register,
+        right: register
+    },
+    /** Compares `high` with `low` shifted right until only its sign is left. */
+    compare_sign: record {
+        high: register,
+        low: register
+    },
+    /** Compares a register with a small number, or with that number negated. */
+    compare_immediate: record {
+        left: register,
+        amount: u16,
+        is_negated: bool
+    },
+    /** Puts 1 in a register when the condition holds, and 0 when it does not. */
+    set: record {
+        target: register,
+        condition: condition
+    },
+    /** Reads `size` bytes from the stack frame, `offset` bytes above the stack pointer. */
+    load: record {
+        target: register,
+        offset: u64,
+        size: u64
+    },
+    /** Writes `size` bytes to the stack frame. */
+    store: record {
+        source: register,
+        offset: u64,
+        size: u64
+    },
+    jump: label,
+    jump_if: record {
+        condition: condition,
+        target: label
+    },
+    /** Jumps when a register is zero, or when it is not. */
+    jump_on_zero: record {
+        source: register,
+        target: label,
+        when_zero: bool
+    },
+    /** A call of a function by its symbol, which is filled in when it has a place. */
+    call: string,
+    /** Returns to the caller. */
+    give,
+    /** Stops the program where it is. */
+    trap
+}
+
+/** A register as it is written where a value is read or written. */
+const print_register = (found: register): string {
+    if (found == zero) "xzr" else "x{found}"
+}
+
+/** The letters a condition is written with. */
+const print_condition = (found: condition): string {
+    match (found) {
+        condition.equal => "eq",
+        condition.not_equal => "ne",
+        condition.signed_less => "lt",
+        condition.signed_less_equal => "le",
+        condition.signed_greater => "gt",
+        condition.signed_greater_equal => "ge",
+        condition.unsigned_less => "lo",
+        condition.unsigned_less_equal => "ls",
+        condition.unsigned_greater => "hi",
+        condition.unsigned_greater_equal => "hs",
+        condition.overflowed => "vs"
+    }
+}
+
+/** The name of an instruction of three registers. */
+const print_operation = (found: operation): string {
+    match (found) {
+        operation.add => "add",
+        operation.subtract => "sub",
+        operation.add_flags => "adds",
+        operation.subtract_flags => "subs",
+        operation.bit_and => "and",
+        operation.bit_or => "orr",
+        operation.bit_xor => "eor",
+        operation.multiply => "mul",
+        operation.signed_divide => "sdiv",
+        operation.unsigned_divide => "udiv",
+        operation.shift_left => "lsl",
+        operation.shift_right => "lsr",
+        operation.shift_right_signed => "asr",
+        operation.signed_high => "smulh",
+        operation.unsigned_high => "umulh"
+    }
+}
+
+/** A place in the stack frame as it is written. */
+const print_slot = (offset: u64): string {
+    if (offset == 0) "[sp]" else "[sp, #{offset}]"
+}
+
+/** A label as it is written. */
+const print_label = (found: label): string {
+    "L{found}"
+}
+
+/** One instruction as it is written in assembly. */
+const print = (found: code): string {
+    match (found) {
+        code.push_frame => "stp x29, x30, [sp, #-16]!",
+        code.pop_frame => "ldp x29, x30, [sp], #16",
+        code.frame_pointer => "mov x29, sp",
+        adjust_stack(parts) => {
+            let word = if (parts.makes_room) "sub" else "add"
+
+            "{word} sp, sp, #{parts.amount}"
+        },
+        move_wide(parts) => {
+            let word = if (parts.keeps_rest) "movk" else "movz"
+            let shifted = if (parts.shift == 0) "" else ", lsl #{parts.shift}"
+
+            "{word} x{parts.target}, #{parts.value}{shifted}"
+        },
+        three(parts) =>
+            "{print_operation(parts.operation)} {print_register(parts.target)}, " +
+                "{print_register(parts.left)}, {print_register(parts.right)}",
+        multiply_subtract(parts) =>
+            "msub x{parts.target}, x{parts.first}, x{parts.second}, x{parts.from}",
+        invert(parts) => "mvn x{parts.target}, x{parts.source}",
+        compare(parts) => "cmp x{parts.left}, x{parts.right}",
+        compare_sign(parts) => "cmp x{parts.high}, x{parts.low}, asr #63",
+        compare_immediate(parts) => {
+            let word = if (parts.is_negated) "cmn" else "cmp"
+
+            "{word} x{parts.left}, #{parts.amount}"
+        },
+        set(parts) => "cset x{parts.target}, {print_condition(parts.condition)}",
+        load(parts) => {
+            if (parts.size == 1) return "ldrb w{parts.target}, {print_slot(parts.offset)}"
+
+            "ldr x{parts.target}, {print_slot(parts.offset)}"
+        },
+        store(parts) => {
+            if (parts.size == 1) return "strb w{parts.source}, {print_slot(parts.offset)}"
+
+            "str x{parts.source}, {print_slot(parts.offset)}"
+        },
+        jump(target) => "b {print_label(target)}",
+        jump_if(parts) => "b.{print_condition(parts.condition)} {print_label(parts.target)}",
+        jump_on_zero(parts) => {
+            let word = if (parts.when_zero) "cbz" else "cbnz"
+
+            "{word} x{parts.source}, {print_label(parts.target)}"
+        },
+        call(symbol) => "bl {symbol}",
+        code.give => "ret",
+        code.trap => "brk #1"
+    }
+}
+
+test "an instruction is printed as it is written in assembly" {
+    std.check.equal(print(code.push_frame), "stp x29, x30, [sp, #-16]!")?
+    std.check.equal(print(code.adjust_stack({amount = 32, makes_room = true})), "sub sp, sp, #32")?
+
+    std.check.equal(
+        print(code.move_wide({target = 9, value = 4660, shift = 16, keeps_rest = true})),
+        "movk x9, #4660, lsl #16"
+    )?
+
+    let negate = code.three({
+        operation = operation.subtract_flags,
+        target = 9,
+        left = zero,
+        right = 9
+    })
+
+    std.check.equal(print(negate), "subs x9, xzr, x9")?
+
+    std.check.equal(print(code.load({target = 9, offset = 0, size = 8})), "ldr x9, [sp]")?
+    std.check.equal(print(code.store({source = 9, offset = 24, size = 1})), "strb w9, [sp, #24]")?
+
+    std.check.equal(
+        print(code.jump_if({condition = condition.overflowed, target = 3})),
+        "b.vs L3"
+    )?
+
+    std.check.equal(
+        print(code.compare_immediate({left = 10, amount = 1, is_negated = true})),
+        "cmn x10, #1"
+    )?
+
+    std.check.equal(print(code.call("_main")), "bl _main")?
+}

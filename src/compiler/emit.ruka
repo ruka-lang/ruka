@@ -1,0 +1,977 @@
+/*!
+ * Emit: turns the linear form into aarch64 instructions.
+ *
+ * Every temporary has a slot in its function's stack frame. An instruction of the
+ * linear form loads what it reads into registers, works on them, and stores its
+ * result, so no register holds a value from one instruction to the next. That is
+ * simple, and the code is slow; a register allocator replaces it later, inside
+ * this stage alone.
+ *
+ * A function is called as C code is on the platform: its first eight arguments
+ * come in `x0` to `x7`, and its result goes back in `x0`.
+ *
+ * Emitting is not whole yet. It handles functions over 64-bit integers and
+ * booleans: arithmetic with its overflow tests, comparisons, branches and calls.
+ * A function that uses anything else is reported and left out. A panic stops the
+ * program where it is, until there is a runtime to print its message.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const arm = @import("arm.ruka")
+const check = @import("check.ruka")
+const layout = @import("layout.ruka")
+const linear = @import("linear.ruka")
+const lower = @import("lower.ruka")
+const parse = @import("parse.ruka")
+const types = @import("types.ruka")
+
+const code = arm.code
+const condition = arm.condition
+const operand = linear.operand
+const operation = arm.operation
+const register = arm.register
+const temporary = linear.temporary
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** A function that could not be emitted, and why. */
+const failure = record {
+    function: string,
+    message: string
+}
+
+/** One line of a function: a place a branch goes to, or an instruction. */
+const line = variant {
+    label: arm.label,
+    code: code
+}
+
+/** The instructions of one function, under the symbol it is called by. */
+const routine = record {
+    symbol: string,
+    lines: [..]line
+}
+
+/** What emitting a program gives. */
+const t = record {
+    routines: [..]routine,
+    errors: [..]failure
+}
+
+/** Everything emitting changes as it goes. */
+const emitter = record {
+    program: linear.program,
+    layouts: layout.t,
+    /** The function being emitted. */
+    current: linear.function,
+    lines: [..]line,
+    /** Where each temporary of the function is, in bytes above the stack pointer. */
+    slots: [..]u64,
+    /** How many bytes the frame takes for the temporaries. */
+    frame: u64,
+    /** The next label that is free. The labels before it are the function's blocks. */
+    next_label: arm.label,
+    /** Where a failed check goes, once some check has needed it. */
+    panic_label: ?arm.label,
+    /** Why the function cannot be emitted, once something in it could not be. */
+    problem: ?string
+}
+
+/** The registers an instruction works in. None holds a value between instructions. */
+const first: register = 9
+const second: register = 10
+const third: register = 11
+const fourth: register = 12
+
+/** How many arguments are passed in registers. */
+const register_arguments = 8
+
+/** The symbol a function is called by. */
+const symbol_of = (name: string): string {
+    "_" + name
+}
+
+/** Emits every function of a program. */
+const program = (lowered: linear.program): t {
+    var state: emitter = {
+        program = lowered,
+        layouts = layout.new(lowered.types),
+        current = {
+            name = "",
+            is_test = false,
+            parameter_count = 0,
+            temporaries = {},
+            result = types.void_type,
+            blocks = {}
+        },
+        lines = {},
+        slots = {},
+        frame = 0,
+        next_label = 0,
+        panic_label = none,
+        problem = none
+    }
+
+    var routines: [..]routine = {}
+    var errors: [..]failure = {}
+
+    for (found in lowered.functions) {
+        // A function with no blocks is one Lower could not handle, and reported.
+        if (found.blocks.len() == 0) continue
+
+        state.emit_function(found)
+
+        match (state.problem) {
+            some(message) => errors.push({function = found.name, message}),
+            none => routines.push({symbol = symbol_of(found.name), lines = state.lines})
+        }
+    }
+
+    {routines, errors}
+}
+
+/** Notes why the function cannot be emitted. The first reason is the one kept. */
+const fail (var self: emitter) = (message: string) {
+    if (self.problem == none) {
+        self.problem = some(message)
+    }
+}
+
+/** Adds an instruction to the function. */
+const add (var self: emitter) = (made: code) {
+    self.lines.push(line.code(made))
+}
+
+/** A label nothing else in the function has. */
+const new_label (var self: emitter) = (): arm.label {
+    let made = self.next_label
+
+    self.next_label = made + 1
+
+    made
+}
+
+/** The label a failed check goes to, where the program stops. */
+const panic_target (var self: emitter) = (): arm.label {
+    if (some(found) = self.panic_label) return found
+
+    let made = self.new_label()
+
+    self.panic_label = some(made)
+
+    made
+}
+
+/** Whether a type is one emitting handles so far: a 64-bit integer or a `bool`. */
+const is_handled (var self: emitter) = (found: type_id): bool {
+    match (self.program.types.kind_of(found)) {
+        integer(parts) => self.layouts.of(found).size == 8,
+        type_kind.boolean => true,
+        else => false
+    }
+}
+
+/** Whether an integer type has a sign. */
+const is_signed (self: emitter) = (found: type_id): bool {
+    match (self.program.types.kind_of(found)) {
+        integer(parts) => parts.is_signed,
+        else => false
+    }
+}
+
+/** Gives each temporary a slot: the widest first, so that none needs padding. */
+const place_slots (var self: emitter) = () {
+    self.slots = {}
+
+    for (found in self.current.temporaries) {
+        self.slots.push(0)
+    }
+
+    var offset: u64 = 0
+    var size: u64 = 8
+
+    while (size > 0) {
+        for (place in 0..self.current.temporaries.len()) {
+            let held = self.current.temporaries[place]
+
+            if (not self.is_handled(held)) {
+                let printed = self.program.types.print(held)
+
+                self.fail("it uses a value of type {printed}, which is not handled yet")
+
+                continue
+            }
+
+            if (self.layouts.of(held).size != size) continue
+
+            self.slots[place] = offset
+            offset = offset + size
+        }
+
+        size = size / 2
+    }
+
+    // The stack pointer is always a multiple of 16.
+    self.frame = layout.rounded(offset, 16)
+
+    // An instruction reaches only so far from the stack pointer; a larger frame
+    // needs its offsets built in a register, which is not done yet.
+    if (self.frame > 4095) {
+        self.fail("it has more values than one stack frame holds so far")
+    }
+}
+
+/** How many bytes the slot of a temporary is. */
+const size_of (var self: emitter) = (held: temporary): u64 {
+    self.layouts.of(self.current.temporaries[held]).size
+}
+
+/** Loads the value of a temporary into a register. */
+const load (var self: emitter) = (held: temporary, target: register) {
+    self.add(code.load({target, offset = self.slots[held], size = self.size_of(held)}))
+}
+
+/** Stores a register in the slot of a temporary. */
+const store (var self: emitter) = (source: register, held: temporary) {
+    self.add(code.store({source, offset = self.slots[held], size = self.size_of(held)}))
+}
+
+/** Puts a number in a register, 16 bits at a time. Parts that are zero are left out. */
+const load_number (var self: emitter) = (value: u64, target: register) {
+    var is_started = false
+    var shift: u8 = 0
+
+    while (shift < 64) {
+        let part: u16 = @cast((value >> shift) & 0xFFFF)
+
+        if (part != 0) {
+            self.add(code.move_wide({target, value = part, shift, keeps_rest = is_started}))
+            is_started = true
+        }
+
+        shift = shift + 16
+    }
+
+    if (not is_started) {
+        self.add(code.move_wide({target, value = 0, shift = 0, keeps_rest = false}))
+    }
+}
+
+/** Puts what an instruction reads into a register. */
+const read (var self: emitter) = (value: operand, target: register) {
+    match (value) {
+        held(found) => self.load(found, target),
+        // A negative number is stored as the machine holds it.
+        whole(written) => {
+            let bits: u64 = if (written.is_negative) 0 -% written.magnitude else written.magnitude
+
+            self.load_number(bits, target)
+        },
+        truth(written) => self.load_number(if (written) 1 else 0, target),
+        else => self.fail("it reads a value that emitting does not handle yet")
+    }
+}
+
+/** The type of the values an instruction works on, from whichever it reads from a slot. */
+const type_between (self: emitter) = (left: operand, right: operand, fallback: type_id): type_id {
+    match (left) {
+        held(found) => return self.current.temporaries[found],
+        else => {}
+    }
+
+    match (right) {
+        held(found) => self.current.temporaries[found],
+        else => fallback
+    }
+}
+
+/** Emits one function, or notes why it cannot be. */
+const emit_function (var self: emitter) = (found: linear.function) {
+    self.current = found
+    self.lines = {}
+    self.problem = none
+    self.panic_label = none
+    self.next_label = @cast(found.blocks.len())
+
+    let gives_handled = match (self.program.types.kind_of(found.result)) {
+        type_kind.nothing => true,
+        type_kind.no_return => true,
+        else => self.is_handled(found.result)
+    }
+
+    if (not gives_handled) {
+        let printed = self.program.types.print(found.result)
+
+        self.fail("it gives a value of type {printed}, which is not handled yet")
+    }
+
+    if (found.parameter_count > register_arguments) {
+        self.fail("it takes more than eight arguments, which is not handled yet")
+    }
+
+    self.place_slots()
+
+    if (self.problem != none) return
+
+    self.add(code.push_frame)
+    self.add(code.frame_pointer)
+
+    if (self.frame > 0) {
+        self.add(code.adjust_stack({amount = self.frame, makes_room = true}))
+    }
+
+    // The arguments arrive in registers, and each goes to its parameter's slot.
+    for (place in 0..found.parameter_count) {
+        self.store(@cast(place), place)
+    }
+
+    for (place in 0..found.blocks.len()) {
+        let instructions = found.blocks[place].instructions
+
+        if (instructions.len() == 0) continue
+
+        self.lines.push(line.label(@cast(place)))
+
+        for (one in instructions) {
+            self.emit_instruction(one)
+        }
+    }
+
+    if (some(target) = self.panic_label) {
+        self.lines.push(line.label(target))
+        self.add(code.trap)
+    }
+}
+
+/** Emits one instruction of the linear form. */
+const emit_instruction (var self: emitter) = (found: linear.instruction) {
+    match (found) {
+        constant(parts) => {
+            self.read(parts.value, first)
+            self.store(first, parts.target)
+        },
+        copy(parts) => {
+            self.read(parts.source, first)
+            self.store(first, parts.target)
+        },
+        binary(parts) => self.emit_binary(
+            parts.target,
+            parts.operation,
+            parts.mode,
+            parts.left,
+            parts.right
+        ),
+        unary(parts) => self.emit_unary(parts.target, parts.operation, parts.mode, parts.source),
+        call(parts) => {
+            if (parts.arguments.len() > register_arguments) {
+                self.fail("it passes more than eight arguments, which is not handled yet")
+
+                return
+            }
+
+            for (place in 0..parts.arguments.len()) {
+                self.read(parts.arguments[place], @cast(place))
+            }
+
+            self.add(code.call(symbol_of(self.program.functions[parts.callee].name)))
+
+            if (some(target) = parts.target) {
+                self.store(0, target)
+            }
+        },
+        jump(target) => self.add(code.jump(target)),
+        branch(parts) => {
+            self.read(parts.condition, first)
+            self.add(code.jump_on_zero({
+                source = first,
+                target = parts.otherwise,
+                when_zero = true
+            }))
+            self.add(code.jump(parts.then))
+        },
+        give(value) => {
+            match (value) {
+                operand.nothing => {},
+                else => self.read(value, 0)
+            }
+
+            if (self.frame > 0) {
+                self.add(code.adjust_stack({amount = self.frame, makes_room = false}))
+            }
+
+            self.add(code.pop_frame)
+            self.add(code.give)
+        },
+        else => self.fail("it has an instruction that emitting does not handle yet")
+    }
+}
+
+/** Adds an instruction of three registers. */
+const three (var self: emitter) = (
+    what: operation,
+    target: register,
+    left: register,
+    right: register
+) {
+    self.add(code.three({operation = what, target, left, right}))
+}
+
+/** Goes to where the program stops when the condition holds. */
+const panic_if (var self: emitter) = (found: condition) {
+    self.add(code.jump_if({condition = found, target = self.panic_target()}))
+}
+
+/**
+ * Emits an instruction of two values. The values are in `first` and `second`, and
+ * the result is left in `first`.
+ */
+const emit_binary (var self: emitter) = (
+    target: temporary,
+    what: linear.binary_operation,
+    mode: linear.overflow,
+    left: operand,
+    right: operand
+) {
+    let worked_on = self.type_between(left, right, self.current.temporaries[target])
+    let is_signed = self.is_signed(worked_on)
+    let is_checked = mode == linear.overflow.checked
+
+    if (mode == linear.overflow.saturating) {
+        self.fail("it uses saturating arithmetic, which emitting does not handle yet")
+
+        return
+    }
+
+    self.read(left, first)
+    self.read(right, second)
+
+    match (what) {
+        linear.binary_operation.add => {
+            if (is_checked) {
+                self.three(operation.add_flags, first, first, second)
+                // An unsigned sum that does not fit carries out of the top.
+                self.panic_if(
+                    if (is_signed) condition.overflowed
+                    else condition.unsigned_greater_equal
+                )
+            } else {
+                self.three(operation.add, first, first, second)
+            }
+        },
+        linear.binary_operation.subtract => {
+            if (is_checked) {
+                self.three(operation.subtract_flags, first, first, second)
+                self.panic_if(if (is_signed) condition.overflowed else condition.unsigned_less)
+            } else {
+                self.three(operation.subtract, first, first, second)
+            }
+        },
+        linear.binary_operation.multiply => {
+            self.three(operation.multiply, third, first, second)
+
+            // The product fits when its upper half is only the sign of its lower
+            // half, or for an unsigned product only zeroes.
+            if (is_checked and is_signed) {
+                self.three(operation.signed_high, fourth, first, second)
+                self.add(code.compare_sign({high = fourth, low = third}))
+                self.panic_if(condition.not_equal)
+            } else if (is_checked) {
+                self.three(operation.unsigned_high, fourth, first, second)
+                self.add(code.jump_on_zero({
+                    source = fourth,
+                    target = self.panic_target(),
+                    when_zero = false
+                }))
+            }
+
+            self.three(operation.bit_or, first, arm.zero, third)
+        },
+        linear.binary_operation.divide => {
+            self.check_divisor(is_signed and is_checked)
+
+            let divide = if (is_signed) operation.signed_divide else operation.unsigned_divide
+
+            self.three(divide, first, first, second)
+        },
+        linear.binary_operation.remainder => {
+            self.check_divisor(false)
+
+            let divide = if (is_signed) operation.signed_divide else operation.unsigned_divide
+
+            self.three(divide, third, first, second)
+            self.add(code.multiply_subtract({target = first, first = third, second, from = first}))
+        },
+        linear.binary_operation.bit_and => self.three(operation.bit_and, first, first, second),
+        linear.binary_operation.bit_or => self.three(operation.bit_or, first, first, second),
+        linear.binary_operation.bit_xor => self.three(operation.bit_xor, first, first, second),
+        linear.binary_operation.shift_left => {
+            self.check_shift(is_checked)
+            self.three(operation.shift_left, first, first, second)
+        },
+        linear.binary_operation.shift_right => {
+            self.check_shift(is_checked)
+
+            let shift = if (is_signed) operation.shift_right_signed else operation.shift_right
+
+            self.three(shift, first, first, second)
+        },
+        linear.binary_operation.equal => self.compare(condition.equal),
+        linear.binary_operation.not_equal => self.compare(condition.not_equal),
+        linear.binary_operation.less =>
+            self.compare(if (is_signed) condition.signed_less else condition.unsigned_less),
+        linear.binary_operation.less_equal => self.compare(
+            if (is_signed) condition.signed_less_equal
+            else condition.unsigned_less_equal
+        ),
+        linear.binary_operation.greater =>
+            self.compare(if (is_signed) condition.signed_greater else condition.unsigned_greater),
+        linear.binary_operation.greater_equal => self.compare(
+            if (is_signed) condition.signed_greater_equal
+            else condition.unsigned_greater_equal
+        )
+    }
+
+    self.store(first, target)
+}
+
+/** Compares `first` with `second`, and leaves in `first` whether the condition holds. */
+const compare (var self: emitter) = (found: condition) {
+    self.add(code.compare({left = first, right = second}))
+    self.add(code.set({target = first, condition = found}))
+}
+
+/**
+ * Stops the program when the divisor in `second` is zero. With `checks_overflow`,
+ * also when the smallest number is divided by -1, whose result does not fit.
+ */
+const check_divisor (var self: emitter) = (checks_overflow: bool) {
+    let stops = self.panic_target()
+
+    self.add(code.jump_on_zero({source = second, target = stops, when_zero = true}))
+
+    if (not checks_overflow) return
+
+    let is_fine = self.new_label()
+
+    // Only a divisor of -1 can overflow, and then only when negating does.
+    self.add(code.compare_immediate({left = second, amount = 1, is_negated = true}))
+    self.add(code.jump_if({condition = condition.not_equal, target = is_fine}))
+    self.three(operation.subtract_flags, third, arm.zero, first)
+    self.panic_if(condition.overflowed)
+    self.lines.push(line.label(is_fine))
+}
+
+/** Stops the program when the amount of a checked shift, in `second`, is 64 or more. */
+const check_shift (var self: emitter) = (is_checked: bool) {
+    if (not is_checked) return
+
+    self.add(code.compare_immediate({left = second, amount = 64, is_negated = false}))
+    self.panic_if(condition.unsigned_greater_equal)
+}
+
+/** Emits an instruction of one value. */
+const emit_unary (var self: emitter) = (
+    target: temporary,
+    what: linear.unary_operation,
+    mode: linear.overflow,
+    source: operand
+) {
+    let worked_on = self.current.temporaries[target]
+
+    self.read(source, first)
+
+    match (what) {
+        linear.unary_operation.negate => {
+            if (not self.is_signed(worked_on)) {
+                self.fail("it negates a number that has no sign, which is not handled yet")
+
+                return
+            }
+
+            if (mode == linear.overflow.checked) {
+                self.three(operation.subtract_flags, first, arm.zero, first)
+                self.panic_if(condition.overflowed)
+            } else {
+                self.three(operation.subtract, first, arm.zero, first)
+            }
+        },
+        linear.unary_operation.invert => {
+            // `not` on a `bool` is whether it is zero; on a number, every bit turns.
+            if (worked_on == types.bool_type) {
+                self.add(code.compare_immediate({left = first, amount = 0, is_negated = false}))
+                self.add(code.set({target = first, condition = condition.equal}))
+            } else {
+                self.add(code.invert({target = first, source = first}))
+            }
+        }
+    }
+
+    self.store(first, target)
+}
+
+/** The instructions of every function as assembly, with what could not be emitted. */
+const print (self: t) = (): string {
+    var printed = ""
+
+    for (found in self.routines) {
+        if (printed.len() > 0) {
+            printed = printed + "\n\n"
+        }
+
+        printed = printed + found.symbol + ":"
+
+        for (one in found.lines) {
+            printed = printed + match (one) {
+                label(target) => "\n" + arm.print_label(target) + ":",
+                code(made) => "\n    " + arm.print(made)
+            }
+        }
+    }
+
+    for (problem in self.errors) {
+        if (printed.len() > 0) {
+            printed = printed + "\n"
+        }
+
+        printed = printed + "error: {problem.function} is not emitted: {problem.message}"
+    }
+
+    printed
+}
+
+/** The assembly of a file on its own. */
+private emitted = (source: string): string {
+    let made = lower.program({check.file(parse.file(source))})
+
+    program(made.program).print()
+}
+
+test "a function saves its frame, keeps its parameters in slots, and returns in x0" {
+    std.check.equal(
+        emitted("const f = (a: int, b: int): int \{\n    a + b\n\}"),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L1\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
+}
+
+test "a number is built 16 bits at a time" {
+    let source =
+        "const f = (): int \{\n    let big = 0x12345678\n    let small = -1\n\n    70000\n\}"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "L0:\n" +
+            "    movz x9, #22136\n" +
+            "    movk x9, #4660, lsl #16\n" +
+            "    str x9, [sp]\n" +
+            "    movz x9, #65535\n" +
+            "    movk x9, #65535, lsl #16\n" +
+            "    movk x9, #65535, lsl #32\n" +
+            "    movk x9, #65535, lsl #48\n" +
+            "    str x9, [sp, #8]\n" +
+            "    movz x0, #4464\n" +
+            "    movk x0, #1, lsl #16\n" +
+            "    add sp, sp, #16\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "checked arithmetic tests for overflow, and wrapping arithmetic does not" {
+    let source =
+        |"
+        | const f = (a: int, b: int): int \{
+        |     a * b - (a +% b)
+        | \}
+        |
+        | const g = (a: uint, b: uint): uint \{
+        |     a * b + a
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    mul x11, x9, x10\n" +
+            "    smulh x12, x9, x10\n" +
+            "    cmp x12, x11, asr #63\n" +
+            "    b.ne L1\n" +
+            "    orr x9, xzr, x11\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    add x9, x9, x10\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    subs x9, x9, x10\n" +
+            "    b.vs L1\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x0, [sp, #32]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "_g:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    mul x11, x9, x10\n" +
+            "    umulh x12, x9, x10\n" +
+            "    cbnz x12, L1\n" +
+            "    orr x9, xzr, x11\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    ldr x10, [sp]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.hs L1\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x0, [sp, #24]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
+}
+
+test "division stops the program on a zero divisor" {
+    let source =
+        |"
+        | const f = (a: int, b: int): int \{
+        |     a / b
+        | \}
+        |
+        | const g = (a: uint, b: uint): uint \{
+        |     a % b
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    cbz x10, L1\n" +
+            "    cmn x10, #1\n" +
+            "    b.ne L2\n" +
+            "    subs x11, xzr, x9\n" +
+            "    b.vs L1\n" +
+            "L2:\n" +
+            "    sdiv x9, x9, x10\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "_g:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    cbz x10, L1\n" +
+            "    udiv x11, x9, x10\n" +
+            "    msub x9, x11, x10, x9\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
+}
+
+test "a comparison sets a bool, and a branch tests one" {
+    let source =
+        |"
+        | const f = (a: int, b: uint): int \{
+        |     if (a < 3 and not (b >= 4)) 1 else 2
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    movz x10, #3\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, lt\n" +
+            "    strb w9, [sp, #25]\n" +
+            "    ldrb w9, [sp, #25]\n" +
+            "    strb w9, [sp, #24]\n" +
+            "    ldrb w9, [sp, #24]\n" +
+            "    cbz x9, L5\n" +
+            "    b L4\n" +
+            "L1:\n" +
+            "    movz x9, #1\n" +
+            "    str x9, [sp, #16]\n" +
+            "    b L3\n" +
+            "L2:\n" +
+            "    movz x9, #2\n" +
+            "    str x9, [sp, #16]\n" +
+            "    b L3\n" +
+            "L3:\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L4:\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    movz x10, #4\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, hs\n" +
+            "    strb w9, [sp, #26]\n" +
+            "    ldrb w9, [sp, #26]\n" +
+            "    cmp x9, #0\n" +
+            "    cset x9, eq\n" +
+            "    strb w9, [sp, #27]\n" +
+            "    ldrb w9, [sp, #27]\n" +
+            "    strb w9, [sp, #24]\n" +
+            "    b L5\n" +
+            "L5:\n" +
+            "    ldrb w9, [sp, #24]\n" +
+            "    cbz x9, L2\n" +
+            "    b L1"
+    )?
+}
+
+test "a call passes its arguments in registers" {
+    let source =
+        |"
+        | const add = (a: int, b: int): int \{
+        |     a + b
+        | \}
+        |
+        | const f = (): int \{
+        |     var total = 0
+        |
+        |     while (total < 10) \{
+        |         total = add(total, 1)
+        |     \}
+        |
+        |     total
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_add:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L1\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "L0:\n" +
+            "    movz x9, #0\n" +
+            "    str x9, [sp]\n" +
+            "    b L1\n" +
+            "L1:\n" +
+            "    ldr x9, [sp]\n" +
+            "    movz x10, #10\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, lt\n" +
+            "    strb w9, [sp, #16]\n" +
+            "    ldrb w9, [sp, #16]\n" +
+            "    cbz x9, L3\n" +
+            "    b L2\n" +
+            "L2:\n" +
+            "    ldr x0, [sp]\n" +
+            "    movz x1, #1\n" +
+            "    bl _add\n" +
+            "    str x0, [sp, #8]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    str x9, [sp]\n" +
+            "    b L1\n" +
+            "L3:\n" +
+            "    ldr x0, [sp]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "a function that uses what emitting does not handle is reported" {
+    std.check.equal(
+        emitted(
+            "const f = (text: string): int \{\n    text.len()\n\}\n\n" +
+                "const g = (n: u8): u8 \{\n    n\n\}"
+        ),
+        "error: f is not emitted: it uses a value of type string, which is not handled yet\n" +
+            "error: g is not emitted: it gives a value of type u8, which is not handled yet"
+    )?
+}
