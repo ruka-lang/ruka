@@ -55,20 +55,22 @@ const progress = variant {
 /** Something a name refers to: a declaration, or a parameter of a function. */
 const declaration = record {
     name: name_id,
-    /// The node that declares it: a declaration or a parameter.
+    /** The node that declares it: a declaration or a parameter. */
     node: node_id,
-    /// The node its name was read from, which is where an error about it points.
+    /** The node its name was read from, which is where an error about it points. */
     name_node: node_id,
     declared_type: type_id,
     is_mutable: bool,
     is_file_level: bool,
     state: progress,
-    /// The file it is declared in.
+    /** The file it is declared in. */
     file: file_id,
-    /// Whether it is declared with `private`, and so is used only in its own file.
+    /** Whether it is declared with `private`, and so is used only in its own file. */
     is_private: bool,
-    /// For a name taken out of a value by a pattern at the top of a file, as `half`
-    /// is in `const \{half\} = @import("math.ruka")`: the declaration of that value.
+    /**
+     * For a name taken out of a value by a pattern at the top of a file, as `half`
+     * is in `const \{half\} = @import("math.ruka")`: the declaration of that value.
+     */
     whole: ?declaration_id
 }
 
@@ -104,7 +106,7 @@ const binding = variant {
 
 /** A number that was written, whose value is checked once its type is decided. */
 const pending_literal = record {
-    /// The expression an error about it points at, which includes its minus sign.
+    /** The expression an error about it points at, which includes its minus sign. */
     blame: node_id,
     literal: token_id,
     is_negative: bool,
@@ -116,15 +118,25 @@ const t = record {
     file: file_id,
     path: string,
     tree: tree.t,
-    /// The types of every file checked with this one, with the names of their
-    /// declarations, fields and tags.
+    /**
+     * The types of every file checked with this one, with the names of their
+     * declarations, fields and tags.
+     */
     types: types.t,
-    /// The type of each node, at the node's own place.
+    /** The type of each node, at the node's own place. */
     node_types: [..]type_id,
-    /// The declaration each name refers to, at the place of the name's node. A node
-    /// that declares a name refers to its own declaration.
+    /**
+     * The type each expression has of itself, before it is converted to the type
+     * of where it goes: a `u8` passed where an `int` is wanted is a `u8` here and
+     * an `int` in `node_types`. It is `unknown` for a node that is not an expression.
+     */
+    found_types: [..]type_id,
+    /**
+     * The declaration each name refers to, at the place of the name's node. A node
+     * that declares a name refers to its own declaration.
+     */
     references: [..]?declaration_id,
-    /// The declarations of every file checked with this one.
+    /** The declarations of every file checked with this one. */
     declarations: [..]declaration,
     errors: [..]error.t
 }
@@ -134,6 +146,7 @@ const unit = record {
     path: string,
     tree: tree.t,
     node_types: [..]type_id,
+    found_types: [..]type_id,
     references: [..]?declaration_id,
     file_level: [..]declaration_id,
     tests: [..]node_id,
@@ -153,48 +166,55 @@ const type_home = record {
  */
 const checker = record {
     units: [..]unit,
-    /// The file being checked.
+    /** The file being checked. */
     current: file_id,
     homes: [..]type_home,
     tree: tree.t,
     store: types.t,
     node_types: [..]type_id,
+    found_types: [..]type_id,
     references: [..]?declaration_id,
     declarations: [..]declaration,
-    /// The declarations at the top of the file, which every function can see.
+    /** The declarations at the top of the file, which every function can see. */
     file_level: [..]declaration_id,
-    /// The parameters and locals in scope, innermost last.
+    /** The parameters and locals in scope, innermost last. */
     visible: [..]declaration_id,
-    /// What is known of each type variable, at the variable's own number.
+    /** What is known of each type variable, at the variable's own number. */
     bindings: [..]binding,
-    /// The name a variable is the type of, if it is one: an error about a type that
-    /// nothing decided points there.
+    /**
+     * The name a variable is the type of, if it is one: an error about a type that
+     * nothing decided points there.
+     */
     origins: [..]?node_id,
     literals: [..]pending_literal,
-    /// The tags and values the arms of the match being checked have handled.
+    /** The tags and values the arms of the match being checked have handled. */
     covered: [..]name_id,
-    /// The tests of the file, which are checked after its declarations.
+    /** The tests of the file, which are checked after its declarations. */
     tests: [..]node_id,
-    /// The methods and the associated functions and constants of the file's types.
+    /** The methods and the associated functions and constants of the file's types. */
     members: [..]member,
-    /// The declarations with a receiver that have yet to be given to their type.
+    /** The declarations with a receiver that have yet to be given to their type. */
     unattached: [..]declaration_id,
-    /// The type of `self` in the method being checked, if it is one.
+    /** The type of `self` in the method being checked, if it is one. */
     self_type: ?type_id,
     self_is_mutable: bool,
-    /// How many loops of the function being checked the checker is inside.
+    /** How many loops of the function being checked the checker is inside. */
     loop_depth: int,
-    /// The type the function being checked gives.
+    /** The type the function being checked gives. */
     return_type: type_id,
     is_in_function: bool,
-    /// Whether what is being checked is the last expression of a function's body.
+    /** Whether what is being checked is the last expression of a function's body. */
     is_tail: bool,
-    /// Whether the function being checked has no written return type. Branches at
-    /// its end that disagree make it give nothing, where anywhere else they are an
-    /// error.
+    /**
+     * Whether the function being checked has no written return type. Branches at
+     * its end that disagree make it give nothing, where anywhere else they are an
+     * error.
+     */
     tail_is_loose: bool,
-    /// Whether the function being checked gives a result with no value, as `!void`
-    /// is. Its body may end without one, which is `ok(void)`.
+    /**
+     * Whether the function being checked gives a result with no value, as `!void`
+     * is. Its body may end without one, which is `ok(void)`.
+     */
     tail_may_end: bool,
     errors: [..]error.t
 }
@@ -249,6 +269,7 @@ const enter (var self: checker) = (id: file_id) {
     self.current = id
     self.tree = found.tree
     self.node_types = found.node_types
+    self.found_types = found.found_types
     self.references = found.references
     self.file_level = found.file_level
     self.tests = found.tests
@@ -262,10 +283,12 @@ const new_checker = (files: []load.source_file): checker {
 
     for (found in files) {
         var node_types: [..]type_id = {}
+        var found_types: [..]type_id = {}
         var references: [..]?declaration_id = {}
 
         for (0..found.tree.nodes.len()) {
             node_types.push(types.unknown_type)
+            found_types.push(types.unknown_type)
             references.push(none)
         }
 
@@ -273,6 +296,7 @@ const new_checker = (files: []load.source_file): checker {
             path = found.path,
             tree = found.tree,
             node_types,
+            found_types,
             references,
             file_level = {},
             tests = {},
@@ -290,6 +314,7 @@ const new_checker = (files: []load.source_file): checker {
         tree = first.tree,
         store = types.t.new(),
         node_types = first.node_types,
+        found_types = first.found_types,
         references = first.references,
         declarations = {},
         file_level = first.file_level,
@@ -324,9 +349,11 @@ const finish (var self: checker) = (): [..]t {
     for (place in 0..self.units.len()) {
         let found = self.units[place]
         var node_types = found.node_types
+        var found_types = found.found_types
 
         for (id in 0..node_types.len()) {
             node_types[id] = self.settled(node_types[id])
+            found_types[id] = self.settled(found_types[id])
         }
 
         checked.push({
@@ -335,6 +362,7 @@ const finish (var self: checker) = (): [..]t {
             tree = found.tree,
             types = self.store,
             node_types,
+            found_types,
             references = found.references,
             declarations = self.declarations,
             errors = found.errors
@@ -1372,6 +1400,7 @@ const check (var self: checker) = (id: node_id, wanted: expectation): type_id {
     }
 
     self.node_types[id] = checked
+    self.found_types[id] = found
 
     checked
 }
@@ -3438,9 +3467,9 @@ const member = record {
     owner: type_id,
     name: name_id,
     declaration: declaration_id,
-    /// Whether it is a method, which is called on a value of the type.
+    /** Whether it is a method, which is called on a value of the type. */
     takes_self: bool,
-    /// Whether it is declared with `(var self)`, and so changes what it is called on.
+    /** Whether it is declared with `(var self)`, and so changes what it is called on. */
     changes_self: bool
 }
 
@@ -5993,4 +6022,22 @@ test "a cast converts a rune or a tag to and from its number" {
         messages(head + "@cast(string, wide)\n\}"),
         "a u16 cannot be converted to a string\n"
     )?
+}
+
+test "the type an expression has of itself is kept beside the type it becomes" {
+    let checked = file(parse.file("const f = (small: u8): int \{\n    small\n\}"))
+    var converted = ""
+
+    for (id in 0..checked.tree.nodes.len()) {
+        let own = checked.found_types[id]
+
+        // A node the checker gave its type directly has no type of its own here.
+        if (own != types.unknown_type and own != checked.node_types[id]) {
+            converted = converted + checked.types.print(checked.found_types[id]) + " to " +
+                checked.types.print(checked.node_types[id]) + "\n"
+        }
+    }
+
+    // Only the name is converted: the block around it is already an `int`.
+    std.check.equal(converted, "u8 to int\n")?
 }

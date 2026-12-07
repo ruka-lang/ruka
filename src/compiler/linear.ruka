@@ -1,0 +1,379 @@
+/*!
+ * The linear form: what Lower produces and Emit reads, as docs/toolchain.md
+ * describes it. A function is a list of basic blocks. A block is a list of
+ * instructions on numbered temporaries, and ends in one instruction that leaves it.
+ *
+ * The form is printed as text, which is what Lower's tests compare.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const types = @import("types.ruka")
+
+const type_id = types.type_id
+
+/** A temporary of a function, numbered from 0. The parameters are the first ones. */
+const temporary = u32
+
+/** The place of a block among the blocks of its function. */
+const block_id = u32
+
+/** The place of a function among the functions of a program. */
+const function_id = u32
+
+/**
+ * What an arithmetic instruction does when its result does not fit: panic, keep the
+ * low bits, or stop at the nearest value that fits.
+ */
+const overflow = variant {
+    checked,
+    wrapping,
+    saturating
+}
+
+/** A whole number written in place in an instruction. */
+const whole_number = record {
+    magnitude: u64,
+    is_negative: bool
+}
+
+/**
+ * What an instruction reads.
+ *
+ * - `held`: the value of a temporary.
+ * - `whole`: a whole number written in place.
+ * - `truth`: `true` or `false` written in place.
+ * - `nothing`: no value, which is what an expression of type `void` gives.
+ */
+const operand = variant {
+    held: temporary,
+    whole: whole_number,
+    truth: bool,
+    nothing
+}
+
+/** What an instruction with two operands works out. */
+const binary_operation = variant {
+    add,
+    subtract,
+    multiply,
+    divide,
+    remainder,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shift_left,
+    shift_right,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal
+}
+
+/** What an instruction with one operand works out. */
+const unary_operation = variant {
+    negate,
+    invert
+}
+
+/** How a number is changed into a number of another type. */
+const conversion = variant {
+    widen,
+    narrow,
+    to_float,
+    to_integer
+}
+
+/**
+ * One instruction. An instruction that makes a value writes it to `target`. The last
+ * three leave their block, and each block ends in exactly one of them.
+ */
+const instruction = variant {
+    constant: record {
+        target: temporary,
+        value: operand
+    },
+    copy: record {
+        target: temporary,
+        source: operand
+    },
+    binary: record {
+        target: temporary,
+        operation: binary_operation,
+        mode: overflow,
+        left: operand,
+        right: operand
+    },
+    unary: record {
+        target: temporary,
+        operation: unary_operation,
+        mode: overflow,
+        source: operand
+    },
+    convert: record {
+        target: temporary,
+        operation: conversion,
+        source: operand
+    },
+    call: record {
+        /** Where the result goes, unless the function gives nothing. */
+        target: ?temporary,
+        callee: function_id,
+        arguments: [..]operand
+    },
+    jump: block_id,
+    branch: record {
+        condition: operand,
+        then: block_id,
+        otherwise: block_id
+    },
+    give: operand
+}
+
+/** A basic block: instructions that run in order, the last of which leaves it. */
+const block = record {
+    instructions: [..]instruction
+}
+
+/** One function in the linear form. */
+const function = record {
+    name: string,
+    parameter_count: u32,
+    /** The type of each temporary, at the temporary's own number. */
+    temporaries: [..]type_id,
+    result: type_id,
+    blocks: [..]block
+}
+
+/** Every function of a program, with the types they use. */
+const program = record {
+    types: types.t,
+    functions: [..]function
+}
+
+/** An operand as text: `t3`, `10`, `-1` or `true`. */
+const print_operand = (value: operand): string {
+    match (value) {
+        held(number) => "t{number}",
+        whole(written) => if (written.is_negative) "-{written.magnitude}" else "{written.magnitude}",
+        truth(written) => if (written) "true" else "false",
+        operand.nothing => "nothing"
+    }
+}
+
+/** The word an operation is printed as. */
+const binary_word = (operation: binary_operation): string {
+    match (operation) {
+        binary_operation.add => "add",
+        binary_operation.subtract => "subtract",
+        binary_operation.multiply => "multiply",
+        binary_operation.divide => "divide",
+        binary_operation.remainder => "remainder",
+        binary_operation.bit_and => "and",
+        binary_operation.bit_or => "or",
+        binary_operation.bit_xor => "xor",
+        binary_operation.shift_left => "shift_left",
+        binary_operation.shift_right => "shift_right",
+        binary_operation.equal => "equal",
+        binary_operation.not_equal => "not_equal",
+        binary_operation.less => "less",
+        binary_operation.less_equal => "less_equal",
+        binary_operation.greater => "greater",
+        binary_operation.greater_equal => "greater_equal"
+    }
+}
+
+/** Whether an operation can overflow, and so is printed with its mode. */
+const has_mode = (operation: binary_operation): bool {
+    match (operation) {
+        binary_operation.add or binary_operation.subtract or binary_operation.multiply or
+        binary_operation.divide or binary_operation.remainder => true,
+        else => false
+    }
+}
+
+/** A mode as text, with the space that follows it. */
+const mode_word = (mode: overflow): string {
+    match (mode) {
+        overflow.checked => "checked ",
+        overflow.wrapping => "wrapping ",
+        overflow.saturating => "saturating "
+    }
+}
+
+/** One instruction as text, without its indentation. */
+const print_instruction (self: program) = (one: instruction): string {
+    match (one) {
+        constant(parts) => "t{parts.target} = constant {print_operand(parts.value)}",
+        copy(parts) => "t{parts.target} = copy {print_operand(parts.source)}",
+        binary(parts) => {
+            let mode = if (has_mode(parts.operation)) mode_word(parts.mode) else ""
+
+            "t{parts.target} = {binary_word(parts.operation)} {mode}" +
+                "{print_operand(parts.left)}, {print_operand(parts.right)}"
+        },
+        unary(parts) => match (parts.operation) {
+            unary_operation.negate =>
+                "t{parts.target} = negate {mode_word(parts.mode)}{print_operand(parts.source)}",
+            unary_operation.invert => "t{parts.target} = not {print_operand(parts.source)}"
+        },
+        convert(parts) => {
+            let word = match (parts.operation) {
+                conversion.widen => "widen",
+                conversion.narrow => "narrow",
+                conversion.to_float => "to_float",
+                conversion.to_integer => "to_integer"
+            }
+
+            "t{parts.target} = {word} {print_operand(parts.source)}"
+        },
+        call(parts) => {
+            var printed = "call {self.functions[parts.callee].name}("
+
+            for (place in 0..parts.arguments.len()) {
+                if (place > 0) {
+                    printed = printed + ", "
+                }
+
+                printed = printed + print_operand(parts.arguments[place])
+            }
+
+            printed = printed + ")"
+
+            match (parts.target) {
+                some(target) => "t{target} = " + printed,
+                none => printed
+            }
+        },
+        jump(target) => "jump block{target}",
+        branch(parts) =>
+            "branch {print_operand(parts.condition)}, block{parts.then}, block{parts.otherwise}",
+        give(value) => match (value) {
+            operand.nothing => "return",
+            else => "return {print_operand(value)}"
+        }
+    }
+}
+
+/**
+ * One function as text: its name, parameters and result, then each block. A block
+ * with no instructions is one nothing can reach, and is left out.
+ */
+const print_function (self: program) = (id: function_id): string {
+    let found = self.functions[id]
+    var printed = "function {found.name}("
+
+    for (place in 0..found.parameter_count) {
+        if (place > 0) {
+            printed = printed + ", "
+        }
+
+        printed = printed + "t{place}: " + self.types.print(found.temporaries[place])
+    }
+
+    printed = printed + "): " + self.types.print(found.result)
+
+    for (place in 0..found.blocks.len()) {
+        let instructions = found.blocks[place].instructions
+
+        if (instructions.len() == 0) continue
+
+        printed = printed + "\nblock{place}:"
+
+        for (one in instructions) {
+            printed = printed + "\n    " + self.print_instruction(one)
+        }
+    }
+
+    printed
+}
+
+/** Every function of the program as text, with an empty line between them. */
+const print (self: program) = (): string {
+    var printed = ""
+
+    for (id in 0..self.functions.len()) {
+        if (id > 0) {
+            printed = printed + "\n\n"
+        }
+
+        printed = printed + self.print_function(@cast(id))
+    }
+
+    printed
+}
+
+test "a function is printed as its blocks of instructions" {
+    let table = types.t.new()
+
+    let made: program = {
+        types = table,
+        functions = {
+            {
+                name = "double",
+                parameter_count = 1,
+                temporaries = {types.int_type, types.int_type, types.bool_type},
+                result = types.int_type,
+                blocks = {
+                    {
+                        instructions = {
+                            instruction.binary({
+                                target = 1,
+                                operation = binary_operation.multiply,
+                                mode = overflow.checked,
+                                left = operand.held(0),
+                                right = operand.whole({magnitude = 2, is_negative = false})
+                            }),
+                            instruction.binary({
+                                target = 2,
+                                operation = binary_operation.less,
+                                mode = overflow.checked,
+                                left = operand.held(1),
+                                right = operand.whole({magnitude = 1, is_negative = true})
+                            }),
+                            instruction.branch({
+                                condition = operand.held(2),
+                                then = 1,
+                                otherwise = 2
+                            })
+                        }
+                    },
+                    {
+                        instructions = {
+                            instruction.give(operand.whole({magnitude = 0, is_negative = false}))
+                        }
+                    },
+                    {
+                        instructions = {
+                            instruction.call({
+                                target = some(1),
+                                callee = 0,
+                                arguments = {operand.held(1)}
+                            }),
+                            instruction.give(operand.held(1))
+                        }
+                    },
+                    {instructions = {}}
+                }
+            }
+        }
+    }
+
+    std.check.equal(
+        made.print(),
+        "function double(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = multiply checked t0, 2\n" +
+            "    t2 = less t1, -1\n" +
+            "    branch t2, block1, block2\n" +
+            "block1:\n" +
+            "    return 0\n" +
+            "block2:\n" +
+            "    t1 = call double(t1)\n" +
+            "    return t1"
+    )?
+}

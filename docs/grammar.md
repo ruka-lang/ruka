@@ -496,6 +496,8 @@ break-expr    ::=  "break" identifier? expr?
                    -- otherwise it is the value
 ```
 
+What follows `return`, `break`, or `continue` belongs to it only when it starts on the same line: the value of a `return` or a `break`, and the label of a `break` or a `continue`. A line break after the keyword ends the expression, so the statement on the next line is never taken for its value.
+
 A head ends at its closing parenthesis, and whatever follows is the branch: in `if (a) (b)`, `(b)` is the branch. So `if (a).ready { … }` is an error; write `if ((a).ready) { … }`.
 
 ### Match

@@ -373,6 +373,10 @@ block0:
     branch t3, block1, block2
 ```
 
+Lower reads the checker's tables and builds nothing else from the tree: the type of each node says which instruction an operator becomes, and the type an expression has of itself, kept beside the type of where it goes, says where an integer is widened. A parameter or a local is a temporary. A block that nothing can reach is left empty and is not printed.
+
+Built so far: functions over integers and booleans, with arithmetic and its overflow modes, comparisons, `and` and `or`, locals, assignment, `if`, `while`, `break`, `continue`, `return` and calls of functions declared at the top of a file. What Lower does not handle yet it reports as an error, as the checker does.
+
 This is where the language's larger constructs are taken apart: `match` becomes tests and branches, `defer` is copied to each way out of its block, `?` becomes a test and an early return, and a closure becomes a function and a record of what it captured. The form itself is described in *The linear form*.
 
 ### Emit

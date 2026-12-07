@@ -1,0 +1,1030 @@
+/*!
+ * Lowering: turns each checked function into the linear form of linear.ruka, a list
+ * of basic blocks of simple instructions on numbered temporaries.
+ *
+ * This is where the larger constructs of the language are taken apart: an `if`
+ * becomes a branch between blocks, a loop becomes a block that is jumped back to,
+ * and `and` and `or` become branches that skip their right side.
+ *
+ * Lowering is not whole yet. It handles functions over integers and booleans:
+ * arithmetic, comparisons, locals, assignment, `if`, `while`, `break`, `continue`,
+ * `return` and calls of other functions. What it does not handle yet it reports, so
+ * that nothing is lowered wrongly.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const check = @import("check.ruka")
+const error = @import("error.ruka")
+const linear = @import("linear.ruka")
+const parse = @import("parse.ruka")
+const token = @import("token.ruka")
+const tree = @import("tree.ruka")
+const types = @import("types.ruka")
+
+const binary_operation = linear.binary_operation
+const block_id = linear.block_id
+const declaration_id = check.declaration_id
+const function_id = linear.function_id
+const instruction = linear.instruction
+const node = tree.node
+const node_id = tree.node_id
+const node_range = tree.node_range
+const operand = linear.operand
+const overflow = linear.overflow
+const temporary = linear.temporary
+const token_id = tree.token_id
+const token_kind = token.kind
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** Something lowering could not do, with the file it is in. */
+const failure = record {
+    file: u32,
+    found: error.t
+}
+
+/** What lowering a program gives. */
+const t = record {
+    program: linear.program,
+    errors: [..]failure
+}
+
+/** Where `continue` and `break` go in a loop that is being lowered. */
+const loop_target = record {
+    continue_to: block_id,
+    break_to: block_id
+}
+
+/** Everything lowering changes as it goes. */
+const lowerer = record {
+    files: []check.t,
+    declarations: [..]check.declaration,
+    store: types.t,
+    functions: [..]linear.function,
+    /** The function each declaration is lowered to, at the declaration's own place. */
+    function_of: [..]?function_id,
+    /** The temporary that holds each parameter and local, at its declaration's place. */
+    temporary_of: [..]?temporary,
+    errors: [..]failure,
+    /** The file being lowered, and its tables. */
+    file: u32,
+    tree: tree.t,
+    node_types: [..]type_id,
+    found_types: [..]type_id,
+    references: [..]?declaration_id,
+    /** The function being built. */
+    temporaries: [..]type_id,
+    blocks: [..]linear.block,
+    /** The block instructions are being added to. */
+    current: block_id,
+    /**
+     * Whether anything can reach the place being lowered. After a `return`, what
+     * follows in the same block cannot run, and is not lowered.
+     */
+    is_reachable: bool,
+    /** The loops around the place being lowered, innermost last. */
+    loops: [..]loop_target
+}
+
+/** Lowers every function of the files that were checked together. */
+const program = (checked: []check.t): t {
+    if (checked.len() == 0) {
+        return {program = {types = types.t.new(), functions = {}}, errors = {}}
+    }
+
+    var state = new_lowerer(checked)
+    var owners: [..]declaration_id = {}
+
+    // Every function has its place before any is lowered, so that each can call any.
+    for (id in 0..state.declarations.len()) {
+        if (not state.is_function(@cast(id))) continue
+
+        state.function_of[id] = some(@cast(state.functions.len()))
+        owners.push(@cast(id))
+
+        state.functions.push({
+            name = state.store.names.text(state.declarations[id].name),
+            parameter_count = 0,
+            temporaries = {},
+            result = types.void_type,
+            blocks = {}
+        })
+    }
+
+    for (place in 0..owners.len()) {
+        state.lower_function(owners[place], @cast(place))
+    }
+
+    {program = {types = state.store, functions = state.functions}, errors = state.errors}
+}
+
+/** A lowerer at the start of the first file. */
+const new_lowerer = (checked: []check.t): lowerer {
+    let first = checked[0]
+    var function_of: [..]?function_id = {}
+    var temporary_of: [..]?temporary = {}
+
+    for (0..first.declarations.len()) {
+        function_of.push(none)
+        temporary_of.push(none)
+    }
+
+    {
+        files = checked,
+        declarations = first.declarations,
+        store = first.types,
+        functions = {},
+        function_of,
+        temporary_of,
+        errors = {},
+        file = 0,
+        tree = first.tree,
+        node_types = first.node_types,
+        found_types = first.found_types,
+        references = first.references,
+        temporaries = {},
+        blocks = {},
+        current = 0,
+        is_reachable = false,
+        loops = {}
+    }
+}
+
+/** Makes `id` the file being lowered. */
+const enter (var self: lowerer) = (id: u32) {
+    let found = self.files[id]
+
+    self.file = id
+    self.tree = found.tree
+    self.node_types = found.node_types
+    self.found_types = found.found_types
+    self.references = found.references
+}
+
+/** Whether a declaration is one at the top of a file whose value is a function. */
+const is_function (self: lowerer) = (id: declaration_id): bool {
+    let declared = self.declarations[id]
+
+    if (not declared.is_file_level or declared.whole != none) return false
+
+    let home = self.files[declared.file].tree
+
+    let written = match (home.nodes[declared.node]) {
+        declaration(found) => found,
+        else => return false
+    }
+
+    match (home.nodes[written.value]) {
+        function_literal(found) => true,
+        else => false
+    }
+}
+
+/** Reports something lowering does not handle yet, and gives no value. */
+const not_handled (var self: lowerer) = (id: node_id): operand {
+    let place = self.tree.spans[id]
+
+    self.errors.push({
+        file = self.file,
+        found = {
+            message = "lowering does not handle this yet",
+            start = place.start,
+            length = place.end - place.start,
+            help = none
+        }
+    })
+
+    operand.nothing
+}
+
+/** A new temporary of the function being built. */
+const new_temporary (var self: lowerer) = (held_type: type_id): temporary {
+    self.temporaries.push(held_type)
+
+    @cast(self.temporaries.len() - 1)
+}
+
+/** A new, empty block of the function being built. */
+const new_block (var self: lowerer) = (): block_id {
+    self.blocks.push({instructions = {}})
+
+    @cast(self.blocks.len() - 1)
+}
+
+/** Makes `id` the block instructions are added to. */
+const start (var self: lowerer) = (id: block_id) {
+    self.current = id
+    self.is_reachable = true
+}
+
+/** Adds an instruction to the current block, unless nothing can reach it. */
+const add (var self: lowerer) = (one: instruction) {
+    if (not self.is_reachable) return
+
+    self.blocks[self.current].instructions.push(one)
+}
+
+/** Ends the current block with an instruction that leaves it. */
+const leave (var self: lowerer) = (one: instruction) {
+    self.add(one)
+    self.is_reachable = false
+}
+
+/** Puts a value in a temporary. */
+const assign (var self: lowerer) = (target: temporary, value: operand) {
+    match (value) {
+        held(source) => self.add(instruction.copy({target, source = value})),
+        operand.nothing => {},
+        else => self.add(instruction.constant({target, value}))
+    }
+}
+
+/** Whether a type is one lowering handles so far: an integer, a `bool`, or no value. */
+const is_simple (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        integer(parts) => true,
+        type_kind.boolean => true,
+        type_kind.nothing => true,
+        type_kind.no_return => true,
+        else => false
+    }
+}
+
+/** Whether a type is an integer type. */
+const is_integer (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        integer(parts) => true,
+        else => false
+    }
+}
+
+/** Whether an expression of this type gives a value to keep. */
+const gives_value (self: lowerer) = (found: type_id): bool {
+    found != types.void_type and found != types.never_type
+}
+
+/**
+ * A value of the type `own`, as a value of the type `wanted`. The checker lets an
+ * integer go where a wider one is wanted; this is where it is widened.
+ */
+const fit (var self: lowerer) = (
+    id: node_id,
+    value: operand,
+    own: type_id,
+    wanted: type_id
+): operand {
+    if (own == wanted or own == types.unknown_type or own == types.never_type) return value
+
+    if (not self.is_integer(own) or not self.is_integer(wanted)) return self.not_handled(id)
+
+    // A number written in place has no width of its own to widen.
+    match (value) {
+        whole(written) => return value,
+        else => {}
+    }
+
+    let target = self.new_temporary(wanted)
+
+    self.add(instruction.convert({target, operation = linear.conversion.widen, source = value}))
+
+    operand.held(target)
+}
+
+/** Lowers one function into the place it was given. */
+const lower_function (var self: lowerer) = (owner: declaration_id, id: function_id) {
+    let declared = self.declarations[owner]
+
+    self.enter(declared.file)
+
+    let written = match (self.tree.nodes[declared.node]) {
+        declaration(found) => found,
+        else => return
+    }
+
+    let parts = match (self.tree.nodes[written.value]) {
+        function_literal(found) => found,
+        else => return
+    }
+
+    let result = match (self.store.kind_of(declared.declared_type)) {
+        function(found) => found.result,
+        else => types.unknown_type
+    }
+
+    self.temporaries = {}
+    self.blocks = {}
+    self.loops = {}
+    self.start(self.new_block())
+
+    var parameter_count: u32 = 0
+    var is_handled = written.receiver == none and self.is_simple(result)
+
+    for (parameter in self.tree.children(parts.parameters)) {
+        let found = match (self.references[parameter]) {
+            some(made) => made,
+            none => continue
+        }
+
+        let held_type = self.declarations[found].declared_type
+
+        if (not self.is_simple(held_type)) {
+            is_handled = false
+        }
+
+        self.temporary_of[found] = some(self.new_temporary(held_type))
+        parameter_count = parameter_count + 1
+    }
+
+    if (is_handled) {
+        let value = self.lower(parts.body)
+
+        // A body that reaches its end gives its last value, or nothing.
+        self.leave(instruction.give(if (self.gives_value(result)) value else operand.nothing))
+    } else {
+        self.not_handled(declared.name_node)
+        self.blocks = {}
+    }
+
+    self.functions[id] = {
+        name = self.functions[id].name,
+        parameter_count,
+        temporaries = self.temporaries,
+        result,
+        blocks = self.blocks
+    }
+}
+
+/** Lowers an expression or a statement, and gives its value as where it goes wants it. */
+const lower (var self: lowerer) = (id: node_id): operand {
+    let wanted = self.node_types[id]
+
+    if (not self.is_simple(wanted)) return self.not_handled(id)
+
+    let value = self.lower_node(id)
+
+    self.fit(id, value, self.found_types[id], wanted)
+}
+
+/** Lowers a node by its kind, and gives its value as the type it has of itself. */
+const lower_node (var self: lowerer) = (id: node_id): operand {
+    match (self.tree.nodes[id]) {
+        integer_literal(literal) => self.lower_integer(id, literal),
+        boolean_literal(written) => operand.truth(written),
+        name(literal) => self.lower_name(id),
+        unary(parts) => self.lower_unary(id, parts.operator, parts.operand),
+        binary(parts) => self.lower_binary(id, parts.operator, parts.left, parts.right),
+        call(parts) => self.lower_call(id, parts.callee, parts.arguments, parts.trailing),
+        block(statements) => self.lower_block(statements),
+        declaration(parts) => self.lower_local(id, parts.pattern, parts.value),
+        assignment(parts) => self.lower_assignment(id, parts.target, parts.value),
+        if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
+        while_expression(parts) => self.lower_while(parts.condition, parts.body),
+        return_expression(value) => self.lower_return(value),
+        break_expression(parts) => self.lower_jump(
+            id,
+            true,
+            parts.label != none or parts.value != none
+        ),
+        continue_expression(label) => self.lower_jump(id, false, label != none),
+        else => self.not_handled(id)
+    }
+}
+
+/** A whole number that was written. */
+const lower_integer (var self: lowerer) = (id: node_id, literal: token_id): operand {
+    match (check.literal_value(self.tree.token_text(literal))) {
+        some(magnitude) => operand.whole({magnitude, is_negative = false}),
+        none => self.not_handled(id)
+    }
+}
+
+/** A name, which is the temporary its parameter or local is held in. */
+const lower_name (var self: lowerer) = (id: node_id): operand {
+    let found = match (self.references[id]) {
+        some(declared) => declared,
+        none => return self.not_handled(id)
+    }
+
+    match (self.temporary_of[found]) {
+        some(holder) => operand.held(holder),
+        none => self.not_handled(id)
+    }
+}
+
+/** Lowers `-value` or `not value`. */
+const lower_unary (var self: lowerer) = (id: node_id, operator: token_id, inner: node_id): operand {
+    let is_minus = self.tree.tokens[operator].kind == token_kind.minus
+
+    // A minus sign in front of a number that was written makes a negative number.
+    if (is_minus) {
+        match (self.tree.nodes[inner]) {
+            integer_literal(literal) => match (self.lower_integer(inner, literal)) {
+                whole(written) => return operand.whole({
+                    magnitude = written.magnitude,
+                    is_negative = written.magnitude != 0
+                }),
+                else => return operand.nothing
+            },
+            else => {}
+        }
+    }
+
+    let source = self.lower(inner)
+    let target = self.new_temporary(self.found_types[id])
+
+    let operation =
+        if (is_minus) linear.unary_operation.negate
+        else linear.unary_operation.invert
+
+    self.add(instruction.unary({target, operation, mode = overflow.checked, source}))
+
+    operand.held(target)
+}
+
+/** The wider of two types that were compared, which both sides are widened to. */
+const wider (self: lowerer) = (left: type_id, right: type_id): type_id {
+    let left_bits = match (self.store.kind_of(left)) {
+        integer(parts) => parts.bits,
+        else => return left
+    }
+
+    match (self.store.kind_of(right)) {
+        integer(parts) => if (parts.bits > left_bits) right else left,
+        else => left
+    }
+}
+
+/** Lowers an operator with two sides. */
+const lower_binary (var self: lowerer) = (
+    id: node_id,
+    operator: token_id,
+    left: node_id,
+    right: node_id
+): operand {
+    let kind = self.tree.tokens[operator].kind
+
+    if (kind == token_kind.keyword_and) return self.lower_short_circuit(id, left, right, true)
+    if (kind == token_kind.keyword_or) return self.lower_short_circuit(id, left, right, false)
+
+    var mode = overflow.checked
+
+    let operation = match (kind) {
+        token_kind.plus => binary_operation.add,
+        token_kind.minus => binary_operation.subtract,
+        token_kind.star => binary_operation.multiply,
+        token_kind.slash => binary_operation.divide,
+        token_kind.percent => binary_operation.remainder,
+        token_kind.plus_wrap => {
+            mode = overflow.wrapping
+
+            binary_operation.add
+        },
+        token_kind.minus_wrap => {
+            mode = overflow.wrapping
+
+            binary_operation.subtract
+        },
+        token_kind.star_wrap => {
+            mode = overflow.wrapping
+
+            binary_operation.multiply
+        },
+        token_kind.ampersand => binary_operation.bit_and,
+        token_kind.bar => binary_operation.bit_or,
+        token_kind.caret => binary_operation.bit_xor,
+        token_kind.shift_left => binary_operation.shift_left,
+        token_kind.shift_right => binary_operation.shift_right,
+        token_kind.equal_equal => binary_operation.equal,
+        token_kind.bang_equal => binary_operation.not_equal,
+        token_kind.less => binary_operation.less,
+        token_kind.less_equal => binary_operation.less_equal,
+        token_kind.greater => binary_operation.greater,
+        token_kind.greater_equal => binary_operation.greater_equal,
+        else => return self.not_handled(id)
+    }
+
+    let own = self.found_types[id]
+    let left_type = self.node_types[left]
+    let right_type = self.node_types[right]
+
+    // A comparison gives a `bool`, so the type its sides meet at is worked out here.
+    // The amount of a shift keeps its own type.
+    let is_shift = kind == token_kind.shift_left or kind == token_kind.shift_right
+    let operand_type = if (own == types.bool_type) self.wider(left_type, right_type) else own
+
+    let left_value = self.lower(left)
+    let right_value = self.lower(right)
+    let fitted_left = self.fit(left, left_value, left_type, operand_type)
+
+    let fitted_right =
+        if (is_shift) right_value
+        else self.fit(right, right_value, right_type, operand_type)
+
+    let target = self.new_temporary(own)
+
+    self.add(instruction.binary({
+        target,
+        operation,
+        mode,
+        left = fitted_left,
+        right = fitted_right
+    }))
+
+    operand.held(target)
+}
+
+/**
+ * Lowers `and` or `or`, whose right side runs only when the left side has not
+ * already decided the answer.
+ */
+const lower_short_circuit (var self: lowerer) = (
+    id: node_id,
+    left: node_id,
+    right: node_id,
+    is_and: bool
+): operand {
+    // With an option on the left, `or` gives a fallback, which is not handled yet.
+    if (self.node_types[left] != types.bool_type) return self.not_handled(id)
+
+    let target = self.new_temporary(types.bool_type)
+
+    self.assign(target, self.lower(left))
+
+    let right_block = self.new_block()
+    let end = self.new_block()
+    let decided = operand.held(target)
+
+    if (is_and) {
+        self.leave(instruction.branch({condition = decided, then = right_block, otherwise = end}))
+    } else {
+        self.leave(instruction.branch({condition = decided, then = end, otherwise = right_block}))
+    }
+
+    self.start(right_block)
+    self.assign(target, self.lower(right))
+    self.leave(instruction.jump(end))
+    self.start(end)
+
+    decided
+}
+
+/** Lowers a call of a function that is declared at the top of a file. */
+const lower_call (var self: lowerer) = (
+    id: node_id,
+    callee: node_id,
+    arguments: node_range,
+    trailing: ?node_id
+): operand {
+    if (trailing != none) return self.not_handled(id)
+
+    let is_named = match (self.tree.nodes[callee]) {
+        name(literal) => true,
+        else => false
+    }
+
+    if (not is_named) return self.not_handled(callee)
+
+    let declared = match (self.references[callee]) {
+        some(found) => found,
+        none => return self.not_handled(callee)
+    }
+
+    let target_function = match (self.function_of[declared]) {
+        some(found) => found,
+        none => return self.not_handled(callee)
+    }
+
+    var given: [..]operand = {}
+
+    for (one in self.tree.children(arguments)) {
+        let value = match (self.tree.nodes[one]) {
+            argument(parts) => {
+                if (parts.name != none or parts.mode != none) return self.not_handled(one)
+
+                parts.value
+            },
+            else => one
+        }
+
+        given.push(self.lower(value))
+    }
+
+    let own = self.found_types[id]
+
+    if (not self.gives_value(own)) {
+        self.add(instruction.call({target = none, callee = target_function, arguments = given}))
+
+        return operand.nothing
+    }
+
+    let target = self.new_temporary(own)
+
+    self.add(instruction.call({target = some(target), callee = target_function, arguments = given}))
+
+    operand.held(target)
+}
+
+/** Lowers the statements of a block. Its value is that of its last statement. */
+const lower_block (var self: lowerer) = (statements: node_range): operand {
+    var last = operand.nothing
+
+    for (statement in self.tree.children(statements)) {
+        // What follows a `return` or a `break` in the same block cannot run.
+        if (not self.is_reachable) break
+
+        last = self.lower(statement)
+    }
+
+    last
+}
+
+/** Lowers `let` or `var`: the name gets a temporary, which holds its value. */
+const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: node_id): operand {
+    let is_plain_name = match (self.tree.nodes[pattern]) {
+        bind_pattern(parts) => true,
+        else => false
+    }
+
+    if (not is_plain_name) return self.not_handled(pattern)
+
+    let declared = match (self.references[pattern]) {
+        some(found) => found,
+        none => return self.not_handled(pattern)
+    }
+
+    let held_type = self.declarations[declared].declared_type
+
+    if (not self.is_simple(held_type)) return self.not_handled(id)
+
+    let given = self.lower(value)
+    let target = self.new_temporary(held_type)
+
+    self.temporary_of[declared] = some(target)
+    self.assign(target, given)
+
+    operand.nothing
+}
+
+/** Lowers an assignment to a local or a parameter. */
+const lower_assignment (var self: lowerer) = (
+    id: node_id,
+    target: node_id,
+    value: node_id
+): operand {
+    let holder = match (self.tree.nodes[target]) {
+        name(literal) => match (self.lower_name(target)) {
+            held(found) => found,
+            else => return operand.nothing
+        },
+        else => return self.not_handled(id)
+    }
+
+    self.assign(holder, self.lower(value))
+
+    operand.nothing
+}
+
+/** Lowers the condition of an `if` or a `while`, which is a `bool`. */
+const lower_condition (var self: lowerer) = (head: node_id): operand {
+    match (self.tree.nodes[head]) {
+        condition(parts) => {
+            if (parts.pattern != none) return self.not_handled(head)
+
+            self.lower(parts.value)
+        },
+        else => self.lower(head)
+    }
+}
+
+/**
+ * Lowers an `if`: a branch to a block for each side, which meet again afterwards.
+ * When its value is used, each side puts its value in one temporary.
+ */
+const lower_if (var self: lowerer) = (
+    id: node_id,
+    head: node_id,
+    then: node_id,
+    otherwise: ?node_id
+): operand {
+    let own = self.found_types[id]
+    let passes = self.lower_condition(head)
+
+    var result: ?temporary = none
+
+    if (otherwise != none and self.gives_value(own)) {
+        result = some(self.new_temporary(own))
+    }
+
+    let then_block = self.new_block()
+
+    let else_block = match (otherwise) {
+        some(other) => self.new_block(),
+        none => then_block
+    }
+
+    let end = self.new_block()
+    var reaches_end = false
+
+    // With no `else`, a condition that fails goes straight on.
+    if (otherwise == none) {
+        self.leave(instruction.branch({condition = passes, then = then_block, otherwise = end}))
+        reaches_end = true
+    } else {
+        self.leave(instruction.branch({
+            condition = passes,
+            then = then_block,
+            otherwise = else_block
+        }))
+    }
+
+    self.start(then_block)
+
+    if (self.lower_side(then, result, own, end)) {
+        reaches_end = true
+    }
+
+    if (some(other) = otherwise) {
+        self.start(else_block)
+
+        if (self.lower_side(other, result, own, end)) {
+            reaches_end = true
+        }
+    }
+
+    self.current = end
+    self.is_reachable = reaches_end
+
+    match (result) {
+        some(holder) => operand.held(holder),
+        none => operand.nothing
+    }
+}
+
+/**
+ * Lowers one side of an `if` into the current block, and jumps to `end`. Says
+ * whether the side reaches its end, which one that returns does not.
+ */
+const lower_side (var self: lowerer) = (
+    body: node_id,
+    result: ?temporary,
+    own: type_id,
+    end: block_id
+): bool {
+    let value = self.lower(body)
+
+    if (not self.is_reachable) return false
+
+    if (some(holder) = result) {
+        self.assign(holder, self.fit(body, value, self.node_types[body], own))
+    }
+
+    self.leave(instruction.jump(end))
+
+    true
+}
+
+/** Lowers a `while`: a block for its condition, which its body jumps back to. */
+const lower_while (var self: lowerer) = (head: node_id, body: node_id): operand {
+    let head_block = self.new_block()
+    let body_block = self.new_block()
+    let end = self.new_block()
+
+    self.leave(instruction.jump(head_block))
+    self.start(head_block)
+
+    let passes = self.lower_condition(head)
+
+    self.leave(instruction.branch({condition = passes, then = body_block, otherwise = end}))
+    self.start(body_block)
+    self.loops.push({continue_to = head_block, break_to = end})
+    self.lower(body)
+    self.loops.pop()
+    self.leave(instruction.jump(head_block))
+    self.start(end)
+
+    operand.nothing
+}
+
+/** Lowers `return`, with the value it gives if it has one. */
+const lower_return (var self: lowerer) = (value: ?node_id): operand {
+    let given = match (value) {
+        some(found) => self.lower(found),
+        none => operand.nothing
+    }
+
+    self.leave(instruction.give(given))
+
+    operand.nothing
+}
+
+/** Lowers `break` or `continue`, which jump out of or back into the innermost loop. */
+const lower_jump (var self: lowerer) = (id: node_id, is_break: bool, has_more: bool): operand {
+    // A label, and a `break` with a value, are not handled yet.
+    if (has_more or self.loops.len() == 0) return self.not_handled(id)
+
+    let innermost = self.loops[self.loops.len() - 1]
+
+    self.leave(instruction.jump(if (is_break) innermost.break_to else innermost.continue_to))
+
+    operand.nothing
+}
+
+/** The linear form of a file on its own, with what could not be lowered listed after it. */
+private lowered = (source: string): string {
+    let made = program({check.file(parse.file(source))})
+    var printed = made.program.print()
+
+    for (problem in made.errors) {
+        printed = printed + "\nerror: {problem.found.message}"
+    }
+
+    printed
+}
+
+test "arithmetic becomes one instruction for each operator" {
+    std.check.equal(
+        lowered("const f = (a: int, b: int): int \{\n    a + b * 2 - -3\n\}"),
+        "function f(t0: int, t1: int): int\n" +
+            "block0:\n" +
+            "    t2 = multiply checked t1, 2\n" +
+            "    t3 = add checked t0, t2\n" +
+            "    t4 = subtract checked t3, -3\n" +
+            "    return t4"
+    )?
+}
+
+test "the operator says how overflow is treated" {
+    std.check.equal(
+        lowered("const f = (a: u8, b: u8) \{\n    let wrapped = a +% b\n    -(a & b) << 1\n\}"),
+        "function f(t0: u8, t1: u8): u8\n" +
+            "block0:\n" +
+            "    t2 = add wrapping t0, t1\n" +
+            "    t3 = copy t2\n" +
+            "    t4 = and t0, t1\n" +
+            "    t5 = negate checked t4\n" +
+            "    t6 = shift_left t5, 1\n" +
+            "    return t6"
+    )?
+}
+
+test "a narrower integer is widened where a wider one is wanted" {
+    std.check.equal(
+        lowered("const f = (small: u8, big: u16, most: int): int \{\n    let sum = small + big\n    if (small < big) sum else most\n\}"),
+        "function f(t0: u8, t1: u16, t2: int): int\n" +
+            "block0:\n" +
+            "    t3 = widen t0\n" +
+            "    t4 = add checked t3, t1\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = widen t0\n" +
+            "    t7 = less t6, t1\n" +
+            "    branch t7, block1, block2\n" +
+            "block1:\n" +
+            "    t9 = widen t5\n" +
+            "    t8 = copy t9\n" +
+            "    jump block3\n" +
+            "block2:\n" +
+            "    t8 = copy t2\n" +
+            "    jump block3\n" +
+            "block3:\n" +
+            "    return t8"
+    )?
+}
+
+test "a loop is a block that is jumped back to" {
+    let source =
+        |"
+        | const count = (limit: int): int \{
+        |     var total = 0
+        |     var index = 0
+        |
+        |     while (index < limit) \{
+        |         index = index + 1
+        |
+        |         if (index % 2 == 0) continue
+        |         if (total > 100) break
+        |
+        |         total = total + index
+        |     \}
+        |
+        |     total
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function count(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = constant 0\n" +
+            "    t2 = constant 0\n" +
+            "    jump block1\n" +
+            "block1:\n" +
+            "    t3 = less t2, t0\n" +
+            "    branch t3, block2, block3\n" +
+            "block2:\n" +
+            "    t4 = add checked t2, 1\n" +
+            "    t2 = copy t4\n" +
+            "    t5 = remainder checked t2, 2\n" +
+            "    t6 = equal t5, 0\n" +
+            "    branch t6, block4, block5\n" +
+            "block3:\n" +
+            "    return t1\n" +
+            "block4:\n" +
+            "    jump block1\n" +
+            "block5:\n" +
+            "    t7 = greater t1, 100\n" +
+            "    branch t7, block6, block7\n" +
+            "block6:\n" +
+            "    jump block3\n" +
+            "block7:\n" +
+            "    t8 = add checked t1, t2\n" +
+            "    t1 = copy t8\n" +
+            "    jump block1"
+    )?
+}
+
+test "and and or skip their right side when the left side decides" {
+    std.check.equal(
+        lowered("const f = (a: bool, b: bool, c: bool) \{\n    a and not b or c\n\}"),
+        "function f(t0: bool, t1: bool, t2: bool): bool\n" +
+            "block0:\n" +
+            "    t4 = copy t0\n" +
+            "    branch t4, block1, block2\n" +
+            "block1:\n" +
+            "    t5 = not t1\n" +
+            "    t4 = copy t5\n" +
+            "    jump block2\n" +
+            "block2:\n" +
+            "    t3 = copy t4\n" +
+            "    branch t3, block4, block3\n" +
+            "block3:\n" +
+            "    t3 = copy t2\n" +
+            "    jump block4\n" +
+            "block4:\n" +
+            "    return t3"
+    )?
+}
+
+test "functions call each other, and a return ends a block" {
+    let source =
+        |"
+        | const report = (n: int) \{
+        |     if (n < 0) return
+        |
+        |     report(n - 1)
+        | \}
+        |
+        | const largest = (a: int, b: u8): int \{
+        |     if (a > b) \{
+        |         return a
+        |     \} else \{
+        |         report(a)
+        |     \}
+        |
+        |     largest(b, 0)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function report(t0: int): void\n" +
+            "block0:\n" +
+            "    t1 = less t0, 0\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    return\n" +
+            "block2:\n" +
+            "    t2 = subtract checked t0, 1\n" +
+            "    call report(t2)\n" +
+            "    return\n" +
+            "\n" +
+            "function largest(t0: int, t1: u8): int\n" +
+            "block0:\n" +
+            "    t2 = widen t1\n" +
+            "    t3 = greater t0, t2\n" +
+            "    branch t3, block1, block2\n" +
+            "block1:\n" +
+            "    return t0\n" +
+            "block2:\n" +
+            "    call report(t0)\n" +
+            "    jump block3\n" +
+            "block3:\n" +
+            "    t4 = widen t1\n" +
+            "    t5 = call largest(t4, 0)\n" +
+            "    return t5"
+    )?
+}
+
+test "what lowering does not handle yet is reported" {
+    std.check.equal(
+        lowered("const f = (text: string) \{\n    text\n\}\nconst g = (n: int) \{\n    let half = 0.5\n\}"),
+        "function f(t0: string): string\n\n" +
+            "function g(t0: int): void\n" +
+            "block0:\n" +
+            "    return\n" +
+            "error: lowering does not handle this yet\n" +
+            "error: lowering does not handle this yet"
+    )?
+}
