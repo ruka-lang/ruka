@@ -163,9 +163,18 @@ const build_program = (path: string): void!std.files.error {
         count = count + 1
     }
 
-    // Only what `main` reaches is built, so what the program does not use of a
+    // A program whose `main` can fail starts in the function Lower added to run it.
+    var entry = "main"
+
+    for (found in lowered.program.functions) {
+        if (found.name == lower.run_main_name) {
+            entry = lower.run_main_name
+        }
+    }
+
+    // Only what the entry reaches is built, so what the program does not use of a
     // library need not be something the compiler handles yet.
-    let code = emit.reached_from(lowered.program, "main")
+    let code = emit.reached_from(lowered.program, entry)
 
     for (problem in code.errors) {
         std.console.error.println("{path}: {problem.function} is not built: {problem.message}")
@@ -180,7 +189,7 @@ const build_program = (path: string): void!std.files.error {
     var gives_code = false
 
     for (found in lowered.program.functions) {
-        if (found.name == "main" and not found.is_test) {
+        if (found.name == entry and not found.is_test) {
             gives_code = match (lowered.program.types.kind_of(found.result)) {
                 integer(parts) => true,
                 else => false
@@ -192,7 +201,7 @@ const build_program = (path: string): void!std.files.error {
 
     let name = program_name(path)
 
-    let bytes = write.executable(code.assemble(), "_main", name, gives_code) catch (message) {
+    let bytes = write.executable(code.assemble(), "_" + entry, name, gives_code) catch (message) {
         std.console.error.println("{path}: {message}")
         std.process.exit(1)
     }

@@ -72,8 +72,12 @@ import {
 	type VariantType
 } from "./values.ts";
 
-/** How many steps a program may take unless told otherwise. */
-const defaultStepLimit = 50_000_000;
+/**
+ * How many steps a program may take unless told otherwise. The tool takes hundreds
+ * of millions to build a program of a few thousand lines, so the limit is well above
+ * that; it is there to stop a program that would never end.
+ */
+const defaultStepLimit = 2_000_000_000;
 
 /** How deeply calls may be nested. */
 const depthLimit = 1000;

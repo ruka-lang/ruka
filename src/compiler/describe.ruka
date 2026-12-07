@@ -1,0 +1,332 @@
+/*!
+ * What a type is, written out for the runtime to read.
+ *
+ * A value that is printed may be of any type, and the runtime, which is written in
+ * Ruka, cannot name that type. So the compiler writes down what the type is made
+ * of and where its parts are, and gives the runtime that description with the
+ * value. The runtime walks the two together.
+ *
+ * A description is text, so that it can be kept with a program's strings and read
+ * in a test. It describes a type and every type that one is made of, each once, in
+ * an entry of its own. Entry 0 is the type itself. The text starts with where each
+ * entry is, six digits an entry, and the entries follow, a line each. An entry
+ * starts with a letter that says what kind of type it is, and a number or a name
+ * in it ends with a space:
+ *
+ *     t                        a string
+ *     i8  u2                   a whole number with a sign or without, of that many bytes
+ *     b  c  v                  a bool, a rune, void
+ *     rpoint 2 x 8 1 y 0 2     a record, its field count, then each field's name,
+ *                              offset and entry
+ *     e1 8 2 circle 1 none 3   a variant: the size of its tag, where what a tag holds
+ *                              is, its tag count, then each tag's name and entry
+ *     o1 8 1                   an option: the size of its tag, which is 0 when zero
+ *                              stands for `none`, where what it holds is, and its entry
+ *     x1 8 1 2                 a result: as an option, with the entries of `ok` and `err`
+ *     a8 1  w8 1               an array that grows and a view: an item's size and entry
+ *     f3 8 1                   a fixed array: its count, an item's size and entry
+ *     p                        a pointer, of which nothing more is shown
+ *
+ * A type that holds itself, as a tree's node holds its children, names its own
+ * entry, which is why the entries are numbered and not written inside each other.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const check = @import("check.ruka")
+const layout = @import("layout.ruka")
+const parse = @import("parse.ruka")
+const types = @import("types.ruka")
+
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** How many digits say where an entry is. */
+const place_digits = 6
+
+/** The entries written so far, and the type each one describes. */
+private describer = record {
+    entries: [..]string,
+    described: [..]type_id,
+    /** The first type met that cannot be described yet. */
+    problem: ?type_id
+}
+
+/** A number as an entry holds it: its digits and a space. */
+private number = (value: u64): string {
+    "{value} "
+}
+
+/** A number in as many digits as say where an entry is, with zeros in front. */
+private place_of = (value: int): string {
+    var digits = "{value}"
+
+    while (digits.len() < place_digits) {
+        digits = "0" + digits
+    }
+
+    digits
+}
+
+/** The number of the entry that describes a type, which is written if it is new. */
+const entry_of (var self: describer) = (var layouts: layout.t, found: type_id): u64 {
+    for (place in 0..self.described.len()) {
+        if (self.described[place] == found) return @cast(place)
+    }
+
+    // The entry has its number before it is written, so that a type that holds
+    // itself can name its own entry.
+    let place = self.entries.len()
+
+    self.described.push(found)
+    self.entries.push("")
+    self.entries[place] = self.write(var layouts, found)
+
+    @cast(place)
+}
+
+/** The entry of one type. */
+const write (var self: describer) = (var layouts: layout.t, found: type_id): string {
+    match (layouts.types.kind_of(found)) {
+        type_kind.text => "t",
+        type_kind.boolean => "b",
+        type_kind.character => "c",
+        type_kind.nothing => "v",
+        pointer(target) => "p",
+        integer(parts) => {
+            let size = layout.integer_size(parts.bits)
+
+            if (size > layout.word) return self.cannot(found)
+
+            if (parts.is_signed) "i{size}" else "u{size}"
+        },
+        record_of(place) => {
+            let fields = layouts.types.fields_of(found)
+
+            var written = match (layouts.types.records[place].name) {
+                some(name) => "r" + layouts.types.names.text(name) + " ",
+                none => "r "
+            }
+
+            written = written + number(@cast(fields.len()))
+
+            for (index in 0..fields.len()) {
+                let part = layouts.field_at(found, @cast(index))
+
+                if (part.is_boxed) return self.cannot(found)
+
+                written = written + layouts.types.names.text(fields[index].name) + " " +
+                    number(part.offset) +
+                    number(self.entry_of(var layouts, fields[index].field_type))
+            }
+
+            written
+        },
+        variant_of(place) => {
+            let tags = layouts.types.tags_of(found)
+            let shape = layouts.tagged_layout(found)
+
+            var written = "e" + number(shape.tag_size) + number(shape.payload_offset) +
+                number(@cast(tags.len()))
+
+            for (index in 0..tags.len()) {
+                if (layouts.payload_at(found, @cast(index)).is_boxed) return self.cannot(found)
+
+                written = written + layouts.types.names.text(tags[index].name) + " " +
+                    number(self.entry_of(var layouts, tags[index].payload))
+            }
+
+            written
+        },
+        option(inner) => {
+            let shape = layouts.tagged_layout(found)
+
+            if (layouts.payload_at(found, 1).is_boxed) return self.cannot(found)
+
+            "o" + number(shape.tag_size) + number(shape.payload_offset) +
+                number(self.entry_of(var layouts, inner))
+        },
+        result(parts) => {
+            let shape = layouts.tagged_layout(found)
+
+            "x" + number(shape.tag_size) + number(shape.payload_offset) +
+                number(self.entry_of(var layouts, parts.value)) +
+                number(self.entry_of(var layouts, parts.error))
+        },
+        dynamic_array(element) => {
+            "a" + number(layouts.of(element).size) + number(self.entry_of(var layouts, element))
+        },
+        view(element) => {
+            "w" + number(layouts.of(element).size) + number(self.entry_of(var layouts, element))
+        },
+        fixed_array(parts) => {
+            "f" + number(parts.length) + number(layouts.of(parts.element).size) +
+                number(self.entry_of(var layouts, parts.element))
+        },
+        else => self.cannot(found)
+    }
+}
+
+/** Notes a type that cannot be described yet. Its entry is left empty. */
+const cannot (var self: describer) = (found: type_id): string {
+    if (self.problem == none) {
+        self.problem = some(found)
+    }
+
+    ""
+}
+
+/**
+ * The description of a type, or the type in it that cannot be described yet: a
+ * number with a fraction, a function, a whole number of more than 64 bits, or a
+ * part that is kept on the heap because it holds its owner.
+ */
+const of = (var layouts: layout.t, root: type_id): string!type_id {
+    var state: describer = {entries = {}, described = {}, problem = none}
+
+    state.entry_of(var layouts, root)
+
+    if (some(found) = state.problem) return err(found)
+
+    // Where each entry is, then the entries, a line each.
+    var places = ""
+    var entries = ""
+    let start = state.entries.len() * place_digits + 1
+
+    for (entry in state.entries) {
+        places = places + place_of(start + entries.len())
+        entries = entries + entry + "\n"
+    }
+
+    ok(places + "\n" + entries)
+}
+
+/** The description of the type a file declares under `name`. */
+private described = (source: string, name: string): string {
+    let checked = check.file(parse.file(source))
+    var layouts = layout.new(checked.types)
+
+    for (declared in checked.declarations) {
+        if (checked.types.names.text(declared.name) != name) continue
+
+        let found = match (checked.types.kind_of(declared.declared_type)) {
+            meta(inner) => inner,
+            else => declared.declared_type
+        }
+
+        return match (of(var layouts, found)) {
+            ok(text) => text,
+            err(problem) => "cannot describe " + checked.types.print(problem)
+        }
+    }
+
+    "nothing is named {name}"
+}
+
+test "a simple type is one entry" {
+    let source =
+        |"
+        | const a = "text"
+        | const b: i16 = 0
+        | const c: u64 = 0
+        | const d = true
+        | const e = 'x'
+        |"
+
+    std.check.equal(described(source, "a"), "000007\nt\n")?
+    std.check.equal(described(source, "b"), "000007\ni2\n")?
+    std.check.equal(described(source, "c"), "000007\nu8\n")?
+    std.check.equal(described(source, "d"), "000007\nb\n")?
+    std.check.equal(described(source, "e"), "000007\nc\n")?
+}
+
+test "a record names its fields, with where each is and what it is" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: i16,
+        |     y: int,
+        |     name: string
+        | \}
+        |"
+
+    std.check.equal(
+        described(source, "point"),
+        "000025000057000060000063\n" +
+            "rpoint 3 x 24 1 y 0 2 name 8 3 \n" +
+            "i2\n" +
+            "i8\n" +
+            "t\n"
+    )?
+}
+
+test "a variant, an option and a result say where the tag is and what each holds" {
+    let source =
+        |"
+        | const shape = variant \{
+        |     circle: int,
+        |     empty
+        | \}
+        |
+        | const maybe: ?u8 = none
+        | const outcome: shape!string = err("no")
+        |"
+
+    std.check.equal(
+        described(source, "shape"),
+        "000019000044000047\ne1 8 2 circle 1 empty 2 \ni8\nv\n"
+    )?
+
+    std.check.equal(described(source, "maybe"), "000013000021\no1 1 1 \nu1\n")?
+
+    std.check.equal(
+        described(source, "outcome"),
+        "000031000041000066000069000071\n" +
+            "x1 8 1 4 \n" +
+            "e1 8 2 circle 2 empty 3 \n" +
+            "i8\n" +
+            "v\n" +
+            "t\n"
+    )?
+}
+
+test "an array says how large an item is, and a type that holds itself names its entry" {
+    let source =
+        |"
+        | const node = record \{
+        |     children: [..]node,
+        |     seen: [3]bool,
+        |     names: []string
+        | \}
+        |
+        | const next: ?[..]u8 = none
+        |"
+
+    std.check.equal(
+        described(source, "node"),
+        "000037000079000086000094000096000103\n" +
+            "rnode 3 children 0 1 seen 24 2 names 8 4 \n" +
+            "a32 0 \n" +
+            "f3 1 3 \n" +
+            "b\n" +
+            "w16 5 \n" +
+            "t\n"
+    )?
+
+    // An option of an array that grows has no tag: zero is `none`.
+    std.check.equal(described(source, "next"), "000019000027000033\no0 0 1 \na1 2 \nu1\n")?
+}
+
+test "a type that cannot be described yet is named" {
+    let source =
+        |"
+        | const measure = record \{
+        |     name: string,
+        |     amount: f64
+        | \}
+        |"
+
+    std.check.equal(described(source, "measure"), "cannot describe f64")?
+}

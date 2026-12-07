@@ -9,14 +9,12 @@
  *
  * A value that is printed, or put in a string's braces, may be of any type, which
  * nothing here can name. The compiler puts such a value in a box: a block whose
- * first word says what kind of value follows it. That is all a function here is
- * given, and the kinds below are all the compiler makes so far.
+ * first word is the address of a description of the value's type, with the value
+ * after it. The description is text, laid out as `src/compiler/describe.ruka`
+ * says, and `show` walks it and the value together.
  *
- * Nothing here is ever given back to the system: until there is a collector, a
- * program only allocates.
- *
- * Author: dwclake
- * Created: 2026-12-07
+ * The functions named `host_` are what `std` is written over: `host.read_text` in
+ * a program is `host_read_text` here.
  */
 
 const raw = @import("raw")
@@ -26,21 +24,25 @@ const system_write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memcmp")
+const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
+const system_error: () -> raw.ptr(i32) = raw.extern("__error")
+const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
+const system_open: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("fopen")
+const system_read: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fread")
+const system_put: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fwrite")
+const system_failed: (raw.ptr(u8)) -> i32 = raw.extern("ferror")
+const system_close: (raw.ptr(u8)) -> i32 = raw.extern("fclose")
+const system_remove: (raw.ptr(u8)) -> i32 = raw.extern("remove")
+const system_set_mode: (raw.ptr(u8), u16) -> i32 = raw.extern("chmod")
+const system_make_folder: (raw.ptr(u8), u16) -> i32 = raw.extern("mkdir")
+const system_argument_count: () -> raw.ptr(i32) = raw.extern("_NSGetArgc")
+const system_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetArgv")
+const system_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 =
+    raw.extern("_NSGetExecutablePath")
 
 /** The handles the system gives every program for what it prints, and for when it fails. */
 const standard_output: i32 = 1
 const standard_error: i32 = 2
-
-/**
- * What the first word of a box says the box holds: a string, which is two words; a
- * whole number with a sign, or without one; a `bool`, as 0 or 1; or a rune, as its
- * number. Each but the string is one word, whatever size its own type is.
- */
-const holds_text: uint = 0
-const holds_signed: uint = 1
-const holds_unsigned: uint = 2
-const holds_truth: uint = 3
-const holds_rune: uint = 4
 
 /**
  * What an array that grows is, behind the one pointer a program holds: where its
@@ -159,17 +161,466 @@ const text_of_rune = (code: u32): string {
     raw.text(block, 4)
 }
 
+/** Text that is being put together a piece at a time, in room that doubles. */
+const builder = record {
+    bytes: raw.ptr(u8),
+    length: int,
+    capacity: int
+}
+
+/** How many bytes the first room of a builder holds. */
+const first_room = 64
+
+/** A builder with nothing in it. */
+const new_builder = (): raw.ptr(builder) {
+    let made = allocate(@size_of(builder)).cast(raw.ptr(builder))
+
+    made.value = {bytes = allocate(@cast(first_room)), length = 0, capacity = first_room}
+
+    made
+}
+
+/** Adds bytes to the end of what a builder holds. */
+const append_bytes = (out: raw.ptr(builder), bytes: raw.ptr(u8), count: int) {
+    let held = out.value
+
+    if (held.length + count > held.capacity) {
+        var capacity = held.capacity * 2
+
+        while (capacity < held.length + count) {
+            capacity = capacity * 2
+        }
+
+        let room = allocate(@cast(capacity))
+        let _ = system_copy(room, held.bytes, @cast(held.length))
+
+        out.value.bytes = room
+        out.value.capacity = capacity
+    }
+
+    let _ = system_copy(out.value.bytes.offset(held.length), bytes, @cast(count))
+
+    out.value.length = held.length + count
+}
+
+/** Adds a text to the end of what a builder holds. */
+const append = (out: raw.ptr(builder), text: string) {
+    append_bytes(out, raw.bytes(text), text.len())
+}
+
+/** What a builder holds, as a string. The builder is not used again. */
+const built = (out: raw.ptr(builder)): string {
+    raw.text(out.value.bytes, out.value.length)
+}
+
+/**
+ * Adds a text between double quotes, as it is shown inside an array or a record:
+ * a quote, a backslash and a control character are written with a backslash.
+ */
+const append_quoted = (out: raw.ptr(builder), text: string) {
+    let digits = "0123456789abcdef"
+    let bytes = raw.bytes(text)
+    var run_start = 0
+
+    append(out, "\"")
+
+    for (place in 0..text.len()) {
+        let byte = text[place]
+        let is_plain = byte >= 32 and byte != '"' and byte != '\\'
+
+        if (is_plain) continue
+
+        append_bytes(out, bytes.offset(run_start), place - run_start)
+        run_start = place + 1
+
+        if (byte == '"') {
+            append(out, "\\\"")
+        } else if (byte == '\\') {
+            append(out, "\\\\")
+        } else if (byte == '\n') {
+            append(out, "\\n")
+        } else if (byte == '\r') {
+            append(out, "\\r")
+        } else if (byte == '\t') {
+            append(out, "\\t")
+        } else if (byte == 8) {
+            append(out, "\\b")
+        } else if (byte == 12) {
+            append(out, "\\f")
+        } else {
+            let high: int = byte / 16
+            let low: int = byte % 16
+
+            append(out, "\\u00")
+            append_bytes(out, raw.bytes(digits).offset(high), 1)
+            append_bytes(out, raw.bytes(digits).offset(low), 1)
+        }
+    }
+
+    append_bytes(out, bytes.offset(run_start), text.len() - run_start)
+    append(out, "\"")
+}
+
+/** A number read from a description, and the place after the space that ends it. */
+const step = record {
+    value: int,
+    next: int
+}
+
+/** Reads the number at a place in a description: its digits, up to a space. */
+const number_at = (description: raw.ptr(u8), from: int): step {
+    var value = 0
+    var place = from
+
+    while (description.offset(place).value != ' ') {
+        let digit: int = description.offset(place).value - 48
+
+        value = value * 10 + digit
+        place = place + 1
+    }
+
+    {value, next = place + 1}
+}
+
+/** How many bytes the name at a place in a description is. A space ends it. */
+const name_length = (description: raw.ptr(u8), from: int): int {
+    var place = from
+
+    while (description.offset(place).value != ' ') {
+        place = place + 1
+    }
+
+    place - from
+}
+
+/** Where an entry of a description starts: six digits say, at six times its number. */
+const entry_place = (description: raw.ptr(u8), entry: int): int {
+    var value = 0
+
+    for (place in 0..6) {
+        let digit: int = description.offset(entry * 6 + place).value - 48
+
+        value = value * 10 + digit
+    }
+
+    value
+}
+
+/** The whole number without a sign that is stored in `size` bytes at an address. */
+const unsigned_at = (value: raw.ptr(u8), size: int): uint {
+    if (size == 1) {
+        let found: uint = value.value
+
+        return found
+    }
+
+    if (size == 2) {
+        let found: uint = value.cast(raw.ptr(u16)).value
+
+        return found
+    }
+
+    if (size == 4) {
+        let found: uint = value.cast(raw.ptr(u32)).value
+
+        return found
+    }
+
+    value.cast(raw.ptr(uint)).value
+}
+
+/** The whole number with a sign that is stored in `size` bytes at an address. */
+const signed_at = (value: raw.ptr(u8), size: int): int {
+    if (size == 1) {
+        let found: int = value.cast(raw.ptr(i8)).value
+
+        return found
+    }
+
+    if (size == 2) {
+        let found: int = value.cast(raw.ptr(i16)).value
+
+        return found
+    }
+
+    if (size == 4) {
+        let found: int = value.cast(raw.ptr(i32)).value
+
+        return found
+    }
+
+    value.cast(raw.ptr(int)).value
+}
+
+/** Adds the items of an array, in braces with a comma between two of them. */
+const show_items = (
+    out: raw.ptr(builder),
+    description: raw.ptr(u8),
+    entry: int,
+    items: raw.ptr(u8),
+    count: int,
+    item_size: int
+) {
+    append(out, "\{")
+
+    for (place in 0..count) {
+        if (place > 0) {
+            append(out, ", ")
+        }
+
+        show(out, description, entry, items.offset(place * item_size), true)
+    }
+
+    append(out, "\}")
+}
+
+/**
+ * Adds the value at an address as the text that printing it shows. `entry` is the
+ * entry of the description that says what the value is. Inside an array, a record
+ * or anything else that holds values, a string is put in double quotes and a rune
+ * in single ones, so that it can be told from what is around it.
+ */
+const show = (
+    out: raw.ptr(builder),
+    description: raw.ptr(u8),
+    entry: int,
+    value: raw.ptr(u8),
+    is_inside: bool
+) {
+    let start = entry_place(description, entry)
+    let kind = description.offset(start).value
+    let place = start + 1
+
+    if (kind == 't') {
+        let text = value.cast(raw.ptr(string)).value
+
+        if (is_inside) {
+            append_quoted(out, text)
+        } else {
+            append(out, text)
+        }
+
+        return
+    }
+
+    if (kind == 'i' or kind == 'u') {
+        let size: int = description.offset(place).value - 48
+
+        if (kind == 'i') {
+            append(out, text_of_signed(signed_at(value, size)))
+        } else {
+            append(out, text_of_unsigned(unsigned_at(value, size)))
+        }
+
+        return
+    }
+
+    if (kind == 'b') {
+        append(out, if (value.value != 0) "true" else "false")
+
+        return
+    }
+
+    if (kind == 'c') {
+        let text = text_of_rune(value.cast(raw.ptr(u32)).value)
+
+        if (is_inside) {
+            append(out, "'")
+            append(out, text)
+            append(out, "'")
+        } else {
+            append(out, text)
+        }
+
+        return
+    }
+
+    if (kind == 'v') {
+        append(out, "void")
+
+        return
+    }
+
+    if (kind == 'p') {
+        append(out, "<pointer>")
+
+        return
+    }
+
+    if (kind == 'r') {
+        let named = name_length(description, place)
+
+        // A record that was declared with a name shows it before its fields.
+        if (named > 0) {
+            append_bytes(out, description.offset(place), named)
+            append(out, " ")
+        }
+
+        let count = number_at(description, place + named + 1)
+        var next = count.next
+
+        append(out, "\{")
+
+        for (index in 0..count.value) {
+            let field = name_length(description, next)
+            let offset = number_at(description, next + field + 1)
+            let held = number_at(description, offset.next)
+
+            if (index > 0) {
+                append(out, ", ")
+            }
+
+            append_bytes(out, description.offset(next), field)
+            append(out, " = ")
+            show(out, description, held.value, value.offset(offset.value), true)
+
+            next = held.next
+        }
+
+        append(out, "\}")
+
+        return
+    }
+
+    if (kind == 'e') {
+        let tag_size = number_at(description, place)
+        let payload = number_at(description, tag_size.next)
+        let count = number_at(description, payload.next)
+        let tag: int = @cast(unsigned_at(value, tag_size.value))
+        var next = count.next
+
+        // The tags are listed in the order they are numbered in.
+        for (index in 0..count.value) {
+            let named = name_length(description, next)
+            let held = number_at(description, next + named + 1)
+
+            if (index == tag) {
+                append_bytes(out, description.offset(next), named)
+
+                // A tag that holds nothing is only its name.
+                if (description.offset(entry_place(description, held.value)).value != 'v') {
+                    append(out, "(")
+                    show(out, description, held.value, value.offset(payload.value), true)
+                    append(out, ")")
+                }
+
+                return
+            }
+
+            next = held.next
+        }
+
+        append(out, "<a tag that is not the variant's>")
+
+        return
+    }
+
+    if (kind == 'o') {
+        let tag_size = number_at(description, place)
+        let payload = number_at(description, tag_size.next)
+        let held = number_at(description, payload.next)
+
+        // With no tag of its own, an option is `none` when its one word is zero.
+        let is_some = if (tag_size.value == 0) unsigned_at(value, 8) != 0
+            else unsigned_at(value, tag_size.value) != 0
+
+        if (is_some) {
+            append(out, "some(")
+            show(out, description, held.value, value.offset(payload.value), true)
+            append(out, ")")
+        } else {
+            append(out, "none")
+        }
+
+        return
+    }
+
+    if (kind == 'x') {
+        let tag_size = number_at(description, place)
+        let payload = number_at(description, tag_size.next)
+        let good = number_at(description, payload.next)
+        let bad = number_at(description, good.next)
+        let held = value.offset(payload.value)
+
+        if (unsigned_at(value, tag_size.value) == 0) {
+            append(out, "ok(")
+            show(out, description, good.value, held, true)
+        } else {
+            append(out, "err(")
+            show(out, description, bad.value, held, true)
+        }
+
+        append(out, ")")
+
+        return
+    }
+
+    if (kind == 'a') {
+        let item_size = number_at(description, place)
+        let held = number_at(description, item_size.next)
+        let found = value.cast(raw.ptr(raw.ptr(array))).value.value
+
+        match (found.items) {
+            some(items) => {
+                show_items(out, description, held.value, items, found.length, item_size.value)
+            },
+            none => append(out, "\{\}")
+        }
+
+        return
+    }
+
+    if (kind == 'w') {
+        let item_size = number_at(description, place)
+        let held = number_at(description, item_size.next)
+        let items = value.cast(raw.ptr(raw.ptr(u8))).value
+        let count = value.offset(8).cast(raw.ptr(int)).value
+
+        show_items(out, description, held.value, items, count, item_size.value)
+
+        return
+    }
+
+    if (kind == 'f') {
+        let count = number_at(description, place)
+        let item_size = number_at(description, count.next)
+        let held = number_at(description, item_size.next)
+
+        show_items(out, description, held.value, value, count.value, item_size.value)
+
+        return
+    }
+
+    append(out, "<a value this runtime cannot show>")
+}
+
 /** What a box holds, as the text that printing it shows. */
 const text_of = (box: raw.ptr(uint)): string {
-    let kind = box.value
-    let held = box.offset(1)
+    let description: raw.ptr(u8) = raw.from_address(box.value)
+    let value = box.offset(1).cast(raw.ptr(u8))
 
-    if (kind == holds_text) return held.cast(raw.ptr(string)).value
-    if (kind == holds_signed) return text_of_signed(held.cast(raw.ptr(int)).value)
-    if (kind == holds_unsigned) return text_of_unsigned(held.value)
-    if (kind == holds_truth) return if (held.value != 0) "true" else "false"
+    // A string is shown as it is, so it need not be copied.
+    if (description.offset(entry_place(description, 0)).value == 't') {
+        return value.cast(raw.ptr(string)).value
+    }
 
-    text_of_rune(@cast(held.value))
+    let out = new_builder()
+
+    show(out, description, 0, value, false)
+
+    built(out)
+}
+
+/**
+ * Says what error a program's `main` gave, and ends the program with the code for
+ * failure. The compiler calls this from the function it starts such a program in.
+ */
+const main_failed = (box: raw.ptr(uint)): never {
+    write_to(standard_error, "error: ")
+    write_to(standard_error, text_of(box))
+    write_to(standard_error, "\n")
+
+    system_exit(panic_code)
 }
 
 /** Prints what a box holds to standard output, as `@print` does. */
@@ -253,4 +704,224 @@ const pop = (found: raw.ptr(array), item_size: uint): ?raw.ptr(u8) {
     found.value.length = held.length - 1
 
     some(items.offset((held.length - 1) * size))
+}
+
+/** A text as C takes one: its bytes in a new block, with a zero byte after them. */
+const c_text = (text: string): raw.ptr(u8) {
+    let size: uint = @cast(text.len())
+    let block = allocate(size + 1)
+    let _ = system_copy(block, raw.bytes(text), size)
+
+    block.offset(text.len()).value = 0
+
+    block
+}
+
+/** A text that C gave, which ends at its first zero byte. */
+const text_from_c = (bytes: raw.ptr(u8)): string {
+    raw.text(bytes, @cast(system_length(bytes)))
+}
+
+/** The numbers the system gives for the failures that `std.files` names. */
+const no_such_file: i32 = 2
+const not_permitted: i32 = 1
+const no_access: i32 = 13
+const is_a_folder: i32 = 21
+const is_there_already: i32 = 17
+
+/**
+ * Why the last call of the system failed, as `host` says it: one of the three
+ * names `std.files` knows, or else what the system itself says of the failure.
+ */
+const reason = (): string {
+    let code = system_error().value
+
+    if (code == no_such_file) return "not_found"
+    if (code == not_permitted or code == no_access) return "permission_denied"
+    if (code == is_a_folder) return "is_directory"
+
+    text_from_c(system_error_text(code))
+}
+
+/** The bytes read from a file, and the room they are in. */
+const file_bytes = record {
+    bytes: raw.ptr(u8),
+    length: int,
+    capacity: int
+}
+
+/** How many bytes are asked of a file at first. The room doubles while it is filled. */
+const first_read: uint = 65536
+
+/** Reads every byte of a file. */
+const read_file = (path: string): file_bytes!string {
+    let file = system_open(c_text(path), c_text("r")) or return err(reason())
+    var capacity = first_read
+    var bytes = allocate(capacity)
+    var length: uint = 0
+
+    while (true) {
+        let place: int = @cast(length)
+
+        length = length + system_read(bytes.offset(place), 1, capacity - length, file)
+
+        // A read that does not fill the room reached the end, or failed.
+        if (length < capacity) break
+
+        let larger = allocate(capacity * 2)
+        let _ = system_copy(larger, bytes, length)
+
+        bytes = larger
+        capacity = capacity * 2
+    }
+
+    if (system_failed(file) != 0) {
+        let why = reason()
+        let _ = system_close(file)
+
+        return err(why)
+    }
+
+    let _ = system_close(file)
+
+    ok({bytes, length = @cast(length), capacity = @cast(capacity)})
+}
+
+/** Writes bytes as the whole of a file, which is made if it is not there. */
+const write_file = (path: string, bytes: raw.ptr(u8), count: uint): void!string {
+    let file = system_open(c_text(path), c_text("w")) or return err(reason())
+
+    if (system_put(bytes, 1, count, file) != count) {
+        let why = reason()
+        let _ = system_close(file)
+
+        return err(why)
+    }
+
+    if (system_close(file) != 0) return err(reason())
+
+    ok(void)
+}
+
+/** Where the first item a view shows is. */
+const start_of = (bytes: []u8): raw.ptr(u8) {
+    var kept = bytes
+
+    // A view is the address of its first item, then how many there are.
+    raw.address_of(var kept).cast(raw.ptr(raw.ptr(u8))).value
+}
+
+/** `host.read_text`: the text of a file. */
+const host_read_text = (path: string): string!string {
+    match (read_file(path)) {
+        ok(found) => ok(raw.text(found.bytes, found.length)),
+        err(why) => err(why)
+    }
+}
+
+/** `host.read_bytes`: the bytes of a file, in an array that grows. */
+const host_read_bytes = (path: string): [..]u8!string {
+    match (read_file(path)) {
+        ok(found) => {
+            var made: [..]u8 = {}
+
+            // The array is given the room the bytes were read into.
+            let kept = raw.address_of(var made).cast(raw.ptr(raw.ptr(array))).value
+
+            kept.value = {
+                items = some(found.bytes),
+                length = found.length,
+                capacity = found.capacity
+            }
+
+            ok(made)
+        },
+        err(why) => err(why)
+    }
+}
+
+/** `host.write_text`: makes a text the whole of a file. */
+const host_write_text = (path: string, text: string): void!string {
+    write_file(path, raw.bytes(text), @cast(text.len()))
+}
+
+/** `host.write_bytes`: makes bytes the whole of a file. */
+const host_write_bytes = (path: string, bytes: []u8): void!string {
+    write_file(path, start_of(bytes), @cast(bytes.len()))
+}
+
+/** What may be done with a program's file: its owner anything, others read and run. */
+const program_mode: u16 = 493
+
+/**
+ * `host.write_program`: writes bytes as a file that can be run. The system keeps
+ * what it knows of a signed program with the file itself, so a program is written
+ * as a new file, never over the old one.
+ */
+const host_write_program = (path: string, bytes: []u8): void!string {
+    let _ = system_remove(c_text(path))
+
+    write_file(path, start_of(bytes), @cast(bytes.len())) catch (why) {
+        return err(why)
+    }
+
+    if (system_set_mode(c_text(path), program_mode) != 0) return err(reason())
+
+    ok(void)
+}
+
+/** What may be done with a new folder, before the user's own limits are applied. */
+const folder_mode: u16 = 511
+
+/** Makes one folder. That it is there already is not a failure. */
+const make_one_folder = (path: string): void!string {
+    if (system_make_folder(c_text(path), folder_mode) == 0) return ok(void)
+    if (system_error().value == is_there_already) return ok(void)
+
+    err(reason())
+}
+
+/** `host.make_folder`: makes a folder, and each folder above it that is not there. */
+const host_make_folder = (path: string): void!string {
+    for (place in 1..path.len()) {
+        if (path[place] != '/') continue
+
+        make_one_folder(path[0..place]) catch (why) {
+            return err(why)
+        }
+    }
+
+    make_one_folder(path)
+}
+
+/** `host.arguments`: what the program was given on its command line, after its name. */
+const host_arguments = (): []string {
+    let count: int = system_argument_count().value
+    let given = system_arguments().value
+    var found: [..]string = {}
+
+    for (place in 1..count) {
+        found.push(text_from_c(given.offset(place).value))
+    }
+
+    found
+}
+
+/** The most bytes the path of a program is asked for. */
+const longest_path: u32 = 4096
+
+/** `host.path`: where the program that is running is kept. */
+const host_path = (): string {
+    let room: uint = longest_path
+    let block = allocate(room)
+    var size = longest_path
+
+    if (system_program_path(block, raw.address_of(var size)) != 0) return ""
+
+    text_from_c(block)
+}
+
+/** `host.exit`: ends the program with an exit code. Nothing deferred runs. */
+const host_exit = (code: int): never {
+    system_exit(@cast(code))
 }

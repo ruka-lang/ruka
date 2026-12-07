@@ -217,7 +217,9 @@ test("the tool builds a file into a program in .ruka/build", () => {
 		if (process.platform === "darwin" && process.arch === "arm64") {
 			const ran = spawnSync(program, [], { encoding: "utf8", timeout: 10_000 });
 
-			expect(ran.stdout).toBe("the answer is 42\n");
+			expect(ran.stdout).toBe(
+				'the answer is 42\nhalves {first = 20, second = some("twenty")}\n'
+			);
 			expect(ran.status).toBe(42);
 		}
 	} finally {

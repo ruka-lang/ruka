@@ -34,6 +34,7 @@
 const std = @import("std")
 const arm = @import("arm.ruka")
 const check = @import("check.ruka")
+const describe = @import("describe.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
 const names = @import("names.ruka")
@@ -1224,20 +1225,6 @@ const emit_in_place (var self: emitter) = (
     false
 }
 
-/**
- * What the first word of a box says of a value of a type, as the runtime reads it,
- * or `none` for a type that cannot be put in a box yet.
- */
-const box_kind (self: emitter) = (found: type_id): ?u64 {
-    match (self.program.types.kind_of(found)) {
-        type_kind.text => some(0),
-        integer(parts) => if (parts.is_signed) some(1) else some(2),
-        type_kind.boolean => some(3),
-        type_kind.character => some(4),
-        else => none
-    }
-}
-
 /** Calls a function of the runtime with what is in the registers already. */
 const call_runtime_directly (var self: emitter) = (name: string): bool {
     match (self.runtime_function(name)) {
@@ -1255,9 +1242,9 @@ const call_runtime_directly (var self: emitter) = (name: string): bool {
 }
 
 /**
- * Puts a value in a new box, and leaves the address of the box in `x0`. A box is a
- * word that says what kind of value it holds, then the value: a string as its two
- * words, and anything else made up to one word.
+ * Puts a value in a new box, and leaves the address of the box in `x0`. A box is
+ * the address of a description of the value's type, which the runtime reads, then
+ * the value as it is stored anywhere else.
  */
 const box (var self: emitter) = (value: operand) {
     let held_as = match (value) {
@@ -1276,12 +1263,22 @@ const box (var self: emitter) = (value: operand) {
         else => {}
     }
 
-    let kind = match (self.box_kind(held_as)) {
-        some(found) => found,
-        none => {
+    let description = match (describe.of(var self.layouts, held_as)) {
+        ok(written) => self.texts.intern(written),
+        err(problem) => {
             let printed = self.program.types.print(held_as)
+            let inside = self.program.types.print(problem)
 
-            self.fail("it prints a value of type {printed}, which cannot be turned into text yet")
+            if (problem == held_as) {
+                self.fail(
+                    "it prints a value of type {printed}, which cannot be turned into text yet"
+                )
+            } else {
+                self.fail(
+                    "it prints a value of type {printed}, and the {inside} in it " +
+                        "cannot be turned into text yet"
+                )
+            }
 
             return
         }
@@ -1294,7 +1291,8 @@ const box (var self: emitter) = (value: operand) {
     if (not self.call_runtime_directly("allocate")) return
 
     // The working registers do not last through a call, so the block stays in `x0`.
-    self.load_number(kind, first)
+    self.add(code.text_page({target = first, text = description}))
+    self.add(code.text_in_page({target = first, text = description}))
     self.store_word(first, {base = 0, offset = 0})
 
     if (self.is_scalar(held_as)) {
@@ -3655,7 +3653,8 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "L0:\n" +
             "    movz x0, #24\n" +
             "    bl _runtime.allocate\n" +
-            "    movz x9, #0\n" +
+            "    adrp x9, text0@PAGE\n" +
+            "    add x9, x9, text0@PAGEOFF\n" +
             "    str x9, [x0]\n" +
             "    ldr x12, [sp]\n" +
             "    str x12, [x0, #8]\n" +
@@ -3665,7 +3664,8 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    bl _runtime.end_line\n" +
             "    movz x0, #16\n" +
             "    bl _runtime.allocate\n" +
-            "    movz x9, #2\n" +
+            "    adrp x9, text1@PAGE\n" +
+            "    add x9, x9, text1@PAGEOFF\n" +
             "    str x9, [x0]\n" +
             "    ldrb w9, [sp, #32]\n" +
             "    str x9, [x0, #8]\n" +
@@ -3678,6 +3678,9 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
     )?
+    // What the box says of each value is a text of the program.
+    std.check.equal(found.texts[0], "000007\nt\n")?
+    std.check.equal(found.texts[1], "000007\nu1\n")?
 }
 
 test "an array that grows is a pointer: its items and length are read through it" {

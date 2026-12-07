@@ -161,7 +161,67 @@ const program = (checked: []check.t): t {
         }
     }
 
+    state.add_run_main()
+
     {program = {types = state.store, functions = state.functions}, errors = state.errors}
+}
+
+/** The name of the function that runs a `main` that can fail. */
+const run_main_name = "runtime.run_main"
+
+/**
+ * Adds the function a program starts in when its `main` gives a result: it calls
+ * `main`, and gives the exit code 0 when that went well. When `main` gives an
+ * error, the runtime prints the error and ends the program with the code 1. A
+ * `main` that gives a number or nothing needs none of this, and is started as it is.
+ */
+const add_run_main (var self: lowerer) = () {
+    var found: ?linear.function_id = none
+
+    for (place in 0..self.functions.len()) {
+        if (self.functions[place].name == "main" and not self.functions[place].is_test) {
+            found = some(@cast(place))
+
+            break
+        }
+    }
+
+    let callee = found or return
+    let owner = self.functions[callee].result
+
+    match (self.store.kind_of(owner)) {
+        result(parts) => {},
+        else => return
+    }
+
+    // A `main` that could not be lowered, or that takes something, is left alone.
+    if (self.functions[callee].blocks.len() == 0) return
+    if (self.functions[callee].parameter_count != 0) return
+
+    self.begin(types.int_type)
+
+    let subject = self.new_temporary(owner)
+    let failed = self.new_block()
+
+    self.add(instruction.call({target = some(subject), callee, arguments = {}}))
+    self.continue_if(self.has_tag(operand.held(subject), 0, true), failed)
+    self.leave(instruction.give(operand.whole({magnitude = 0, is_negative = false})))
+    self.start(failed)
+
+    let problem = self.take_payload(operand.held(subject), owner, 1)
+    let boxed = self.call_runtime("box", {problem}, self.store.add(type_kind.anything))
+
+    self.call_runtime("main_failed", {boxed}, types.void_type)
+    self.leave(instruction.give(operand.whole({magnitude = 1, is_negative = false})))
+
+    self.functions.push({
+        name = run_main_name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = self.temporaries,
+        result = types.int_type,
+        blocks = self.blocks
+    })
 }
 
 /** A lowerer at the start of the first file. */
@@ -4548,5 +4608,37 @@ test "the addresses of a program's own data are taken, and a function from outsi
             "    t16 = payload t13, some\n" +
             "    t17 = copy t16\n" +
             "    jump block1"
+    )?
+}
+
+test "a main that can fail is run by a function that prints the error it gives" {
+    let source =
+        |"
+        | const main = (): void!string \{
+        |     err("no")
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function runtime.run_main(): int\n" +
+            "block0:\n" +
+            "    t0 = call main()\n" +
+            "    t1 = tag t0\n" +
+            "    t2 = equal t1, 0\n" +
+            "    branch t2, block2, block1\n" +
+            "block1:\n" +
+            "    t3 = payload t0, err\n" +
+            "    t4 = call runtime.box(t3)\n" +
+            "    call runtime.main_failed(t4)\n" +
+            "    return 1\n" +
+            "block2:\n" +
+            "    return 0"
+    )?
+
+    // A main that cannot fail is started as it is.
+    std.check.equal(
+        last_lowered("const main = (): int \{\n    7\n\}"),
+        "function main(): int\nblock0:\n    return 7"
     )?
 }
