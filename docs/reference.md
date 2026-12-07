@@ -52,7 +52,7 @@ Keywords cannot be used as names:
 
 `and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
 
-The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the constructors `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared.
+The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the constructors `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared. A tag of a variant cannot have one of these names either.
 
 ## The prelude
 
@@ -991,6 +991,17 @@ const shape = variant {
 ```
 
 A tag is constructed like a call, `circle(2.0)`, or written bare when it has no payload, `empty`. A record payload is an ordinary record literal: `rect({w = 2.0, h = 3.0})`. The tag resolves against the result location; `shape.circle(2.0)` names the type explicitly.
+
+A bare tag is tried only when no name in scope is spelled the same. A name in scope is always that name, so where a local `empty` is in scope the tag is written `shape.empty`:
+
+```ruka
+let empty = 0
+
+// error: expected a shape, found an int; write shape.empty
+let nothing: shape = empty
+```
+
+In a pattern a bare name is a tag when the matched value's variant has a tag of that name, and otherwise binds a new name. Names in scope play no part, since a pattern never reads a variable.
 
 ```ruka
 const area = (s: shape): f64 {

@@ -159,7 +159,7 @@ Left out: string and array helpers in `std`, since nothing needs one yet, and fi
 
 **Done when:** a first `src/compiler/scan.ruka` with tests runs under `bun main.ts test compiler`.
 
-Until the first of the tool's commands is built, `src/main.ruka` shows what the stages make of a file: `tokens <file>` prints its tokens and `tree <file>` its syntax tree. `src/compiler/` has `error.ruka`, `token.ruka`, `scan.ruka`, `tree.ruka` and `parse.ruka`. Bun tests run the scanner and the parser on Ruka files and compare what they find with what `source/scan.ts` and `source/parse.ts` find.
+Until the first of the tool's commands is built, `src/main.ruka` shows what the stages make of a file: `tokens <file>` prints its tokens and `tree <file>` its syntax tree. `src/compiler/` has `error.ruka`, `token.ruka`, `scan.ruka`, `tree.ruka`, `parse.ruka`, the tables `names.ruka` and `types.ruka`, and the first part of `check.ruka`. Bun tests run the scanner and the parser on Ruka files and compare what they find with what `source/scan.ts` and `source/parse.ts` find.
 
 ## Not in the interpreter
 

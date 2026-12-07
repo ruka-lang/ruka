@@ -330,6 +330,14 @@ Resolves every name to its declaration and gives every expression a type, follow
 
 Every declaration is checked, whether or not anything uses it.
 
+- **Names and types are tables.** `names.ruka` gives every distinct name a `name_id`, and `types.ruka` every distinct type a `type_id`. A type made of other types holds their ids.
+- **One walk, top down.** The checker walks each declaration once. It hands every expression what is wanted where its value goes: a type, any value, or no value at all. That is how a literal takes the type of its result location.
+- **A type not known yet is a variable.** Later code in the same declaration may decide it, which is how a later use types a local and a body types a parameter. When a declaration has been walked, a number that nothing decided takes its default, and a name whose type nothing decided is an error that asks for an annotation.
+- **Declarations at the top of a file are checked on demand,** the first time something needs their type, so their order does not matter. A function's type is known from its first line before its body is checked, so it may call itself; any other value that needs itself is an error.
+- **Nothing passes unchecked.** While the checker is being built, whatever it does not handle yet is reported as an error.
+
+Built so far, for one file on its own: numbers, booleans, text, operators, declarations, functions and calls, `if`, `while`, `return`, written types, `@cast` between numbers, records, variants and their tags, options and results with `?`, `!`, `or` and `catch`, `match`, patterns and tests. Still to come: arrays, ranges and `for`, labels, methods and associated functions, the methods of prelude types, named and `var` arguments, closures passed after a call, imports and more than one file, and visibility.
+
 Before self-hosting, a `const` holds only what needs no evaluation: a literal, a function, a type definition, or an import. Compile-time evaluation is added afterwards, and runs the linear form.
 
 ### Lower
