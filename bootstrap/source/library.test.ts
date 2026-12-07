@@ -168,6 +168,16 @@ describe("std.console", () => {
 	});
 });
 
+describe("std.console", () => {
+	test("a stream prints a value of any type as @println does", () => {
+		const run = program(
+			'    std.console.out.println(42)\n    std.console.out.print(\{1, 2\})\n    std.console.out.println("")'
+		);
+
+		expect(run.output).toBe("42\n{1, 2}\n");
+	});
+});
+
 describe("std.process", () => {
 	test("path gives where the tool is, which has std beside its folder", () => {
 		const run = program("    @println(std.process.path())");

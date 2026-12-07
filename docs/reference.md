@@ -300,7 +300,7 @@ sum(rgb)
 sum(xs[1..3])
 ```
 
-`xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. An index may be of any integer type. `xs.len()` is an `int`. `xs.pop()` removes the last element of a dynamic array and returns it as `?T`: `none` when the array is empty. A constant out-of-range index into a fixed array is a compile error.
+`xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. An index may be of any integer type. `xs.len()` is an `int`. `xs.pop()` removes the last element of a dynamic array and returns it as `?T`: `none` when the array is empty. `xs.clear()` removes every element of a dynamic array. `push`, `pop` and `clear` change the array, so they need one that is mutable. A constant out-of-range index into a fixed array is a compile error.
 
 ### Comprehensions
 
@@ -538,6 +538,8 @@ This keeps assignment apart from the other uses of `=`: naming an argument or a 
 - a variant with tag values and its backing integer type
 
 Invalid casts are compile errors, reported through `@error`.
+
+A `rune` casts to and from any integer type. `@cast(u32, 'A')` is `65`, and panics when the number does not fit in the target, as any integer cast does. `@cast(rune, 0x41)` is `'A'`, and panics when the number is not a Unicode scalar value: above `0x10FFFF`, or a surrogate. A `rune` does not cast to or from a float.
 
 A numeric cast keeps the value or panics; it never changes it quietly. Casting an integer to a type it does not fit in panics, as overflow does. Casting a float to an integer drops the fraction, toward zero, and panics when the result does not fit or the float is not a number. Cutting an integer down on purpose is the `truncate` method, which keeps the low bits:
 
@@ -837,6 +839,22 @@ const greet = (name: string) {
 
 `->` appears only in function *types*: `(int, int) -> int`.
 
+A function with no written return type gives what its last expression gives. When that expression is an `if` or a `match` whose branches do not agree on a type, the branches are not a value: the function gives `void` and what the branches give is dropped. Where a value is asked for, in a declaration or under a written return type, branches that do not agree are an error.
+
+```ruka
+// close: (bool) -> void
+const close = (is_done: bool) {
+    if (is_done) {
+        @println("done")
+    } else {
+        pending.pop()
+    }
+}
+
+// error: this branch gives a string, but the one before it gives an int
+let label = if (is_done) 1 else "pending"
+```
+
 ### Parameters
 
 A parameter without an annotation takes its type from how the function's body uses it. Call sites never decide a parameter's type, so a function's types do not depend on its callers. The rules are in [Parameter inference](#parameter-inference). Return types are inferred from the body; recursion may need an annotation.
@@ -991,6 +1009,12 @@ const shape = variant {
 ```
 
 A tag is constructed like a call, `circle(2.0)`, or written bare when it has no payload, `empty`. A record payload is an ordinary record literal: `rect({w = 2.0, h = 3.0})`. The tag resolves against the result location; `shape.circle(2.0)` names the type explicitly.
+
+Beside `==` or `!=`, a bare tag takes the type of the other side, so a value is compared with a tag without naming the type:
+
+```ruka
+if (s == empty) return 0.0
+```
 
 A bare tag is tried only when no name in scope is spelled the same. A name in scope is always that name, so where a local `empty` is in scope the tag is written `shape.empty`:
 

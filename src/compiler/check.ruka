@@ -187,6 +187,15 @@ const checker = record {
     /// The type the function being checked gives.
     return_type: type_id,
     is_in_function: bool,
+    /// Whether what is being checked is the last expression of a function's body.
+    is_tail: bool,
+    /// Whether the function being checked has no written return type. Branches at
+    /// its end that disagree make it give nothing, where anywhere else they are an
+    /// error.
+    tail_is_loose: bool,
+    /// Whether the function being checked gives a result with no value, as `!void`
+    /// is. Its body may end without one, which is `ok(void)`.
+    tail_may_end: bool,
     errors: [..]error.t
 }
 
@@ -297,6 +306,9 @@ const new_checker = (files: []load.source_file): checker {
         loop_depth = 0,
         return_type = types.void_type,
         is_in_function = false,
+        is_tail = false,
+        tail_is_loose = false,
+        tail_may_end = false,
         errors = first.errors
     }
 }
@@ -641,6 +653,12 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
     let to = self.resolve(wanted)
 
     if (from == types.never_type) return true
+
+    // Only the host's functions take a value of any type.
+    match (self.store.kind_of(to)) {
+        type_kind.anything => return true,
+        else => {}
+    }
 
     match (self.store.kind_of(from)) {
         integer(source) => match (self.store.kind_of(to)) {
@@ -1328,10 +1346,28 @@ const code_point_of = (text: string): u64 {
 
 /** Checks an expression, and gives the type it has where its value goes. */
 const check (var self: checker) = (id: node_id, wanted: expectation): type_id {
+    let outer_tail = self.is_tail
+
+    // Only a block and the branches of an `if` or a `match` end where they do.
+    let carries_tail = match (self.tree.nodes[id]) {
+        block(found) => true,
+        if_expression(found) => true,
+        match_expression(found) => true,
+        else => false
+    }
+
+    if (not carries_tail) {
+        self.is_tail = false
+    }
+
     let found = self.infer(id, wanted)
 
+    self.is_tail = outer_tail
+
     let checked = match (wanted) {
-        exactly(expected) => self.accept(id, found, expected),
+        exactly(expected) =>
+            if (outer_tail and self.ends_without_result(found)) expected
+            else self.accept(id, found, expected),
         else => found
     }
 
@@ -1656,6 +1692,42 @@ const join (var self: checker) = (
     types.unknown_type
 }
 
+/**
+ * Checks the two sides of `==` or `!=`. A bare tag on one side takes the type of the
+ * variant on the other, as in `kind == right_brace`.
+ */
+const check_compared (var self: checker) = (left: node_id, right: node_id): operand_types {
+    if (self.may_be_bare_tag(right) and not self.may_be_bare_tag(left)) {
+        let left_type = self.check(left, expectation.anything)
+
+        return {left = left_type, right = self.check(right, self.beside_variant(left_type))}
+    }
+
+    if (self.may_be_bare_tag(left)) {
+        let right_type = self.check(right, expectation.anything)
+
+        return {left = self.check(left, self.beside_variant(right_type)), right = right_type}
+    }
+
+    self.check_operands(left, right, expectation.anything)
+}
+
+/** Whether a node is a name that nothing in scope has, which a bare tag is. */
+const may_be_bare_tag (var self: checker) = (id: node_id): bool {
+    match (self.tree.nodes[id]) {
+        name(literal) => self.lookup(self.store.names.intern(self.text_of(literal))) == none,
+        else => false
+    }
+}
+
+/** What is wanted of a bare tag written beside a value of the type `other`. */
+const beside_variant (self: checker) = (other: type_id): expectation {
+    match (self.store.kind_of(self.resolve(other))) {
+        variant_of(place) => expectation.exactly(other),
+        else => expectation.anything
+    }
+}
+
 /** The types of the two operands of an operator. */
 const operand_types = record {
     left: type_id,
@@ -1759,7 +1831,7 @@ const check_binary (var self: checker) = (
             types.bool_type
         },
         token_kind.equal_equal or token_kind.bang_equal => {
-            let operands = self.check_operands(left, right, expectation.anything)
+            let operands = self.check_compared(left, right)
             let left_type = operands.left
             let right_type = operands.right
 
@@ -1895,6 +1967,7 @@ const check_call (var self: checker) = (
 
     let parts = match (self.store.kind_of(callee_type)) {
         function(found) => found,
+        type_kind.equality_check => return self.check_equality(id, given),
         type_kind.unknown => {
             for (argument in given) self.check_argument(argument, expectation.anything)
 
@@ -2114,10 +2187,40 @@ const check_cast (var self: checker) = (
         }
     }
 
-    // Only the casts between numbers are handled so far.
-    if (not self.is_numeric(found) or not self.is_numeric(target)) return self.not_handled(id)
+    if (self.is_numeric(found) and self.is_numeric(target)) return target
 
-    target
+    let from = self.resolve(found)
+    let to = self.resolve(target)
+
+    if (from == types.unknown_type or to == types.unknown_type) return target
+
+    // A rune is the number of its character, and an integer may be one.
+    if (from == types.rune_type and self.is_integer(to)) return target
+    if (to == types.rune_type and self.is_integer(from)) return target
+
+    // A variant with tag values is stored as its backing type.
+    if (self.is_backing_of(from, to) or self.is_backing_of(to, from)) return target
+
+    // The casts between records, and between a type and its copies, are not handled.
+    match (self.store.kind_of(from)) {
+        record_of(place) => return self.not_handled(id),
+        else => {}
+    }
+
+    self.fail(id, "{self.describe(from)} cannot be converted to {self.describe(to)}")
+
+    types.unknown_type
+}
+
+/** Whether `backing` is the integer type that the variant `made` stores its tags as. */
+const is_backing_of (self: checker) = (backing: type_id, made: type_id): bool {
+    match (self.store.kind_of(made)) {
+        variant_of(place) => match (self.store.variants[place].backing) {
+            some(stored) => stored == backing,
+            none => false
+        },
+        else => false
+    }
 }
 
 /** The type an expression names, where a type is written as a value. */
@@ -2135,6 +2238,22 @@ const type_of_value (var self: checker) = (id: node_id): type_id {
     }
 }
 
+/**
+ * Whether a value at the end of a function that gives `!void` stands for the body
+ * ending without a result: anything but a result, which is dropped as it is at the
+ * end of a function that gives `void`.
+ */
+const ends_without_result (self: checker) = (found: type_id): bool {
+    if (not self.tail_may_end) return false
+
+    match (self.store.kind_of(self.resolve(found))) {
+        result(parts) => false,
+        variable(number) => false,
+        type_kind.unknown => false,
+        else => true
+    }
+}
+
 /** Checks the statements of a block. Its value is that of its last statement. */
 const check_block (var self: checker) = (statements: node_range, wanted: expectation): type_id {
     let depth = self.visible.len()
@@ -2144,8 +2263,14 @@ const check_block (var self: checker) = (statements: node_range, wanted: expecta
     for (place in 0..items.len()) {
         let is_last = place == items.len() - 1
         let statement_wanted = if (is_last) wanted else expectation.discarded
+        let outer_tail = self.is_tail
+
+        if (not is_last) {
+            self.is_tail = false
+        }
 
         found = self.check(items[place], statement_wanted)
+        self.is_tail = outer_tail
 
         if (statement_wanted == expectation.discarded) {
             self.refuse_unused_result(items[place], found)
@@ -2278,13 +2403,21 @@ const branch_expectation (self: checker) = (wanted: expectation): expectation {
  * The one type two branches give, where `second` is the type of the branch at
  * `id`. A branch that leaves, with `return` or the like, gives no value to disagree.
  */
-const join_branches (var self: checker) = (id: node_id, first: type_id, second: type_id): type_id {
+const join_branches (var self: checker) = (
+    id: node_id,
+    first: type_id,
+    second: type_id,
+    is_tail: bool
+): type_id {
     if (self.resolve(first) == types.never_type) return second
     if (self.resolve(second) == types.never_type) return first
-
     if (self.unify(first, second)) return first
     if (self.converts(second, first)) return first
     if (self.converts(first, second)) return second
+
+    // At the end of a function with no written return type, branches that do not
+    // agree are not a value, and the function gives nothing.
+    if (is_tail) return types.void_type
 
     self.fail(
         id,
@@ -2303,8 +2436,11 @@ const check_if (var self: checker) = (
 ): type_id {
     // The names a pattern in the test declares are in scope in the first branch only.
     let depth = self.visible.len()
+    let is_tail = self.is_tail
 
+    self.is_tail = false
     self.check_condition(condition)
+    self.is_tail = is_tail
 
     let other = match (otherwise) {
         some(found) => found,
@@ -2325,7 +2461,7 @@ const check_if (var self: checker) = (
 
     if (wanted == expectation.discarded) return types.void_type
 
-    self.join_branches(other, first, second)
+    self.join_branches(other, first, second, is_tail and self.tail_is_loose)
 }
 
 /** Checks `return` against what the function gives. */
@@ -2423,12 +2559,28 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     let outer_return = self.return_type
     let outer_in_function = self.is_in_function
     let outer_loop_depth = self.loop_depth
+    let outer_tail = self.is_tail
     let depth = self.visible.len()
 
     // A function cannot break out of a loop around it.
     self.return_type = result
     self.is_in_function = true
     self.loop_depth = 0
+
+    let outer_loose = self.tail_is_loose
+    let outer_may_end = self.tail_may_end
+
+    self.is_tail = true
+
+    self.tail_is_loose = match (self.store.kind_of(self.resolve(result))) {
+        variable(number) => true,
+        else => false
+    }
+
+    self.tail_may_end = match (self.store.kind_of(self.resolve(result))) {
+        result(found) => self.resolve(found.value) == types.void_type,
+        else => false
+    }
 
     for (parameter in self.tree.children(parts.parameters)) {
         if (some(made) = self.references[parameter]) {
@@ -2438,11 +2590,7 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
 
     // A function that gives nothing may end in an expression, whose value is dropped.
     // One that gives `!void` gives `ok(void)` when it reaches its end.
-    let gives_nothing = match (self.store.kind_of(self.resolve(result))) {
-        type_kind.nothing => true,
-        result(found) => self.resolve(found.value) == types.void_type,
-        else => false
-    }
+    let gives_nothing = self.resolve(result) == types.void_type
 
     let body_wanted = if (gives_nothing) expectation.discarded else expectation.exactly(result)
 
@@ -2453,6 +2601,9 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     self.return_type = outer_return
     self.is_in_function = outer_in_function
     self.loop_depth = outer_loop_depth
+    self.is_tail = outer_tail
+    self.tail_is_loose = outer_loose
+    self.tail_may_end = outer_may_end
 }
 
 /** The type a type written in source stands for. */
@@ -2804,13 +2955,13 @@ const check_catch (var self: checker) = (
     let parts = match (self.store.kind_of(operand_type)) {
         result(found) => found,
         type_kind.unknown => {
-            self.check(body, expectation.anything)
+            self.check_catch_body(id, error_name, body)
 
             return types.unknown_type
         },
         else => {
             self.fail(operand, "catch handles a result, but this is {self.describe(operand_type)}")
-            self.check(body, expectation.anything)
+            self.check_catch_body(id, error_name, body)
 
             return types.unknown_type
         }
@@ -2834,7 +2985,14 @@ const check_match (var self: checker) = (
     arms: node_range,
     wanted: expectation
 ): type_id {
+    let is_tail = self.is_tail
+
+    self.is_tail = false
+
     let subject_type = self.resolve(self.check(subject, expectation.anything))
+
+    self.is_tail = is_tail
+
     let branch_wanted = self.branch_expectation(wanted)
     let covered_before = self.covered.len()
     var handles_everything = false
@@ -2856,7 +3014,9 @@ const check_match (var self: checker) = (
 
         // An arm with a guard may turn a value down, so it handles nothing for sure.
         if (some(guard) = parts.guard) {
+            self.is_tail = false
             self.check(guard, expectation.exactly(types.bool_type))
+            self.is_tail = is_tail
             always_matches = false
 
             while (self.covered.len() > covered_at) self.covered.pop()
@@ -2872,7 +3032,9 @@ const check_match (var self: checker) = (
         self.node_types[arm_id] = body_type
 
         if (wanted != expectation.discarded) {
-            found = self.join_branches(parts.body, found, body_type)
+            let drops_values = is_tail and self.tail_is_loose
+
+            found = self.join_branches(parts.body, found, body_type, drops_values)
         }
     }
 
@@ -3259,11 +3421,16 @@ const check_test (var self: checker) = (id: node_id) {
     self.visible = {}
     self.return_type = self.store.add(type_kind.result({value = types.void_type, error = failure}))
     self.is_in_function = true
+    self.is_tail = true
+    self.tail_is_loose = false
+    self.tail_may_end = true
 
-    self.check(parts.body, expectation.discarded)
+    self.check(parts.body, expectation.exactly(self.return_type))
     self.settle(variables_before, literals_before)
 
     self.is_in_function = false
+    self.is_tail = false
+    self.tail_may_end = false
 }
 
 /** A member of a type: a method, or an associated function or constant. */
@@ -3493,6 +3660,7 @@ const check_field (var self: checker) = (id: node_id, target: node_id, name: tok
     match (self.store.kind_of(target_type)) {
         meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
         module(home) => return self.module_member(id, home, text),
+        type_kind.host_module => return self.host_member(id, text),
         variable(number) => {
             self.fail_with_help(
                 target,
@@ -3643,6 +3811,12 @@ const prelude_method (var self: checker) = (
         self.require_mutable(target)
 
         return some(self.store.function({}, maybe))
+    }
+
+    if (text == "clear") {
+        self.require_mutable(target)
+
+        return some(self.store.function({}, types.void_type))
     }
 
     none
@@ -4122,10 +4296,19 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
         }
     }
 
-    // `host` is the layer under std, which the checker does not know yet.
-    if (written == "host") return self.not_handled(id)
+    let importer = self.units[self.current].path
 
-    let target = load.resolve(self.units[self.current].path, written)
+    if (written == "host") {
+        let is_standard = importer.len() > 4 and importer[0..4] == "std:"
+
+        if (is_standard) return self.store.add(type_kind.host_module)
+
+        self.fail(id, "host is the layer under std, and only std imports it")
+
+        return types.unknown_type
+    }
+
+    let target = load.resolve(importer, written)
 
     for (place in 0..self.units.len()) {
         if (self.units[place].path == target) {
@@ -4209,6 +4392,94 @@ const refuse_private_member (var self: checker) = (id: node_id, found: member): 
     self.fail(id, "{name} is private to {self.units[declared.file].path}")
 
     true
+}
+
+/**
+ * Checks the body of a `catch` whose operand is not a result, which has been
+ * reported. The name it binds is still declared, so that its uses are not errors too.
+ */
+const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id, body: node_id) {
+    let depth = self.visible.len()
+
+    if (some(name) = error_name) {
+        self.visible.push(self.declare(id, id, name, types.unknown_type, false, false))
+    }
+
+    self.check(body, expectation.anything)
+    self.leave(depth)
+}
+
+/**
+ * A function of `host`, the layer under std that the interpreter and the runtime
+ * each provide. Its functions are listed in docs/toolchain.md, and are known here by
+ * name because nothing declares them in Ruka.
+ */
+const host_member (var self: checker) = (id: node_id, text: string): type_id {
+    let string_type = types.string_type
+    let bytes = self.store.add(type_kind.dynamic_array(self.store.integer(8, false)))
+    let byte_view = self.store.add(type_kind.view(self.store.integer(8, false)))
+    let nothing_or_reason = self.failing_with_reason(types.void_type)
+
+    if (text == "read_text") {
+        return self.store.function({string_type}, self.failing_with_reason(string_type))
+    }
+
+    if (text == "read_bytes") {
+        return self.store.function({string_type}, self.failing_with_reason(bytes))
+    }
+
+    if (text == "write_text") {
+        return self.store.function({string_type, string_type}, nothing_or_reason)
+    }
+
+    if (text == "write_bytes") {
+        return self.store.function({string_type, byte_view}, nothing_or_reason)
+    }
+
+    if (text == "write") {
+        let any_value = self.store.add(type_kind.anything)
+
+        return self.store.function({types.int_type, any_value}, types.void_type)
+    }
+
+    if (text == "arguments") {
+        return self.store.function({}, self.store.add(type_kind.view(string_type)))
+    }
+
+    if (text == "path") return self.store.function({}, string_type)
+    if (text == "exit") return self.store.function({types.int_type}, types.never_type)
+    if (text == "check_equal") return self.store.add(type_kind.equality_check)
+
+    self.fail(id, "host has nothing named {text}")
+
+    types.unknown_type
+}
+
+/** A result that holds `value`, or the host's reason for a failure as a string. */
+const failing_with_reason (var self: checker) = (value: type_id): type_id {
+    self.store.add(type_kind.result({value, error = types.string_type}))
+}
+
+/**
+ * Checks a call of `std.check.equal`, which takes two values of one type, whatever
+ * that type is. It is the host's until Ruka has generic functions to write it with.
+ */
+const check_equality (var self: checker) = (id: node_id, given: []node_id): type_id {
+    let outcome = self.failing_with_reason(types.void_type)
+
+    if (given.len() != 2) {
+        self.fail(id, "std.check.equal takes the value found and the value expected")
+
+        for (argument in given) self.check_argument(argument, expectation.anything)
+
+        return outcome
+    }
+
+    let found = self.check(self.argument_value(given[0]), expectation.anything)
+
+    self.check(self.argument_value(given[1]), expectation.exactly(found))
+
+    outcome
 }
 
 /** The declarations of a file with their types, one to a line. */
@@ -4473,7 +4744,7 @@ test "if gives the type of its branches" {
         "pick: (bool, u8, u16) -> u16\nflag: bool\na: u8\nb: u16"
     )?
     std.check.equal(
-        messages("const pick = (flag: bool) \{\n    if (flag) 1 else \"two\"\n\}"),
+        messages("const pick = (flag: bool) \{\n    let one = if (flag) 1 else \"two\"\n\}"),
         "this branch gives a string, but the one before it gives a number\n"
     )?
     std.check.equal(
@@ -4891,7 +5162,10 @@ test "the mistakes of match arms" {
     let head = shape_source + "const f = (s: shape, flag: bool) \{\n    match "
 
     std.check.equal(
-        messages(head + "(flag) \{ true => 1, false => \"no\" \}\n\}"),
+        messages(
+            shape_source +
+                "const f = (flag: bool) \{\n    let one = match (flag) \{ true => 1, false => \"no\" \}\n\}"
+        ),
         "this branch gives a string, but the one before it gives a number\n"
     )?
     std.check.equal(
@@ -5510,4 +5784,213 @@ test "a type of another file is named through the file" {
         "counter: file\nbusy: kind\nload: (kind) -> int\nstate: kind\namount: int"
     )?
     std.check.equal(messages_of(checked[0]), "")?
+}
+
+test "a function that ends in branches that disagree gives nothing" {
+    let source =
+        |"
+        | const f = (flag: bool, xs: [..]int) \{
+        |     var items = xs
+        |
+        |     if (flag) \{
+        |         @println("none")
+        |     \} else \{
+        |         items.pop()
+        |     \}
+        | \}
+        |
+        | const g = (n: int) \{
+        |     match (n) \{
+        |         0 => "zero",
+        |         1 => 1,
+        |         else => \{\}
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        checked(source),
+        "f: (bool, [..]int) -> void\nflag: bool\nxs: [..]int\nitems: [..]int\n" +
+            "g: (int) -> void\nn: int"
+    )?
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = (flag: bool) \{\n    let x = if (flag) 1 else \"a\"\n\}"),
+        "this branch gives a string, but the one before it gives a number\n"
+    )?
+    std.check.equal(
+        messages("const f = (flag: bool): int \{\n    if (flag) 1 else \"a\"\n\}"),
+        "expected an int, found a string\n"
+    )?
+    std.check.equal(
+        messages("const f = (flag: bool) \{\n    if (flag) 1 else 2\n\}\nconst a: string = f(true)"),
+        "expected a string, found an int\n"
+    )?
+}
+
+test "a bare tag beside == takes the type of the other side" {
+    let source = shape_source +
+        |"
+        | const f = (s: shape) \{
+        |     s == empty or empty != s
+        | \}
+        |"
+
+    std.check.equal(checked(source), "shape: type\nf: (shape) -> bool\ns: shape")?
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(shape_source + "const f = (s: shape, empty: int) \{\n    s == empty\n\}"),
+        "== needs both sides to have the same type, but the left is a shape and the right is an int\n"
+    )?
+    std.check.equal(
+        messages(shape_source + "const f = (s: shape) \{\n    s == square\n\}"),
+        "nothing here is named square\n"
+    )?
+}
+
+test "clear empties a dynamic array that can be changed" {
+    let source = "const f = () \{\n    var xs = \{1, 2\}\n    xs.clear()\n\}"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        messages("const f = (xs: [..]int) \{\n    xs.clear()\n\}"),
+        "xs cannot be changed\n"
+    )?
+}
+
+test "the name catch binds is declared whatever is caught" {
+    std.check.equal(
+        messages("const f = () \{\n    missing() catch (code) \{\n        code\n    \}\n\}"),
+        "nothing here is named missing\n"
+    )?
+}
+
+test "std reaches the host, whose functions the checker knows" {
+    let library =
+        |"
+        | const host = @import("host")
+        |
+        | const equal = host.check_equal
+        |
+        | const show = (value) \{
+        |     host.write(1, value)
+        | \}
+        |
+        | const read = (path: string) \{
+        |     host.read_text(path)
+        | \}
+        |
+        | const stop = (code: u8) \{
+        |     host.exit(code)
+        | \}
+        |
+        | const wrong = host.missing
+        |"
+
+    let main =
+        |"
+        | const std = @import("std")
+        | const host = @import("host")
+        |
+        | const main = () \{
+        |     std.show(1)
+        |     std.show("text")
+        | \}
+        |
+        | test "checks" \{
+        |     std.equal(1 + 1, 2)?
+        |     std.equal("a", 1)?
+        |     std.equal(1)?
+        | \}
+        |"
+
+    let checked = check_sources({"main.ruka", main, "std:root.ruka", library})
+
+    std.check.equal(
+        checked[1].print(),
+        "host: host\nequal: (value, value) -> !void\nshow: (any) -> void\nvalue: any\n" +
+            "read: (string) -> string!string\npath: string\nstop: (u8) -> never\ncode: u8\n" +
+            "wrong: unknown"
+    )?
+    std.check.equal(messages_of(checked[1]), "host has nothing named missing\n")?
+    std.check.equal(
+        messages_of(checked[0]),
+        "host is the layer under std, and only std imports it\n" +
+            "expected a string, found a number\n" +
+            "std.check.equal takes the value found and the value expected\n"
+    )?
+}
+
+test "a body that gives !void ends with a result or without one" {
+    let source = fallible_source +
+        |"
+        | const save = (text: string): void!string \{
+        |     parse(text) catch (problem) \{
+        |         return err(problem)
+        |     \}
+        |
+        |     ok(void)
+        | \}
+        |
+        | const report = (flag: bool): !void \{
+        |     if (flag) \{
+        |         @println("fine")
+        |     \} else \{
+        |         err("bad")
+        |     \}
+        | \}
+        |
+        | const count = (xs: [..]int): !void \{
+        |     xs.len()
+        | \}
+        |
+        | test "ends in a check" \{
+        |     save("1")
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(fallible_source + "const f = (): !void \{\n    parse(\"1\")\n\}"),
+        "expected !void, found int!string\n"
+    )?
+}
+
+test "a cast converts a rune or a tag to and from its number" {
+    let source =
+        |"
+        | const opcode = variant(u8) \{load = 1, halt = 0xFF\}
+        |
+        | const f = (code_point: u32, letter: rune, byte: u8) \{
+        |     let made = @cast(rune, code_point)
+        |     let number: u32 = @cast(letter)
+        |     let stored: u8 = @cast(opcode.halt)
+        |     let read = @cast(opcode, byte)
+        | \}
+        |"
+
+    std.check.equal(
+        checked(source),
+        "opcode: type\nf: (u32, rune, u8) -> void\ncode_point: u32\nletter: rune\nbyte: u8\n" +
+            "made: rune\nnumber: u32\nstored: u8\nread: opcode"
+    )?
+    std.check.equal(messages(source), "")?
+
+    let head = "const opcode = variant(u8) \{load = 1\}\nconst f = (letter: rune, wide: u16) \{\n    "
+
+    std.check.equal(
+        messages(head + "@cast(f64, letter)\n\}"),
+        "a rune cannot be converted to an f64\n"
+    )?
+    std.check.equal(
+        messages(head + "@cast(opcode, wide)\n\}"),
+        "a u16 cannot be converted to an opcode\n"
+    )?
+    std.check.equal(
+        messages(head + "@cast(string, wide)\n\}"),
+        "a u16 cannot be converted to a string\n"
+    )?
 }

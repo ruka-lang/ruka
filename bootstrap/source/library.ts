@@ -14,7 +14,14 @@ import { posix } from "node:path";
 import { binaryOperation, makeArray } from "./data.ts";
 import { integerType } from "./numbers.ts";
 import type { Node } from "./syntax.ts";
-import { itemsOf, RuntimeError, showInside, voidValue, type Value } from "./values.ts";
+import {
+	itemsOf,
+	RuntimeError,
+	show,
+	showInside,
+	voidValue,
+	type Value
+} from "./values.ts";
 
 /**
  * Why a file operation failed: `not_found`, `permission_denied` or `is_directory`,
@@ -210,11 +217,21 @@ export function hostLibrary(host: Host): Value {
 			}
 		),
 
-		write: hostFunction("write", ["int", "string"], ([handle, written]) => {
-			host.write(handle?.kind === "int" ? Number(handle.value) : 1, stringOf(written));
+		write: {
+			kind: "builtin",
+			name: "write",
+			call: (values, node) => {
+				const [handle, written] = values;
 
-			return voidValue;
-		}),
+				if (values.length !== 2 || handle?.kind !== "int" || written === undefined) {
+					throw new RuntimeError("host.write was given the wrong arguments", node);
+				}
+
+				host.write(Number(handle.value), show(written));
+
+				return voidValue;
+			}
+		},
 
 		arguments: hostFunction("arguments", [], () =>
 			makeArray("dynamic", host.arguments.map(text), { kind: "string" })

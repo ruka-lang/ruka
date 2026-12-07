@@ -257,13 +257,15 @@ Those functions are the package `host`, which only the files of `std` may import
 | --- | --- |
 | `host.read_text(path)`, `host.read_bytes(path)` | a file as a `string` or a `[..]u8`, or an `err` holding the reason |
 | `host.write_text(path, text)`, `host.write_bytes(path, bytes)` | `ok(void)`, or an `err` holding the reason |
-| `host.write(handle, text)` | prints to standard output (1) or standard error (2) |
+| `host.write(handle, value)` | prints a value of any type, as `@print` does, to standard output (1) or standard error (2) |
 | `host.arguments()` | the program's arguments |
 | `host.path()` | the full path of the program's own binary; under the interpreter, `bin/ruka` in the repository, so that the tool finds `std` beside it as it will when installed |
 | `host.exit(code)` | ends the program |
 | `host.check_equal(actual, expected)` | the check behind `std.check.equal` |
 
-The reason for a failure is the string `not_found`, `permission_denied` or `is_directory`, or else what the system said; `std.files` turns it into its `error` variant. `check_equal` is in `host` until generics and interfaces exist to write it in Ruka.
+The reason for a failure is the string `not_found`, `permission_denied` or `is_directory`, or else what the system said; `std.files` turns it into its `error` variant. `check_equal` is in `host` until generics and interfaces exist to write it in Ruka, and `write` takes a value of any type for the same reason: a parameter of `std` that is only passed to it, as the one of `std.console.stream.print` is, takes that type from it, which nothing written in Ruka can name.
+
+Nothing declares these functions in Ruka, so the checker knows each of them, and its type, by name. `@import("host")` anywhere but in a file of `std` is an error.
 
 When this layer has been used enough to trust, it is added to the language reference.
 
@@ -356,7 +358,7 @@ Every declaration is checked, whether or not anything uses it.
 - **The files of a program are checked together.** `load.ruka` follows the imports from the first file and parses every file they reach; a file is known by its path, and the standard library by paths that begin with `std:`, which are read from the `std` folder of the [toolchain](#the-installed-toolchain). Types and declarations are shared by all the files, so a declaration is checked in its own file whichever file first needs it, and files may import each other. The tables beside a tree, and the errors, belong to its file.
 - **Nothing passes unchecked.** While the checker is being built, whatever it does not handle yet is reported as an error.
 
-Built so far: numbers, booleans, text, operators, declarations, functions and calls, `if`, `while`, `for`, `break`, `continue`, `return`, written types, `@cast` between numbers, `@fill`, `@panic`, records, variants and their tags, options and results with `?`, `!`, `or` and `catch`, `match`, patterns, tests, arrays of the three kinds with indexing, slicing and `len`, `get`, `push` and `pop`, ranges, methods and associated functions and constants declared with a receiver, `@import` of a file or of `std`, whole or for some of its names, and `private` on declarations, fields and methods. Still to come: named and `var` arguments, closures passed after a call, a loop that breaks with a value, methods named through their type, the remaining methods of prelude types, the rule that picks a type from the fields used, the `host` layer under `std`, generic functions such as `std.check.equal`, and the warning for a private declaration nothing uses.
+Built so far: numbers, booleans, text, operators, declarations, functions and calls, `if`, `while`, `for`, `break`, `continue`, `return`, written types, `@cast` between numbers, runes and variants with tag values, `@fill`, `@panic`, records, variants and their tags, options and results with `?`, `!`, `or` and `catch`, `match`, patterns, tests, arrays of the three kinds with indexing, slicing and `len`, `get`, `push`, `pop` and `clear`, ranges, methods and associated functions and constants declared with a receiver, `@import` of a file or of `std`, whole or for some of its names, `private` on declarations, fields and methods, and the functions of `host`. That is everything the tool's own source and `std` use: the checker checks all of them, itself included, and finds nothing. Still to come: named and `var` arguments, closures passed after a call, a loop that breaks with a value, methods named through their type, the remaining methods of prelude types, the rule that picks a type from the fields used, the casts between records and between a type and its copies, generic functions, and the warning for a private declaration nothing uses.
 
 Before self-hosting, a `const` holds only what needs no evaluation: a literal, a function, a type definition, or an import. Compile-time evaluation is added afterwards, and runs the linear form.
 
