@@ -3,7 +3,7 @@
  * work without it.
  *
  * The compiler writes calls to these functions by name where a program joins two
- * strings, compares them, prints, panics, or fails a check. They are built into
+ * strings, compares them, prints, grows an array, panics, or fails a check. They are built into
  * the program with its own functions, from this source, and reach the system
  * through `libSystem`.
  *
@@ -41,6 +41,21 @@ const holds_signed: uint = 1
 const holds_unsigned: uint = 2
 const holds_truth: uint = 3
 const holds_rune: uint = 4
+
+/**
+ * What an array that grows is, behind the one pointer a program holds: where its
+ * items are, how many there are, and how many there is room for. The compiler reads
+ * the first two itself, at these places, when it reaches an item or takes a length.
+ * Every copy of the array is the same pointer, so they share what is pushed.
+ */
+const array = record {
+    items: ?raw.ptr(u8),
+    length: int,
+    capacity: int
+}
+
+/** How many items the first room of an array holds. Each later one is twice the last. */
+const first_capacity = 4
 
 /** The exit code of a program that panicked. */
 const panic_code: i32 = 1
@@ -175,4 +190,67 @@ const end_line = () {
 /** Prints what a box holds to a handle of the system: `host.write`. */
 const host_write = (handle: int, box: raw.ptr(uint)) {
     write_to(@cast(handle), text_of(box))
+}
+
+/** An array that grows, with nothing in it and no room yet. */
+const new_array = (): raw.ptr(array) {
+    let made = allocate(@size_of(array)).cast(raw.ptr(array))
+
+    made.value = {items = none, length = 0, capacity = 0}
+
+    made
+}
+
+/**
+ * Gives an array room for twice the items it has room for, and moves its items
+ * there. The old room is left as it is: nothing is given back yet.
+ */
+const grow = (found: raw.ptr(array), item_size: uint) {
+    let held = found.value
+    let capacity = if (held.capacity == 0) first_capacity else held.capacity * 2
+    let room: uint = @cast(capacity)
+    let items = allocate(room * item_size)
+
+    if (some(old) = held.items) {
+        let used: uint = @cast(held.length)
+        let _ = system_copy(items, old, used * item_size)
+    }
+
+    found.value.items = some(items)
+    found.value.capacity = capacity
+}
+
+/**
+ * Adds an item to the end of an array. The item is the `item_size` bytes at `item`,
+ * which are copied, since the runtime cannot name the type of what an array holds.
+ */
+const push = (found: raw.ptr(array), item: raw.ptr(u8), item_size: uint) {
+    if (found.value.length == found.value.capacity) {
+        grow(found, item_size)
+    }
+
+    let held = found.value
+    let size: int = @cast(item_size)
+    let items = held.items or panic("an array has no room after it grew")
+    let _ = system_copy(items.offset(held.length * size), item, item_size)
+
+    found.value.length = held.length + 1
+}
+
+/**
+ * Takes the last item off an array, and gives where it is, or `none` when the array
+ * is empty. The item stays where it was until something is pushed over it, so the
+ * compiler copies it out straight away.
+ */
+const pop = (found: raw.ptr(array), item_size: uint): ?raw.ptr(u8) {
+    let held = found.value
+
+    if (held.length == 0) return none
+
+    let items = held.items or return none
+    let size: int = @cast(item_size)
+
+    found.value.length = held.length - 1
+
+    some(items.offset((held.length - 1) * size))
 }

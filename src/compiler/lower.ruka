@@ -1018,8 +1018,11 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
         dynamic_array(element) => {
             let made = self.call_runtime("new_array", {}, owner)
 
+            // The runtime copies an item from where it is, so each is in a temporary.
             for (value in values) {
-                self.call_runtime("push", {made, value}, types.void_type)
+                let item = self.typed(value, element)
+
+                self.call_runtime("push", {made, item}, types.void_type)
             }
 
             made
@@ -1058,10 +1061,25 @@ const lower_prelude_method (var self: lowerer) = (
     var given: [..]operand = {source}
 
     for (one in self.tree.children(arguments)) {
-        match (self.tree.nodes[one]) {
-            argument(parts) => given.push(self.lower(parts.value)),
-            else => given.push(self.lower(one))
+        let value = match (self.tree.nodes[one]) {
+            argument(parts) => parts.value,
+            else => one
         }
+
+        var passed = self.lower(value)
+
+        // The runtime copies a pushed item from where it is, so it is in a
+        // temporary of the type the array holds.
+        if (name == "push") {
+            if (some(element) = self.element_of(self.node_types[target])) {
+                passed = self.typed(
+                    self.fit(value, passed, self.node_types[value], element),
+                    element
+                )
+            }
+        }
+
+        given.push(passed)
     }
 
     self.call_runtime(name, given, self.found_types[id])
@@ -2628,10 +2646,15 @@ const lower_raw_call (var self: lowerer) = (
     match (which) {
         // A number that is an address is the pointer.
         types.raw_member.from_address => self.copied(self.lower(value), self.found_types[id]),
-        // The address of a fixed array is the address of its first item. The items
-        // of an array that grows are the runtime's to find.
+        // The address of a fixed array is the address of its first item, and an
+        // array that grows keeps the address of its items.
         types.raw_member.items => match (self.store.kind_of(self.node_types[value])) {
             fixed_array(parts) => self.copied(self.lower_address(value), self.found_types[id]),
+            dynamic_array(element) => {
+                let first = operand.whole({magnitude = 0, is_negative = false})
+
+                self.item_address(self.lower(value), first, element)
+            },
             else => self.not_handled(id)
         },
         types.raw_member.bytes => {
@@ -3844,53 +3867,58 @@ test "an array is built, read, changed and cut" {
         "function f(t0: []int): int\n" +
             "block0:\n" +
             "    t1 = call runtime.new_array()\n" +
-            "    call runtime.push(t1, 1)\n" +
-            "    call runtime.push(t1, 2)\n" +
-            "    t2 = copy t1\n" +
-            "    t4 = item_address t3, 0\n" +
-            "    store t4, 4\n" +
-            "    t5 = item_address t3, 1\n" +
-            "    store t5, 5\n" +
-            "    t6 = item_address t3, 2\n" +
-            "    store t6, 6\n" +
-            "    t7 = copy t3\n" +
-            "    t8 = call runtime.fill(0)\n" +
-            "    t9 = copy t8\n" +
-            "    t10 = length t0\n" +
-            "    check_index 0, t10\n" +
-            "    t11 = item_address t0, 0\n" +
-            "    t12 = load t11\n" +
-            "    call runtime.push(t2, t12)\n" +
-            "    t13 = length t7\n" +
-            "    check_index 2, t13\n" +
-            "    t14 = item_address t7, 2\n" +
-            "    t15 = load t14\n" +
-            "    t16 = length t2\n" +
-            "    check_index 1, t16\n" +
-            "    t17 = item_address t2, 1\n" +
-            "    store t17, t15\n" +
-            "    t18 = length t7\n" +
-            "    check_index 0, t18\n" +
-            "    t19 = item_address t7, 0\n" +
-            "    store t19, 7\n" +
-            "    t20 = length t2\n" +
-            "    check_range 1, t20, t20\n" +
-            "    t21 = call runtime.slice(t2, 1, t20)\n" +
-            "    t22 = copy t21\n" +
-            "    t23 = length t22\n" +
-            "    t24 = length t2\n" +
-            "    t25 = add checked t23, t24\n" +
-            "    return t25\n" +
+            "    t2 = constant 1\n" +
+            "    call runtime.push(t1, t2)\n" +
+            "    t3 = constant 2\n" +
+            "    call runtime.push(t1, t3)\n" +
+            "    t4 = copy t1\n" +
+            "    t6 = item_address t5, 0\n" +
+            "    store t6, 4\n" +
+            "    t7 = item_address t5, 1\n" +
+            "    store t7, 5\n" +
+            "    t8 = item_address t5, 2\n" +
+            "    store t8, 6\n" +
+            "    t9 = copy t5\n" +
+            "    t10 = call runtime.fill(0)\n" +
+            "    t11 = copy t10\n" +
+            "    t12 = length t0\n" +
+            "    check_index 0, t12\n" +
+            "    t13 = item_address t0, 0\n" +
+            "    t14 = load t13\n" +
+            "    call runtime.push(t4, t14)\n" +
+            "    t15 = length t9\n" +
+            "    check_index 2, t15\n" +
+            "    t16 = item_address t9, 2\n" +
+            "    t17 = load t16\n" +
+            "    t18 = length t4\n" +
+            "    check_index 1, t18\n" +
+            "    t19 = item_address t4, 1\n" +
+            "    store t19, t17\n" +
+            "    t20 = length t9\n" +
+            "    check_index 0, t20\n" +
+            "    t21 = item_address t9, 0\n" +
+            "    store t21, 7\n" +
+            "    t22 = length t4\n" +
+            "    check_range 1, t22, t22\n" +
+            "    t23 = call runtime.slice(t4, 1, t22)\n" +
+            "    t24 = copy t23\n" +
+            "    t25 = length t24\n" +
+            "    t26 = length t4\n" +
+            "    t27 = add checked t25, t26\n" +
+            "    return t27\n" +
             "\n" +
             "function g(): int\n" +
             "block0:\n" +
             "    t0 = call runtime.new_array()\n" +
-            "    call runtime.push(t0, 1)\n" +
-            "    call runtime.push(t0, 2)\n" +
-            "    call runtime.push(t0, 3)\n" +
-            "    t1 = call runtime.view(t0)\n" +
-            "    t2 = call f(t1)\n" +
-            "    return t2"
+            "    t1 = constant 1\n" +
+            "    call runtime.push(t0, t1)\n" +
+            "    t2 = constant 2\n" +
+            "    call runtime.push(t0, t2)\n" +
+            "    t3 = constant 3\n" +
+            "    call runtime.push(t0, t3)\n" +
+            "    t4 = call runtime.view(t0)\n" +
+            "    t5 = call f(t4)\n" +
+            "    return t5"
     )?
 }
 

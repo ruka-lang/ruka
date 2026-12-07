@@ -432,6 +432,8 @@ const is_scalar (self: emitter) = (found: type_id): bool {
         pointer(target) => true,
         // A value of any type is the address of the box it is in.
         type_kind.anything => true,
+        // An array that grows is the address of what the runtime keeps of it.
+        dynamic_array(element) => true,
         else => false
     }
 }
@@ -448,6 +450,8 @@ const is_handled (var self: emitter) = (found: type_id): bool {
         type_kind.nothing => true,
         pointer(target) => true,
         type_kind.anything => true,
+        // What an array holds is elsewhere, as what a view shows is.
+        dynamic_array(element) => true,
         type_kind.text => true,
         // What a view shows is elsewhere, and is only ever reached an item at a time.
         view(element) => true,
@@ -896,6 +900,13 @@ const take_arguments (var self: emitter) = () {
     }
 }
 
+/**
+ * Where the runtime keeps the address of the items of an array that grows, and how
+ * many it has, in the block the array's one pointer is the address of.
+ */
+const array_items: u64 = 0
+const array_length: u64 = 8
+
 /** The register a function from outside is called through, which the platform sets aside. */
 const outside_register: register = 16
 
@@ -1054,7 +1065,12 @@ const start_of (var self: emitter) = (source: operand, target: register) {
         view(element) => self.load_word(from, target),
         // The address of a fixed array is the address of its first item.
         pointer(held_as) => self.load_word(from, target),
-        else => self.fail("it reaches into an array that grows, which waits on the runtime")
+        // The runtime keeps where the items of an array that grows are.
+        dynamic_array(element) => {
+            self.load_word(from, target)
+            self.load_word({base = target, offset = array_items}, target)
+        },
+        else => self.fail("it reaches into a value that has no items")
     }
 }
 
@@ -1073,7 +1089,11 @@ const length_into (var self: emitter) = (source: operand, target: register) {
         fixed_array(parts) => self.load_number(parts.length, target),
         type_kind.text => self.load_word(further(self.slot_of(found), layout.word), target),
         view(element) => self.load_word(further(self.slot_of(found), layout.word), target),
-        else => self.fail("it measures an array that grows, which waits on the runtime")
+        dynamic_array(element) => {
+            self.load_word(self.slot_of(found), target)
+            self.load_word({base = target, offset = array_length}, target)
+        },
+        else => self.fail("it measures a value that has no length")
     }
 }
 
@@ -1109,6 +1129,7 @@ const item_size (var self: emitter) = (found: type_id): u64 {
     match (self.program.types.kind_of(found)) {
         fixed_array(parts) => self.layouts.of(parts.element).size,
         view(element) => self.layouts.of(element).size,
+        dynamic_array(element) => self.layouts.of(element).size,
         else => 1
     }
 }
@@ -1330,6 +1351,130 @@ const emit_with_boxes (var self: emitter) = (
     true
 }
 
+/** Makes the option in a temporary `none`. */
+const make_none (var self: emitter) = (kept: temporary) {
+    let shape = self.layouts.tagged_layout(self.current.temporaries[kept])
+    let to = self.slot_of(kept)
+
+    // An option with no flag is zero; any other has zero for its tag.
+    let size = if (shape.tag_size == 0) layout.word else shape.tag_size
+
+    self.add(code.store({source = arm.zero, base = to.base, offset = to.offset, size}))
+}
+
+/**
+ * Makes the option in a temporary `some` of the value at the address in a register,
+ * which is copied. This works in `second` and `fourth`.
+ */
+const make_some_of (var self: emitter) = (kept: temporary, from: register) {
+    let owner = self.current.temporaries[kept]
+    let shape = self.layouts.tagged_layout(owner)
+    let part = self.layouts.payload_at(owner, 1)
+    let to = self.slot_of(kept)
+
+    if (shape.tag_size > 0) {
+        self.load_number(1, second)
+        self.add(code.store({
+            source = second,
+            base = to.base,
+            offset = to.offset,
+            size = shape.tag_size
+        }))
+    }
+
+    self.copy_bytes({base = from, offset = 0}, further(to, part.offset), part.size)
+}
+
+/**
+ * Emits what Lower left to the runtime for an array: `get` and `clear` in place,
+ * and `push` and `pop` as calls that are given where an item is and how many bytes
+ * it is, since the runtime cannot name the type of what an array holds. Gives
+ * whether the name was one of those.
+ */
+const emit_for_array (var self: emitter) = (
+    target: ?temporary,
+    name: string,
+    arguments: [..]operand
+): bool {
+    if (name == "clear" and arguments.len() == 1) {
+        self.read(arguments[0], first)
+        self.store_word(arm.zero, {base = first, offset = array_length})
+
+        return true
+    }
+
+    if (name == "push" and arguments.len() == 2) {
+        let from = self.source_of(arguments[1])
+
+        let size = match (arguments[1]) {
+            held(found) => self.layouts.of(self.current.temporaries[found]).size,
+            else => 0
+        }
+
+        self.read(arguments[0], 0)
+        self.add(code.address({target = 1, base = from.base, offset = from.offset}))
+        self.load_number(size, 2)
+        self.call_runtime_directly("push")
+
+        return true
+    }
+
+    let kept = match (target) {
+        some(found) => found,
+        none => return false
+    }
+
+    if (name != "pop" and name != "get") return false
+
+    let item = self.layouts.payload_at(self.current.temporaries[kept], 1).size
+
+    if (name == "pop" and arguments.len() == 1) {
+        let is_empty = self.new_label()
+        let done = self.new_label()
+
+        self.read(arguments[0], 0)
+        self.load_number(item, 1)
+
+        if (not self.call_runtime_directly("pop")) return true
+
+        // The runtime gives where the item is, or zero when there was none.
+        self.add(code.jump_on_zero({source = 0, target = is_empty, when_zero = true}))
+        self.make_some_of(kept, 0)
+        self.add(code.jump(done))
+        self.lines.push(line.label(is_empty))
+        self.make_none(kept)
+        self.lines.push(line.label(done))
+
+        return true
+    }
+
+    if (name == "get" and arguments.len() == 2) {
+        let is_outside = self.new_label()
+        let done = self.new_label()
+
+        // An index below zero is a very large number when it is read without a sign.
+        self.read(arguments[1], first)
+        self.length_into(arguments[0], second)
+        self.add(code.compare({left = first, right = second}))
+        self.add(code.jump_if({
+            condition = condition.unsigned_greater_equal,
+            target = is_outside
+        }))
+
+        self.start_of(arguments[0], first)
+        self.step_over(arguments[1], item)
+        self.make_some_of(kept, first)
+        self.add(code.jump(done))
+        self.lines.push(line.label(is_outside))
+        self.make_none(kept)
+        self.lines.push(line.label(done))
+
+        return true
+    }
+
+    false
+}
+
 /** The name the runtime declares a function with: a dot is written as an underscore. */
 const declared_name = (name: string): string {
     var made = ""
@@ -1361,6 +1506,7 @@ const emit_runtime_call (var self: emitter) = (
     }
 
     if (self.emit_with_boxes(target, name, arguments)) return
+    if (self.emit_for_array(target, name, arguments)) return
 
     if (some(callee) = self.runtime_function(name)) {
         self.emit_call(
@@ -2463,10 +2609,10 @@ test "a call passes its arguments in registers" {
 test "a function that uses what emitting does not handle is reported" {
     std.check.equal(
         emitted(
-            "const f = (items: [..]int): int \{\n    items.len()\n\}\n\n" +
+            "const f = (half: f32): int \{\n    1\n\}\n\n" +
                 "const g = (n: f64): f64 \{\n    n\n\}"
         ),
-        "error: f is not emitted: it uses a value of type [..]int, which is not handled yet\n" +
+        "error: f is not emitted: it uses a value of type f32, which is not handled yet\n" +
             "error: g is not emitted: it gives a value of type f64, which is not handled yet"
     )?
 }
@@ -3531,5 +3677,131 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    add sp, sp, #48\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
+    )?
+}
+
+test "an array that grows is a pointer: its items and length are read through it" {
+    let runtime =
+        |"
+        | const raw = @import("raw")
+        |
+        | const push = (found: raw.ptr(u8), item: raw.ptr(u8), item_size: uint) \{\}
+        |
+        | const pop = (found: raw.ptr(u8), item_size: uint): ?raw.ptr(u8) \{
+        |     none
+        | \}
+        |"
+
+    let main =
+        |"
+        | const main = (var items: [..]i16, place: int): i16 \{
+        |     items.push(7)
+        |
+        |     let last = items.pop() or 0
+        |
+        |     items[place] + last
+        | \}
+        |"
+
+    let made = lower.program(check.program({
+        {path = "main.ruka", tree = parse.file(main)},
+        {path = "runtime:root.ruka", tree = parse.file(runtime)}
+    }))
+
+    let found = reached_from(made.program, "main")
+
+    std.check.equal(found.errors.len(), 0)?
+
+    std.check.equal(
+        print_routine(found.routines[0]),
+        "_main:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #80\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    movz x9, #7\n" +
+            "    strh w9, [sp, #64]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add x1, sp, #64\n" +
+            "    movz x2, #2\n" +
+            "    bl _runtime.push\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x0, [sp, #24]\n" +
+            "    movz x1, #2\n" +
+            "    bl _runtime.pop\n" +
+            "    cbz x0, L4\n" +
+            "    movz x10, #1\n" +
+            "    strb w10, [sp, #32]\n" +
+            "    ldrh w12, [x0]\n" +
+            "    strh w12, [sp, #34]\n" +
+            "    b L5\n" +
+            "L4:\n" +
+            "    strb wzr, [sp, #32]\n" +
+            "L5:\n" +
+            "    ldrb w9, [sp, #32]\n" +
+            "    strb w9, [sp, #76]\n" +
+            "    ldrb w9, [sp, #76]\n" +
+            "    movz x10, #1\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, eq\n" +
+            "    strb w9, [sp, #77]\n" +
+            "    ldrb w9, [sp, #77]\n" +
+            "    cbz x9, L1\n" +
+            "    b L3\n" +
+            "L1:\n" +
+            "    movz x9, #0\n" +
+            "    strh w9, [sp, #66]\n" +
+            "    b L2\n" +
+            "L2:\n" +
+            "    ldrsh x9, [sp, #66]\n" +
+            "    strh w9, [sp, #70]\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x9, [sp, #40]\n" +
+            "    ldr x9, [x9, #8]\n" +
+            "    str x9, [sp, #48]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    ldr x10, [sp, #48]\n" +
+            "    cmp x9, x10\n" +
+            "    b.hs L6\n" +
+            "    ldr x9, [sp, #40]\n" +
+            "    ldr x9, [x9]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    movz x11, #2\n" +
+            "    mul x10, x10, x11\n" +
+            "    add x9, x9, x10\n" +
+            "    str x9, [sp, #56]\n" +
+            "    ldr x10, [sp, #56]\n" +
+            "    ldrsh x9, [x10]\n" +
+            "    strh w9, [sp, #72]\n" +
+            "    ldrsh x9, [sp, #72]\n" +
+            "    ldrsh x10, [sp, #70]\n" +
+            "    add x9, x9, x10\n" +
+            "    orr x12, xzr, x9\n" +
+            "    lsl x12, x12, #48\n" +
+            "    asr x12, x12, #48\n" +
+            "    cmp x9, x12\n" +
+            "    b.ne L6\n" +
+            "    strh w9, [sp, #74]\n" +
+            "    ldrsh x0, [sp, #74]\n" +
+            "    add sp, sp, #80\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L3:\n" +
+            "    ldrsh x9, [sp, #34]\n" +
+            "    strh w9, [sp, #68]\n" +
+            "    ldrsh x9, [sp, #68]\n" +
+            "    strh w9, [sp, #66]\n" +
+            "    b L2\n" +
+            "L6:\n" +
+            "    brk #1"
     )?
 }
