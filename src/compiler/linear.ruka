@@ -135,6 +135,42 @@ const instruction = variant {
         place: u32,
         value: operand
     },
+    /** Text that was written, with its escapes already replaced. */
+    text: record {
+        target: temporary,
+        value: string
+    },
+    /** How many items an array holds, or how many bytes a string does. */
+    length: record {
+        target: temporary,
+        source: operand
+    },
+    /** Panics unless `index` is at least zero and less than `length`. */
+    check_index: record {
+        index: operand,
+        length: operand
+    },
+    /** Panics unless `from` is at least zero, at most `to`, and `to` at most `length`. */
+    check_range: record {
+        from: operand,
+        to: operand,
+        length: operand
+    },
+    /** The address of one item of an array, or of one byte of a string. */
+    item_address: record {
+        target: temporary,
+        source: operand,
+        index: operand
+    },
+    /**
+     * A call of something the runtime does, known by name. What it does to its
+     * arguments depends on their types, as with any instruction.
+     */
+    call_runtime: record {
+        target: ?temporary,
+        name: string,
+        arguments: [..]operand
+    },
     /** A value of a variant, an option or a result: one of its tags, and what it holds. */
     make_variant: record {
         target: temporary,
@@ -182,6 +218,17 @@ const instruction = variant {
         callee: function_id,
         arguments: [..]operand
     },
+    /** A function as a value, which may be passed on and called later. */
+    function_value: record {
+        target: temporary,
+        callee: function_id
+    },
+    /** A call of the function a value holds. */
+    call_value: record {
+        target: ?temporary,
+        callee: operand,
+        arguments: [..]operand
+    },
     jump: block_id,
     branch: record {
         condition: operand,
@@ -189,8 +236,8 @@ const instruction = variant {
         otherwise: block_id
     },
     give: operand,
-    /** Ends the program with a message. */
-    panic: string
+    /** Ends the program with a message, which is a string. */
+    panic: operand
 }
 
 /** A basic block: instructions that run in order, the last of which leaves it. */
@@ -270,6 +317,25 @@ const field_name (self: program) = (owner: type_id, place: u32): string {
     self.types.names.text(self.types.fields_of(owner)[place].name)
 }
 
+/** Text as it is printed between quotes: a quote, a backslash and a line end are escaped. */
+const escaped = (written: string): string {
+    var result = ""
+    var run_start = 0
+
+    for (position in 0..written.len()) {
+        let replacement =
+            if (written[position] == '"') "\\\""
+            else if (written[position] == '\\') "\\\\"
+            else if (written[position] == '\n') "\\n"
+            else continue
+
+        result = result + written[run_start..position] + replacement
+        run_start = position + 1
+    }
+
+    result + written[run_start..written.len()]
+}
+
 /**
  * The name of the tag at `place`. An option is `none` then `some`, and a result is
  * `ok` then `err`.
@@ -314,6 +380,33 @@ const print_instruction (self: program) = (one: instruction): string {
         set_field(parts) =>
             "set_field t{parts.target}, {self.field_name(parts.owner, parts.place)}, " +
                 print_operand(parts.value),
+        text(parts) => "t{parts.target} = string \"{escaped(parts.value)}\"",
+        length(parts) => "t{parts.target} = length {print_operand(parts.source)}",
+        check_index(parts) =>
+            "check_index {print_operand(parts.index)}, {print_operand(parts.length)}",
+        check_range(parts) =>
+            "check_range {print_operand(parts.from)}, {print_operand(parts.to)}, " +
+                print_operand(parts.length),
+        item_address(parts) =>
+            "t{parts.target} = item_address {print_operand(parts.source)}, " +
+                print_operand(parts.index),
+        call_runtime(parts) => {
+            var printed = "call runtime.{parts.name}("
+
+            if (some(target) = parts.target) {
+                printed = "t{target} = " + printed
+            }
+
+            for (place in 0..parts.arguments.len()) {
+                if (place > 0) {
+                    printed = printed + ", "
+                }
+
+                printed = printed + print_operand(parts.arguments[place])
+            }
+
+            printed + ")"
+        },
         make_variant(parts) => {
             let held = match (parts.payload) {
                 operand.nothing => "",
@@ -350,6 +443,25 @@ const print_instruction (self: program) = (one: instruction): string {
                 none => printed
             }
         },
+        function_value(parts) => "t{parts.target} = function {self.functions[parts.callee].name}",
+        call_value(parts) => {
+            var printed = "call_value {print_operand(parts.callee)}("
+
+            for (place in 0..parts.arguments.len()) {
+                if (place > 0) {
+                    printed = printed + ", "
+                }
+
+                printed = printed + print_operand(parts.arguments[place])
+            }
+
+            printed = printed + ")"
+
+            match (parts.target) {
+                some(target) => "t{target} = " + printed,
+                none => printed
+            }
+        },
         jump(target) => "jump block{target}",
         branch(parts) =>
             "branch {print_operand(parts.condition)}, block{parts.then}, block{parts.otherwise}",
@@ -357,7 +469,7 @@ const print_instruction (self: program) = (one: instruction): string {
             operand.nothing => "return",
             else => "return {print_operand(value)}"
         },
-        panic(message) => "panic \"{message}\""
+        panic(message) => "panic {print_operand(message)}"
     }
 }
 

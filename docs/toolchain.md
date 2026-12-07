@@ -375,7 +375,7 @@ block0:
 
 Lower reads the checker's tables and builds nothing else from the tree: the type of each node says which instruction an operator becomes, and the type an expression has of itself, kept beside the type of where it goes, says where an integer is widened. A parameter or a local is a temporary. A block that nothing can reach is left empty and is not printed.
 
-Built so far: functions over integers, floats, booleans, runes, records, variants, options and results, with arithmetic and its overflow modes, comparisons, `and` and `or`, locals, assignment to a local or a field, `if`, `while`, `break`, `continue`, `return`, record literals and fields, `@cast` between numbers and runes, constants, methods and associated functions, and calls from one file to another. A method declared with `(var self)` takes the address of the value it is called on, and reads and writes its fields through that address. A variant, an option or a result is made with `make_variant` and taken apart with `tag` and `payload`; an option counts as `none` then `some`, and a result as `ok` then `err`. `match` and the patterns of `let`, `if` and `while` become tests and branches, tried in the order written; `?` gives the function's own `none` or error early, `!` panics, and `catch` and an option's `or` give their fallback. What Lower does not handle yet it reports as an error, as the checker does.
+Built so far: functions over integers, floats, booleans, runes, strings, arrays, records, variants, options and results, with arithmetic and its overflow modes, comparisons, `and` and `or`, locals, assignment to a local or a field, `if`, `while`, `for`, `break`, `continue`, `return`, record literals and fields, `@cast` between numbers and runes, constants, methods and associated functions, and calls from one file to another. A method declared with `(var self)` takes the address of the value it is called on, and reads and writes its fields through that address. A variant, an option or a result is made with `make_variant` and taken apart with `tag` and `payload`; an option counts as `none` then `some`, and a result as `ok` then `err`. `match` and the patterns of `let`, `if` and `while` become tests and branches, tried in the order written; `?` gives the function's own `none` or error early, `!` panics, and `catch` and an option's `or` give their fallback. A string is its text, joined by the runtime with the values in its braces. An item of an array or a byte of a string is reached with `length`, `check_index`, `item_address` and then `load` or `store`; a slice is `check_range` and a call of the runtime. A `for` loop counts through a range, or through the places of an array, and skips an item its pattern does not match. A `var` parameter takes the address of the caller's value, as a `var self` does, and the argument marked `var` is passed as `address_of`. A function that is named and not called is a `function` value, called with `call_value`. Strings in patterns, and `==` on anything but numbers, are compared by the runtime; two values of a variant whose tags hold nothing are compared by tag. `@print`, `@println` and the functions of `host` are calls of the runtime. A value given where one of any type is taken, as `std.console` takes what it prints, is put in a box by the runtime that says what type it holds. With this, every function of the tool and of `std` lowers; their tests, closures, `defer`, named arguments and labelled loops do not yet. What Lower does not handle yet it reports as an error, as the checker does.
 
 This is where the language's larger constructs are taken apart: `match` becomes tests and branches, `defer` is copied to each way out of its block, `?` becomes a test and an early return, and a closure becomes a function and a record of what it captured. The form itself is described in *The linear form*.
 
@@ -406,16 +406,17 @@ A temporary is numbered within its function and has a type, which may be any typ
 | Comparison | `equal`, `not_equal`, `less`, `less_equal`, `greater`, `greater_equal` |
 | Conversion | `widen`, `narrow`, `to_float`, `to_integer` |
 | Parts | `field`, `set_field`, `tag`, `payload`, `make_variant` |
-| Memory | `load`, `store`, `address_of`, `field_address`, `item_address` |
+| Memory | `load`, `store`, `address_of`, `field_address`, `item_address`, `length` |
 | Checks | `check_index`, `check_range` |
-| Calls | `call`, `call_value`, `call_outside` |
+| Calls | `call`, `call_runtime`, `call_value`, `call_outside` |
 | Leaving a block | `jump`, `branch`, `switch`, `return`, `panic` |
 
 - **One instruction, many types.** `add` adds two integers or two floats; the type of its temporaries says which, and how wide.
 - **Overflow is a mode.** Each arithmetic instruction carries one of three modes: checked, wrapping or saturating, for `+`, `+%` and the `saturating_` methods. A checked instruction panics on overflow; Emit writes the test.
 - **Checks are separate.** An index is checked by `check_index` before `item_address`, so a later pass can remove a check that is proven without touching the access.
-- **Calls come in three kinds:** `call` to a known Ruka function, `call_value` through a function value, and `call_outside` to a symbol in `libSystem`.
-- **Allocation is a call** to the runtime's `allocate`, not an instruction, so the linear form knows nothing of the heap.
+- **Calls come in four kinds:** `call` to a known Ruka function, `call_runtime` to something the runtime does, `call_value` through a function value, and `call_outside` to a symbol in `libSystem`.
+- **The runtime is called by name.** `call_runtime` names what is wanted (`join`, `push`, `slice`, `text_of`) and is printed `call runtime.push(t1, t2)`. As with any instruction, the types of its temporaries say which code Emit writes for it.
+- **Allocation is a call** to the runtime, not an instruction, so the linear form knows nothing of the heap.
 
 ```
 function sum(t0: [..]int): int
@@ -424,11 +425,12 @@ block0:
     t2 = constant 0
     jump block1
 block1:
-    t3 = call length(t0)
+    t3 = length t0
     t4 = less t2, t3
     branch t4, block2, block3
 block2:
-    t5 = call item(t0, t2)
+    t6 = item_address t0, t2
+    t5 = load t6
     t1 = add checked t1, t5
     t2 = add checked t2, 1
     jump block1

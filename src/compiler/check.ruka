@@ -2031,7 +2031,69 @@ const check_call (var self: checker) = (
         self.check_argument(given[place], argument_wanted)
     }
 
+    self.check_markers(callee, given)
+
     parts.result
+}
+
+/**
+ * Checks that each argument of a call of a declared function is marked `var` when,
+ * and only when, the function takes that parameter to change it.
+ */
+const check_markers (var self: checker) = (callee: node_id, given: []node_id) {
+    let declared = match (self.references[callee]) {
+        some(found) => self.declarations[found],
+        none => return
+    }
+
+    // The function is written in its own file, which may not be this one.
+    let home = self.units[declared.file].tree
+
+    let value = match (home.nodes[declared.node]) {
+        declaration(written) => written.value,
+        else => return
+    }
+
+    let parameters = match (home.nodes[value]) {
+        function_literal(written) => home.children(written.parameters),
+        else => return
+    }
+
+    let name = self.store.names.text(declared.name)
+
+    for (place in 0..given.len()) {
+        if (place >= parameters.len()) return
+
+        let is_changed = match (home.nodes[parameters[place]]) {
+            parameter(shape) =>
+                shape.qualifiers == 1 and home.token_text(shape.name - 1) == "var",
+            else => false
+        }
+
+        let is_marked = match (self.tree.nodes[given[place]]) {
+            argument(shape) => match (shape.mode) {
+                some(word) => self.text_of(word) == "var",
+                none => false
+            },
+            else => false
+        }
+
+        if (is_changed and not is_marked) {
+            self.fail_with_help(
+                given[place],
+                "{name} changes this argument, so it is marked var",
+                "write var before it"
+            )
+        }
+
+        if (is_marked and not is_changed) {
+            self.fail_with_help(
+                given[place],
+                "{name} does not change this argument",
+                "remove var"
+            )
+        }
+    }
 }
 
 /** The one value a constructor or a tag is given, or `none` after reporting. */
@@ -2133,13 +2195,24 @@ const check_argument (var self: checker) = (id: node_id, wanted: expectation) {
         else => return
     }
 
-    if (parts.name != none or parts.mode != none) {
+    // An argument marked `var` is a place the function changes, so it must be one
+    // that can be changed. Named arguments, and `move`, are not handled yet.
+    let is_changed = match (parts.mode) {
+        some(word) => self.text_of(word) == "var",
+        none => false
+    }
+
+    if (parts.name != none or (parts.mode != none and not is_changed)) {
         self.not_handled(id)
 
         return
     }
 
     self.node_types[id] = self.check(parts.value, wanted)
+
+    if (is_changed) {
+        self.require_mutable(parts.value)
+    }
 }
 
 /** Checks a call of one of the prelude's functions, which are written with `@`. */
@@ -6043,4 +6116,24 @@ test "the type an expression has of itself is kept beside the type it becomes" {
 
     // Only the name is converted: the block around it is already an `int`.
     std.check.equal(converted, "u8 to int\n")?
+}
+
+test "an argument is marked var when, and only when, the function changes it" {
+    let head =
+        "const bump = (var count: int, by: int) \{\n    count = count + by\n\}\n\n" +
+        "const f = () \{\n    var total = 0\n    let fixed = 0\n"
+
+    std.check.equal(messages(head + "    bump(var total, 1)\n\}"), "")?
+
+    std.check.equal(
+        messages(head + "    bump(total, 1)\n\}"),
+        "bump changes this argument, so it is marked var\n"
+    )?
+
+    std.check.equal(
+        messages(head + "    bump(var total, var total)\n\}"),
+        "bump does not change this argument\n"
+    )?
+
+    std.check.equal(messages(head + "    bump(var fixed, 1)\n\}"), "fixed cannot be changed\n")?
 }
