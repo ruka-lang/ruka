@@ -10,6 +10,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, usage } from "./main.ts";
+import { parseFile } from "./source/parse.ts";
+import { print } from "./source/print.ts";
 import { scan } from "./source/scan.ts";
 
 /** Runs the command line and gathers what it would have printed. */
@@ -144,7 +146,7 @@ test("the tool's own scanner finds the tokens this interpreter's scanner finds",
 
 	for (const file of ["../src/compiler/scan.ruka", "./fixtures/strings.ruka"]) {
 		const scanned = new URL(file, import.meta.url).pathname;
-		const result = capture(["run", tool, "--", scanned]);
+		const result = capture(["run", tool, "--", "tokens", scanned]);
 		const source = readFileSync(scanned, "utf8");
 
 		// The tool counts in bytes, and this interpreter's scanner in the units of a
@@ -173,6 +175,30 @@ test("the tool says how it is used when it is given no file", () => {
 	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
 	const result = capture(["run", tool]);
 
-	expect(result.errors).toBe("usage: ruka <file>");
+	expect(result.errors).toBe("usage: ruka tokens <file>\n       ruka tree <file>");
 	expect(result.exitCode).toBe(2);
+});
+
+test("the tool's own parser makes the tree this interpreter's parser makes", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+
+	// A few small files that between them use most of the language. Larger files
+	// agree too, but the tool's parser is itself run by this interpreter, and is slow.
+	const files = [
+		"../src/compiler/token.ruka",
+		"../std/files.ruka",
+		"../tests/language/methods.ruka",
+		"../tests/language/patterns.ruka",
+		"./fixtures/strings.ruka"
+	];
+
+	for (const file of files) {
+		const parsed = new URL(file, import.meta.url).pathname;
+		const result = capture(["run", tool, "--", "tree", parsed]);
+		const expected = parseFile(readFileSync(parsed, "utf8"));
+
+		expect(expected.errors).toEqual([]);
+		expect(result.errors).toBe("");
+		expect(result.output).toBe(print(expected.node));
+	}
 });

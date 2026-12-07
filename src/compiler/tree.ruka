@@ -1,0 +1,811 @@
+/*!
+ * The syntax tree the parser makes of a file, and the short text a tree is printed as.
+ *
+ * All the nodes of a file live in one array. A node refers to its children by their
+ * place in that array, and to its names, numbers and operators by the token they were
+ * read from, so the tree holds no text of its own. Expressions, statements, types and
+ * patterns are all nodes.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const error = @import("error.ruka")
+const token = @import("token.ruka")
+
+/** The place of a node in a tree's `nodes`. */
+const node_id = u32
+
+/** The place of a token in a tree's `tokens`. */
+const token_id = u32
+
+/** A run of children: `length` places of a tree's `lists`, from `start` on. */
+const node_range = record {
+    start: u32,
+    length: u32
+}
+
+/**
+ * Names joined by dots, as in `token.kind`. The names are every second token from
+ * `first` on, with the dots between them.
+ */
+const token_path = record {
+    first: token_id,
+    names: u32
+}
+
+/** The stretch of source text a node was read from, as byte offsets. */
+const span = record {
+    start: u32,
+    end: u32
+}
+
+/**
+ * One node. A tag that ends in `_type` is a type as it is written, and one that ends
+ * in `_pattern` is a pattern. `qualifiers` counts the words such as `var` written
+ * straight before a name; they are the tokens before the name's token.
+ */
+const node = variant {
+    integer_literal: token_id,
+    float_literal: token_id,
+    boolean_literal: bool,
+    rune_literal: token_id,
+    /// The parts of a string in turn: `string_text` nodes and the code in its braces.
+    string_literal: node_range,
+    string_text: token_id,
+    name: token_id,
+    self_value,
+    prelude_name: token_id,
+    unary: record {
+        operator: token_id,
+        operand: node_id
+    },
+    binary: record {
+        operator: token_id,
+        left: node_id,
+        right: node_id
+    },
+    range_expression: record {
+        from: ?node_id,
+        to: ?node_id,
+        is_inclusive: bool
+    },
+    catch_expression: record {
+        operand: node_id,
+        binding: ?token_id,
+        body: node_id
+    },
+    call: record {
+        callee: node_id,
+        arguments: node_range,
+        /// A function written after the closing parenthesis, passed as the last argument.
+        trailing: ?node_id
+    },
+    /// An argument of a call. `mode` is the `var` or `move` written before it.
+    argument: record {
+        name: ?token_id,
+        mode: ?token_id,
+        value: node_id
+    },
+    field: record {
+        target: node_id,
+        name: token_id
+    },
+    index: record {
+        target: node_id,
+        index: node_id
+    },
+    propagate: node_id,
+    unwrap: node_id,
+    /// Values in braces. `prefix` is the type written in front of them, if any.
+    data_literal: record {
+        prefix: ?node_id,
+        items: node_range
+    },
+    /// An item of a data literal: a record field when it has a name.
+    item: record {
+        name: ?token_id,
+        value: node_id
+    },
+    /// The array type in front of a literal, as in `[..]u8 \{1, 2\}`.
+    array_prefix: record {
+        is_dynamic: bool,
+        length: ?node_id,
+        element: ?node_id
+    },
+    function_literal: record {
+        parameters: node_range,
+        return_type: ?node_id,
+        body: node_id
+    },
+    parameter: record {
+        name: token_id,
+        declared_type: ?node_id,
+        /// Whether it is written `~name`, and so must be passed by name.
+        is_named: bool,
+        qualifiers: u32
+    },
+    block: node_range,
+    declaration: record {
+        keyword: token_id,
+        is_local: bool,
+        pattern: node_id,
+        receiver: ?node_id,
+        declared_type: ?node_id,
+        value: node_id
+    },
+    /// What a method is declared on: `(self)`, with its qualifier and type if written.
+    self_receiver: record {
+        qualifier: ?token_id,
+        declared_type: ?node_id
+    },
+    /// What an associated function is declared on: a type.
+    type_receiver: node_id,
+    assignment: record {
+        target: node_id,
+        value: node_id
+    },
+    defer_statement: node_id,
+    errdefer_statement: record {
+        binding: ?token_id,
+        body: node_id
+    },
+    if_expression: record {
+        condition: node_id,
+        then: node_id,
+        otherwise: ?node_id
+    },
+    /// The test of an `if` or `while`: a value, or a value matched against a pattern.
+    condition: record {
+        pattern: ?node_id,
+        value: node_id
+    },
+    while_expression: record {
+        label: ?token_id,
+        condition: node_id,
+        body: node_id
+    },
+    for_expression: record {
+        label: ?token_id,
+        pattern: ?node_id,
+        iterable: node_id,
+        body: node_id
+    },
+    return_expression: ?node_id,
+    break_expression: record {
+        label: ?token_id,
+        value: ?node_id
+    },
+    continue_expression: ?token_id,
+    match_expression: record {
+        subject: node_id,
+        arms: node_range
+    },
+    /// One arm of a match. The `else` arm has no pattern.
+    arm: record {
+        pattern: ?node_id,
+        guard: ?node_id,
+        body: node_id
+    },
+    test_block: record {
+        description: node_id,
+        body: node_id
+    },
+    file: node_range,
+    /// Stands where something could not be parsed. An error says what was wrong.
+    invalid,
+
+    named_type: token_path,
+    /// A call that builds a type, such as `list(int)` or `@uint(8)`.
+    call_type: record {
+        callee: node_id,
+        arguments: node_range
+    },
+    option_type: node_id,
+    /// `!T` leaves the error type to be worked out; `T!E` writes it.
+    result_type: record {
+        value: node_id,
+        error: ?node_id
+    },
+    /// `[..]T` is dynamic, `[n]T` has a length, and `[]T` is a view.
+    array_type: record {
+        is_dynamic: bool,
+        length: ?node_id,
+        element: node_id
+    },
+    function_type: record {
+        parameters: node_range,
+        result: node_id
+    },
+    type_parameter: record {
+        name: ?token_id,
+        declared_type: node_id
+    },
+    record_type: node_range,
+    field_definition: record {
+        name: token_id,
+        is_private: bool,
+        declared_type: node_id,
+        initial: ?node_id
+    },
+    variant_type: record {
+        backing: ?node_id,
+        tags: node_range
+    },
+    tag_definition: record {
+        name: token_id,
+        declared_type: ?node_id,
+        value: ?node_id
+    },
+
+    bind_pattern: record {
+        name: token_id,
+        qualifiers: u32
+    },
+    wildcard_pattern,
+    value_pattern: node_id,
+    range_pattern: record {
+        from: ?node_id,
+        to: ?node_id,
+        is_inclusive: bool
+    },
+    /// A record or an array, told apart by the value it meets.
+    collection_pattern: record {
+        qualifier: ?token_id,
+        items: node_range
+    },
+    tag_pattern: record {
+        path: token_path,
+        payload: ?node_id
+    },
+    as_pattern: record {
+        left: node_id,
+        right: node_id
+    },
+    alternatives_pattern: node_range
+}
+
+/**
+ * The syntax tree of one file, with the text and tokens it was made from and the
+ * errors found on the way. A tree is made even of a file with errors in it.
+ */
+const t = record {
+    source: string,
+    tokens: [..]token.t,
+    nodes: [..]node,
+    /// The span of each node, at the node's own place.
+    spans: [..]span,
+    /// The children of the nodes that have a run of them.
+    lists: [..]node_id,
+    root: node_id,
+    errors: [..]error.t
+}
+
+/** One escape in source text: how many bytes it takes up, and the text it stands for. */
+const escape = record {
+    length: int,
+    value: string
+}
+
+/** The value of the hex digit `digit`. */
+const hex_value = (digit: u8): int {
+    if (digit >= '0' and digit <= '9') return digit - '0'
+    if (digit >= 'a' and digit <= 'f') return digit - 'a' + 10
+
+    digit - 'A' + 10
+}
+
+/** Whether `digit` is a hex digit. */
+const is_hex_digit = (digit: u8): bool {
+    let is_small = digit >= 'a' and digit <= 'f'
+    let is_capital = digit >= 'A' and digit <= 'F'
+
+    (digit >= '0' and digit <= '9') or is_small or is_capital
+}
+
+/**
+ * Reads the escape that starts with the backslash at `position` of `text`. Gives
+ * `none` when it is not an escape, which the scanner has already reported.
+ */
+const read_escape = (text: string, position: int, is_in_string: bool): ?escape {
+    if (position + 1 >= text.len()) return none
+
+    let letter = text[position + 1]
+
+    let simple: ?string = match (letter) {
+        'n' => some("\n"),
+        't' => some("\t"),
+        'r' => some("\r"),
+        '0' => some("\0"),
+        '\\' => some("\\"),
+        '\'' => some("'"),
+        '"' => some("\""),
+        else => none
+    }
+
+    if (some(value) = simple) return some({length = 2, value})
+
+    if (is_in_string and letter == '{') return some({length = 2, value = "\{"})
+    if (is_in_string and letter == '}') return some({length = 2, value = "\}"})
+
+    // `\u{…}` holds one to six hex digits that name a character.
+    if (letter != 'u' or position + 2 >= text.len() or text[position + 2] != '{') {
+        return none
+    }
+
+    var digits = 0
+    var code_point = 0
+
+    while (position + 3 + digits < text.len() and is_hex_digit(text[position + 3 + digits])) {
+        code_point = code_point * 16 + hex_value(text[position + 3 + digits])
+        digits = digits + 1
+
+        if (digits > 6) return none
+    }
+
+    let closing = position + 3 + digits
+    if (digits == 0 or closing >= text.len() or text[closing] != '}') return none
+
+    let is_surrogate = code_point >= 0xD800 and code_point <= 0xDFFF
+    if (code_point > 0x10FFFF or is_surrogate) return none
+
+    some({length = digits + 4, value = "{@cast(rune, code_point)}"})
+}
+
+/** The text that `text` stands for once each of its escapes is replaced. */
+const unescape = (text: string, is_in_string: bool): string {
+    var result = ""
+    var run_start = 0
+    var position = 0
+
+    while (position < text.len()) {
+        if (text[position] != '\\') {
+            position = position + 1
+
+            continue
+        }
+
+        if (some(found) = read_escape(text, position, is_in_string)) {
+            result = result + text[run_start..position] + found.value
+            position = position + found.length
+            run_start = position
+        } else {
+            position = position + 1
+        }
+    }
+
+    result + text[run_start..text.len()]
+}
+
+/** How a control character is written inside quotes: `\u` and four hex digits. */
+const control_escape = (byte: u8): string {
+    let digits = "0123456789abcdef"
+    let high: int = byte / 16
+    let low: int = byte % 16
+
+    "\\u00" + digits[high..high + 1] + digits[low..low + 1]
+}
+
+/** `text` between double quotes, written so that it stays on one line. */
+const quote = (text: string): string {
+    var result = "\""
+    var run_start = 0
+
+    for (position in 0..text.len()) {
+        let byte = text[position]
+
+        let replacement: ?string = match (byte) {
+            '"' => some("\\\""),
+            '\\' => some("\\\\"),
+            '\n' => some("\\n"),
+            '\r' => some("\\r"),
+            '\t' => some("\\t"),
+            8 => some("\\b"),
+            12 => some("\\f"),
+            else => if (byte < 0x20) some(control_escape(byte)) else none
+        }
+
+        if (some(written) = replacement) {
+            result = result + text[run_start..position] + written
+            run_start = position + 1
+        }
+    }
+
+    result + text[run_start..text.len()] + "\""
+}
+
+/** The source text of a token. */
+const token_text (self: t) = (id: token_id): string {
+    let start = self.tokens[id].start
+    let end = start + self.tokens[id].length
+
+    self.source[start..end]
+}
+
+/** The nodes of a run of children. */
+const children (self: t) = (run: node_range): []node_id {
+    self.lists[run.start..run.start + run.length]
+}
+
+/**
+ * The whole tree as short text, which is what the parser's tests compare and what is
+ * read when debugging the compiler. `1 + 2 * 3` prints as `(+ 1 (* 2 3))`.
+ */
+const print (self: t) = (): string {
+    self.print_node(self.root)
+}
+
+/** A run of nodes, each with `before` in front of it and `between` between two. */
+const print_run (self: t) = (run: node_range, before: string, between: string): string {
+    var printed = ""
+    var is_first = true
+
+    for (id in self.children(run)) {
+        if (not is_first) {
+            printed = printed + between
+        }
+
+        printed = printed + before + self.print_node(id)
+        is_first = false
+    }
+
+    printed
+}
+
+/** A node that may be missing: nothing, or the node between `before` and `after`. */
+const print_optional (self: t) = (before: string, id: ?node_id, after: string): string {
+    match (id) {
+        some(found) => before + self.print_node(found) + after,
+        none => ""
+    }
+}
+
+/** A token that may be missing: nothing, or its text after `before`. */
+const print_optional_token (self: t) = (before: string, id: ?token_id): string {
+    match (id) {
+        some(found) => before + self.token_text(found),
+        none => ""
+    }
+}
+
+/** One end of a range, or `_` when the range is open at that end. */
+const print_bound (self: t) = (id: ?node_id): string {
+    match (id) {
+        some(found) => self.print_node(found),
+        none => "_"
+    }
+}
+
+/** A range, of values or in a pattern. */
+const print_range (self: t) = (from: ?node_id, to: ?node_id, is_inclusive: bool): string {
+    let operator = if (is_inclusive) "..=" else ".."
+
+    "({operator} {self.print_bound(from)} {self.print_bound(to)})"
+}
+
+/** The names of a path with dots between them. */
+const print_path (self: t) = (path: token_path): string {
+    var printed = ""
+
+    for (place in 0..path.names) {
+        if (place > 0) {
+            printed = printed + "."
+        }
+
+        printed = printed + self.token_text(path.first + place * 2)
+    }
+
+    printed
+}
+
+/** The `count` words written straight before the token `name`, each with a space after. */
+const print_qualifiers (self: t) = (name: token_id, count: u32): string {
+    var printed = ""
+
+    for (place in 0..count) {
+        printed = printed + self.token_text(name - count + place) + " "
+    }
+
+    printed
+}
+
+/** The brackets of an array type, in front of `element`. */
+const print_array (self: t) = (is_dynamic: bool, length: ?node_id, element: string): string {
+    if (is_dynamic) return "[..]" + element
+
+    "[" + self.print_optional("", length, "") + "]" + element
+}
+
+/** The statements of a block, each with a space in front, or the one node `id` is. */
+const print_statements (self: t) = (id: node_id): string {
+    match (self.nodes[id]) {
+        block(statements) => self.print_run(statements, " ", ""),
+        else => " " + self.print_node(id)
+    }
+}
+
+/** The text of a string's parts that are text, with its escapes replaced. */
+const plain_text (self: t) = (id: node_id): string {
+    var text = ""
+
+    let parts = match (self.nodes[id]) {
+        string_literal(found) => found,
+        else => return text
+    }
+
+    for (part in self.children(parts)) {
+        match (self.nodes[part]) {
+            string_text(found) => {
+                text = text + unescape(self.token_text(found), true)
+            },
+            else => {}
+        }
+    }
+
+    text
+}
+
+/** A string: just its text when it is plain, otherwise its parts in turn. */
+const print_string (self: t) = (parts: node_range): string {
+    var printed = ""
+    var text = ""
+    var has_text = false
+    var is_plain = true
+
+    for (part in self.children(parts)) {
+        match (self.nodes[part]) {
+            string_text(found) => {
+                text = text + unescape(self.token_text(found), true)
+                has_text = true
+            },
+            else => {
+                if (has_text) {
+                    printed = printed + " " + quote(text)
+                }
+
+                printed = printed + " " + self.print_node(part)
+                text = ""
+                has_text = false
+                is_plain = false
+            }
+        }
+    }
+
+    if (is_plain) return quote(text)
+
+    if (has_text) {
+        printed = printed + " " + quote(text)
+    }
+
+    "(string{printed})"
+}
+
+/** The node `id` and everything beneath it. */
+const print_node (self: t) = (id: node_id): string {
+    match (self.nodes[id]) {
+        integer_literal(literal) => self.token_text(literal),
+        float_literal(literal) => self.token_text(literal),
+        boolean_literal(value) => if (value) "true" else "false",
+        rune_literal(literal) => {
+            let text = self.token_text(literal)
+
+            "'" + unescape(text[1..text.len() - 1], false) + "'"
+        },
+        string_literal(parts) => self.print_string(parts),
+        string_text(literal) => quote(unescape(self.token_text(literal), true)),
+        name(literal) => self.token_text(literal),
+        node.self_value => "self",
+        prelude_name(literal) => self.token_text(literal),
+        unary(parts) => "({self.token_text(parts.operator)} {self.print_node(parts.operand)})",
+        binary(parts) => {
+            let operator = self.token_text(parts.operator)
+
+            "({operator} {self.print_node(parts.left)} {self.print_node(parts.right)})"
+        },
+        range_expression(parts) => self.print_range(parts.from, parts.to, parts.is_inclusive),
+        catch_expression(parts) => {
+            let binding = self.print_optional_token(" as ", parts.binding)
+
+            "(catch {self.print_node(parts.operand)}{binding} {self.print_node(parts.body)})"
+        },
+        call(parts) => {
+            let arguments = self.print_run(parts.arguments, " ", "")
+            let trailing = self.print_optional(" ", parts.trailing, "")
+
+            "(call {self.print_node(parts.callee)}{arguments}{trailing})"
+        },
+        argument(parts) => {
+            let value = self.print_node(parts.value)
+
+            if (some(name) = parts.name) return self.token_text(name) + "=" + value
+            if (some(mode) = parts.mode) return "({self.token_text(mode)} {value})"
+
+            value
+        },
+        field(parts) => "(. {self.print_node(parts.target)} {self.token_text(parts.name)})",
+        index(parts) => "(index {self.print_node(parts.target)} {self.print_node(parts.index)})",
+        propagate(operand) => "(? {self.print_node(operand)})",
+        unwrap(operand) => "(! {self.print_node(operand)})",
+        data_literal(parts) => {
+            let prefix = self.print_optional("<", parts.prefix, ">")
+
+            "(literal{prefix}{self.print_run(parts.items, " ", "")})"
+        },
+        item(parts) => self.print_optional_token("", parts.name) +
+            (if (parts.name == none) "" else "=") + self.print_node(parts.value),
+        array_prefix(parts) => {
+            let element = self.print_optional("", parts.element, "")
+
+            self.print_array(parts.is_dynamic, parts.length, element)
+        },
+        function_literal(parts) => {
+            let parameters = self.print_run(parts.parameters, "", ", ")
+            let return_type = self.print_optional(": ", parts.return_type, "")
+
+            "(fn ({parameters}){return_type}{self.print_statements(parts.body)})"
+        },
+        parameter(parts) => {
+            let qualifiers = self.print_qualifiers(parts.name, parts.qualifiers)
+            let marker = if (parts.is_named) "~" else ""
+            let declared_type = self.print_optional(": ", parts.declared_type, "")
+
+            qualifiers + marker + self.token_text(parts.name) + declared_type
+        },
+        block(statements) => "(block{self.print_run(statements, " ", "")})",
+        declaration(parts) => {
+            let local_word = if (parts.is_local) "local " else ""
+            let keyword = self.token_text(parts.keyword)
+            let pattern = self.print_node(parts.pattern)
+            let receiver = self.print_optional("[", parts.receiver, "]")
+            let declared_type = self.print_optional(": ", parts.declared_type, "")
+            let value = self.print_node(parts.value)
+
+            "({local_word}{keyword} {pattern}{receiver}{declared_type} {value})"
+        },
+        self_receiver(parts) => {
+            let qualifier = match (parts.qualifier) {
+                some(found) => self.token_text(found) + " ",
+                none => ""
+            }
+
+            qualifier + "self" + self.print_optional(": ", parts.declared_type, "")
+        },
+        type_receiver(on_type) => self.print_node(on_type),
+        assignment(parts) => "(= {self.print_node(parts.target)} {self.print_node(parts.value)})",
+        defer_statement(body) => "(defer {self.print_node(body)})",
+        errdefer_statement(parts) => {
+            let binding = self.print_optional_token(" as ", parts.binding)
+
+            "(errdefer{binding} {self.print_node(parts.body)})"
+        },
+        if_expression(parts) => {
+            let condition = self.print_node(parts.condition)
+            let otherwise = self.print_optional(" ", parts.otherwise, "")
+
+            "(if {condition} {self.print_node(parts.then)}{otherwise})"
+        },
+        condition(parts) => {
+            let value = self.print_node(parts.value)
+
+            match (parts.pattern) {
+                some(pattern) => "(is {self.print_node(pattern)} {value})",
+                none => value
+            }
+        },
+        while_expression(parts) => {
+            let label = self.print_optional_token(":", parts.label)
+            let condition = self.print_node(parts.condition)
+
+            "(while{label} {condition} {self.print_node(parts.body)})"
+        },
+        for_expression(parts) => {
+            let label = self.print_optional_token(":", parts.label)
+            let pattern = self.print_optional("", parts.pattern, " ")
+            let iterable = self.print_node(parts.iterable)
+
+            "(for{label} (in {pattern}{iterable}) {self.print_node(parts.body)})"
+        },
+        return_expression(value) => "(return{self.print_optional(" ", value, "")})",
+        break_expression(parts) => {
+            let label = self.print_optional_token(" :", parts.label)
+
+            "(break{label}{self.print_optional(" ", parts.value, "")})"
+        },
+        continue_expression(label) => "(continue{self.print_optional_token(" :", label)})",
+        match_expression(parts) => {
+            let arms = self.print_run(parts.arms, " ", "")
+
+            "(match {self.print_node(parts.subject)}{arms})"
+        },
+        arm(parts) => {
+            let pattern = match (parts.pattern) {
+                some(found) => self.print_node(found),
+                none => "else"
+            }
+
+            let guard = self.print_optional(" if ", parts.guard, "")
+
+            "({pattern}{guard} => {self.print_node(parts.body)})"
+        },
+        test_block(parts) => {
+            let description = quote(self.plain_text(parts.description))
+
+            "(test {description}{self.print_statements(parts.body)})"
+        },
+        file(declarations) => self.print_run(declarations, "", "\n"),
+        node.invalid => "<error>",
+
+        named_type(path) => self.print_path(path),
+        call_type(parts) => {
+            let arguments = self.print_run(parts.arguments, "", ", ")
+
+            "{self.print_node(parts.callee)}({arguments})"
+        },
+        option_type(inner) => "?" + self.print_node(inner),
+        result_type(parts) => match (parts.error) {
+            some(found) => self.print_node(parts.value) + "!" + self.print_node(found),
+            none => "!" + self.print_node(parts.value)
+        },
+        array_type(parts) => {
+            let element = self.print_node(parts.element)
+
+            self.print_array(parts.is_dynamic, parts.length, element)
+        },
+        function_type(parts) => {
+            let parameters = self.print_run(parts.parameters, "", ", ")
+
+            "({parameters}) -> {self.print_node(parts.result)}"
+        },
+        type_parameter(parts) => {
+            let declared_type = self.print_node(parts.declared_type)
+
+            match (parts.name) {
+                some(found) => "~{self.token_text(found)}: {declared_type}",
+                none => declared_type
+            }
+        },
+        record_type(fields) => "record \{{self.print_run(fields, "", ", ")}\}",
+        field_definition(parts) => {
+            let visibility = if (parts.is_private) "private " else ""
+            let declared_type = self.print_node(parts.declared_type)
+            let initial = self.print_optional(" = ", parts.initial, "")
+
+            "{visibility}{self.token_text(parts.name)}: {declared_type}{initial}"
+        },
+        variant_type(parts) => {
+            let backing = self.print_optional("(", parts.backing, ")")
+
+            "variant{backing} \{{self.print_run(parts.tags, "", ", ")}\}"
+        },
+        tag_definition(parts) => {
+            let declared_type = self.print_optional(": ", parts.declared_type, "")
+            let value = self.print_optional(" = ", parts.value, "")
+
+            self.token_text(parts.name) + declared_type + value
+        },
+
+        bind_pattern(parts) => {
+            let qualifiers = self.print_qualifiers(parts.name, parts.qualifiers)
+
+            qualifiers + self.token_text(parts.name)
+        },
+        node.wildcard_pattern => "_",
+        value_pattern(value) => self.print_node(value),
+        range_pattern(parts) => self.print_range(parts.from, parts.to, parts.is_inclusive),
+        collection_pattern(parts) => {
+            let qualifier = match (parts.qualifier) {
+                some(found) => self.token_text(found) + " ",
+                none => ""
+            }
+
+            "{qualifier}\{{self.print_run(parts.items, "", " ")}\}"
+        },
+        tag_pattern(parts) => {
+            let payload = self.print_optional("(", parts.payload, ")")
+
+            self.print_path(parts.path) + payload
+        },
+        as_pattern(parts) => "(as {self.print_node(parts.left)} {self.print_node(parts.right)})",
+        alternatives_pattern(options) => "(or{self.print_run(options, " ", "")})"
+    }
+}

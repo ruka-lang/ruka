@@ -309,14 +309,18 @@ Turns tokens into a syntax tree. All the nodes of a file live in one array. A no
 
 ```ruka
 const node = variant {
-    number: token_id,
+    integer_literal: token_id,
     name: token_id,
     binary: record { operator: token_id, left: node_id, right: node_id },
-    call: record { callee: node_id, arguments: node_range }
+    call: record { callee: node_id, arguments: node_range, trailing: ?node_id }
 }
 ```
 
 So code that walks the tree is an ordinary `match`, while a file's tree is one allocation with its nodes side by side.
+
+A node holds no text: a name, a number or an operator is the token it was read from. A node with any number of children, such as a call's arguments, holds a `node_range` into a second array of node indexes. The stretch of source each node was read from is kept in a third array, at the node's own index. Expressions, statements, types and patterns are all nodes of the one variant.
+
+`src/compiler/tree.ruka` holds the tree and its printer, and `src/compiler/parse.ruka` the parser, which gives `parse.file(source)` and `parse.expression(source)`.
 
 The parser follows `docs/grammar.md`. When it meets something it cannot parse it records an error, skips to the start of the next statement or declaration, and continues, because the language server needs a tree from a file that is half written.
 
@@ -471,7 +475,7 @@ test "skips a line comment" {
 
 ```ruka
 test "multiplication binds tighter than addition" {
-    std.check.equal(print_tree(parse("1 + 2 * 3")?), "(+ 1 (* 2 3))")?
+    std.check.equal(parse.expression("1 + 2 * 3").print(), "(+ 1 (* 2 3))")?
 }
 ```
 

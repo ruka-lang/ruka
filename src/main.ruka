@@ -2,37 +2,61 @@
  * The command line of the `ruka` tool.
  *
  * The commands in docs/toolchain.md are not built yet. Until the first of them is,
- * this takes the path of a Ruka file and prints its tokens, which is all of the
- * compiler there is to run.
+ * this shows what the stages of the compiler make of a file: `ruka tokens <file>`
+ * prints its tokens, and `ruka tree <file>` prints its syntax tree.
  *
  * Author: dwclake
  * Created: 2026-12-07
  */
 
 const std = @import("std")
+const error = @import("compiler/error.ruka")
+const parse = @import("compiler/parse.ruka")
 const scan = @import("compiler/scan.ruka")
 
 const main = (): !void {
     let arguments = std.process.arguments()
 
-    if (arguments.len() != 1) {
-        std.console.error.println("usage: ruka <file>")
-        std.process.exit(2)
+    if (arguments.len() != 2) {
+        print_usage()
     }
 
-    let path = arguments[0]
+    let path = arguments[1]
     let source = std.files.read(path)?
-    let scanned = scan.scan(source)
 
-    for (token in scanned.tokens) {
-        @println("{token.start} {token.kind}")
+    if (arguments[0] == "tokens") {
+        let scanned = scan.scan(source)
+
+        for (token in scanned.tokens) {
+            @println("{token.start} {token.kind}")
+        }
+
+        report(path, scanned.errors)
+    } else if (arguments[0] == "tree") {
+        let parsed = parse.file(source)
+
+        @println(parsed.print())
+
+        report(path, parsed.errors)
+    } else {
+        print_usage()
     }
+}
 
-    for (found in scanned.errors) {
+/** Says how the tool is used, and ends the program as a wrong command does. */
+const print_usage = () {
+    std.console.error.println("usage: ruka tokens <file>")
+    std.console.error.println("       ruka tree <file>")
+    std.process.exit(2)
+}
+
+/** Prints the errors found in a file, and ends the program if there were any. */
+const report = (path: string, errors: [..]error.t) {
+    for (found in errors) {
         std.console.error.println("{path}: {found.message}, at byte {found.start}")
     }
 
-    if (scanned.errors.len() > 0) {
+    if (errors.len() > 0) {
         std.process.exit(1)
     }
 }
