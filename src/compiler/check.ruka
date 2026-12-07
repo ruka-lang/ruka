@@ -132,6 +132,15 @@ const checker = record {
     covered: [..]name_id,
     /// The tests of the file, which are checked after its declarations.
     tests: [..]node_id,
+    /// The methods and the associated functions and constants of the file's types.
+    members: [..]member,
+    /// The declarations with a receiver that have yet to be given to their type.
+    unattached: [..]declaration_id,
+    /// The type of `self` in the method being checked, if it is one.
+    self_type: ?type_id,
+    self_is_mutable: bool,
+    /// How many loops of the function being checked the checker is inside.
+    loop_depth: int,
     /// The type the function being checked gives.
     return_type: type_id,
     is_in_function: bool,
@@ -143,9 +152,14 @@ const file = (parsed: tree.t): t {
     var state = new_checker(parsed)
 
     state.declare_file()
+    state.attach_members()
 
     for (place in 0..state.file_level.len()) {
         state.require(state.file_level[place])
+    }
+
+    for (place in 0..state.unattached.len()) {
+        state.require(state.unattached[place])
     }
 
     for (place in 0..state.tests.len()) {
@@ -178,6 +192,11 @@ const new_checker = (parsed: tree.t): checker {
         literals = {},
         covered = {},
         tests = {},
+        members = {},
+        unattached = {},
+        self_type = none,
+        self_is_mutable = false,
+        loop_depth = 0,
         return_type = types.void_type,
         is_in_function = false,
         errors = {}
@@ -316,7 +335,12 @@ const settled (var self: checker) = (id: type_id): type_id {
     let top = self.resolve(id)
 
     match (self.store.kind_of(top)) {
-        variable(number) => types.unknown_type,
+        // A number nothing has pinned down yet is shown as what it will default to.
+        variable(number) => match (self.bindings[number]) {
+            binding.any_number => types.int_type,
+            binding.any_fraction => types.float_type,
+            else => types.unknown_type
+        },
         option(inner) => self.store.add(type_kind.option(self.settled(inner))),
         result(parts) => {
             let value = self.settled(parts.value)
@@ -340,6 +364,7 @@ const settled (var self: checker) = (id: type_id): type_id {
 
             self.store.function(parameters, self.settled(parts.result))
         },
+        range_of(element) => self.store.add(type_kind.range_of(self.settled(element))),
         meta(inner) => self.store.add(type_kind.meta(self.settled(inner))),
         else => top
     }
@@ -494,9 +519,10 @@ const unify_functions (var self: checker) = (
 
 /**
  * Whether a value of type `found` becomes one of type `wanted` without being asked
- * to: only when no value can be lost, as from a `u8` to a `u16`.
+ * to: a number when no value can be lost, as from a `u8` to a `u16`, and an array
+ * where a view of its items is wanted.
  */
-const converts (self: checker) = (found: type_id, wanted: type_id): bool {
+const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
     let from = self.resolve(found)
     let to = self.resolve(wanted)
 
@@ -520,6 +546,14 @@ const converts (self: checker) = (found: type_id, wanted: type_id): bool {
         },
         floating(source) => match (self.store.kind_of(to)) {
             floating(target) => target > source,
+            else => false
+        },
+        dynamic_array(element) => match (self.store.kind_of(to)) {
+            view(seen) => self.unify(element, seen),
+            else => false
+        },
+        fixed_array(parts) => match (self.store.kind_of(to)) {
+            view(seen) => self.unify(parts.element, seen),
             else => false
         },
         else => false
@@ -684,8 +718,11 @@ const declare_file (var self: checker) = () {
             }
         }
 
+        // A declaration with a receiver belongs to its type, not to the file.
         if (parts.receiver != none) {
-            self.not_handled(id)
+            let member_type = self.fresh(binding.free, some(parts.pattern))
+
+            self.unattached.push(self.declare(id, parts.pattern, name, member_type, false, true))
 
             continue
         }
@@ -759,11 +796,25 @@ const require (var self: checker) = (id: declaration_id) {
     let outer_visible = self.visible
     let outer_return = self.return_type
     let outer_in_function = self.is_in_function
+    let outer_self = self.self_type
+    let outer_self_is_mutable = self.self_is_mutable
+    let outer_loop_depth = self.loop_depth
     let variables_before = self.bindings.len()
     let literals_before = self.literals.len()
 
     self.visible = {}
     self.is_in_function = false
+    self.self_type = none
+    self.self_is_mutable = false
+    self.loop_depth = 0
+
+    // A method sees the value it was called on as `self`.
+    if (some(own) = self.member_for(id)) {
+        if (own.takes_self) {
+            self.self_type = some(own.owner)
+            self.self_is_mutable = own.changes_self
+        }
+    }
 
     let declared = self.declarations[id].declared_type
     var wanted = expectation.anything
@@ -813,6 +864,9 @@ const require (var self: checker) = (id: declaration_id) {
     self.visible = outer_visible
     self.return_type = outer_return
     self.is_in_function = outer_in_function
+    self.self_type = outer_self
+    self.self_is_mutable = outer_self_is_mutable
+    self.loop_depth = outer_loop_depth
 }
 
 /**
@@ -1043,7 +1097,13 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         declaration(parts) => self.check_local_declaration(id),
         assignment(parts) => self.check_assignment(parts.target, parts.value),
         if_expression(parts) => self.check_if(parts.condition, parts.then, parts.otherwise, wanted),
-        while_expression(parts) => self.check_while(id, parts.label, parts.condition, parts.body),
+        while_expression(parts) => self.check_while(parts.condition, parts.body),
+        for_expression(parts) => self.check_for(parts.pattern, parts.iterable, parts.body),
+        break_expression(parts) => self.check_jump(id, "break", parts.value),
+        continue_expression(label) => self.check_jump(id, "continue", none),
+        index(parts) => self.check_index(id, parts.target, parts.index),
+        range_expression(parts) => self.check_range(id, parts.from, parts.to),
+        node.self_value => self.check_self(id),
         return_expression(value) => self.check_return(id, value),
         function_literal(parts) => {
             let signature = self.signature(id)
@@ -1735,6 +1795,15 @@ const check_prelude_call (var self: checker) = (
     }
 
     if (name == "@cast") return self.check_cast(id, given, wanted)
+    if (name == "@fill") return self.check_fill(id, given, wanted)
+
+    if (name == "@panic") {
+        let message_wanted = expectation.exactly(types.string_type)
+
+        for (argument in given) self.check_argument(argument, message_wanted)
+
+        return types.never_type
+    }
 
     self.not_handled(id)
 }
@@ -1906,62 +1975,6 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
     types.void_type
 }
 
-/** The name at the root of a place: `point` in `point.x`. */
-const place_root (self: checker) = (target: node_id): ?node_id {
-    var current = target
-
-    while (true) {
-        match (self.tree.nodes[current]) {
-            name(found) => return some(current),
-            field(parts) => {
-                current = parts.target
-            },
-            else => return none
-        }
-    }
-
-    none
-}
-
-/**
- * Checks an assignment: its target must be something that can be changed, which is
- * a `var`, or a field reached through one.
- */
-const check_assignment (var self: checker) = (target: node_id, value: node_id): type_id {
-    let root = match (self.place_root(target)) {
-        some(found) => found,
-        none => {
-            self.not_handled(target)
-
-            return types.void_type
-        }
-    }
-
-    let target_type = self.check(target, expectation.anything)
-
-    if (some(found) = self.references[root]) {
-        if (not self.declarations[found].is_mutable) {
-            let is_parameter = match (self.tree.nodes[self.declarations[found].node]) {
-                parameter(parts) => true,
-                else => false
-            }
-
-            let help =
-                if (is_parameter) "a parameter can be changed only when it is marked var"
-                else "declare it with var to change it"
-
-            let place = self.tree.spans[root]
-            let text = self.tree.source[place.start..place.end]
-
-            self.fail_with_help(root, "{text} cannot be changed", help)
-        }
-    }
-
-    self.check(value, expectation.exactly(target_type))
-
-    types.void_type
-}
-
 /**
  * Checks the test of an `if` or `while`: a `bool`, or `pattern = value`, which
  * holds when the value matches and brings the pattern's names into scope.
@@ -2055,24 +2068,6 @@ const check_if (var self: checker) = (
     self.join_branches(other, first, second)
 }
 
-/** Checks a `while` loop, which has no value. */
-const check_while (var self: checker) = (
-    id: node_id,
-    label: ?token_id,
-    condition: node_id,
-    body: node_id
-): type_id {
-    if (label != none) return self.not_handled(id)
-
-    let depth = self.visible.len()
-
-    self.check_condition(condition)
-    self.check(body, expectation.discarded)
-    self.leave(depth)
-
-    types.void_type
-}
-
 /** Checks `return` against what the function gives. */
 const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id {
     if (not self.is_in_function) {
@@ -2086,7 +2081,13 @@ const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id
             self.check(found, expectation.exactly(self.return_type))
         },
         none => {
-            if (not self.unify(self.return_type, types.void_type)) {
+            // A function that gives `!void` gives `ok(void)` when it returns nothing.
+            let gives_empty_result = match (self.store.kind_of(self.resolve(self.return_type))) {
+                result(parts) => self.resolve(parts.value) == types.void_type,
+                else => false
+            }
+
+            if (not gives_empty_result and not self.unify(self.return_type, types.void_type)) {
                 self.fail(
                     id,
                     "this function gives {self.describe(self.return_type)}, so return needs a value"
@@ -2161,10 +2162,13 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
 
     let outer_return = self.return_type
     let outer_in_function = self.is_in_function
+    let outer_loop_depth = self.loop_depth
     let depth = self.visible.len()
 
+    // A function cannot break out of a loop around it.
     self.return_type = result
     self.is_in_function = true
+    self.loop_depth = 0
 
     for (parameter in self.tree.children(parts.parameters)) {
         if (some(made) = self.references[parameter]) {
@@ -2184,10 +2188,11 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
 
     self.check(parts.body, body_wanted)
 
-    while (self.visible.len() > depth) self.visible.pop()
+    self.leave(depth)
 
     self.return_type = outer_return
     self.is_in_function = outer_in_function
+    self.loop_depth = outer_loop_depth
 }
 
 /** The type a type written in source stands for. */
@@ -2275,18 +2280,12 @@ const array_type (var self: checker) = (
         none => return self.store.add(type_kind.view(element_type))
     }
 
-    // Only a length that is written as a number is handled so far.
-    let literal = match (self.tree.nodes[written]) {
-        integer_literal(found) => found,
-        else => return self.not_handled(written)
-    }
-
-    match (literal_value(self.text_of(literal))) {
+    match (self.written_length(written)) {
         some(count) => self.store.add(type_kind.fixed_array({
             length = count,
             element = element_type
         })),
-        none => self.not_handled(written)
+        none => types.unknown_type
     }
 }
 
@@ -2434,73 +2433,6 @@ const tag_names (self: checker) = (id: type_id): [..]string {
     found
 }
 
-/** Checks `target.name`: a field of a record, or a tag named through its variant. */
-const check_field (var self: checker) = (id: node_id, target: node_id, name: token_id): type_id {
-    let target_type = self.resolve(self.check(target, expectation.anything))
-    let text = self.text_of(name)
-    let field_name = self.store.names.intern(text)
-
-    match (self.store.kind_of(target_type)) {
-        record_of(place) => match (self.store.find_field(target_type, field_name)) {
-            some(found) => found.field_type,
-            none => {
-                self.fail_with_help(
-                    id,
-                    "{self.describe(target_type)} has no field named {text}",
-                    "its fields are {listed(self.field_names(target_type))}"
-                )
-
-                types.unknown_type
-            }
-        },
-        meta(inner) => self.check_tag_access(id, self.resolve(inner), text),
-        variable(number) => {
-            self.fail_with_help(
-                target,
-                "the type of this must be known before its fields are used",
-                "give it a type where it is declared"
-            )
-
-            types.unknown_type
-        },
-        type_kind.unknown => types.unknown_type,
-        else => self.not_handled(id)
-    }
-}
-
-/**
- * Checks a tag named through its variant, as in `shape.empty`. A tag that holds a
- * value is a function from that value to the variant, so `shape.circle(2.0)` is a call.
- */
-const check_tag_access (var self: checker) = (
-    id: node_id,
-    variant_type: type_id,
-    text: string
-): type_id {
-    match (self.store.kind_of(variant_type)) {
-        variant_of(place) => {},
-        type_kind.unknown => return types.unknown_type,
-        else => return self.not_handled(id)
-    }
-
-    let found = match (self.store.find_tag(variant_type, self.store.names.intern(text))) {
-        some(tag) => tag,
-        none => {
-            self.fail_with_help(
-                id,
-                "{self.store.print(variant_type)} has no tag named {text}",
-                "its tags are {listed(self.tag_names(variant_type))}"
-            )
-
-            return types.unknown_type
-        }
-    }
-
-    if (found.payload == types.void_type) return variant_type
-
-    self.store.function({found.payload}, variant_type)
-}
-
 /** The name of the field an item of a record literal gives: written, or the name it is. */
 const item_name (self: checker) = (name: ?token_id, value: node_id): ?token_id {
     if (name != none) return name
@@ -2509,141 +2441,6 @@ const item_name (self: checker) = (name: ?token_id, value: node_id): ?token_id {
         name(literal) => some(literal),
         else => none
     }
-}
-
-/** Checks values in braces. So far these are the fields of a record. */
-const check_literal (var self: checker) = (
-    id: node_id,
-    prefix: ?node_id,
-    items: node_range,
-    wanted: expectation
-): type_id {
-    var target = types.unknown_type
-    var has_target = false
-
-    if (some(written) = prefix) {
-        match (self.tree.nodes[written]) {
-            array_prefix(parts) => return self.not_handled(id),
-            else => {}
-        }
-
-        target = self.type_of_value(written)
-        has_target = true
-    } else if (some(expected) = self.wanted_type(wanted)) {
-        target = expected
-        has_target = true
-    }
-
-    let given = self.tree.children(items)
-    var names_a_field = false
-
-    for (one in given) {
-        match (self.tree.nodes[one]) {
-            item(parts) => {
-                if (parts.name != none) {
-                    names_a_field = true
-                }
-            },
-            else => {}
-        }
-    }
-
-    match (self.store.kind_of(target)) {
-        record_of(place) => {},
-        variable(number) => {
-            if (not names_a_field) return self.not_handled(id)
-
-            has_target = false
-        },
-        type_kind.unknown => {
-            if (not has_target and not names_a_field) return self.not_handled(id)
-        },
-        else => return self.not_handled(id)
-    }
-
-    if (not has_target) {
-        self.fail_with_help(
-            id,
-            "nothing says what type this record is",
-            "write the type in front, as in point \{…\}, or give what it is assigned to a type"
-        )
-    }
-
-    var seen: [..]name_id = {}
-
-    for (one in given) {
-        let parts = match (self.tree.nodes[one]) {
-            item(found) => found,
-            else => continue
-        }
-
-        let literal = match (self.item_name(parts.name, parts.value)) {
-            some(found) => found,
-            none => {
-                self.fail_with_help(one, "a record literal names each field", "write name = value")
-                self.check(parts.value, expectation.anything)
-
-                continue
-            }
-        }
-
-        let text = self.text_of(literal)
-        let name = self.store.names.intern(text)
-        var is_repeated = false
-
-        for (earlier in seen) {
-            if (earlier == name) {
-                is_repeated = true
-            }
-        }
-
-        if (is_repeated) {
-            self.fail(one, "the field {text} is given twice")
-        }
-
-        seen.push(name)
-
-        match (self.store.find_field(target, name)) {
-            some(found) => {
-                let field_wanted = expectation.exactly(found.field_type)
-
-                self.node_types[one] = self.check(parts.value, field_wanted)
-            },
-            none => {
-                if (target != types.unknown_type) {
-                    self.fail_with_help(
-                        one,
-                        "{self.describe(target)} has no field named {text}",
-                        "its fields are {listed(self.field_names(target))}"
-                    )
-                }
-
-                self.check(parts.value, expectation.anything)
-            }
-        }
-    }
-
-    var missing: [..]string = {}
-
-    for (expected in self.store.fields_of(target)) {
-        var is_given = expected.initial != none
-
-        for (name in seen) {
-            if (name == expected.name) {
-                is_given = true
-            }
-        }
-
-        if (not is_given) missing.push(self.store.names.text(expected.name))
-    }
-
-    if (missing.len() > 0) {
-        let word = if (missing.len() == 1) "field" else "fields"
-
-        self.fail(id, "this {self.store.print(target)} is missing the {word} {listed(missing)}")
-    }
-
-    target
 }
 
 /**
@@ -3194,6 +2991,817 @@ const check_test (var self: checker) = (id: node_id) {
     self.is_in_function = false
 }
 
+/** A member of a type: a method, or an associated function or constant. */
+const member = record {
+    owner: type_id,
+    name: name_id,
+    declaration: declaration_id,
+    /// Whether it is a method, which is called on a value of the type.
+    takes_self: bool,
+    /// Whether it is declared with `(var self)`, and so changes what it is called on.
+    changes_self: bool
+}
+
+/** The member of a type with this name. */
+const find_member (self: checker) = (owner: type_id, name: name_id): ?member {
+    for (found in self.members) {
+        if (found.owner == owner and found.name == name) return some(found)
+    }
+
+    none
+}
+
+/** The member a declaration declares, if it has a receiver. */
+const member_for (self: checker) = (id: declaration_id): ?member {
+    for (found in self.members) {
+        if (found.declaration == id) return some(found)
+    }
+
+    none
+}
+
+/**
+ * The type a bare `(self)` belongs to: the one record or variant the file declares.
+ * With none or several to choose from, the type has to be written.
+ */
+const only_type (var self: checker) = (receiver: node_id): type_id {
+    var found: [..]declaration_id = {}
+
+    for (id in self.file_level) {
+        let parts = match (self.tree.nodes[self.declarations[id].node]) {
+            declaration(written) => written,
+            else => continue
+        }
+
+        match (self.tree.nodes[parts.value]) {
+            record_type(fields) => found.push(id),
+            variant_type(tags) => found.push(id),
+            else => {}
+        }
+    }
+
+    if (found.len() != 1) {
+        let message =
+            if (found.len() == 0) "this file declares no type for self to be"
+            else "this file declares {found.len()} types, so the type of self must be written"
+
+        self.fail_with_help(receiver, message, "write it, as in (self: name)")
+
+        return types.unknown_type
+    }
+
+    match (self.store.kind_of(self.resolve(self.type_of_declaration(receiver, found[0])))) {
+        meta(inner) => inner,
+        else => types.unknown_type
+    }
+}
+
+/** Gives each declaration that has a receiver to the type it is declared on. */
+const attach_members (var self: checker) = () {
+    for (id in self.unattached) {
+        let parts = match (self.tree.nodes[self.declarations[id].node]) {
+            declaration(written) => written,
+            else => continue
+        }
+
+        let receiver = match (parts.receiver) {
+            some(written) => written,
+            none => continue
+        }
+
+        var owner = types.unknown_type
+        var takes_self = false
+        var changes_self = false
+
+        match (self.tree.nodes[receiver]) {
+            self_receiver(written) => {
+                owner = match (written.declared_type) {
+                    some(annotation) => self.type_from(annotation),
+                    none => self.only_type(receiver)
+                }
+
+                takes_self = true
+
+                if (some(qualifier) = written.qualifier) {
+                    changes_self = self.text_of(qualifier) == "var"
+                }
+            },
+            type_receiver(on_type) => {
+                owner = self.type_from(on_type)
+            },
+            else => {}
+        }
+
+        owner = self.resolve(owner)
+
+        let name = self.declarations[id].name
+
+        if (self.find_member(owner, name) != none and owner != types.unknown_type) {
+            self.fail(
+                parts.pattern,
+                "{self.store.print(owner)} already has something named {self.store.names.text(name)}"
+            )
+
+            continue
+        }
+
+        self.members.push({owner, name, declaration = id, takes_self, changes_self})
+    }
+}
+
+/** `self`, which is the value a method was called on. */
+const check_self (var self: checker) = (id: node_id): type_id {
+    match (self.self_type) {
+        some(found) => found,
+        none => {
+            self.fail(id, "self can only be used in a method")
+
+            types.unknown_type
+        }
+    }
+}
+
+/**
+ * Reports a place that cannot be changed: one reached through a name that is not a
+ * `var`, or through `self` in a method that is not declared with `(var self)`.
+ * `target` has been checked already.
+ */
+const require_mutable (var self: checker) = (target: node_id) {
+    let root = match (self.place_root(target)) {
+        some(found) => found,
+        none => return
+    }
+
+    match (self.tree.nodes[root]) {
+        node.self_value => {
+            if (not self.self_is_mutable) {
+                self.fail_with_help(
+                    root,
+                    "self cannot be changed",
+                    "declare the method with (var self)"
+                )
+            }
+
+            return
+        },
+        else => {}
+    }
+
+    let found = match (self.references[root]) {
+        some(declared) => declared,
+        none => return
+    }
+
+    if (self.declarations[found].is_mutable) return
+
+    let is_parameter = match (self.tree.nodes[self.declarations[found].node]) {
+        parameter(parts) => true,
+        else => false
+    }
+
+    let help =
+        if (is_parameter) "a parameter can be changed only when it is marked var"
+        else "declare it with var to change it"
+
+    let place = self.tree.spans[root]
+    let text = self.tree.source[place.start..place.end]
+
+    self.fail_with_help(root, "{text} cannot be changed", help)
+}
+
+/** The name at the root of a place: `point` in `point.x` and in `point.items[0]`. */
+const place_root (self: checker) = (target: node_id): ?node_id {
+    var current = target
+
+    while (true) {
+        match (self.tree.nodes[current]) {
+            name(found) => return some(current),
+            node.self_value => return some(current),
+            field(parts) => {
+                current = parts.target
+            },
+            index(parts) => {
+                current = parts.target
+            },
+            else => return none
+        }
+    }
+
+    none
+}
+
+/**
+ * Checks an assignment: its target must be something that can be changed, which is
+ * a `var`, or a field or an item reached through one.
+ */
+const check_assignment (var self: checker) = (target: node_id, value: node_id): type_id {
+    if (self.place_root(target) == none) {
+        self.not_handled(target)
+
+        return types.void_type
+    }
+
+    let target_type = self.check(target, expectation.anything)
+
+    self.require_mutable(target)
+    self.check(value, expectation.exactly(target_type))
+
+    types.void_type
+}
+
+/** Checks `target.name`: a field, a method, or something named through its type. */
+const check_field (var self: checker) = (id: node_id, target: node_id, name: token_id): type_id {
+    let target_type = self.resolve(self.check(target, expectation.anything))
+    let text = self.text_of(name)
+    let field_name = self.store.names.intern(text)
+
+    match (self.store.kind_of(target_type)) {
+        meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
+        variable(number) => {
+            self.fail_with_help(
+                target,
+                "the type of this must be known before its fields are used",
+                "give it a type where it is declared"
+            )
+
+            return types.unknown_type
+        },
+        type_kind.unknown => return types.unknown_type,
+        else => {}
+    }
+
+    if (some(found) = self.store.find_field(target_type, field_name)) return found.field_type
+
+    if (some(found) = self.find_member(target_type, field_name)) {
+        return self.check_method(id, target, found)
+    }
+
+    if (some(found) = self.prelude_method(target, target_type, text)) return found
+
+    let fields = self.field_names(target_type)
+
+    if (fields.len() > 0) {
+        self.fail_with_help(
+            id,
+            "{self.describe(target_type)} has no field or method named {text}",
+            "its fields are {listed(fields)}"
+        )
+    } else {
+        self.fail(id, "{self.describe(target_type)} has no method named {text}")
+    }
+
+    types.unknown_type
+}
+
+/** Checks a method that is named on a value, as in `point.length`. */
+const check_method (var self: checker) = (id: node_id, target: node_id, found: member): type_id {
+    let name = self.store.names.text(found.name)
+
+    if (not found.takes_self) {
+        self.fail_with_help(
+            id,
+            "{name} belongs to the type, not to a value of it",
+            "write {self.store.print(found.owner)}.{name}"
+        )
+
+        return types.unknown_type
+    }
+
+    // A method that changes what it is called on needs something that can be changed.
+    if (found.changes_self) {
+        self.require_mutable(target)
+    }
+
+    self.references[id] = some(found.declaration)
+
+    self.type_of_declaration(id, found.declaration)
+}
+
+/**
+ * Checks something named through a type: a tag of a variant, as in `shape.empty`,
+ * or an associated function or constant, as in `point.new`. A tag that holds a value
+ * is a function from that value to the variant, so `shape.circle(2.0)` is a call.
+ */
+const check_type_member (var self: checker) = (id: node_id, owner: type_id, text: string): type_id {
+    let name = self.store.names.intern(text)
+
+    if (some(found) = self.store.find_tag(owner, name)) {
+        if (found.payload == types.void_type) return owner
+
+        return self.store.function({found.payload}, owner)
+    }
+
+    if (some(found) = self.find_member(owner, name)) {
+        // A method named through its type takes the value as its first argument.
+        if (found.takes_self) return self.not_handled(id)
+
+        self.references[id] = some(found.declaration)
+
+        return self.type_of_declaration(id, found.declaration)
+    }
+
+    match (self.store.kind_of(owner)) {
+        type_kind.unknown => {},
+        variant_of(place) => self.fail_with_help(
+            id,
+            "{self.store.print(owner)} has no tag named {text}",
+            "its tags are {listed(self.tag_names(owner))}"
+        ),
+        else => self.fail(id, "{self.store.print(owner)} has nothing named {text}")
+    }
+
+    types.unknown_type
+}
+
+/**
+ * The methods the prelude gives arrays and strings. `target` is what the method is
+ * named on, which has been checked already and has the type `target_type`.
+ */
+const prelude_method (var self: checker) = (
+    target: node_id,
+    target_type: type_id,
+    text: string
+): ?type_id {
+    var is_dynamic = false
+
+    let element = match (self.store.kind_of(target_type)) {
+        dynamic_array(found) => {
+            is_dynamic = true
+
+            found
+        },
+        fixed_array(parts) => parts.element,
+        view(found) => found,
+        type_kind.text => {
+            if (text == "len") return some(self.store.function({}, types.int_type))
+
+            return none
+        },
+        else => return none
+    }
+
+    if (text == "len") return some(self.store.function({}, types.int_type))
+
+    let maybe = self.store.add(type_kind.option(element))
+
+    if (text == "get") return some(self.store.function({types.int_type}, maybe))
+    if (not is_dynamic) return none
+
+    // Only a dynamic array grows and shrinks, and only one that can be changed.
+    if (text == "push") {
+        self.require_mutable(target)
+
+        return some(self.store.function({element}, types.void_type))
+    }
+
+    if (text == "pop") {
+        self.require_mutable(target)
+
+        return some(self.store.function({}, maybe))
+    }
+
+    none
+}
+
+/** Whether any item of a literal is written `name = value`, as a record's are. */
+const names_a_field (self: checker) = (given: []node_id): bool {
+    for (one in given) {
+        match (self.tree.nodes[one]) {
+            item(parts) => {
+                if (parts.name != none) return true
+            },
+            else => {}
+        }
+    }
+
+    false
+}
+
+/** The length written in an array type or prefix, when it is written as a number. */
+const written_length (var self: checker) = (written: node_id): ?u64 {
+    let literal = match (self.tree.nodes[written]) {
+        integer_literal(found) => found,
+        else => {
+            self.not_handled(written)
+
+            return none
+        }
+    }
+
+    literal_value(self.text_of(literal))
+}
+
+/**
+ * The type an array prefix gives a literal of `count` items. `[..]` is dynamic,
+ * `[n]` has the length written, and `[]` takes its length from the literal. An item
+ * type that is left out is decided by the items.
+ */
+const prefix_type (var self: checker) = (
+    is_dynamic: bool,
+    length: ?node_id,
+    element: ?node_id,
+    count: int
+): type_id {
+    let element_type = match (element) {
+        some(written) => self.type_from(written),
+        none => self.fresh(binding.free, none)
+    }
+
+    if (is_dynamic) return self.store.add(type_kind.dynamic_array(element_type))
+
+    var counted_length: u64 = @cast(count)
+
+    if (some(written) = length) {
+        counted_length = self.written_length(written) or counted_length
+    }
+
+    self.store.add(type_kind.fixed_array({length = counted_length, element = element_type}))
+}
+
+/** Checks values in braces: the fields of a record, or the items of an array. */
+const check_literal (var self: checker) = (
+    id: node_id,
+    prefix: ?node_id,
+    items: node_range,
+    wanted: expectation
+): type_id {
+    let given = self.tree.children(items)
+    var target = types.unknown_type
+    var has_target = false
+
+    if (some(written) = prefix) {
+        target = match (self.tree.nodes[written]) {
+            array_prefix(parts) => self.prefix_type(
+                parts.is_dynamic,
+                parts.length,
+                parts.element,
+                given.len()
+            ),
+            else => self.type_of_value(written)
+        }
+
+        has_target = true
+    } else if (some(expected) = self.wanted_type(wanted)) {
+        target = expected
+        has_target = true
+    }
+
+    match (self.store.kind_of(target)) {
+        record_of(place) => return self.check_record_literal(id, given, target),
+        dynamic_array(element) => {
+            self.check_items(given, element)
+
+            return target
+        },
+        view(element) => {
+            // A literal where a view is wanted is an array of its own, seen whole.
+            self.check_items(given, element)
+
+            return self.store.add(type_kind.dynamic_array(element))
+        },
+        fixed_array(parts) => {
+            let count: u64 = @cast(given.len())
+
+            self.check_items(given, parts.element)
+
+            if (count != parts.length) {
+                self.fail(
+                    id,
+                    "this array has {counted(given.len(), "item")}, but its type holds {parts.length}"
+                )
+            }
+
+            return target
+        },
+        type_kind.unknown => {
+            // The type was written and is wrong, which has been reported.
+            if (has_target) {
+                for (one in given) self.check(self.item_value(one), expectation.anything)
+
+                return types.unknown_type
+            }
+        },
+        else => {}
+    }
+
+    // Nothing says what the literal is. Named fields make it a record, which needs
+    // a type; anything else is a dynamic array of what its items are.
+    if (self.names_a_field(given)) {
+        self.fail_with_help(
+            id,
+            "nothing says what type this record is",
+            "write the type in front, as in point \{…\}, or give what it is assigned to a type"
+        )
+
+        return self.check_record_literal(id, given, types.unknown_type)
+    }
+
+    if (given.len() == 0) {
+        return self.store.add(type_kind.dynamic_array(self.fresh(binding.free, some(id))))
+    }
+
+    let element = self.check(self.item_value(given[0]), expectation.anything)
+
+    self.check_items(given[1..given.len()], element)
+
+    self.store.add(type_kind.dynamic_array(element))
+}
+
+/** The value of an item of a literal, which is the node inside it. */
+const item_value (self: checker) = (id: node_id): node_id {
+    match (self.tree.nodes[id]) {
+        item(parts) => parts.value,
+        else => id
+    }
+}
+
+/** Checks the items of an array literal against the type of the array's items. */
+const check_items (var self: checker) = (given: []node_id, element: type_id) {
+    for (one in given) {
+        let parts = match (self.tree.nodes[one]) {
+            item(found) => found,
+            else => continue
+        }
+
+        if (parts.name != none) {
+            self.fail(one, "an array holds values, not named fields")
+        }
+
+        self.node_types[one] = self.check(parts.value, expectation.exactly(element))
+    }
+}
+
+/** Checks the fields a record literal gives against the fields of the record. */
+const check_record_literal (var self: checker) = (
+    id: node_id,
+    given: []node_id,
+    target: type_id
+): type_id {
+    var seen: [..]name_id = {}
+
+    for (one in given) {
+        let parts = match (self.tree.nodes[one]) {
+            item(found) => found,
+            else => continue
+        }
+
+        let literal = match (self.item_name(parts.name, parts.value)) {
+            some(found) => found,
+            none => {
+                self.fail_with_help(one, "a record literal names each field", "write name = value")
+                self.check(parts.value, expectation.anything)
+
+                continue
+            }
+        }
+
+        let text = self.text_of(literal)
+        let name = self.store.names.intern(text)
+        var is_repeated = false
+
+        for (earlier in seen) {
+            if (earlier == name) {
+                is_repeated = true
+            }
+        }
+
+        if (is_repeated) {
+            self.fail(one, "the field {text} is given twice")
+        }
+
+        seen.push(name)
+
+        match (self.store.find_field(target, name)) {
+            some(found) => {
+                let field_wanted = expectation.exactly(found.field_type)
+
+                self.node_types[one] = self.check(parts.value, field_wanted)
+            },
+            none => {
+                if (target != types.unknown_type) {
+                    self.fail_with_help(
+                        one,
+                        "{self.describe(target)} has no field named {text}",
+                        "its fields are {listed(self.field_names(target))}"
+                    )
+                }
+
+                self.check(parts.value, expectation.anything)
+            }
+        }
+    }
+
+    var missing: [..]string = {}
+
+    for (expected in self.store.fields_of(target)) {
+        var is_given = expected.initial != none
+
+        for (name in seen) {
+            if (name == expected.name) {
+                is_given = true
+            }
+        }
+
+        if (not is_given) missing.push(self.store.names.text(expected.name))
+    }
+
+    if (missing.len() > 0) {
+        let word = if (missing.len() == 1) "field" else "fields"
+
+        self.fail(id, "this {self.store.print(target)} is missing the {word} {listed(missing)}")
+    }
+
+    target
+}
+
+/** Checks one end of a slice or a range, which is a whole number. */
+const check_bound (var self: checker) = (id: node_id): type_id {
+    let found = self.check(id, expectation.anything)
+
+    if (not self.is_integer(found)) {
+        self.fail(id, "a range runs over whole numbers, not {self.describe(found)}")
+
+        return types.unknown_type
+    }
+
+    found
+}
+
+/** Checks `from..to` as a value: a range of the type its ends have. */
+const check_range (var self: checker) = (id: node_id, from: ?node_id, to: ?node_id): type_id {
+    var element = types.unknown_type
+
+    if (some(first) = from) {
+        element = self.check_bound(first)
+
+        if (some(last) = to) {
+            element = self.join(id, "..", element, self.check_bound(last))
+        }
+    } else if (some(last) = to) {
+        element = self.check_bound(last)
+    }
+
+    self.store.add(type_kind.range_of(element))
+}
+
+/**
+ * Checks `target[index]`: an item of an array or a byte of a string, or with a
+ * range between the brackets, a view of part of the array or part of the string.
+ */
+const check_index (var self: checker) = (id: node_id, target: node_id, index: node_id): type_id {
+    let target_type = self.resolve(self.check(target, expectation.anything))
+
+    let element = match (self.store.kind_of(target_type)) {
+        dynamic_array(found) => found,
+        fixed_array(parts) => parts.element,
+        view(found) => found,
+        type_kind.text => self.store.integer(8, false),
+        type_kind.unknown => types.unknown_type,
+        variable(number) => {
+            self.fail_with_help(
+                target,
+                "the type of this must be known before it is indexed",
+                "give it a type where it is declared"
+            )
+
+            types.unknown_type
+        },
+        else => {
+            self.fail(target, "{self.describe(target_type)} cannot be indexed")
+
+            types.unknown_type
+        }
+    }
+
+    match (self.tree.nodes[index]) {
+        range_expression(parts) => {
+            if (some(first) = parts.from) {
+                self.check_bound(first)
+            }
+
+            if (some(last) = parts.to) {
+                self.check_bound(last)
+            }
+
+            if (target_type == types.string_type) return types.string_type
+            if (element == types.unknown_type) return types.unknown_type
+
+            return self.store.add(type_kind.view(element))
+        },
+        else => {}
+    }
+
+    let index_type = self.check(index, expectation.anything)
+
+    if (not self.is_integer(index_type)) {
+        self.fail(index, "an index is a whole number, not {self.describe(index_type)}")
+    }
+
+    element
+}
+
+/** Checks a `for` loop over an array or a range, which has no value. */
+const check_for (var self: checker) = (
+    pattern: ?node_id,
+    iterable: node_id,
+    body: node_id
+): type_id {
+    let iterable_type = self.resolve(self.check(iterable, expectation.anything))
+
+    let element = match (self.store.kind_of(iterable_type)) {
+        dynamic_array(found) => found,
+        fixed_array(parts) => parts.element,
+        view(found) => found,
+        range_of(found) => found,
+        type_kind.unknown => types.unknown_type,
+        else => {
+            self.fail_with_help(
+                iterable,
+                "{self.describe(iterable_type)} cannot be looped over",
+                "for takes an array or a range"
+            )
+
+            types.unknown_type
+        }
+    }
+
+    // A pattern that does not match an item skips it, so any pattern may be written.
+    let depth = self.visible.len()
+
+    if (some(written) = pattern) {
+        self.check_pattern(written, element, false, false)
+    }
+
+    self.loop_depth = self.loop_depth + 1
+    self.check(body, expectation.discarded)
+    self.loop_depth = self.loop_depth - 1
+
+    self.leave(depth)
+
+    types.void_type
+}
+
+/** Checks `break` or `continue`, which leave or restart the loop they are in. */
+const check_jump (var self: checker) = (id: node_id, word: string, value: ?node_id): type_id {
+    if (self.loop_depth == 0) {
+        self.fail(id, "{word} can only be used inside a loop")
+
+        return types.never_type
+    }
+
+    // A loop that breaks with a value is not handled yet.
+    if (value != none) {
+        self.not_handled(id)
+    }
+
+    types.never_type
+}
+
+/** Checks a `while` loop, which has no value. */
+const check_while (var self: checker) = (condition: node_id, body: node_id): type_id {
+    let depth = self.visible.len()
+
+    self.check_condition(condition)
+
+    self.loop_depth = self.loop_depth + 1
+    self.check(body, expectation.discarded)
+    self.loop_depth = self.loop_depth - 1
+
+    self.leave(depth)
+
+    types.void_type
+}
+
+/** Checks `@fill(value)`, a fixed array of the length wanted where it is written. */
+const check_fill (var self: checker) = (
+    id: node_id,
+    given: []node_id,
+    wanted: expectation
+): type_id {
+    let expected = self.wanted_type(wanted) or types.unknown_type
+
+    let parts = match (self.store.kind_of(expected)) {
+        fixed_array(found) => found,
+        else => {
+            self.fail_with_help(
+                id,
+                "@fill needs to know the array it fills",
+                "give what it is assigned to a type, as in let buffer: [64]u8 = @fill(0)"
+            )
+
+            for (argument in given) self.check_argument(argument, expectation.anything)
+
+            return types.unknown_type
+        }
+    }
+
+    if (some(value) = self.one_value(id, "@fill", given)) {
+        self.check(value, expectation.exactly(parts.element))
+    }
+
+    expected
+}
+
 /** The declarations of a file with their types, one to a line. */
 private checked = (source: string): string {
     file(parse.file(source)).print()
@@ -3529,7 +4137,7 @@ test "a cast names its type or takes it from where it goes" {
 
 test "what is not handled yet is reported" {
     std.check.equal(
-        messages("const main = (items: [..]int) \{\n    for (item in items) \{\}\n\}"),
+        messages("const f = (g: (int) -> int) \{\n    g(x = 1)\n\}"),
         "the checker does not handle this yet\n"
     )?
 }
@@ -3653,7 +4261,7 @@ test "fields are read and changed through what holds them" {
 
     std.check.equal(
         messages(pair_source + "const f = (p: pair) \{\n    p.c\n\}"),
-        "a pair has no field named c\n"
+        "a pair has no field or method named c\n"
     )?
     std.check.equal(
         messages(pair_source + "const f = (p: pair) \{\n    p.a = 1\n\}"),
@@ -3997,4 +4605,275 @@ test "the mistakes of options and results" {
         messages(fallible_source + "const f = (): string \{\n    find(1) or \"none\"\n\}"),
         "expected an int, found a string\n"
     )?
+}
+
+/** A record with methods and associated functions, used by the tests below. */
+private methods_source =
+    |"
+    | const point = record \{x: f64, y: f64\}
+    |
+    | const origin (point) = point \{x = 0.0, y = 0.0\}
+    |
+    | const new (point) = (x: f64, y: f64): point \{
+    |     \{x, y\}
+    | \}
+    |
+    | const length (self) = (): f64 \{
+    |     self.x * self.x + self.y * self.y
+    | \}
+    |
+    | const scale (var self) = (factor: f64) \{
+    |     self.x = self.x * factor
+    | \}
+    |
+    |"
+
+test "arrays are written, measured, indexed and sliced" {
+    let source =
+        |"
+        | const f = () \{
+        |     let xs = \{1, 2, 3\}
+        |     let bytes = [..]u8 \{1, 2\}
+        |     let rgb: [3]u8 = \{255, 128, 0\}
+        |     let pair = [] \{1, 2\}
+        |     let ints = []int \{1, 2, 3\}
+        |     var names: [..]string = \{\}
+        |     names.push("a")
+        |     let last = names.pop()
+        |     let count = xs.len() + names.len()
+        |     let first = xs[0]
+        |     let part = xs[1..3]
+        |     let maybe = xs.get(5)
+        | \}
+        |"
+
+    std.check.equal(
+        checked(source),
+        "f: () -> void\nxs: [..]int\nbytes: [..]u8\nrgb: [3]u8\npair: [2]int\nints: [3]int\n" +
+            "names: [..]string\nlast: ?string\ncount: int\nfirst: int\npart: []int\nmaybe: ?int"
+    )?
+    std.check.equal(messages(source), "")?
+}
+
+test "a later use decides what an empty array holds" {
+    let source = "const f = () \{\n    var xs = \{\}\n    xs.push(1)\n    xs[0] = 2\n\}"
+
+    std.check.equal(checked(source), "f: () -> void\nxs: [..]int")?
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of arrays" {
+    let head = "const f = (n: int) \{\n    "
+
+    std.check.equal(
+        messages(head + "let xs: [2]int = \{1, 2, 3\}\n\}"),
+        "this array has 3 items, but its type holds 2\n"
+    )?
+    std.check.equal(
+        messages(head + "let xs = \{1, \"a\"\}\n\}"),
+        "expected a number, found a string\n"
+    )?
+    std.check.equal(
+        messages(head + "let xs = \{\}\n\}"),
+        "the type of \{\} cannot be told from how it is used\n"
+    )?
+    std.check.equal(
+        messages(head + "let xs = \{1\}\n    xs.push(2)\n\}"),
+        "xs cannot be changed\n"
+    )?
+    std.check.equal(
+        messages(head + "let xs = \{1\}\n    xs[0] = 2\n\}"),
+        "xs cannot be changed\n"
+    )?
+    std.check.equal(
+        messages(head + "let xs = \{1\}\n    xs.shove(2)\n\}"),
+        "[..]int has no method named shove\n"
+    )?
+    std.check.equal(messages(head + "n[0]\n\}"), "an int cannot be indexed\n")?
+    std.check.equal(
+        messages(head + "let xs = \{1\}\n    xs[\"a\"]\n\}"),
+        "an index is a whole number, not a string\n"
+    )?
+    std.check.equal(
+        messages(head + "let xs: [3]int = \{x = 1\}\n\}"),
+        "an array holds values, not named fields\nthis array has 1 item, but its type holds 3\n"
+    )?
+    std.check.equal(
+        messages(head + "let buffer = @fill(0)\n\}"),
+        "@fill needs to know the array it fills\n"
+    )?
+    std.check.equal(messages(head + "let buffer: [4]u8 = @fill(0)\n\}"), "")?
+}
+
+test "a string is indexed by byte" {
+    let source = "const f = (text: string) \{\n    let byte = text[0]\n    let part = text[1..text.len() - 1]\n\}"
+
+    std.check.equal(checked(source), "f: (string) -> void\ntext: string\nbyte: u8\npart: string")?
+    std.check.equal(messages(source), "")?
+}
+
+test "an array is passed where a view is wanted" {
+    let source =
+        |"
+        | const sum = (values: []int): int \{
+        |     var total = 0
+        |
+        |     for (value in values) \{
+        |         total = total + value
+        |     \}
+        |
+        |     for (index in 0..values.len()) \{
+        |         if (values[index] < 0) break
+        |
+        |         continue
+        |     \}
+        |
+        |     for (0..3) @println("tick")
+        |
+        |     total
+        | \}
+        |
+        | const main = () \{
+        |     let fixed: [2]int = \{1, 2\}
+        |     let grown = \{1, 2, 3\}
+        |     let every = 1..=5
+        |
+        |     sum(fixed) + sum(grown) + sum(grown[0..1]) + sum(\{4, 5\})
+        | \}
+        |"
+
+    std.check.equal(
+        checked(source),
+        "sum: ([]int) -> int\nvalues: []int\ntotal: int\nvalue: int\nindex: int\n" +
+            "main: () -> int\nfixed: [2]int\ngrown: [..]int\nevery: range(int)"
+    )?
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of loops" {
+    let head = "const f = (n: int, xs: [..]int) \{\n    "
+
+    std.check.equal(
+        messages(head + "for (x in n) \{\}\n\}"),
+        "an int cannot be looped over\n"
+    )?
+    std.check.equal(messages(head + "break\n\}"), "break can only be used inside a loop\n")?
+    std.check.equal(
+        messages(head + "for (x in 1.5..2.5) \{\}\n\}"),
+        "a range runs over whole numbers, not a number with a fraction\n" +
+            "a range runs over whole numbers, not a number with a fraction\n"
+    )?
+    std.check.equal(
+        messages(head + "outer: while (true) \{\n        for (x in xs) \{\n            if (x > n) break outer\n        \}\n    \}\n\}"),
+        ""
+    )?
+    std.check.equal(
+        messages(head + "for (x in xs) \{\n        let g = () \{\n            continue\n        \}\n    \}\n\}"),
+        "continue can only be used inside a loop\n"
+    )?
+}
+
+test "methods are called on values and associated functions on types" {
+    let source = methods_source +
+        |"
+        | const main = () \{
+        |     var p = point.new(1.0, 2.0)
+        |     p.scale(2.0)
+        |     let size = p.length()
+        |     let start = point.origin
+        | \}
+        |"
+
+    std.check.equal(
+        checked(source),
+        "point: type\norigin: point\nnew: (f64, f64) -> point\nx: f64\ny: f64\n" +
+            "length: () -> f64\nscale: (f64) -> void\nfactor: f64\n" +
+            "main: () -> void\np: point\nsize: f64\nstart: point"
+    )?
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of methods" {
+    let expected: [..]error.t = {
+        {
+            message = "p cannot be changed",
+            start = 340,
+            length = 1,
+            help = some("declare it with var to change it")
+        }
+    }
+
+    std.check.equal(
+        file(parse.file(methods_source + "const main = () \{\n    let p = point.origin\n    p.scale(2.0)\n\}")).errors,
+        expected
+    )?
+
+    std.check.equal(
+        messages(methods_source + "const reset (self) = () \{\n    self.x = 0.0\n\}"),
+        "self cannot be changed\n"
+    )?
+    std.check.equal(
+        messages(methods_source + "const main = (p: point) \{\n    p.new(1.0, 2.0)\n\}"),
+        "new belongs to the type, not to a value of it\n"
+    )?
+    std.check.equal(
+        messages(methods_source + "const main = () \{\n    point.missing\n\}"),
+        "point has nothing named missing\n"
+    )?
+    std.check.equal(
+        messages(methods_source + "const main = (p: point) \{\n    p.width\n\}"),
+        "a point has no field or method named width\n"
+    )?
+    std.check.equal(
+        messages(methods_source + "const length (self) = () \{\n    1\n\}"),
+        "point already has something named length\n"
+    )?
+    std.check.equal(
+        messages("const main = () \{\n    self\n\}"),
+        "self can only be used in a method\n"
+    )?
+}
+
+test "a bare self belongs to the one type its file declares" {
+    let two = "const a = record \{x: int\}\nconst b = record \{y: int\}\n"
+
+    std.check.equal(
+        messages(two + "const get (self) = () \{\n    1\n\}"),
+        "this file declares 2 types, so the type of self must be written\n"
+    )?
+    std.check.equal(
+        messages("const get (self) = () \{\n    1\n\}"),
+        "this file declares no type for self to be\n"
+    )?
+
+    let source = two + "const get (self: b) = () \{\n    self.y\n\}"
+
+    std.check.equal(checked(source), "a: type\nb: type\nget: () -> int")?
+    std.check.equal(messages(source), "")?
+}
+
+test "a method may be declared on a variant and call the others" {
+    let source =
+        |"
+        | const shape = variant \{
+        |     circle: f64,
+        |     empty
+        | \}
+        |
+        | const is_empty (self) = (): bool \{
+        |     match (self) \{
+        |         empty => true,
+        |         else => false
+        |     \}
+        | \}
+        |
+        | const area (self) = () \{
+        |     if (self.is_empty()) return 0.0
+        |
+        |     1.0
+        | \}
+        |"
+
+    std.check.equal(checked(source), "shape: type\nis_empty: () -> bool\narea: () -> f64")?
+    std.check.equal(messages(source), "")?
 }
