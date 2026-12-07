@@ -222,7 +222,7 @@ test("the tool says what it cannot build yet", () => {
 	const result = capture(["run", tool, "--", "build", built]);
 
 	expect(result.errors).toBe(
-		`${built}: main is not built: it needs runtime.join, and there is no runtime yet`
+		`${built}: main is not built: it uses a value of type [..]string, which is not handled yet`
 	);
 	expect(result.exitCode).toBe(1);
 });
@@ -236,6 +236,15 @@ test("the tool finds std in the folder beside its own", () => {
 		`${checked}: std:root.ruka declares nothing named missing, at byte 41`
 	);
 	expect(result.exitCode).toBe(1);
+});
+
+test("the runtime that every built program carries has no errors", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const runtime = new URL("../runtime/root.ruka", import.meta.url).pathname;
+	const result = capture(["run", tool, "--", "check", runtime]);
+
+	expect(result.errors).toBe("");
+	expect(result.exitCode).toBe(0);
 });
 
 test("the tool's own parser makes the tree this interpreter's parser makes", () => {

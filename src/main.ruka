@@ -32,7 +32,7 @@ const main = (): !void {
     let path = arguments[1]
 
     if (arguments[0] == "check") {
-        check_program(path)
+        check_program(path, {})
 
         return
     }
@@ -66,16 +66,20 @@ const main = (): !void {
 
 /**
  * The source of a file of a program, or `none` if it cannot be read. The standard
- * library is read from the `std` folder beside the `bin` folder this tool is in.
+ * library and the runtime are read from the `std` and `runtime` folders beside the
+ * `bin` folder this tool is in.
  */
 const read_source = (path: string): ?string {
     var real = path
+    let bin = load.folder_of(std.process.path())
+    let toolchain = load.folder_of(bin[0..bin.len() - 1])
 
     if (path.len() > 4 and path[0..4] == "std:") {
-        let bin = load.folder_of(std.process.path())
-        let toolchain = load.folder_of(bin[0..bin.len() - 1])
-
         real = toolchain + "std/" + path[4..path.len()]
+    }
+
+    if (path.len() > 8 and path[0..8] == "runtime:") {
+        real = toolchain + "runtime/" + path[8..path.len()]
     }
 
     match (std.files.read(real)) {
@@ -85,11 +89,12 @@ const read_source = (path: string): ?string {
 }
 
 /**
- * Checks the program that starts in the file at `path`. Prints every error in it,
- * and ends the program if there were any.
+ * Checks the program that starts in the file at `path`, with the files in `also`,
+ * which nothing in it imports. Prints every error in it, and ends the program if
+ * there were any.
  */
-const check_program = (path: string): [..]check.t {
-    let files = load.program(path, read_source)
+const check_program = (path: string, also: []string): [..]check.t {
+    let files = load.program(path, also, read_source)
 
     if (files.len() == 0) {
         std.console.error.println("there is no file at {path}")
@@ -143,7 +148,8 @@ const program_name = (path: string): string {
  * errors, or uses what the compiler does not handle yet.
  */
 const build_program = (path: string): void!std.files.error {
-    let checked = check_program(path)
+    // A program that is built carries the runtime, which it does not import.
+    let checked = check_program(path, {load.runtime_root})
     let lowered = lower.program(checked)
     var count = 0
 

@@ -4655,7 +4655,9 @@ const raw_member (var self: checker) = (id: node_id, text: string): type_id {
         types.raw_member.from_address,
         types.raw_member.items,
         types.raw_member.bytes,
-        types.raw_member.address_of
+        types.raw_member.address_of,
+        types.raw_member.text,
+        types.raw_member.view
     }
 
     for (one in listed) {
@@ -4665,7 +4667,7 @@ const raw_member (var self: checker) = (id: node_id, text: string): type_id {
     self.fail_with_help(
         id,
         "raw has nothing named {text}",
-        "it has ptr, extern, from_address, items, bytes and address_of"
+        "it has ptr, extern, from_address, items, bytes, address_of, text and view"
     )
 
     types.unknown_type
@@ -4744,8 +4746,20 @@ const check_raw_call (var self: checker) = (
     let given = self.tree.children(arguments)
     let name = types.raw_name(which)
 
-    if (given.len() != 1) {
-        self.fail(id, "raw.{name} takes one argument, but {given.len()} were given")
+    // A string and a view are made from where they start and how long they are.
+    let takes = match (which) {
+        types.raw_member.text => 2,
+        types.raw_member.view => 2,
+        else => 1
+    }
+
+    if (given.len() != takes) {
+        let were = if (given.len() == 1) "was" else "were"
+
+        self.fail(
+            id,
+            "raw.{name} takes {counted(takes, "argument")}, but {given.len()} {were} given"
+        )
 
         for (argument in given) self.check_argument(argument, expectation.anything)
 
@@ -4840,6 +4854,35 @@ const check_raw_call (var self: checker) = (
             self.check_argument(given[0], expectation.anything)
 
             self.store.add(type_kind.pointer(self.resolve(self.node_types[given[0]])))
+        },
+        types.raw_member.text => {
+            let bytes = self.store.add(type_kind.pointer(self.store.integer(8, false)))
+
+            self.check_argument(given[0], expectation.exactly(bytes))
+            self.check_argument(given[1], expectation.exactly(types.int_type))
+
+            types.string_type
+        },
+        types.raw_member.view => {
+            self.check_argument(given[0], expectation.anything)
+            self.check_argument(given[1], expectation.exactly(types.int_type))
+
+            let found = self.resolve(self.node_types[given[0]])
+
+            match (self.store.kind_of(found)) {
+                pointer(held) => self.store.add(type_kind.view(held)),
+                type_kind.unknown => types.unknown_type,
+                else => {
+                    let given_as = self.describe(found)
+
+                    self.fail(
+                        given[0],
+                        "raw.view takes a pointer to the first item, and this is {given_as}"
+                    )
+
+                    types.unknown_type
+                }
+            }
         }
     }
 }
@@ -6501,6 +6544,8 @@ test "raw gives the addresses of Ruka's own data, and functions from outside" {
         |     let step = @align_of(u16)
         |     let wrote = write(1, letters, @cast(text.len()))
         |     let block = allocate(size)
+        |     let again = raw.text(letters, text.len())
+        |     let seen = raw.view(place, 1)
         | \}
         |"
 
@@ -6522,7 +6567,9 @@ test "raw gives the addresses of Ruka's own data, and functions from outside" {
             "size: uint\n" +
             "step: uint\n" +
             "wrote: int\n" +
-            "block: ?raw.ptr(u8)"
+            "block: ?raw.ptr(u8)\n" +
+            "again: string\n" +
+            "seen: []i32"
     )?
 }
 
@@ -6539,6 +6586,8 @@ test "what raw is given wrongly is reported" {
         |     let seen = block.cast(int)
         |     let place = raw.address_of(count)
         |     let items = raw.items(count)
+        |     let text = raw.text(block)
+        |     let seen = raw.view(count, 1)
         | \}
         |"
 
@@ -6552,6 +6601,8 @@ test "what raw is given wrongly is reported" {
             "a pointer is seen as another pointer, not as an int\n" +
             "raw.address_of takes a variable that is marked var\n" +
             "raw.items takes an array, and this is an int\n" +
+            "raw.text takes 2 arguments, but 1 was given\n" +
+            "raw.view takes a pointer to the first item, and this is an int\n" +
             ""
     )?
 }

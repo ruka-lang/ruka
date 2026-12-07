@@ -130,6 +130,23 @@ const image = record {
     outside_fixups: [..]outside_fixup
 }
 
+/**
+ * Where the checks of one kind go when they fail, and what the program says there.
+ * Without a runtime nothing can be said, and every check goes to the one place.
+ */
+const stop = record {
+    message: string,
+    label: arm.label
+}
+
+/** What the program says when each kind of check fails. */
+const overflow_message = "a number is too large or too small for its type"
+const divisor_message = "a number was divided by zero"
+const shift_message = "a number was shifted by more bits than it has"
+const cast_message = "a number does not fit the type it is cast to"
+const index_message = "an index is outside the array or string it is used on"
+const range_message = "a range is outside the array or string it is taken from"
+
 /** Everything emitting changes as it goes. */
 const emitter = record {
     program: linear.program,
@@ -152,8 +169,17 @@ const emitter = record {
     result_slot: u64,
     /** The next label that is free. The labels before it are the function's blocks. */
     next_label: arm.label,
-    /** Where a failed check goes, once some check has needed it. */
-    panic_label: ?arm.label,
+    /**
+     * The functions of the program by name, and the number of the first function
+     * with each name. This is how what the runtime provides is found: its functions
+     * are named `runtime.` and then the name they are declared with.
+     */
+    known: names.t,
+    known_at: [..]linear.function_id,
+    /** What the program says when the check being emitted fails. */
+    failing: string,
+    /** Where each failed check goes, once some check has needed it. */
+    stops: [..]stop,
     /** Why the function cannot be emitted, once something in it could not be. */
     problem: ?string
 }
@@ -222,8 +248,19 @@ const program = (lowered: linear.program): t {
         frame = 0,
         result_slot = 0,
         next_label = 0,
-        panic_label = none,
+        known = names.t.new(),
+        known_at = {},
+        failing = overflow_message,
+        stops = {},
         problem = none
+    }
+
+    for (place in 0..lowered.functions.len()) {
+        let name = state.known.intern(lowered.functions[place].name)
+
+        if (name == state.known_at.len()) {
+            state.known_at.push(@cast(place))
+        }
     }
 
     var routines: [..]routine = {}
@@ -267,15 +304,53 @@ const new_label (var self: emitter) = (): arm.label {
     made
 }
 
-/** The label a failed check goes to, where the program stops. */
+/** The function of the runtime that is declared with a name, if the program has it. */
+const runtime_function (self: emitter) = (name: string): ?linear.function_id {
+    match (self.known.find("runtime." + name)) {
+        some(found) => some(self.known_at[found]),
+        none => none
+    }
+}
+
+/**
+ * The label a failed check goes to, where the program stops. With a runtime there
+ * is one for each thing the program may say; without, there is one.
+ */
 const panic_target (var self: emitter) = (): arm.label {
-    if (some(found) = self.panic_label) return found
+    let can_say = self.runtime_function("panic") != none
+
+    for (found in self.stops) {
+        if (not can_say or found.message == self.failing) return found.label
+    }
 
     let made = self.new_label()
 
-    self.panic_label = some(made)
+    self.stops.push({message = self.failing, label = made})
 
     made
+}
+
+/**
+ * Emits where the failed checks go. Each says what failed through the runtime's
+ * `panic`, which does not come back; without a runtime the program only stops.
+ */
+const emit_stops (var self: emitter) = () {
+    for (found in self.stops) {
+        self.lines.push(line.label(found.label))
+
+        if (some(callee) = self.runtime_function("panic")) {
+            let text = self.texts.intern(found.message)
+            let size: u64 = @cast(found.message.len())
+
+            // The message is a string, which is passed as its two words.
+            self.add(code.text_page({target = 0, text}))
+            self.add(code.text_in_page({target = 0, text}))
+            self.load_number(size, 1)
+            self.add(code.call(self.symbols[callee]))
+        }
+
+        self.add(code.trap)
+    }
 }
 
 /** Whether a value of a type is held in one register: a number, a truth or an address. */
@@ -649,7 +724,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.current = found
     self.lines = {}
     self.problem = none
-    self.panic_label = none
+    self.stops = {}
     self.next_label = @cast(found.blocks.len())
 
     let gives_handled = match (self.program.types.kind_of(found.result)) {
@@ -688,10 +763,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
         }
     }
 
-    if (some(target) = self.panic_label) {
-        self.lines.push(line.label(target))
-        self.add(code.trap)
-    }
+    self.emit_stops()
 }
 
 /**
@@ -1010,28 +1082,20 @@ const emit_fill (var self: emitter) = (target: temporary, value: operand) {
 }
 
 /**
- * Emits what Lower left to the runtime, where it needs no memory found for it and
- * so no runtime: a view of a fixed array, a part of a string or of an array, and
- * `@fill`. The rest is reported until there is a runtime.
+ * Emits what Lower left to the runtime where it needs no memory found for it, and
+ * so no runtime: a view of a fixed array, a part of a string or of an array, a
+ * string or a view over what is already there, and `@fill`. Gives whether the name
+ * was one of those.
  */
-const emit_runtime_call (var self: emitter) = (
-    target: ?temporary,
+const emit_in_place (var self: emitter) = (
+    kept: temporary,
     name: string,
     arguments: [..]operand
-) {
-    let kept = match (target) {
-        some(found) => found,
-        none => {
-            self.fail("it needs runtime.{name}, and there is no runtime yet")
-
-            return
-        }
-    }
-
+): bool {
     if (name == "fill" and arguments.len() == 1) {
         self.emit_fill(kept, arguments[0])
 
-        return
+        return true
     }
 
     if (name == "view" and arguments.len() == 1) {
@@ -1039,7 +1103,16 @@ const emit_runtime_call (var self: emitter) = (
         self.length_into(arguments[0], second)
         self.store_pair(first, second, kept)
 
-        return
+        return true
+    }
+
+    // `raw.text` and `raw.view`: the two words as they are given.
+    if (name == "pair" and arguments.len() == 2) {
+        self.read(arguments[0], first)
+        self.read(arguments[1], second)
+        self.store_pair(first, second, kept)
+
+        return true
     }
 
     if (name == "slice" and arguments.len() == 3) {
@@ -1051,14 +1124,53 @@ const emit_runtime_call (var self: emitter) = (
         self.three(operation.subtract, second, second, third)
         self.store_pair(first, second, kept)
 
+        return true
+    }
+
+    false
+}
+
+/**
+ * Emits what Lower left to the runtime: in place where that can be done, and
+ * otherwise as a call of the function the runtime declares with that name.
+ */
+const emit_runtime_call (var self: emitter) = (
+    target: ?temporary,
+    name: string,
+    arguments: [..]operand
+) {
+    if (some(kept) = target) {
+        if (self.emit_in_place(kept, name, arguments)) return
+    }
+
+    if (some(callee) = self.runtime_function(name)) {
+        self.emit_call(
+            target,
+            self.symbols[callee],
+            false,
+            self.program.functions[callee].result,
+            arguments
+        )
+
         return
     }
 
-    self.fail("it needs runtime.{name}, and there is no runtime yet")
+    if (self.runtime_function("panic") == none) {
+        self.fail("it needs runtime.{name}, and the program has no runtime")
+    } else {
+        self.fail("it needs runtime.{name}, which the runtime does not have yet")
+    }
 }
 
 /** Emits one instruction of the linear form. */
 const emit_instruction (var self: emitter) = (found: linear.instruction) {
+    self.failing = match (found) {
+        convert(parts) => cast_message,
+        check_index(parts) => index_message,
+        check_range(parts) => range_message,
+        else => overflow_message
+    }
+
     match (found) {
         constant(parts) => self.put_value(
             parts.value,
@@ -1240,8 +1352,14 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.emit_call(parts.target, "_" + parts.name, true, given, parts.arguments)
         },
-        // The message waits on a runtime that can print it.
-        panic(message) => self.add(code.jump(self.panic_target())),
+        // The runtime prints the message and does not come back.
+        panic(message) => match (self.runtime_function("panic")) {
+            some(callee) => {
+                self.emit_call(none, self.symbols[callee], false, types.void_type, {message})
+                self.add(code.trap)
+            },
+            none => self.add(code.jump(self.panic_target()))
+        },
         jump(target) => self.add(code.jump(target)),
         branch(parts) => {
             self.read(parts.condition, first)
@@ -1451,8 +1569,11 @@ const compare (var self: emitter) = (found: condition) {
  * also when the smallest number is divided by -1, whose result does not fit.
  */
 const check_divisor (var self: emitter) = (checks_overflow: bool) {
+    self.failing = divisor_message
+
     let stops = self.panic_target()
 
+    self.failing = overflow_message
     self.add(code.jump_on_zero({source = second, target = stops, when_zero = true}))
 
     if (not checks_overflow) return
@@ -1476,8 +1597,10 @@ const check_shift (var self: emitter) = (is_checked: bool, worked_on: type_id) {
 
     let amount: u16 = self.bits_of(worked_on)
 
+    self.failing = shift_message
     self.add(code.compare_immediate({left = second, amount, is_negated = false}))
     self.panic_if(condition.unsigned_greater_equal)
+    self.failing = overflow_message
 }
 
 /** Emits an instruction of one value. */
@@ -2796,7 +2919,7 @@ test "a panic stops the program, and what waits on the runtime is reported" {
             "\n" +
             "text0:\n" +
             "    .ascii \"no\"\n" +
-            "error: both is not emitted: it needs runtime.join, and there is no runtime yet"
+            "error: both is not emitted: it needs runtime.join, and the program has no runtime"
     )?
 }
 
@@ -2952,5 +3075,134 @@ test "an option of a pointer has no flag: none is zero, and some is the pointer"
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
+    )?
+}
+
+test "with a runtime, a failed check says what failed, and what is left to it is called" {
+    let runtime =
+        |"
+        | const raw = @import("raw")
+        |
+        | const system_exit: (i32) -> never = raw.extern("exit")
+        |
+        | const panic = (message: string): never \{
+        |     system_exit(1)
+        | \}
+        |
+        | const join = (left: string, right: string): string \{
+        |     left
+        | \}
+        |"
+
+    let main =
+        |"
+        | const greet = (name: string, count: int): string \{
+        |     if (count + 1 > 2) @panic("too many")
+        |
+        |     "hi " + name
+        | \}
+        |"
+
+    let made = lower.program(check.program({
+        {path = "main.ruka", tree = parse.file(main)},
+        {path = "runtime:root.ruka", tree = parse.file(runtime)}
+    }))
+
+    std.check.equal(
+        program(made.program).print(),
+        "_greet:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #96\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "    str x2, [sp, #16]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    movz x10, #1\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L3\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x9, [sp, #24]\n" +
+            "    movz x10, #2\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, gt\n" +
+            "    strb w9, [sp, #80]\n" +
+            "    ldrb w9, [sp, #80]\n" +
+            "    cbz x9, L2\n" +
+            "    b L1\n" +
+            "L1:\n" +
+            "    adrp x9, text0@PAGE\n" +
+            "    add x9, x9, text0@PAGEOFF\n" +
+            "    movz x10, #8\n" +
+            "    str x9, [sp, #32]\n" +
+            "    str x10, [sp, #40]\n" +
+            "    ldr x0, [sp, #32]\n" +
+            "    ldr x1, [sp, #40]\n" +
+            "    bl _runtime.panic\n" +
+            "    brk #1\n" +
+            "L2:\n" +
+            "    adrp x9, text1@PAGE\n" +
+            "    add x9, x9, text1@PAGEOFF\n" +
+            "    movz x10, #3\n" +
+            "    str x9, [sp, #48]\n" +
+            "    str x10, [sp, #56]\n" +
+            "    ldr x0, [sp, #48]\n" +
+            "    ldr x1, [sp, #56]\n" +
+            "    ldr x2, [sp]\n" +
+            "    ldr x3, [sp, #8]\n" +
+            "    bl _runtime.join\n" +
+            "    str x0, [sp, #64]\n" +
+            "    str x1, [sp, #72]\n" +
+            "    ldr x0, [sp, #64]\n" +
+            "    ldr x1, [sp, #72]\n" +
+            "    add sp, sp, #96\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L3:\n" +
+            "    adrp x0, text2@PAGE\n" +
+            "    add x0, x0, text2@PAGEOFF\n" +
+            "    movz x1, #47\n" +
+            "    bl _runtime.panic\n" +
+            "    brk #1\n" +
+            "\n" +
+            "_runtime.panic:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    movz x0, #1\n" +
+            "    adrp x16, _exit@GOTPAGE\n" +
+            "    ldr x16, [x16, _exit@GOTPAGEOFF]\n" +
+            "    blr x16\n" +
+            "    add sp, sp, #16\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "_runtime.join:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "    str x2, [sp, #16]\n" +
+            "    str x3, [sp, #24]\n" +
+            "L0:\n" +
+            "    ldr x0, [sp]\n" +
+            "    ldr x1, [sp, #8]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "text0:\n" +
+            "    .ascii \"too many\"\n" +
+            "\n" +
+            "text1:\n" +
+            "    .ascii \"hi \"\n" +
+            "\n" +
+            "text2:\n" +
+            "    .ascii \"a number is too large or too small for its type\""
     )?
 }

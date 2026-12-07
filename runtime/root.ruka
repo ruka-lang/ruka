@@ -1,0 +1,66 @@
+/*!
+ * The runtime: what every compiled program carries, because the language does not
+ * work without it.
+ *
+ * The compiler writes calls to these functions by name where a program joins two
+ * strings, compares them, panics, or fails a check. They are built into the
+ * program with its own functions, from this source, and reach the system through
+ * `libSystem`.
+ *
+ * Nothing here is ever given back to the system: until there is a collector, a
+ * program only allocates.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const raw = @import("raw")
+
+const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
+const system_write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+const system_exit: (i32) -> never = raw.extern("exit")
+const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memcmp")
+
+/** The handle the system gives every program for what it has to say when it fails. */
+const standard_error: i32 = 2
+
+/** The exit code of a program that panicked. */
+const panic_code: i32 = 1
+
+/** Writes a text to standard error. Nothing can be done if that fails, so nothing is. */
+const complain = (text: string) {
+    let _ = system_write(standard_error, raw.bytes(text), @cast(text.len()))
+}
+
+/** Says why the program cannot go on, and ends it. Nothing deferred runs. */
+const panic = (message: string): never {
+    complain("panic: ")
+    complain(message)
+    complain("\n")
+
+    system_exit(panic_code)
+}
+
+/** A new block of memory of `size` bytes, which the program keeps until it ends. */
+const allocate = (size: uint): raw.ptr(u8) {
+    system_allocate(size) or panic("the program is out of memory")
+}
+
+/** The bytes of `left` followed by the bytes of `right`, as a new string. */
+const join = (left: string, right: string): string {
+    let total = left.len() + right.len()
+    let block = allocate(@cast(total))
+
+    let _ = system_copy(block, raw.bytes(left), @cast(left.len()))
+    let _ = system_copy(block.offset(left.len()), raw.bytes(right), @cast(right.len()))
+
+    raw.text(block, total)
+}
+
+/** Whether two strings hold the same bytes. */
+const string_equal = (left: string, right: string): bool {
+    if (left.len() != right.len()) return false
+
+    system_compare(raw.bytes(left), raw.bytes(right), @cast(left.len())) == 0
+}

@@ -273,13 +273,19 @@ const outside_name (self: lowerer) = (id: declaration_id): ?string {
     }
 }
 
-/** The name a function is printed with: a member has its type's name in front. */
+/**
+ * The name a function is printed with: a member has its type's name in front, and a
+ * function of the runtime has `runtime.`, which is how Emit finds it.
+ */
 const name_of (self: lowerer) = (id: declaration_id): string {
     let name = self.store.names.text(self.declarations[id].name)
+    let path = self.files[self.declarations[id].file].path
+
+    let home = if (path.len() > 8 and path[0..8] == "runtime:") "runtime." else ""
 
     match (self.member_of[id]) {
-        some(place) => self.store.print(self.members[place].owner) + "." + name,
-        none => name
+        some(place) => home + self.store.print(self.members[place].owner) + "." + name,
+        none => home + name
     }
 }
 
@@ -2575,6 +2581,21 @@ const lower_raw_call (var self: lowerer) = (
     which: types.raw_member,
     arguments: node_range
 ): operand {
+    // A string and a view are the two words they are given: a start and a length.
+    let is_pair = match (which) {
+        types.raw_member.text => true,
+        types.raw_member.view => true,
+        else => false
+    }
+
+    if (is_pair) {
+        var given: [..]operand = {}
+
+        self.lower_arguments(arguments, var given)
+
+        return self.call_runtime("pair", given, self.found_types[id])
+    }
+
     let value = match (self.only_argument(arguments)) {
         some(found) => found,
         none => return self.not_handled(id)
@@ -4434,7 +4455,9 @@ test "the addresses of a program's own data are taken, and a function from outsi
         |         block.value = 1
         |     \}
         |
-        |     write(1, letters, @cast(text.len()))
+        |     let again = raw.text(letters, text.len())
+        |
+        |     write(1, letters, @cast(again.len()))
         | \}
         |"
 
@@ -4463,9 +4486,12 @@ test "the addresses of a program's own data are taken, and a function from outsi
             "    jump block2\n" +
             "block2:\n" +
             "    t18 = length t0\n" +
-            "    t19 = narrow t18\n" +
-            "    t20 = call outside.write(1, t8, t19)\n" +
-            "    return t20\n" +
+            "    t19 = call runtime.pair(t8, t18)\n" +
+            "    t20 = copy t19\n" +
+            "    t21 = length t20\n" +
+            "    t22 = narrow t21\n" +
+            "    t23 = call outside.write(1, t8, t22)\n" +
+            "    return t23\n" +
             "block3:\n" +
             "    t16 = payload t13, some\n" +
             "    t17 = copy t16\n" +

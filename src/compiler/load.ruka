@@ -137,14 +137,21 @@ const imports_of = (parsed: tree.t): [..]string {
     found
 }
 
+/** The path of the first file of the runtime, which every built program carries. */
+const runtime_root = "runtime:root.ruka"
+
 /**
  * The files of the program that starts in the file at `entry`, that file first.
- * `read` gives the source at a path, or `none` if there is no file there; a file
- * that cannot be read is left out, and the checker reports the import that names it.
+ * `also` names files that are part of the program though nothing imports them, as
+ * the runtime is. `read` gives the source at a path, or `none` if there is no file
+ * there; a file that cannot be read is left out, and the checker reports the import
+ * that names it.
  */
-const program = (entry: string, read: (string) -> ?string): [..]source_file {
+const program = (entry: string, also: []string, read: (string) -> ?string): [..]source_file {
     var files: [..]source_file = {}
     var paths: [..]string = {entry}
+
+    for (extra in also) paths.push(extra)
     var next = 0
 
     while (next < paths.len()) {
@@ -220,9 +227,20 @@ test "a program is every file its imports reach, each once" {
 
     var paths: [..]string = {}
 
-    for (found in program("src/main.ruka", read)) paths.push(found.path)
+    for (found in program("src/main.ruka", {}, read)) paths.push(found.path)
 
     let expected: [..]string = {"src/main.ruka", "src/lib/a.ruka", "std:root.ruka"}
 
     std.check.equal(paths, expected)?
+
+    // A file the program is given besides comes after the first, and is read once.
+    var with_more: [..]string = {}
+
+    for (found in program("src/main.ruka", {"std:root.ruka"}, read)) {
+        with_more.push(found.path)
+    }
+
+    let reordered: [..]string = {"src/main.ruka", "std:root.ruka", "src/lib/a.ruka"}
+
+    std.check.equal(with_more, reordered)?
 }
