@@ -302,6 +302,38 @@ sum(xs[1..3])
 
 `xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. A constant out-of-range index into a fixed array is a compile error.
 
+### Comprehensions
+
+A comprehension builds an array from something [iterable](#iteration). It is a value, then a `for` head, inside braces:
+
+```ruka
+let squares = {x * x for (x in 0..10)}
+let evens = {x for (x in 0..100) if (x % 2 == 0)}
+let rows = {row for (ok(row) in results)}
+```
+
+- The head is the head of a `for` loop, with the same rules: its pattern may be refutable, in which case items that do not match are skipped, and it may be left out (`{0 for (0..8)}`).
+- A trailing `if (condition)` keeps only the items for which the condition holds. The condition is evaluated before the value.
+- The value is evaluated once for each item kept, in order.
+
+A comprehension is an array literal, so its type is decided the same way: dynamic with no result location, and pinned by a prefix or an annotation (`[..]u32 {f(x) for (x in source)}`). It may be a fixed array only when the number of items is known at compile time: the source is a range with compile-time bounds or a fixed array, and there is no `if` and no refutable pattern.
+
+A comprehension builds only arrays. Another collection is built by giving one to its constructor:
+
+```ruka
+let lookup = std.map(string, int).from({{name, id} for ({name, id} in roster)})
+```
+
+### Filling a fixed array
+
+`@fill(value)` is a fixed array with every item equal to `value`. Its length comes from the result location:
+
+```ruka
+let buffer: [4096]u8 = @fill(0)
+
+var grid: [4][4]f32 = @fill(@fill(0.0))
+```
+
 ### Strings
 
 Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes, `s[i]` is a `u8`, and `s[a..b]` is a substring that panics if it would split a character. `s.runes()` iterates over runes and `s.rune_count()` counts them. `+` concatenates strings; `std` provides a string builder for loops.
@@ -560,7 +592,7 @@ A literal used directly as a branch must be parenthesized or carry a type prefix
 
 ### If
 
-`if` is an expression. Its condition is in parentheses, and each branch is a block or a single expression; `else if` chains. Within one chain, either every branch is a block or every branch is a single expression: mixing them is a compile error.
+`if` is an expression. Its condition is in parentheses, and each branch is a block or a single expression; `else if` chains. The branches of one chain need not match: one may be a single expression and another a block.
 
 ```ruka
 let sign = if (n > 0) 1 else if (n < 0) -1 else 0
@@ -571,6 +603,12 @@ if (ready) {
     wait()
 } else {
     stop()
+}
+
+if (cache.is_empty()) refill() else {
+    let entry = cache.pop()
+
+    process(entry)
 }
 ```
 
@@ -1131,6 +1169,17 @@ Postfix `?` unwraps a value or returns early: from a `!T` it returns the `err`, 
 let text = std.fs.open(path)?.read_all()?
 ```
 
+### Unused results
+
+A result that is not used is a compile error, so a failure cannot be dropped by accident. A result is used when it is handled with `catch` or `match`, passed on with `?`, unwrapped with `!`, or bound to a name. Binding it to `_` discards it on purpose.
+
+```ruka
+// error: this result is not used
+std.fs.remove(path)
+
+let _ = std.fs.remove(path)
+```
+
 ### Fallbacks
 
 `opt or fallback` gives a fallback for an option; the right side is evaluated only on `none`. `res catch fallback` handles a result: the fallback is a single expression or a block, evaluated only on `err`. `catch (e)` binds the error for the fallback.
@@ -1497,7 +1546,9 @@ Packages are managed with the `ruka` tool: `ruka new`, `ruka add`, `ruka build`,
 
 ## Tests
 
-A test is a description and a block. Tests are compiled only in debug and test builds, and can use the file's private declarations.
+A test is a description and a block. Tests are compiled only in debug and test builds. A test sits in the file whose code it checks, and can use that file's private declarations.
+
+A test's block is the body of a function that returns `!void`, with `ok` supplied at its end: the test passes when it returns `ok` and fails when it returns an `err`. The functions of `std.testing` return results, so each check is followed by `?` and a test stops at its first failed check.
 
 ```ruka
 const std = @import("std")
@@ -1507,8 +1558,8 @@ const add = (a: int, b: int) {
 }
 
 test "add combines two numbers" {
-    std.testing.expect_eq(add(1, 2), 3)
-    std.testing.expect_eq(add(0, 0), 0)
+    std.testing.expect_eq(add(1, 2), 3)?
+    std.testing.expect_eq(add(0, 0), 0)?
 }
 ```
 
@@ -1524,6 +1575,7 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `@first(tasks)` | Wait for the first task to finish; gives its result. |
 | `@timeout(task, milliseconds)` | Wait for a task for a limited time; gives `?T`. |
 | `@cast(T, value)` | Convert a value; `T` may come from the result location. |
+| `@fill(value)` | A fixed array with every item equal to `value`; its length comes from the result location. |
 | `@type_of(e)` | The type of an expression. |
 | `@type_info(t)` | A description of a type. |
 | `@type(info)` | Build a type from a description. |

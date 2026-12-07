@@ -296,7 +296,7 @@ test "counter counts while enabled" {
     c.start = false
     c.step(3)
 
-    std.testing.expect_eq(c.count, 3)
+    std.testing.expect_eq(c.count, 3)?
 }
 ```
 

@@ -430,6 +430,12 @@ literal       ::=  integer-lit
 
 ```ebnf
 data-lit      ::=  "{" data-items? "}"
+               |   "{" comprehension "}"
+
+comprehension ::=  expr "for" "(" ( pattern "in" )? expr ")" comp-filter?
+                   -- builds an array: the first expr once for each item
+comp-filter   ::=  "if" "(" expr ")"
+                   -- keeps only the items for which the condition holds
 
 data-items    ::=  data-item ( "," data-item )* ","?
 data-item     ::=  identifier "=" expr
@@ -469,8 +475,8 @@ param-qual    ::=  "local" | "var" | "move" | "const"
 ```ebnf
 if-expr       ::=  "const"? "if" "(" condition ")" branch else-clause?
 else-clause   ::=  "else" ( if-expr | branch )
-                   -- in one if / else if / else chain, either every branch is a
-                   -- block or none is
+                   -- the branches of one chain may mix blocks and single
+                   -- expressions
 
 condition     ::=  expr
                |   pattern "=" expr

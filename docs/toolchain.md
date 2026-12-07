@@ -1,0 +1,398 @@
+# Toolchain
+
+This document plans the `ruka` tool: what it does, how it is built, and the order it is built in. It records decisions as they are made. Anything under *Open decisions* is not settled, and nothing here about packages or manifests is settled until that section says so.
+
+## Goals
+
+- **Self-hosting first.** The tool is written in Ruka. Everything before the tool can build itself is kept as small as it can be.
+- **Fast.** Compile speed is the first measure of the compiler. Optimisation of the code it produces comes later.
+- **Simple.** Each part uses the most direct solution that is fast enough. Code is written to be read.
+
+## What the tool does
+
+One binary, `ruka`, with four jobs. Each has its own folder under `src/`.
+
+| Job | Folder | Command |
+| --- | --- | --- |
+| Compilation | `src/compiler/` | to be decided |
+| Package management | `src/package/` | to be decided |
+| Testing | `src/test/` | to be decided |
+| Language server | `src/lsp/` | `ruka lsp` |
+
+The language server is part of the same binary, so it is always the same version as the compiler and uses the compiler's front end directly.
+
+## Repository layout
+
+```
+bootstrap/      the bootstrap interpreter, in TypeScript, run with Bun
+src/            the tool, in Ruka
+    main.ruka   the command line
+    compiler/
+    package/
+    test/
+    lsp/
+std/            the standard library, in Ruka
+runtime/        what every compiled program includes, in Ruka
+tests/
+    language/   tests of the language itself, run by the interpreter and the compiler
+docs/           the language spec and these documents
+```
+
+## Bootstrap
+
+The tool is written in Ruka from the start. A small interpreter gets it running the first time.
+
+1. `bootstrap/` is an interpreter for the part of Ruka that the compiler's own source uses. It is written in TypeScript and run with Bun. It only has to be correct: it is not the product and is not tuned.
+2. The compiler in `src/compiler/` is written in Ruka, with its own aarch64 backend.
+3. The interpreter runs the compiler on the compiler's source. The result is a native `ruka` binary.
+4. That binary compiles the source again. When the second binary is identical to the first, the tool is self-hosted, and the interpreter is no longer part of the build.
+
+The backend, the object writer and the runtime are therefore written once, in Ruka.
+
+**The interpreter does not check types.** It runs the code dynamically, so the type checker is also written once, in Ruka. Two things follow:
+
+- The compiler's source keeps to a subset where running without types gives the same answer as running with them. The interpreter does honour a written integer width, so `u8` arithmetic wraps and traps as the spec says.
+- A type error in the compiler's source is not reported by the interpreter. It is reported by the compiler itself, the first time it runs on the interpreter and checks its own source.
+
+TypeScript was chosen for the interpreter because its garbage collector, closures and promises stand in directly for Ruka's, and because the same interpreter can run the playground on the website.
+
+## The bootstrap subset
+
+The compiler's source, and the parts of `std` and the runtime it needs, use only this part of Ruka until the tool is self-hosted. Everything in it is implemented by the interpreter and by the first compiler; nothing outside it needs to be.
+
+**In:**
+
+- declarations (`const`, `let`, `var`), files and `@import`
+- numbers, booleans, strings, runes, and their operators
+- records, variants, fixed and dynamic arrays, ranges, `@fill`
+- functions, methods, closures, named parameters
+- `if`, `while`, `for`, `match`, patterns, labels, `break`, `continue`, `return`
+- options and results, `?`, `catch`, `defer`, `errdefer`, panics
+- tests
+- the low-level layer, in the runtime only
+
+**Out until after self-hosting:**
+
+- compile-time functions over types, so no generics written in Ruka and no `std.map`
+- interfaces
+- `async` and tasks
+- `local` and `move`
+- reflection, `const if`, `const for`, building types
+- comprehensions
+- the Bloom and Root extensions
+
+The types the prelude provides with a parameter, such as `[..]t`, `?t`, `t!e` and `ref(t)`, are known to the compiler directly and are in the subset.
+
+Without generics, the compiler writes the few tables it needs by hand, each for one key and value type. They are replaced by generic ones once generics exist.
+
+## The low-level layer
+
+The runtime needs raw memory and functions from outside the program. Both come from `raw`, a package the compiler provides, imported like any other:
+
+```ruka
+const raw = @import("raw")
+
+const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+```
+
+**Opt-in is the import.** Nothing is added to the prelude. A file that uses the layer says so at its top, and a search for the import finds every use.
+
+### Pointers
+
+`raw.ptr(t)` is a pointer to a `t`. It is one word, and it is never null.
+
+| Written | Meaning |
+| --- | --- |
+| `pointer.value` | the `t` it points at, to read or to assign |
+| `pointer.offset(count)` | a pointer `count` items further on; `count` may be negative |
+| `pointer.as(raw.ptr(u8))` | the same address, seen as a pointer to another type |
+| `pointer.address()` | the address as a `uint` |
+| `raw.from_address(number)` | a pointer to that address; its type comes from where it is used |
+| `first == second` | whether two pointers hold the same address |
+
+**A missing pointer is an option.** An outside function that may return null is declared as returning `?raw.ptr(t)`. `none` is stored as zero, so the option costs nothing, and null is handled with `if (some(block) = …)`, `or` and `!` like any other option.
+
+### Addresses of Ruka's own data
+
+| Written | Gives |
+| --- | --- |
+| `raw.items(buffer)` | a `raw.ptr(t)` to the first item of a fixed or dynamic array |
+| `raw.bytes(text)` | a `raw.ptr(u8)` to the first byte of a string |
+| `raw.address_of(var status)` | a pointer to a variable |
+
+```ruka
+const read_some = (file: i32, var buffer: [4096]u8): !uint {
+    let count = read(file, raw.address_of(var buffer).as(raw.ptr(u8)), 4096)
+
+    if (count < 0) return err(last_error())
+
+    ok(@cast(count))
+}
+```
+
+A variable whose address is taken is kept in memory, not in a register. The size and alignment of a type come from the prelude's `@size_of` and `@align_of`.
+
+### Outside functions
+
+`raw.extern(name)` is a compile-time value: a function whose code is the named symbol in `libSystem`. Its type comes from the declaration's annotation, because the grammar allows a function type only where a type is expected, not as an argument. It is called like any function, with the platform's calling convention.
+
+### What the compiler does not check
+
+- A pointer does not keep what it points at alive, and the collector does not follow it.
+- Nothing checks that a pointer is in bounds, or that the memory holds the type it claims.
+- A pointer to a variable must not be used after the variable's function returns.
+- A record laid over memory has the compiler's reordered layout, so it is only laid over memory that Ruka code wrote. A structure from outside is read and written at explicit offsets (see *Values in memory*).
+
+**The interpreter does not implement this layer.** Only the runtime uses it, and the runtime is never interpreted: under the interpreter, allocation and system calls are the interpreter's own. So the bottom of `std` exists twice, once on the interpreter and once on the runtime, behind the same functions.
+
+When this layer has been used enough to trust, it is added to the language reference.
+
+## Compiler stages
+
+A build compiles the whole program, every package included, in one run and writes an executable. There are no object files and no separate link step. Speed comes from each stage being fast; caching a file's parsed and checked form can come later without changing the stages.
+
+| Stage | File | Reads | Produces |
+| --- | --- | --- | --- |
+| Scan | `scan.ruka` | source text | tokens |
+| Parse | `parse.ruka` | tokens | syntax tree |
+| Check | `check.ruka` | syntax trees of all files | names resolved, a type for every node |
+| Lower | `lower.ruka` | checked trees | linear form, one function at a time |
+| Emit | `emit/aarch64.ruka` | linear form | machine code and a list of fixups |
+| Write | `write/macho.ruka` | machine code, fixups | the signed executable |
+
+Scan and Parse work on one file and know nothing of other files. Check is the first stage that sees the whole program. Lower and Emit work on one function and know nothing of other functions. That keeps each stage simple now, and lets files and functions be handled in parallel later.
+
+### Shared rules
+
+- **Things are numbers.** A token, a node, a type, a name and a function are each a `u32` index into an array: `token_id`, `node_id`, `type_id`, `name_id`, `function_id`. Stages pass these indexes around, never copies of the things.
+- **Names and types are stored once.** Every distinct name has one `name_id` and every distinct type one `type_id`, so comparing two names or two types is comparing two numbers.
+- **Positions are byte offsets.** A line and column are worked out only when an error is printed.
+- **Errors are collected.** Each stage adds what it finds to one list and carries on to the end of its work, so a build reports every error a stage can see. The next stage does not run if the list is not empty.
+
+### Scan
+
+Turns a file's text into an array of tokens. A token is its kind, the offset it starts at, and its length. It also records whether it is the first token on its line, which the parser needs for the rule that a `(`, `[` or `{` at the start of a line begins a new statement.
+
+### Parse
+
+Turns tokens into a syntax tree. All the nodes of a file live in one array. A node is a variant, and refers to its children by index:
+
+```ruka
+const node = variant {
+    number: token_id,
+    name: token_id,
+    binary: record { operator: token_id, left: node_id, right: node_id },
+    call: record { callee: node_id, arguments: node_range }
+}
+```
+
+So code that walks the tree is an ordinary `match`, while a file's tree is one allocation with its nodes side by side.
+
+The parser follows `docs/grammar.md`. When it meets something it cannot parse it records an error, skips to the start of the next statement or declaration, and continues, because the language server needs a tree from a file that is half written.
+
+### Check
+
+Resolves every name to its declaration and gives every expression a type, following the reference's rules for inference. It does not build a second tree. Its results are tables beside the syntax tree, indexed by `node_id`: the type of each node, and the declaration each name refers to.
+
+Every declaration is checked, whether or not anything uses it.
+
+Before self-hosting, a `const` holds only what needs no evaluation: a literal, a function, a type definition, or an import. Compile-time evaluation is added afterwards, and runs the linear form.
+
+### Lower
+
+Turns each checked function into the linear form: a list of basic blocks, each a list of simple instructions on numbered temporaries, ending in a jump, a branch or a return.
+
+```
+block0:
+    t2 = add t0, t1
+    t3 = less t2, 10
+    branch t3, block1, block2
+```
+
+This is where the language's larger constructs are taken apart: `match` becomes tests and branches, `defer` is copied to each way out of its block, `?` becomes a test and an early return, and a closure becomes a function and a record of what it captured. The form itself is described in *The linear form*.
+
+### Emit
+
+Turns the linear form into aarch64 instructions. At first every temporary lives in a slot of the function's stack frame, and registers are used only within one instruction. This is simple and fast to compile, and the code it makes is slow. A register allocator replaces it after self-hosting, inside this stage alone.
+
+A call to another function, or to a function in `libSystem`, cannot be finished until every function has a place. Emit leaves such a spot blank and records a fixup for it.
+
+### Write
+
+Lays the functions and data out in the executable, fills in the fixups, and writes the file. The first target is aarch64 macOS. Two rules of that platform shape this stage:
+
+- An executable must be loaded by `dyld` and reach the system through `libSystem`; fully static executables are not supported. Outside functions are therefore imports that `dyld` binds.
+- An executable must carry a code signature. An ad-hoc signature is enough, and this stage writes it.
+
+## The linear form
+
+What Lower produces and Emit reads. A function is a list of basic blocks. A block is a list of instructions and ends in exactly one instruction that leaves it. An instruction reads temporaries and may write one.
+
+A temporary is numbered within its function and has a type, which may be any type: a number, a pointer, a whole record. It may be assigned more than once. The function's parameters are its first temporaries.
+
+| Group | Instructions |
+| --- | --- |
+| Values | `constant`, `string`, `function`, `copy` |
+| Arithmetic | `add`, `subtract`, `multiply`, `divide`, `remainder`, `negate` |
+| Bits | `and`, `or`, `xor`, `not`, `shift_left`, `shift_right` |
+| Comparison | `equal`, `not_equal`, `less`, `less_equal`, `greater`, `greater_equal` |
+| Conversion | `widen`, `narrow`, `to_float`, `to_integer` |
+| Parts | `field`, `set_field`, `tag`, `payload`, `make_variant` |
+| Memory | `load`, `store`, `address_of`, `field_address`, `item_address` |
+| Checks | `check_index`, `check_range` |
+| Calls | `call`, `call_value`, `call_outside` |
+| Leaving a block | `jump`, `branch`, `switch`, `return`, `panic` |
+
+- **One instruction, many types.** `add` adds two integers or two floats; the type of its temporaries says which, and how wide.
+- **Overflow is a mode.** Each arithmetic instruction carries one of three modes: checked, wrapping or saturating, for `+`, `+%` and `+|`. A checked instruction panics on overflow; Emit writes the test.
+- **Checks are separate.** An index is checked by `check_index` before `item_address`, so a later pass can remove a check that is proven without touching the access.
+- **Calls come in three kinds:** `call` to a known Ruka function, `call_value` through a function value, and `call_outside` to a symbol in `libSystem`.
+- **Allocation is a call** to the runtime's `allocate`, not an instruction, so the linear form knows nothing of the heap.
+
+```
+function sum(t0: [..]int): int
+block0:
+    t1 = constant 0
+    t2 = constant 0
+    jump block1
+block1:
+    t3 = call length(t0)
+    t4 = less t2, t3
+    branch t4, block2, block3
+block2:
+    t5 = call item(t0, t2)
+    t1 = add checked t1, t5
+    t2 = add checked t2, 1
+    jump block1
+block3:
+    return t1
+```
+
+This text is also what Lower's tests compare against.
+
+## Values in memory
+
+How each kind of value is stored. Lower, Emit and the runtime all rely on this.
+
+| Value | Stored as |
+| --- | --- |
+| `int`, `uint` | 64 bits |
+| `iN`, `uN` | the smallest of 1, 2, 4, 8 or 16 bytes that holds N bits |
+| `f32`, `f64` | 4 and 8 bytes |
+| `bool` | 1 byte |
+| rune | 4 bytes |
+| record | its fields, inline |
+| fixed array `[n]t` | its items, inline |
+| string | a pointer to its bytes and a length: 16 bytes. The bytes are UTF-8, never change, and have no terminator. |
+| dynamic array `[..]t` | one pointer to a heap block holding a pointer to the items, a length and a capacity. Copies of the array share that block, which is what makes a `push` through one visible through the other. |
+| `ref(t)` | one pointer to a heap block holding the `t` |
+| variant | a tag, then room for its largest payload. The tag is the smallest unsigned integer that can number the cases. |
+| option `?t` | a one-byte flag, then the `t`. Where `t` is itself a pointer, there is no flag and zero means `none`. |
+| result `t!e` | as a variant of two cases |
+| function value | a pointer to the code and a pointer to what it captured: 16 bytes. A plain function captures nothing and the second pointer is zero. |
+
+**Records are reordered.** The compiler stores a record's fields largest alignment first, keeping the written order among fields of equal alignment, so no record wastes space on padding however it is written. The order is fixed once, when the type is checked, and every later stage uses that one order. There is no exception, and no way to ask for the written order.
+
+**A structure from outside the program is not a record.** `libSystem` reads and fills memory at offsets fixed by its C definitions. The few functions that call it read and write values at those offsets through a pointer, and convert to and from ordinary records. A record is only ever laid over memory that Ruka code itself wrote.
+
+**A recursive type is stored behind a pointer.** A variant that contains itself cannot be inline, so the compiler puts the recursive part in a heap block. This is not visible in the language.
+
+**Every heap block starts with a header word** that names the type of what it holds. The collector will need it to find the pointers inside a block. How the collector finds pointers on the stack is decided when the collector is built.
+
+### Calls
+
+Ruka functions call each other the way C code does on the platform: the aarch64 procedure call standard, with Apple's variations. Calls to `libSystem` therefore need no adapter, debuggers and profilers can read the stack, and nothing changes when the register allocator arrives.
+
+- The first eight integer or pointer arguments go in `x0` to `x7`, and the first eight floating-point ones in `v0` to `v7`. The rest go on the stack.
+- A value of up to 16 bytes is passed in one or two registers. A larger one is copied by the caller and passed as a pointer to the copy.
+- A result of up to 16 bytes comes back in `x0` and `x1`. For a larger one the caller makes room and passes its address in `x8`.
+- Every function keeps the frame pointer chain in `x29`, which is what a stack trace walks.
+
+### Panics
+
+A panic prints its message and a stack trace to standard error and ends the process with a non-zero exit code. It does not run `defer`s, so the compiler writes no unwinding information and no second way out of a function. The executable carries a table from code addresses to function names and source lines for the stack trace.
+
+## Runtime
+
+Every compiled program includes a runtime: allocation, the garbage collector, the task scheduler, and calls into the system. The runtime is written in Ruka. It lives in `runtime/`. The compiler knows a small, fixed set of its functions by name and writes calls to them: `start`, which runs before `main`; `allocate`; and `panic`.
+
+That needs two things the language does not have yet: raw memory access, and declarations of functions that live outside the program. They come from the low-level layer above.
+
+**No collector at first.** Until the tool is self-hosted, compiled programs only allocate and never free. A compiler run is short, so this is enough to build the compiler. The collector, and the stack maps the backend must write for it, are the first work after self-hosting.
+
+## Tests
+
+Tests are written before the code they cover.
+
+### Writing tests
+
+A test is a `test` block in the file whose code it checks, so it can use that file's private declarations. Its block is the body of a function returning `!void`: `ok` is a pass and an `err` is a fail. The functions of `std.testing` return results, and each check is followed by `?`.
+
+```ruka
+test "skips a line comment" {
+    let tokens = scan("// note\nlet")?
+
+    std.testing.expect_eq(tokens.len(), 1)?
+    std.testing.expect_eq(tokens[0].kind, keyword_let)?
+}
+```
+
+**Stages are tested through text.** Each stage can print its result as short text, and a test compares that with what it expects. The printers are also what is read when debugging the compiler.
+
+```ruka
+test "multiplication binds tighter than addition" {
+    std.testing.expect_eq(print_tree(parse("1 + 2 * 3")?), "(+ 1 (* 2 3))")?
+}
+```
+
+**Errors are tested like anything else.** An error a stage reports is a value. A test builds the error it expects, runs the stage on input that should produce it, and compares the two. Each stage tests the errors it makes; the stages above it test that those errors reach the caller.
+
+### Sections
+
+A test belongs to the folder its file is in. Tests in `src/compiler/scan.ruka` are in the `compiler` section, under `scan`. Nothing is written to say so.
+
+A full run goes through every section and prints each test as it runs, with its result and the time it took, and the error of each one that failed:
+
+```
+compiler
+    scan
+        ok    skips a line comment                     0.1 ms
+        FAIL  reads a rune escape                      0.2 ms
+              expected 'a', found 'b'
+              src/compiler/scan.ruka:212
+    parse
+        ok    multiplication binds tighter             0.1 ms
+
+lsp
+    ...
+
+212 passed, 1 failed, 0.4 s
+```
+
+`ruka test compiler` runs one section, and `ruka test compiler/scan` one file.
+
+### Language tests
+
+Some tests check the language itself and belong to no file of the tool: that `250 +% 10` is 4 for a `u8`, that a `defer` runs on an early return. They live in `tests/language/`, in files that hold only tests, one file for each area of the reference (`integers.ruka`, `patterns.ruka`, `errors.ruka`). They are the `language` section.
+
+The interpreter and the compiler both run them. That is how the two are checked against each other, and how the compiler's output is tested without a program for each case.
+
+### Keeping test runs light
+
+An earlier attempt at this tool started too many processes from its tests and overwhelmed the machine.
+
+- **One process.** A test run is one process that runs its tests in turn. The compiler builds every test of a run into one test executable. Tests of the compiler call its stages as functions; they do not run the `ruka` binary.
+- **Everything stops.** Whatever runs Ruka code has a step limit and a time limit, so a wrong program ends instead of spinning.
+- **Nothing runs unasked.** No test runs on file save or in the background.
+
+### Before self-hosting
+
+Until there is a `ruka` binary, the interpreter runs the tests: it executes `test` blocks in its own single process and prints the same report. The interpreter's own TypeScript code is tested with Bun's test runner, also in one process.
+
+## Open decisions
+
+In the order they block work:
+
+1. Commands and their names.
+2. Packages: the manifest, its name, dependencies, where they are fetched from and stored.
+3. The language server's first features.
