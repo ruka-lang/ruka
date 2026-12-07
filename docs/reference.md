@@ -1078,7 +1078,7 @@ override format (self) = (): string {
 
 ### Files as types
 
-By convention a file defines its main type as `t`, alongside its methods and associated functions, and is used through the import:
+By convention a file defines its main type as `t`, alongside its methods and associated functions. A file is the record of its plain declarations, so from outside the type is `vector.t`, and what is declared on it is reached through it: `vector.t.new`. Declarations with a receiver belong to their type, not to the file.
 
 ```ruka
 // vector.ruka
@@ -1097,8 +1097,10 @@ const length (self) = (): f64 {
 // main.ruka
 const vector = @import("vector.ruka")
 
+const origin: vector.t = {x = 0.0, y = 0.0}
+
 const main = () {
-    let v = vector.new(3.0, 4.0)
+    let v = vector.t.new(3.0, 4.0)
     @println("{v.length()}")
 }
 ```

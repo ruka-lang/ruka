@@ -131,7 +131,12 @@ export type SourceError = {
 	 * For an error found while running: the calls that led to it, innermost first.
 	 * `calledAt` is where the call was written; the program's entry has none.
 	 */
-	trace?: { name: string; calledAt: number | undefined }[];
+	trace?: { name: string; calledAt: number | undefined; file?: string | undefined }[];
+	/**
+	 * The file the error is in, when the program is made of several. Each call of the
+	 * trace has the file its call was written in.
+	 */
+	file?: string | undefined;
 };
 
 /** An argument of a call: positional, named, or marked `var` or `move`. */

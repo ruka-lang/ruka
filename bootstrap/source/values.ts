@@ -13,7 +13,9 @@ export class RuntimeError extends Error {
 	start: number;
 	length: number;
 	/** The calls the error passed through on its way out, innermost first. */
-	trace: { name: string; calledAt: number | undefined }[] = [];
+	trace: { name: string; calledAt: number | undefined; file?: string | undefined }[] = [];
+	/** The file the error is in, once a call or a file it passed through has said. */
+	file: string | undefined;
 
 	constructor(message: string, node: { start: number; end: number }) {
 		super(message);
@@ -48,6 +50,12 @@ export type RuntimeType =
 	  }
 	| { kind: "bool" | "rune" | "string" | "void" | "unknown" };
 
+/**
+ * Something declared on a type with a receiver: a method, which takes `self`, or an
+ * associated function or constant. Its value is worked out when first asked for.
+ */
+export type Member = { isMethod: boolean; value: () => Value };
+
 /** A variant type. Two variant types are the same only if they are the same object. */
 export type VariantType = {
 	kind: "variant";
@@ -62,6 +70,7 @@ export type VariantType = {
 		/** The number the tag is stored as, in a variant with a backing type. */
 		value: bigint | undefined;
 	}[];
+	members: Map<string, Member>;
 };
 
 /** An array type. A fixed array whose length is left to its literal has none here. */
@@ -87,6 +96,7 @@ export type RecordType = {
 		/** The value the field has when a literal leaves it out. */
 		initial: Value | undefined;
 	}[];
+	members: Map<string, Member>;
 };
 
 /**
@@ -96,7 +106,23 @@ export type RecordType = {
 export type Scope = {
 	bindings: Map<string, Binding>;
 	parent: Scope | undefined;
+	/**
+	 * At file scope: the names whose declarations have not been worked out yet, each
+	 * with what works it out. This is what lets a file's declarations come in any order.
+	 */
+	pending?: Map<string, () => void>;
+	/** The statements of the file or block, to find the types it declares. */
+	declarations?: Node[];
+	/** At file scope: the path of the file. */
+	file?: string;
 };
+
+/** The binding of `name` in `scope` itself, worked out first if it is still waiting. */
+export function ownBinding(scope: Scope, name: string): Binding | undefined {
+	scope.pending?.get(name)?.();
+
+	return scope.bindings.get(name);
+}
 
 /** A name's value, whether it can be given another, and the type it was declared with. */
 export type Binding = { value: Value; isMutable: boolean; type: RuntimeType | undefined };
@@ -246,6 +272,12 @@ export type Value =
 			call: (callArguments: Value[], node: Node) => Value;
 	  }
 	| { kind: "type"; type: RuntimeType }
+	| {
+			/** A file, as `@import` gives it: the record of its declarations. */
+			kind: "file";
+			path: string;
+			scope: Scope;
+	  }
 	| {
 			/**
 			 * `@cast(value)` before it reaches a place with a type, which is what
@@ -411,6 +443,9 @@ export function show(value: Value): string {
 
 		case "type":
 			return typeName(value.type);
+
+		case "file":
+			return `<file ${value.path}>`;
 
 		case "cast":
 			return "<cast>";

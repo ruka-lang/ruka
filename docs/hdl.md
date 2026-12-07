@@ -41,7 +41,9 @@ const counter = (enable: bool): block(u8) {
 
     let current = count
 
-    if (enable) count = count +% 1
+    if (enable) {
+        count = count +% 1
+    }
 
     current
 }
@@ -68,14 +70,20 @@ const controller = (start: bool, finished: bool): block(record { busy: bool, cou
 
     match (state) {
         idle => {
-            if (start) state = busy
+            if (start) {
+                state = busy
+            }
         },
         busy => {
             count = count +% 1
 
-            if (finished) state = done
+            if (finished) {
+                state = done
+            }
         },
-        done => state = idle
+        done => {
+            state = idle
+        }
     }
 
     outputs

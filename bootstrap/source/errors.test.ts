@@ -371,8 +371,8 @@ describe("panics", () => {
 		const run = runFile(source);
 
 		expect(run.errors[0]?.trace).toEqual([
-			{ name: "divide", calledAt: source.indexOf("divide(total") },
-			{ name: "average", calledAt: source.indexOf("average(10") },
+			{ name: "divide", calledAt: source.indexOf("divide(total"), file: "main.ruka" },
+			{ name: "average", calledAt: source.indexOf("average(10"), file: "main.ruka" },
 			{ name: "main", calledAt: undefined }
 		]);
 	});
@@ -381,7 +381,7 @@ describe("panics", () => {
 		const source =
 			"const divide = (a: int, b: int): int {\n    a / b\n}\n\n" +
 			"const main = () {\n    @println(divide(10, 0))\n}";
-		const [error] = runFile(source).errors;
+		const [error] = runFile(source, { path: "math.ruka" }).errors;
 
 		expect(renderError("math.ruka", source, error!)).toBe(
 			[

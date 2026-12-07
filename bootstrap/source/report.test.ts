@@ -43,6 +43,13 @@ describe("the report", () => {
 				"              expected an expression",
 				"              tests/broken/unparsed.ruka:10",
 				"",
+				"imports",
+				"    uses",
+				"        ok    uses an imported file                     0.5 ms",
+				"        FAIL  fails inside an imported file             0.5 ms",
+				"              division by zero",
+				"              tests/imports/helper.ruka:15",
+				"",
 				"language",
 				"    arithmetic",
 				"        ok    adds                                      0.5 ms",
@@ -61,7 +68,7 @@ describe("the report", () => {
 				"              the program was stopped after 10000 steps",
 				"              tests/language/failing.ruka:27",
 				"",
-				"5 passed, 4 failed, 0.0 s"
+				"6 passed, 5 failed, 0.0 s"
 			].join("\n")
 		);
 	});
@@ -69,8 +76,8 @@ describe("the report", () => {
 	test("counts what passed and failed", () => {
 		const summary = report();
 
-		expect(summary.passed).toBe(5);
-		expect(summary.failed).toBe(4);
+		expect(summary.passed).toBe(6);
+		expect(summary.failed).toBe(5);
 	});
 
 	test("a file without tests is passed over", () => {

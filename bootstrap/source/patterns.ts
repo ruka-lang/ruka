@@ -11,6 +11,7 @@ import type { Node, Pattern } from "./syntax.ts";
 import {
 	describe,
 	lengthOf,
+	ownBinding,
 	RuntimeError,
 	typeName,
 	type Binding,
@@ -168,7 +169,7 @@ function fitsTag(
 function matchCollection(items: Pattern[], value: Value, matching: Matching): boolean {
 	const target = value.kind === "ref" ? value.cell.value : value;
 
-	if (target.kind === "record") {
+	if (target.kind === "record" || target.kind === "file") {
 		return items.every((item) => {
 			// `{x}` takes the field `x`, and `{x as inner}` matches it against `inner`.
 			const isRenamed = item.kind === "as" && item.left.kind === "bind";
@@ -181,11 +182,17 @@ function matchCollection(items: Pattern[], value: Value, matching: Matching): bo
 				);
 			}
 
-			const field = target.fields.get(selector.name);
+			// An imported file is taken apart by the names it declares.
+			const field =
+				target.kind === "record"
+					? target.fields.get(selector.name)
+					: ownBinding(target.scope, selector.name)?.value;
 
 			if (field === undefined) {
 				throw new RuntimeError(
-					`${describe(target)} has no field named ${selector.name}`,
+					target.kind === "record"
+						? `${describe(target)} has no field named ${selector.name}`
+						: `${target.path} declares nothing named ${selector.name}`,
 					matching.node
 				);
 			}

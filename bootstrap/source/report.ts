@@ -7,7 +7,7 @@
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { loadTests } from "./interpret.ts";
 
 /** The folders of a project that hold code with tests, in the order they are reported. */
@@ -55,6 +55,15 @@ function findFiles(folder: string, inside = ""): string[] {
 	});
 }
 
+/** The text of the file at `path`, or nothing when it cannot be read. */
+function readSource(path: string): string | undefined {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
 /** The line of `source` that `offset` is on, counted from one. */
 function lineOf(source: string, offset: number): number {
 	return source.slice(0, offset).split("\n").length;
@@ -94,9 +103,18 @@ export function runTests(run: TestRun): Summary {
 			const isWanted = wanted.every((section, depth) => sections[depth] === section);
 			if (!isWanted) continue;
 
-			const source = readFileSync(join(run.project, root, file), "utf8");
-			const loaded = loadTests(source, limits);
+			const absolute = join(run.project, root, file);
+			const source = readFileSync(absolute, "utf8");
+			const loaded = loadTests(source, { ...limits, path: absolute, read: readSource });
 			const [fileError] = loaded.errors;
+
+			/** Where a mistake is, as the path from the project and the line. */
+			const placeOf = (start: number, inFile: string | undefined): string => {
+				const errorPath = inFile ?? absolute;
+				const text = loaded.sources.get(errorPath) ?? source;
+
+				return `${relative(run.project, errorPath)}:${lineOf(text, start)}`;
+			};
 
 			if (fileError === undefined && loaded.tests.length === 0) continue;
 
@@ -104,14 +122,13 @@ export function runTests(run: TestRun): Summary {
 
 			const indent = "    ".repeat(sections.length);
 			const detail = `${indent}      `;
-			const path = `${root}/${file}`;
 
 			if (fileError !== undefined) {
 				const isParseError = fileError.trace === undefined;
 
 				write(`${indent}FAIL  the file does not ${isParseError ? "parse" : "load"}`);
 				write(`${detail}${fileError.message}`);
-				write(`${detail}${path}:${lineOf(source, fileError.start)}`);
+				write(`${detail}${placeOf(fileError.start, fileError.file)}`);
 				summary.failed++;
 
 				continue;
@@ -130,7 +147,7 @@ export function runTests(run: TestRun): Summary {
 
 				if (outcome.failure !== undefined) {
 					write(`${detail}${outcome.failure.message}`);
-					write(`${detail}${path}:${lineOf(source, outcome.failure.start)}`);
+					write(`${detail}${placeOf(outcome.failure.start, outcome.failure.file)}`);
 				}
 
 				// What the test printed, a line at a time, set apart with a bar.

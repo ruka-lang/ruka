@@ -94,3 +94,11 @@ test("without --project, runs the chosen section of this project", () => {
 	expect(result.output).not.toContain("numbers");
 	expect(result.exitCode).toBe(0);
 });
+
+test("runs a program made of several files", () => {
+	const main = new URL("./fixtures/shapes/main.ruka", import.meta.url).pathname;
+	const result = capture(["run", main]);
+
+	expect(result.output).toBe("(6.0, 8.0)\n100.0");
+	expect(result.exitCode).toBe(0);
+});

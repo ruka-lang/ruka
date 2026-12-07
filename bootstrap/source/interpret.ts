@@ -21,6 +21,7 @@ import type {
 	Argument,
 	Condition,
 	Node,
+	Parameter,
 	Pattern,
 	SourceError,
 	TypeNode
@@ -41,6 +42,7 @@ import {
 	typeOf,
 	unknownName
 } from "./data.ts";
+import { posix } from "node:path";
 import { standardLibrary } from "./library.ts";
 import { matchPattern } from "./patterns.ts";
 import {
@@ -48,9 +50,11 @@ import {
 	float,
 	int,
 	lengthOf,
+	ownBinding,
 	RuntimeError,
 	show,
 	showInside,
+	typeName,
 	voidValue,
 	type Binding,
 	type FunctionValue,
@@ -73,10 +77,27 @@ export type Options = {
 	stepLimit?: number | undefined;
 	/** How many milliseconds the program may run before it is stopped. */
 	timeLimit?: number | undefined;
+	/** The path of the file that is run, which its imports are relative to. */
+	path?: string | undefined;
+	/** Gives the text of the file at a path, or nothing when there is none. */
+	read?: ((path: string) => string | undefined) | undefined;
 };
 
 /** What running a program gave: what it printed, and what went wrong. */
-export type Run = { output: string; errors: SourceError[] };
+export type Run = {
+	output: string;
+	errors: SourceError[];
+	/** The text of each file that was read, by path, for showing the errors. */
+	sources: Map<string, string>;
+};
+
+/** Thrown when a file does not parse, with the mistakes found in it. */
+class FileErrors {
+	constructor(readonly errors: SourceError[]) {}
+}
+
+/** The path a program has when it is not told its own. */
+const defaultPath = "main.ruka";
 
 /** Thrown by `return` and caught by the call it returns from. */
 class ReturnSignal {
@@ -110,13 +131,22 @@ type Interpreter = {
 	output: string;
 	/** The `return` or `?` that a function last returned through, for test reports. */
 	returnedAt: Node | undefined;
+	/** The files loaded so far, by path. A file is loaded once however often it is imported. */
+	files: Map<string, FileValue>;
+	sources: Map<string, string>;
+	read: (path: string) => string | undefined;
 };
+
+type FileValue = Extract<Value, { kind: "file" }>;
 
 /** How many steps pass between looks at the clock, which is slow to read. */
 const stepsBetweenClockChecks = 4096;
 
 /** Starts a run with nothing printed and all of its steps left. */
-function createInterpreter(options: Options | undefined): Interpreter {
+function createInterpreter(
+	options: Options | undefined,
+	shared?: Interpreter | undefined
+): Interpreter {
 	const stepLimit = options?.stepLimit ?? defaultStepLimit;
 	const timeLimit = options?.timeLimit;
 
@@ -127,7 +157,10 @@ function createInterpreter(options: Options | undefined): Interpreter {
 		timeLimit,
 		depth: 0,
 		output: "",
-		returnedAt: undefined
+		returnedAt: undefined,
+		files: shared?.files ?? new Map(),
+		sources: shared?.sources ?? new Map(),
+		read: options?.read ?? (() => undefined)
 	};
 }
 
@@ -141,34 +174,281 @@ function createScope(parent: Scope | undefined): Scope {
  * printed, and the errors that stopped it from parsing or from finishing.
  */
 export function runFile(source: string, options?: Options): Run {
-	const parsed = parseFile(source);
-	if (parsed.errors.length > 0) return { output: "", errors: parsed.errors };
-
 	const interpreter = createInterpreter(options);
-	const scope = createScope(undefined);
+	const { sources } = interpreter;
+	const path = options?.path ?? defaultPath;
 
 	try {
-		evaluate(interpreter, parsed.node, scope);
-
-		const main = scope.bindings.get("main")?.value;
+		const file = loadFile(interpreter, path, source);
+		const main = file.scope.bindings.get("main")?.value;
 
 		if (main?.kind !== "function") {
-			throw new RuntimeError("this file has no main function to start at", {
+			const error = new RuntimeError("this file has no main function to start at", {
 				start: 0,
 				end: 0
 			});
+
+			error.file = path;
+
+			throw error;
 		}
 
-		callFunction(interpreter, main, [], parsed.node, true);
+		const entry: Node = { kind: "file", declarations: [], start: 0, end: 0 };
+
+		callFunction(interpreter, main, [], entry, true);
 	} catch (error) {
-		if (!(error instanceof RuntimeError)) throw error;
-
-		const { message, start, length, trace } = error;
-
-		return { output: interpreter.output, errors: [{ message, start, length, trace }] };
+		return { output: interpreter.output, errors: errorsOf(error), sources };
 	}
 
-	return { output: interpreter.output, errors: [] };
+	return { output: interpreter.output, errors: [], sources };
+}
+
+/** What was thrown, as the errors to report. Anything else is a fault of the interpreter. */
+function errorsOf(thrown: unknown): SourceError[] {
+	if (thrown instanceof FileErrors) return thrown.errors;
+	if (!(thrown instanceof RuntimeError)) throw thrown;
+
+	const { message, start, length, trace, file } = thrown;
+
+	return [{ message, start, length, trace, file }];
+}
+
+/** Marks `error`, and the calls of its trace that have no file yet, as being in `file`. */
+function tagError(error: RuntimeError, file: string | undefined): void {
+	if (file === undefined) return;
+
+	error.file ??= file;
+
+	for (const call of error.trace) {
+		if (call.calledAt !== undefined) call.file ??= file;
+	}
+}
+
+/** The file that `scope` is part of, if it is part of one. */
+function fileOf(scope: Scope): string | undefined {
+	for (
+		let current: Scope | undefined = scope;
+		current !== undefined;
+		current = current.parent
+	) {
+		if (current.file !== undefined) return current.file;
+	}
+
+	return undefined;
+}
+
+/** The names a pattern may give a value to. */
+function namesOf(pattern: Pattern): string[] {
+	switch (pattern.kind) {
+		case "bind":
+			return [pattern.name];
+
+		case "collection":
+			return pattern.items.flatMap(namesOf);
+
+		case "as":
+			return [...namesOf(pattern.left), ...namesOf(pattern.right)];
+
+		case "tag":
+			return pattern.payload === undefined ? [] : namesOf(pattern.payload);
+
+		case "alternatives":
+			return pattern.options.flatMap(namesOf);
+
+		default:
+			return [];
+	}
+}
+
+/**
+ * Loads the file at `path`, whose text is `source`: parses it and works out its
+ * declarations. Each declaration waits until it is asked for or its turn comes, so
+ * that one may use another that is written below it, and the file is known by its
+ * path before any of them runs, so that files may import each other.
+ */
+function loadFile(interpreter: Interpreter, path: string, source: string): FileValue {
+	interpreter.sources.set(path, source);
+
+	const parsed = parseFile(source);
+
+	if (parsed.errors.length > 0) {
+		throw new FileErrors(parsed.errors.map((error) => ({ ...error, file: path })));
+	}
+
+	const declarations = parsed.node.kind === "file" ? parsed.node.declarations : [];
+	const pending = new Map<string, () => void>();
+	const scope: Scope = { ...createScope(undefined), pending, declarations, file: path };
+	const file: FileValue = { kind: "file", path, scope };
+
+	interpreter.files.set(path, file);
+
+	/** Runs `work`, and says which file an error it meets is in. */
+	const inThisFile = (work: () => void): void => {
+		try {
+			work();
+		} catch (error) {
+			if (error instanceof RuntimeError) tagError(error, path);
+
+			throw error;
+		}
+	};
+
+	for (const declaration of declarations) {
+		if (declaration.kind !== "declaration" || declaration.receiver !== undefined)
+			continue;
+
+		const names = namesOf(declaration.pattern);
+		let state: "waiting" | "running" | "done" = "waiting";
+
+		const workOut = (): void => {
+			if (state === "done") return;
+
+			if (state === "running") {
+				throw new RuntimeError(`${names[0]} depends on itself`, declaration);
+			}
+
+			state = "running";
+			inThisFile(() => evaluate(interpreter, declaration, scope));
+			state = "done";
+
+			for (const name of names) pending.delete(name);
+		};
+
+		for (const name of names) pending.set(name, workOut);
+	}
+
+	// Methods are put on their types before anything runs, so that a declaration
+	// above them can call them.
+	for (const declaration of declarations) {
+		if (declaration.kind !== "declaration" || declaration.receiver === undefined)
+			continue;
+
+		inThisFile(() => attachMember(interpreter, declaration, scope));
+	}
+
+	for (const workOut of [...pending.values()]) workOut();
+
+	return file;
+}
+
+/** What `@import` gives for `path`, written in a file of `scope`. */
+function importFile(
+	interpreter: Interpreter,
+	path: Value | undefined,
+	scope: Scope,
+	node: Node
+): Value {
+	if (path?.kind !== "string") {
+		throw new RuntimeError("@import takes the path of a file, as a string", node);
+	}
+
+	if (path.value === "std") return standardLibrary;
+	if (!path.value.endsWith(".ruka")) throw notBuilt("importing a package", node);
+
+	const importer = fileOf(scope) ?? defaultPath;
+	const resolved = posix.normalize(posix.join(posix.dirname(importer), path.value));
+	const loaded = interpreter.files.get(resolved);
+	if (loaded !== undefined) return loaded;
+
+	const source = interpreter.read(resolved);
+	if (source === undefined)
+		throw new RuntimeError(`there is no file at ${resolved}`, node);
+
+	return loadFile(interpreter, resolved, source);
+}
+
+/** The names of the record and variant types that `statements` declare. */
+function declaredTypes(statements: Node[]): string[] {
+	return statements.flatMap((statement) => {
+		if (statement.kind !== "declaration" || statement.receiver !== undefined) return [];
+		if (statement.pattern.kind !== "bind" || statement.value.kind !== "type") return [];
+
+		const { kind } = statement.value.type;
+
+		return kind === "record" || kind === "variant" ? [statement.pattern.name] : [];
+	});
+}
+
+/** The type that a declaration with a receiver belongs to. */
+function receiverType(
+	interpreter: Interpreter,
+	node: Extract<Node, { kind: "declaration" }>,
+	scope: Scope
+): RecordType | VariantType {
+	let written = node.receiver?.type;
+
+	if (written === undefined) {
+		// This interpreter does not infer the type of `self` from how it is used: it
+		// belongs to the one type its scope declares.
+		const names = declaredTypes(scope.declarations ?? []);
+
+		if (names.length !== 1) {
+			throw new RuntimeError(
+				names.length === 0
+					? "this scope declares no type for self to belong to"
+					: `this scope declares ${names.length} types, so self needs its type written`,
+				node
+			);
+		}
+
+		written = { kind: "named", path: [names[0]!] };
+	}
+
+	const type = resolveType(interpreter, written, scope, node);
+	if (type.kind === "record" || type.kind === "variant") return type;
+
+	throw notBuilt("a method on a type that is not a record or a variant", node);
+}
+
+/**
+ * Puts a declaration with a receiver on its type: a method when the receiver is
+ * `self`, and otherwise an associated function or constant.
+ */
+function attachMember(
+	interpreter: Interpreter,
+	node: Extract<Node, { kind: "declaration" }>,
+	scope: Scope
+): void {
+	const receiver = node.receiver!;
+
+	if (node.pattern.kind !== "bind") {
+		throw new RuntimeError("a declaration with a receiver has one name", node);
+	}
+
+	const { name } = node.pattern;
+	const owner = receiverType(interpreter, node, scope);
+	let made: Value | undefined;
+
+	const make = (): Value => {
+		const value = evaluate(interpreter, node.value, scope);
+
+		if (receiver.kind === "type") {
+			if (value.kind === "function") value.name ??= name;
+
+			const type = node.type && resolveType(interpreter, node.type, scope, node);
+
+			return store(value, type, node.value);
+		}
+
+		if (value.kind !== "function") {
+			throw new RuntimeError("a method is a function: (self) = () { … }", node.value);
+		}
+
+		// A method is its function with `self` as the first parameter.
+		const self: Parameter = {
+			name: "self",
+			type: receiver.type,
+			isNamed: false,
+			qualifiers: receiver.qualifier === "var" ? ["var"] : []
+		};
+
+		return { ...value, name, parameters: [self, ...value.parameters] };
+	};
+
+	owner.members.set(name, {
+		isMethod: receiver.kind === "self",
+		value: () => (made ??= make())
+	});
 }
 
 /** A test found in a file, ready to be run. */
@@ -182,7 +462,8 @@ export type LoadedTest = {
 /** How a test went. A failure says why, and where in the file. */
 export type TestOutcome = {
 	output: string;
-	failure: { message: string; start: number } | undefined;
+	/** `file` is the path of the file the failure is in. */
+	failure: { message: string; start: number; file: string | undefined } | undefined;
 };
 
 /**
@@ -193,24 +474,19 @@ export type TestOutcome = {
 export function loadTests(
 	source: string,
 	options?: Options
-): { errors: SourceError[]; tests: LoadedTest[] } {
-	const parsed = parseFile(source);
-	if (parsed.errors.length > 0) return { errors: parsed.errors, tests: [] };
-
+): { errors: SourceError[]; tests: LoadedTest[]; sources: Map<string, string> } {
 	const interpreter = createInterpreter(options);
-	const scope = createScope(undefined);
+	const { sources } = interpreter;
+	let file: FileValue;
 
 	try {
-		evaluate(interpreter, parsed.node, scope);
+		file = loadFile(interpreter, options?.path ?? defaultPath, source);
 	} catch (error) {
-		if (!(error instanceof RuntimeError)) throw error;
-
-		const { message, start, length, trace } = error;
-
-		return { errors: [{ message, start, length, trace }], tests: [] };
+		return { errors: errorsOf(error), tests: [], sources };
 	}
 
-	const declarations = parsed.node.kind === "file" ? parsed.node.declarations : [];
+	const { scope } = file;
+	const declarations = scope.declarations ?? [];
 	const tests: LoadedTest[] = [];
 
 	for (const declaration of declarations) {
@@ -232,20 +508,23 @@ export function loadTests(
 		tests.push({
 			name: declaration.name,
 			start: declaration.start,
-			run: () => runTest(body, declaration, options)
+			run: () => runTest(body, declaration, options, interpreter)
 		});
 	}
 
-	return { errors: [], tests };
+	return { errors: [], tests, sources };
 }
 
 /** Runs one test with limits of its own, and says how it went. */
 function runTest(
 	body: FunctionValue,
 	declaration: Node,
-	options: Options | undefined
+	options: Options | undefined,
+	loader: Interpreter
 ): TestOutcome {
-	const interpreter = createInterpreter(options);
+	// The test has limits of its own, and the files that its file loaded.
+	const interpreter = createInterpreter(options, loader);
+	const file = fileOf(body.scope);
 
 	try {
 		const result = callFunction(interpreter, body, [], declaration, true);
@@ -256,13 +535,16 @@ function runTest(
 		// The check that failed is the one whose `?` or `return` passed the error on.
 		const start = interpreter.returnedAt?.start ?? declaration.start;
 
-		return { output: interpreter.output, failure: { message: show(failed), start } };
+		return {
+			output: interpreter.output,
+			failure: { message: show(failed), start, file }
+		};
 	} catch (error) {
 		if (!(error instanceof RuntimeError)) throw error;
 
 		return {
 			output: interpreter.output,
-			failure: { message: error.message, start: error.start }
+			failure: { message: error.message, start: error.start, file: error.file ?? file }
 		};
 	}
 }
@@ -353,17 +635,6 @@ function prelude(interpreter: Interpreter, name: string, node: Node): Value {
 				}
 			};
 
-		case "import":
-			return {
-				kind: "builtin",
-				name,
-				call: ([path], call) => {
-					if (path?.kind === "string" && path.value === "std") return standardLibrary;
-
-					throw notBuilt("importing anything but std", call);
-				}
-			};
-
 		case "panic":
 			return {
 				kind: "builtin",
@@ -425,13 +696,23 @@ function resolveType(
 	const unknown: RuntimeType = { kind: "unknown" };
 
 	if (type.kind === "named") {
-		const name = type.path[0];
-		if (type.path.length !== 1 || name === undefined) return unknown;
+		const [name, ...members] = type.path;
+		if (name === undefined) return unknown;
 
-		const declared = findBinding(scope, name)?.value;
-		if (declared !== undefined) return declared.kind === "type" ? declared.type : unknown;
+		let declared = findBinding(scope, name)?.value;
 
-		return preludeType(name) ?? unknown;
+		if (declared === undefined) {
+			return members.length === 0 ? (preludeType(name) ?? unknown) : unknown;
+		}
+
+		// A type of another file is named through the import: `vector.t`.
+		for (const member of members) {
+			if (declared?.kind !== "file") return unknown;
+
+			declared = ownBinding(declared.scope, member)?.value;
+		}
+
+		return declared?.kind === "type" ? declared.type : unknown;
 	}
 
 	if (type.kind === "call" && type.callee.kind === "prelude_name") {
@@ -501,7 +782,7 @@ function recordType(
 		};
 	});
 
-	return { kind: "record", name: undefined, fields };
+	return { kind: "record", name: undefined, fields, members: new Map() };
 }
 
 /** Makes a variant type from its definition. */
@@ -537,7 +818,7 @@ function variantType(
 		};
 	});
 
-	return { kind: "variant", name: undefined, backing, tags };
+	return { kind: "variant", name: undefined, backing, tags, members: new Map() };
 }
 
 /** The values and functions of the prelude that are written without an `@`. */
@@ -594,20 +875,81 @@ function dereference(value: Value): Value {
 	return value.kind === "ref" ? dereference(value.cell.value) : value;
 }
 
-/** Reads a field of a record, through a `ref` if there is one. */
-function readField(target: Value, name: string, node: Node): Value {
-	if (target.kind === "type" && target.type.kind === "variant") {
-		return tagOfType(target.type, name, node);
+/** The type that holds the methods of `value`, if it has one. */
+function ownerOf(value: Value): RecordType | VariantType | undefined {
+	return value.kind === "record" || value.kind === "variant" ? value.type : undefined;
+}
+
+/**
+ * Reads what a dot names: a field of a record, through a `ref` if there is one, a
+ * declaration of a file, a tag or a member of a type, or a method of a value, which is
+ * given with the value it was read from.
+ */
+function readField(
+	interpreter: Interpreter,
+	target: Value,
+	name: string,
+	node: Node
+): Value {
+	if (target.kind === "file") {
+		const binding = ownBinding(target.scope, name);
+
+		if (binding === undefined) {
+			throw new RuntimeError(`${target.path} declares nothing named ${name}`, node);
+		}
+
+		return binding.value;
+	}
+
+	if (target.kind === "type") {
+		const { type } = target;
+		const isTag = type.kind === "variant" && type.tags.some((tag) => tag.name === name);
+		const member =
+			type.kind === "record" || type.kind === "variant"
+				? type.members.get(name)
+				: undefined;
+
+		if (member !== undefined && !isTag) return member.value();
+		if (type.kind === "variant") return tagOfType(type, name, node);
+
+		throw new RuntimeError(`${typeName(type)} has nothing named ${name}`, node);
 	}
 
 	const record = dereference(target);
 	const field = record.kind === "record" ? record.fields.get(name) : undefined;
+	if (field !== undefined) return field;
 
-	if (field === undefined) {
+	const method = ownerOf(record)?.members.get(name);
+
+	if (method === undefined || !method.isMethod) {
 		throw new RuntimeError(`${describe(record)} has no field named ${name}`, node);
 	}
 
-	return field;
+	const called = method.value();
+
+	if (called.kind !== "function" || called.parameters[0]?.qualifiers.includes("var")) {
+		throw notBuilt("the value of a method that changes its receiver", node);
+	}
+
+	return {
+		kind: "builtin",
+		name,
+		call: (values, call) => {
+			const expected = called.parameters.length - 1;
+
+			if (values.length !== expected) {
+				throw new RuntimeError(
+					`${name} takes ${expected} argument${expected === 1 ? "" : "s"}, and was given ${values.length}`,
+					call
+				);
+			}
+
+			const receiver = { binding: { value: target, isMutable: false, type: undefined } };
+			const rest = values.map((value) => ({ value }));
+
+			return callFunction(interpreter, called, [receiver, ...rest], call);
+		}
+	};
 }
 
 /**
@@ -708,15 +1050,16 @@ type Place = {
 
 /** Finds the place an expression names, so that it can be assigned to or passed as `var`. */
 function resolvePlace(interpreter: Interpreter, node: Node, scope: Scope): Place {
-	if (node.kind === "name") {
-		const binding = lookUp(scope, node.name, node);
+	if (node.kind === "name" || node.kind === "self") {
+		const name = node.kind === "self" ? "self" : node.name;
+		const binding = lookUp(scope, name, node);
 
 		return {
 			read: () => binding.value,
 			write: (value) => {
 				binding.value = value;
 			},
-			rootName: node.name,
+			rootName: name,
 			isMutable: binding.isMutable,
 			type: binding.type ?? typeOf(binding.value)
 		};
@@ -725,7 +1068,7 @@ function resolvePlace(interpreter: Interpreter, node: Node, scope: Scope): Place
 	if (node.kind === "field") {
 		const base = resolvePlace(interpreter, node.target, scope);
 		const record = dereference(base.read());
-		const current = readField(record, node.name, node);
+		const current = readField(interpreter, record, node.name, node);
 
 		if (record.kind !== "record") throw notBuilt("this", node);
 
@@ -791,7 +1134,7 @@ function findBinding(scope: Scope, name: string): Binding | undefined {
 		current !== undefined;
 		current = current.parent
 	) {
-		const binding = current.bindings.get(name);
+		const binding = ownBinding(current, name);
 		if (binding !== undefined) return binding;
 	}
 
@@ -861,7 +1204,26 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 			return { kind: "tag", name: node.name, payload: undefined, isCalled: false, node };
 		}
 
+		case "self": {
+			const binding = findBinding(scope, "self");
+
+			if (binding === undefined) {
+				throw new RuntimeError("self is only there inside a method", node);
+			}
+
+			return binding.value;
+		}
+
 		case "prelude_name":
+			if (node.name === "import") {
+				// What a path is relative to depends on the file it is written in.
+				return {
+					kind: "builtin",
+					name: "import",
+					call: ([path], call) => importFile(interpreter, path, scope, call)
+				};
+			}
+
 			return prelude(interpreter, node.name, node);
 
 		case "unary":
@@ -892,7 +1254,12 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 			return evaluateCall(interpreter, node, scope);
 
 		case "field":
-			return readField(evaluateKnown(interpreter, node.target, scope), node.name, node);
+			return readField(
+				interpreter,
+				evaluateKnown(interpreter, node.target, scope),
+				node.name,
+				node
+			);
 
 		case "index":
 			return indexValue(
@@ -1123,6 +1490,8 @@ function evaluateBlock(
 	const deferred: Extract<Node, { kind: "defer" | "errdefer" }>[] = [];
 	let last: Value = voidValue;
 
+	scope.declarations = node.statements;
+
 	try {
 		for (const statement of node.statements) {
 			if (statement.kind === "defer" || statement.kind === "errdefer") {
@@ -1166,7 +1535,12 @@ function evaluateDeclaration(
 	node: Extract<Node, { kind: "declaration" }>,
 	scope: Scope
 ): Value {
-	if (node.receiver !== undefined) throw notBuilt("a method", node);
+	if (node.receiver !== undefined) {
+		attachMember(interpreter, node, scope);
+
+		return voidValue;
+	}
+
 	const type = node.type && resolveType(interpreter, node.type, scope, node);
 	const evaluated = evaluate(interpreter, node.value, scope);
 
@@ -1495,15 +1869,53 @@ function evaluateMethodCall(
 	scope: Scope,
 	node: Node
 ): Value {
-	const target = dereference(evaluateKnown(interpreter, callee.target, scope));
+	const received = evaluateKnown(interpreter, callee.target, scope);
+	const target = dereference(received);
 
 	if (
 		target.kind === "type" ||
+		target.kind === "file" ||
 		(target.kind === "record" && target.fields.has(callee.name))
 	) {
-		const called = readField(target, callee.name, callee);
+		const called = readField(interpreter, target, callee.name, callee);
 
 		return evaluateCallee(interpreter, called, callArguments, scope, node);
+	}
+
+	const owner = ownerOf(target);
+	const member = owner?.members.get(callee.name);
+
+	if (owner !== undefined && member !== undefined) {
+		const method = member.value();
+
+		if (!member.isMethod || method.kind !== "function") {
+			const type = typeName(owner);
+
+			throw new RuntimeError(
+				`${callee.name} belongs to the type ${type}, not to a value of it; write ${type}.${callee.name}`,
+				callee
+			);
+		}
+
+		// A method that changes its receiver is given the caller's own variable. Any
+		// other is given the value already worked out, and does not copy it, since
+		// it cannot change it.
+		const changesReceiver = method.parameters[0]?.qualifiers.includes("var") ?? false;
+		const receiver: Passed = changesReceiver
+			? passByReference(interpreter, callee.target, scope)
+			: { binding: { value: received, isMutable: false, type: undefined } };
+
+		const others = { ...method, parameters: method.parameters.slice(1) };
+		const rest = arrangeArguments(interpreter, others, callArguments, scope, node);
+
+		return callFunction(interpreter, method, [receiver, ...rest], node);
+	}
+
+	if (owner !== undefined) {
+		throw new RuntimeError(
+			`${describe(target)} has no method named ${callee.name}`,
+			callee
+		);
 	}
 
 	// What is pushed takes the type of the array's items, so a tag or a cast that is
@@ -1588,6 +2000,7 @@ function passByReference(interpreter: Interpreter, node: Node, scope: Scope): Pa
 	expectMutable(place, node);
 
 	if (node.kind === "name") return { binding: lookUp(scope, node.name, node) };
+	if (node.kind === "self") return { binding: lookUp(scope, "self", node) };
 
 	return {
 		binding: {
@@ -1706,12 +2119,14 @@ function callFunction(
 		return enter(value, returnType, node);
 	};
 
+	let result: Value | undefined;
+
 	interpreter.depth++;
 
 	try {
-		return finish(evaluateBlock(interpreter, callee.body, scope, true));
+		result = evaluateBlock(interpreter, callee.body, scope, true);
 	} catch (signal) {
-		if (signal instanceof ReturnSignal) return finish(signal.value);
+		if (signal instanceof ReturnSignal) result = signal.value;
 
 		if (signal instanceof BreakSignal || signal instanceof ContinueSignal) {
 			const word = signal instanceof BreakSignal ? "break" : "continue";
@@ -1720,14 +2135,21 @@ function callFunction(
 		}
 
 		if (signal instanceof RuntimeError) {
+			// The error and the calls so far were written in this function's file;
+			// where this function was called from is for its caller to say.
+			tagError(signal, fileOf(callee.scope));
+
 			signal.trace.push({
 				name: functionName(callee),
 				calledAt: isEntry ? undefined : node.start
 			});
 		}
 
-		throw signal;
+		if (result === undefined) throw signal;
 	} finally {
 		interpreter.depth--;
 	}
+
+	// What does not fit the return type is a mistake at the call, in the caller's file.
+	return finish(result);
 }

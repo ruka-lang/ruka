@@ -65,13 +65,25 @@ function runProgram(path: string | undefined, write: (line: string) => void): nu
 		return 1;
 	}
 
-	const result = runFile(source);
+	const read = (importedPath: string): string | undefined => {
+		try {
+			return readFileSync(importedPath, "utf8");
+		} catch {
+			return undefined;
+		}
+	};
+	const result = runFile(source, { path, read });
 
 	// `write` ends each thing it is given with a line break, so the program's own
 	// last one is left off.
 	if (result.output !== "") write(result.output.replace(/\n$/, ""));
 
-	for (const error of result.errors) write(renderError(path, source, error));
+	for (const error of result.errors) {
+		const errorPath = error.file ?? path;
+		const errorSource = result.sources.get(errorPath) ?? source;
+
+		write(renderError(errorPath, errorSource, error, result.sources));
+	}
 
 	return result.errors.length === 0 ? 0 : 1;
 }

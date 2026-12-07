@@ -50,6 +50,7 @@ The compiler's source keeps to these rules so that running without inference giv
 | Variant tags | A tag written without its type (`empty`, `circle(2.0)`) becomes a variant when it reaches a place with a written variant type, or meets a variant in `==`. Until then it is only a name, and an unknown one if it never gets there. | Build a variant under an annotation, a typed parameter, field, item or return type, or name the type: `shape.circle(2.0)`. |
 | Names in patterns | A bare name in a pattern is a tag when the value matched has a tag of that name, and a new name otherwise. | Do not give a pattern's name the name of a tag of the value it matches. |
 | Methods | Looked up on the type the value carries. A record that passed through no annotation has none. | A record that has methods called on it is made under a prefix or an annotation. |
+| The type of `self` | Not inferred from the method's body. A bare `(self)` belongs to the one record or variant type its scope declares. | In a file or function that declares more than one type, write `(self: point)`. |
 | Mutability, visibility, unused results | Not checked. | The compiler checks its own source once it runs. |
 
 ## Steps
@@ -134,11 +135,13 @@ From this step on, each feature also gets tests written in Ruka under `tests/lan
 
 **Done when:** `tests/language/` has a file for each of steps 6 to 10 and the report shows them all passing, in one process.
 
-### 12. Methods, files and imports
+### 12. Methods, files and imports (done)
 
 Methods and associated functions with receivers, method values, a file as a record of its declarations, `@import` of a relative path and of `std`, and declarations at file scope in any order.
 
 **Done when:** a program split over three files, one of them used as a type with methods, runs.
+
+Left out: extending a type of another file or of the prelude (`const meters = f64` with methods), `override`, importing a package by name, and checking `private`. A method value of a `var self` method is not built.
 
 ### 13. The bottom of `std`
 

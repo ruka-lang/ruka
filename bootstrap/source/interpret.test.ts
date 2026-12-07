@@ -457,6 +457,7 @@ describe("whole programs", () => {
 		expect(run.output).toBe("before\n");
 		expect(run.errors).toEqual([
 			{
+				file: "main.ruka",
 				message: "division by zero",
 				start: source.indexOf("1 / 0"),
 				length: 5,

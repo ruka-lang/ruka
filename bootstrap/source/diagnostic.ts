@@ -29,9 +29,15 @@ function expandTabs(text: string): string {
 
 /**
  * The text that shows `error`, which was found in `source`, the contents of the file
- * at `path`.
+ * at `path`. `sources` holds the other files of the program by path, for the calls of
+ * the trace that were written in them.
  */
-export function renderError(path: string, source: string, error: SourceError): string {
+export function renderError(
+	path: string,
+	source: string,
+	error: SourceError,
+	sources?: Map<string, string>
+): string {
 	const lineStart = source.lastIndexOf("\n", error.start - 1) + 1;
 	const nextBreak = source.indexOf("\n", error.start);
 	const lineEnd = nextBreak === -1 ? source.length : nextBreak;
@@ -60,10 +66,12 @@ export function renderError(path: string, source: string, error: SourceError): s
 		lines.push(`${margin} |`);
 
 		for (const call of error.trace.slice(0, shownCalls)) {
+			const callPath = call.file ?? path;
+			const callSource = sources?.get(callPath) ?? source;
 			const place =
 				call.calledAt === undefined
 					? ""
-					: `, called at ${path}:${position(source, call.calledAt)}`;
+					: `, called at ${callPath}:${position(callSource, call.calledAt)}`;
 
 			lines.push(`${margin} = in ${call.name}${place}`);
 		}
