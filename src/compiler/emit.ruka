@@ -103,6 +103,18 @@ const text_fixup = record {
 }
 
 /**
+ * An instruction that could not be finished, because where the slot of a function
+ * from outside is was not known: the one that takes the slot's page, or the one
+ * that reads the slot.
+ */
+const outside_fixup = record {
+    place: u32,
+    /** Which of the image's outside functions it is. */
+    outside: u32,
+    is_page: bool
+}
+
+/**
  * The instructions of a program as the machine reads them, one function after
  * another, with what Write needs in order to place them and finish their calls.
  */
@@ -112,7 +124,10 @@ const image = record {
     fixups: [..]fixup,
     /** The bytes of every text the program has written out, one after another. */
     text: [..]u8,
-    text_fixups: [..]text_fixup
+    text_fixups: [..]text_fixup,
+    /** The symbol of each function from outside that the program calls, once. */
+    outside: [..]string,
+    outside_fixups: [..]outside_fixup
 }
 
 /** Everything emitting changes as it goes. */
@@ -312,9 +327,6 @@ const is_handled (var self: emitter) = (found: type_id): bool {
 
 /** Whether everything a variant, an option or a result may hold is handled. */
 const holds_handled (var self: emitter) = (owner: type_id): bool {
-    // An option with no flag holds an array or a pointer, which wait on the runtime.
-    if (self.layouts.has_no_flag(owner)) return false
-
     for (one in self.layouts.payloads_of(owner)) {
         if (self.layouts.part_of(owner, one).is_boxed) return false
 
@@ -739,10 +751,19 @@ const take_arguments (var self: emitter) = () {
     }
 }
 
-/** Emits a call of a function of the program. */
+/** The register a function from outside is called through, which the platform sets aside. */
+const outside_register: register = 16
+
+/**
+ * Emits a call of the function known by a symbol, which gives a value of the type
+ * `given`. One of the program's own is called where it is; one from outside is
+ * called through the slot that holds its address.
+ */
 const emit_call (var self: emitter) = (
     target: ?temporary,
-    callee: linear.function_id,
+    symbol: string,
+    is_outside: bool,
+    given: type_id,
     arguments: [..]operand
 ) {
     var next: register = 0
@@ -784,8 +805,6 @@ const emit_call (var self: emitter) = (
         next = next + needed
     }
 
-    let given = self.program.functions[callee].result
-
     if (self.is_by_address(given)) {
         let found = match (target) {
             some(kept) => kept,
@@ -801,7 +820,13 @@ const emit_call (var self: emitter) = (
         self.add(code.address({target = result_address, base = to.base, offset = to.offset}))
     }
 
-    self.add(code.call(self.symbols[callee]))
+    if (is_outside) {
+        self.add(code.outside_page({target = outside_register, name = symbol}))
+        self.add(code.outside_address({target = outside_register, name = symbol}))
+        self.add(code.call_register(outside_register))
+    } else {
+        self.add(code.call(symbol))
+    }
 
     let kept = match (target) {
         some(found) => found,
@@ -1070,6 +1095,17 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             let to = self.slot_of(parts.target)
             let held_as = self.layouts.payloads_of(parts.owner)[parts.place]
 
+            // An option with no flag is the pointer it holds, or zero for `none`.
+            if (shape.tag_size == 0) {
+                if (parts.place == 0) {
+                    self.store_word(arm.zero, to)
+                } else {
+                    self.put_value(parts.payload, to, held_as)
+                }
+
+                return
+            }
+
             self.load_number(parts.place, first)
             self.add(code.store({
                 source = first,
@@ -1088,11 +1124,23 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 else => types.void_type
             }
 
+            let tag_size = self.layouts.tagged_layout(owner).tag_size
+
+            // An option with no flag is `some` when the pointer it holds is not zero.
+            if (tag_size == 0) {
+                self.load_word(from, first)
+                self.add(code.compare_immediate({left = first, amount = 0, is_negated = false}))
+                self.add(code.set({target = first, condition = condition.not_equal}))
+                self.store(first, parts.target)
+
+                return
+            }
+
             self.add(code.load({
                 target = first,
                 base = from.base,
                 offset = from.offset,
-                size = self.layouts.tagged_layout(owner).tag_size,
+                size = tag_size,
                 is_signed = false
             }))
 
@@ -1176,7 +1224,22 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.store(first, parts.target)
         },
         call_runtime(parts) => self.emit_runtime_call(parts.target, parts.name, parts.arguments),
-        call(parts) => self.emit_call(parts.target, parts.callee, parts.arguments),
+        call(parts) => self.emit_call(
+            parts.target,
+            self.symbols[parts.callee],
+            false,
+            self.program.functions[parts.callee].result,
+            parts.arguments
+        ),
+        // The system's library names a function with an underscore in front.
+        call_outside(parts) => {
+            let given = match (parts.target) {
+                some(found) => self.current.temporaries[found],
+                none => types.void_type
+            }
+
+            self.emit_call(parts.target, "_" + parts.name, true, given, parts.arguments)
+        },
         // The message waits on a runtime that can print it.
         panic(message) => self.add(code.jump(self.panic_target())),
         jump(target) => self.add(code.jump(target)),
@@ -1530,6 +1593,8 @@ const assemble (self: t) = (): image {
     var text: [..]u8 = {}
     var text_starts: [..]u32 = {}
     var text_fixups: [..]text_fixup = {}
+    var outside = names.t.new()
+    var outside_fixups: [..]outside_fixup = {}
 
     for (found in self.texts) {
         text_starts.push(@cast(text.len()))
@@ -1589,6 +1654,24 @@ const assemble (self: t) = (): image {
 
                     0
                 },
+                outside_page(parts) => {
+                    outside_fixups.push({
+                        place = @cast(start + place),
+                        outside = outside.intern(parts.name),
+                        is_page = true
+                    })
+
+                    0
+                },
+                outside_address(parts) => {
+                    outside_fixups.push({
+                        place = @cast(start + place),
+                        outside = outside.intern(parts.name),
+                        is_page = false
+                    })
+
+                    0
+                },
                 text_in_page(parts) => {
                     text_fixups.push({
                         place = @cast(start + place),
@@ -1606,7 +1689,7 @@ const assemble (self: t) = (): image {
         }
     }
 
-    {words, symbols, fixups, text, text_fixups}
+    {words, symbols, fixups, text, text_fixups, outside = outside.texts, outside_fixups}
 }
 
 /** A word as the eight digits it is written with in base 16. */
@@ -1660,6 +1743,12 @@ const print_image (self: image) = (): string {
 
     if (self.text.len() > 0) {
         printed = printed + "\ntext: {self.text.len()} bytes"
+    }
+
+    for (found in self.outside_fixups) {
+        let wanted = if (found.is_page) "the page of the slot of" else "the slot of"
+
+        printed = printed + "\noutside at {found.place}: {wanted} {self.outside[found.outside]}"
     }
 
     printed
@@ -2726,4 +2815,142 @@ test "an image holds the bytes of each text, and where the instructions that rea
     std.check.equal(found.text_fixups[2].is_page, true)?
     std.check.equal(found.text_fixups[3].is_page, false)?
     std.check.equal(found.text_fixups[4].offset, 0)?
+}
+
+test "an image names each function from outside once, and where it is reached from" {
+    let lines: [..]line = {
+        line.code(code.outside_page({target = 16, name = "_putchar"})),
+        line.code(code.outside_address({target = 16, name = "_putchar"})),
+        line.code(code.call_register(16)),
+        line.code(code.outside_page({target = 16, name = "_exit"})),
+        line.code(code.outside_address({target = 16, name = "_exit"})),
+        line.code(code.call_register(16)),
+        line.code(code.outside_page({target = 16, name = "_putchar"}))
+    }
+
+    let made: t = {routines = {{symbol = "_main", lines}}, texts = {}, errors = {}}
+
+    std.check.equal(
+        made.assemble().print_image(),
+        "_main:\n" +
+            "    90000010\n" +
+            "    f9400210\n" +
+            "    d63f0200\n" +
+            "    90000010\n" +
+            "    f9400210\n" +
+            "    d63f0200\n" +
+            "    90000010\n" +
+            "outside at 0: the page of the slot of _putchar\n" +
+            "outside at 1: the slot of _putchar\n" +
+            "outside at 3: the page of the slot of _exit\n" +
+            "outside at 4: the slot of _exit\n" +
+            "outside at 6: the page of the slot of _putchar"
+    )?
+
+    std.check.equal(made.assemble().outside.len(), 2)?
+}
+
+test "a function from outside is called through its slot, and what it gives is kept" {
+    std.check.equal(
+        emitted(
+            "const raw = @import(\"raw\")\n" +
+                "\n" +
+                "const allocate: (uint) -> ?raw.ptr(u8) = raw.extern(\"malloc\")\n" +
+                "\n" +
+                "const first = (size: uint): u8 \{\n" +
+                "    if (some(block) = allocate(size)) \{\n" +
+                "        return block.value\n" +
+                "    \}\n" +
+                "\n" +
+                "    0\n" +
+                "\}"
+        ),
+        "_first:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp]\n" +
+            "L0:\n" +
+            "    ldr x0, [sp]\n" +
+            "    adrp x16, _malloc@GOTPAGE\n" +
+            "    ldr x16, [x16, _malloc@GOTPAGEOFF]\n" +
+            "    blr x16\n" +
+            "    str x0, [sp, #8]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    cmp x9, #0\n" +
+            "    cset x9, ne\n" +
+            "    strb w9, [sp, #32]\n" +
+            "    ldrb w9, [sp, #32]\n" +
+            "    movz x10, #1\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, eq\n" +
+            "    strb w9, [sp, #33]\n" +
+            "    ldrb w9, [sp, #33]\n" +
+            "    cbz x9, L2\n" +
+            "    b L3\n" +
+            "L1:\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    ldrb w9, [x10]\n" +
+            "    strb w9, [sp, #34]\n" +
+            "    ldrb w0, [sp, #34]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L2:\n" +
+            "    movz x0, #0\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L3:\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    b L1"
+    )?
+}
+
+test "an option of a pointer has no flag: none is zero, and some is the pointer" {
+    std.check.equal(
+        emitted(
+            "const raw = @import(\"raw\")\n" +
+                "\n" +
+                "const none_of = (): ?raw.ptr(i32) \{\n" +
+                "    none\n" +
+                "\}\n" +
+                "\n" +
+                "const next = (block: raw.ptr(i32)): ?raw.ptr(i32) \{\n" +
+                "    some(block.offset(1))\n" +
+                "\}"
+        ),
+        "_none_of:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "L0:\n" +
+            "    str xzr, [sp]\n" +
+            "    ldr x0, [sp]\n" +
+            "    add sp, sp, #16\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "_next:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    movz x10, #1\n" +
+            "    movz x11, #4\n" +
+            "    mul x10, x10, x11\n" +
+            "    add x9, x9, x10\n" +
+            "    str x9, [sp, #8]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
 }

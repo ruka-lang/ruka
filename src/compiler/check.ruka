@@ -2000,6 +2000,8 @@ const check_call (var self: checker) = (
     let parts = match (self.store.kind_of(callee_type)) {
         function(found) => found,
         type_kind.equality_check => return self.check_equality(id, given),
+        raw_member(which) => return self.check_raw_call(id, which, arguments, wanted),
+        pointer_cast(from) => return self.check_pointer_cast(id, given),
         type_kind.unknown => {
             for (argument in given) self.check_argument(argument, expectation.anything)
 
@@ -2234,6 +2236,7 @@ const check_prelude_call (var self: checker) = (
     if (name == "@cast") return self.check_cast(id, given, wanted)
     if (name == "@fill") return self.check_fill(id, given, wanted)
     if (name == "@import") return self.check_import(id, arguments)
+    if (name == "@size_of" or name == "@align_of") return self.check_size(id, name, given)
 
     if (name == "@panic") {
         let message_wanted = expectation.exactly(types.string_type)
@@ -2728,6 +2731,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
             self.store.add(type_kind.result({value, error = failure}))
         },
         array_type(parts) => self.array_type(parts.is_dynamic, parts.length, parts.element),
+        call_type(parts) => self.built_type(id, parts.callee, parts.arguments),
         function_type(parts) => {
             var parameters: [..]type_id = {}
 
@@ -2752,10 +2756,67 @@ const type_from (var self: checker) = (id: node_id): type_id {
 }
 
 /**
+ * The type a call makes where a type is written. Only `raw.ptr(t)` is such a call
+ * so far; the types that Ruka code builds wait on compile-time functions.
+ */
+const built_type (var self: checker) = (
+    id: node_id,
+    callee: node_id,
+    arguments: node_range
+): type_id {
+    let found = match (self.tree.nodes[callee]) {
+        named_type(path) => self.named_value(callee, path.first, path.names),
+        else => return self.not_handled(id)
+    }
+
+    match (self.store.kind_of(found)) {
+        raw_member(which) => match (which) {
+            types.raw_member.pointer_type => {
+                let made = self.check_raw_call(id, which, arguments, expectation.anything)
+
+                match (self.store.kind_of(made)) {
+                    meta(inner) => inner,
+                    else => types.unknown_type
+                }
+            },
+            else => {
+                self.fail(id, "raw.{types.raw_name(which)} does not make a type")
+
+                types.unknown_type
+            }
+        },
+        type_kind.unknown => types.unknown_type,
+        else => self.not_handled(id)
+    }
+}
+
+/**
  * The type a name stands for where a type is written. A name with dots in it goes
  * through files and types, as `tree.node` and `vector.t` do.
  */
 const named_type (var self: checker) = (id: node_id, first: token_id, count: u32): type_id {
+    if (count == 0) return types.unknown_type
+
+    let found_type = self.named_value(id, first, count)
+
+    match (self.store.kind_of(found_type)) {
+        meta(inner) => inner,
+        type_kind.unknown => types.unknown_type,
+        else => {
+            let last = self.text_of(first + (count - 1) * 2)
+
+            self.fail(id, "{last} is not a type: it is {self.describe(found_type)}")
+
+            types.unknown_type
+        }
+    }
+}
+
+/**
+ * What a name written where a type goes stands for, before it is known to be a
+ * type: the type of types for `int`, and for `raw.ptr` what makes a pointer type.
+ */
+const named_value (var self: checker) = (id: node_id, first: token_id, count: u32): type_id {
     if (count == 0) return types.unknown_type
 
     let text = self.text_of(first)
@@ -2765,8 +2826,6 @@ const named_type (var self: checker) = (id: node_id, first: token_id, count: u32
         self.references[id] = some(found)
         found_type = self.resolve(self.type_of_declaration(id, found))
     } else if (some(found) = self.store.prelude(text)) {
-        if (count == 1) return found
-
         found_type = self.store.add(type_kind.meta(found))
     } else {
         self.fail(id, "there is no type named {text}")
@@ -2782,6 +2841,7 @@ const named_type (var self: checker) = (id: node_id, first: token_id, count: u32
         found_type = match (self.store.kind_of(found_type)) {
             module(home) => self.resolve(self.module_member(id, home, last)),
             meta(inner) => self.resolve(self.check_type_member(id, self.resolve(inner), last)),
+            type_kind.raw_module => self.raw_member(id, last),
             type_kind.unknown => return types.unknown_type,
             else => {
                 self.fail(id, "{self.describe(found_type)} has nothing named {last}")
@@ -2791,15 +2851,7 @@ const named_type (var self: checker) = (id: node_id, first: token_id, count: u32
         }
     }
 
-    match (self.store.kind_of(found_type)) {
-        meta(inner) => inner,
-        type_kind.unknown => types.unknown_type,
-        else => {
-            self.fail(id, "{last} is not a type: it is {self.describe(found_type)}")
-
-            types.unknown_type
-        }
-    }
+    found_type
 }
 
 /** An array type: `[..]T` is dynamic, `[n]T` has a length, and `[]T` is a view. */
@@ -3674,6 +3726,9 @@ const check_self (var self: checker) = (id: node_id): type_id {
  * `target` has been checked already.
  */
 const require_mutable (var self: checker) = (target: node_id) {
+    // What a pointer points at is changed through it, whatever holds the pointer.
+    if (self.is_through_pointer(target)) return
+
     let root = match (self.place_root(target)) {
         some(found) => found,
         none => return
@@ -3716,6 +3771,30 @@ const require_mutable (var self: checker) = (target: node_id) {
     self.fail_with_help(root, "{text} cannot be changed", help)
 }
 
+/** Whether a place is reached through what a pointer points at, as `block.value.x` is. */
+const is_through_pointer (self: checker) = (target: node_id): bool {
+    var current = target
+
+    while (true) {
+        match (self.tree.nodes[current]) {
+            field(parts) => {
+                match (self.store.kind_of(self.resolve(self.node_types[parts.target]))) {
+                    pointer(held) => return true,
+                    else => {}
+                }
+
+                current = parts.target
+            },
+            index(parts) => {
+                current = parts.target
+            },
+            else => return false
+        }
+    }
+
+    false
+}
+
 /** The name at the root of a place: `point` in `point.x` and in `point.items[0]`. */
 const place_root (self: checker) = (target: node_id): ?node_id {
     var current = target
@@ -3742,13 +3821,15 @@ const place_root (self: checker) = (target: node_id): ?node_id {
  * a `var`, or a field or an item reached through one.
  */
 const check_assignment (var self: checker) = (target: node_id, value: node_id): type_id {
-    if (self.place_root(target) == none) {
+    let target_type = self.check(target, expectation.anything)
+
+    // What a pointer points at is a place wherever the pointer came from, as in
+    // `block.offset(1).value = 0`. Anything else starts from a name.
+    if (self.place_root(target) == none and not self.is_through_pointer(target)) {
         self.not_handled(target)
 
         return types.void_type
     }
-
-    let target_type = self.check(target, expectation.anything)
 
     self.require_mutable(target)
     self.check(value, expectation.exactly(target_type))
@@ -3766,6 +3847,8 @@ const check_field (var self: checker) = (id: node_id, target: node_id, name: tok
         meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
         module(home) => return self.module_member(id, home, text),
         type_kind.host_module => return self.host_member(id, text),
+        type_kind.raw_module => return self.raw_member(id, text),
+        pointer(held) => return self.pointer_member(id, target_type, held, text),
         variable(number) => {
             self.fail_with_help(
                 target,
@@ -4403,6 +4486,8 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
 
     let importer = self.units[self.current].path
 
+    if (written == "raw") return self.store.add(type_kind.raw_module)
+
     if (written == "host") {
         let is_standard = importer.len() > 4 and importer[0..4] == "std:"
 
@@ -4560,6 +4645,216 @@ const host_member (var self: checker) = (id: node_id, text: string): type_id {
     self.fail(id, "host has nothing named {text}")
 
     types.unknown_type
+}
+
+/** Something named through the layer of raw memory, as `raw.ptr` is. */
+const raw_member (var self: checker) = (id: node_id, text: string): type_id {
+    let listed: [..]types.raw_member = {
+        types.raw_member.pointer_type,
+        types.raw_member.outside,
+        types.raw_member.from_address,
+        types.raw_member.items,
+        types.raw_member.bytes,
+        types.raw_member.address_of
+    }
+
+    for (one in listed) {
+        if (types.raw_name(one) == text) return self.store.add(type_kind.raw_member(one))
+    }
+
+    self.fail_with_help(
+        id,
+        "raw has nothing named {text}",
+        "it has ptr, extern, from_address, items, bytes and address_of"
+    )
+
+    types.unknown_type
+}
+
+/**
+ * Something named on a pointer: `value`, which is what it points at, or one of the
+ * functions that give its address or another pointer.
+ */
+const pointer_member (var self: checker) = (
+    id: node_id,
+    pointer: type_id,
+    held: type_id,
+    text: string
+): type_id {
+    if (text == "value") return held
+    if (text == "offset") return self.store.function({types.int_type}, pointer)
+    if (text == "address") return self.store.function({}, types.uint_type)
+    if (text == "cast") return self.store.add(type_kind.pointer_cast(pointer))
+
+    self.fail_with_help(
+        id,
+        "a pointer has nothing named {text}",
+        "what it points at is its value; it also has offset, cast and address"
+    )
+
+    types.unknown_type
+}
+
+/** Checks `pointer.cast(type)`: the same address, seen as a pointer of another type. */
+const check_pointer_cast (var self: checker) = (id: node_id, given: []node_id): type_id {
+    if (given.len() != 1) {
+        self.fail(id, "cast takes the pointer type to see this pointer as")
+
+        return types.unknown_type
+    }
+
+    let made = self.type_argument(given[0])
+
+    match (self.store.kind_of(made)) {
+        pointer(held) => made,
+        type_kind.unknown => made,
+        else => {
+            self.fail_with_help(
+                given[0],
+                "a pointer is seen as another pointer, not as {self.describe(made)}",
+                "write the type as raw.ptr({self.store.print(made)}), or use address() for a number"
+            )
+
+            types.unknown_type
+        }
+    }
+}
+
+/** The type written as an argument, as `u8` is in `raw.ptr(u8)`. */
+const type_argument (var self: checker) = (id: node_id): type_id {
+    let value = match (self.tree.nodes[id]) {
+        argument(parts) => parts.value,
+        else => id
+    }
+
+    let made = self.type_of_value(value)
+
+    self.node_types[id] = self.store.add(type_kind.meta(made))
+
+    made
+}
+
+/** Checks a call of something the layer of raw memory provides. */
+const check_raw_call (var self: checker) = (
+    id: node_id,
+    which: types.raw_member,
+    arguments: node_range,
+    wanted: expectation
+): type_id {
+    let given = self.tree.children(arguments)
+    let name = types.raw_name(which)
+
+    if (given.len() != 1) {
+        self.fail(id, "raw.{name} takes one argument, but {given.len()} were given")
+
+        for (argument in given) self.check_argument(argument, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    match (which) {
+        types.raw_member.pointer_type => {
+            let held = self.type_argument(given[0])
+            let made = self.store.add(type_kind.pointer(held))
+
+            self.store.add(type_kind.meta(made))
+        },
+        types.raw_member.outside => {
+            if (load.import_path(self.tree, arguments) == none) {
+                self.fail(given[0], "raw.extern takes the name of the function, as a string")
+            }
+
+            // A call says nothing of what the function takes and gives, so its
+            // type is the one written where it is declared.
+            if (some(expected) = self.wanted_type(wanted)) {
+                match (self.store.kind_of(expected)) {
+                    function(parts) => return expected,
+                    else => {}
+                }
+            }
+
+            self.fail_with_help(
+                id,
+                "a function from outside needs its type written where it is declared",
+                "write it as const write: (i32, raw.ptr(u8), uint) -> int = raw.extern(\"write\")"
+            )
+
+            types.unknown_type
+        },
+        types.raw_member.from_address => {
+            self.check_argument(given[0], expectation.exactly(types.uint_type))
+
+            if (some(expected) = self.wanted_type(wanted)) {
+                match (self.store.kind_of(expected)) {
+                    pointer(held) => return expected,
+                    else => {}
+                }
+            }
+
+            self.fail_with_help(
+                id,
+                "the type of this pointer is not known",
+                "give what holds it a type: let block: raw.ptr(u8) = raw.from_address(place)"
+            )
+
+            types.unknown_type
+        },
+        types.raw_member.items => {
+            self.check_argument(given[0], expectation.anything)
+
+            let found = self.resolve(self.node_types[given[0]])
+
+            match (self.store.kind_of(found)) {
+                fixed_array(parts) => self.store.add(type_kind.pointer(parts.element)),
+                dynamic_array(element) => self.store.add(type_kind.pointer(element)),
+                type_kind.unknown => types.unknown_type,
+                else => {
+                    self.fail(
+                        given[0],
+                        "raw.items takes an array, and this is {self.describe(found)}"
+                    )
+
+                    types.unknown_type
+                }
+            }
+        },
+        types.raw_member.bytes => {
+            self.check_argument(given[0], expectation.exactly(types.string_type))
+
+            self.store.add(type_kind.pointer(self.store.integer(8, false)))
+        },
+        types.raw_member.address_of => {
+            let is_marked = match (self.tree.nodes[given[0]]) {
+                argument(parts) => parts.mode != none,
+                else => false
+            }
+
+            if (not is_marked) {
+                self.fail_with_help(
+                    given[0],
+                    "raw.address_of takes a variable that is marked var",
+                    "its address lets the variable be changed, so write raw.address_of(var name)"
+                )
+            }
+
+            self.check_argument(given[0], expectation.anything)
+
+            self.store.add(type_kind.pointer(self.resolve(self.node_types[given[0]])))
+        }
+    }
+}
+
+/** Checks `@size_of(type)` and `@align_of(type)`, which give a number of bytes. */
+const check_size (var self: checker) = (id: node_id, name: string, given: []node_id): type_id {
+    if (given.len() != 1) {
+        self.fail(id, "{name} takes one type")
+
+        return types.uint_type
+    }
+
+    self.type_argument(given[0])
+
+    types.uint_type
 }
 
 /** A result that holds `value`, or the host's reason for a failure as a string. */
@@ -6138,4 +6433,125 @@ test "an argument is marked var when, and only when, the function changes it" {
     )?
 
     std.check.equal(messages(head + "    bump(var fixed, 1)\n\}"), "fixed cannot be changed\n")?
+}
+
+private raw_source =
+    |"
+    | const raw = @import("raw")
+    |
+    | const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+    | const allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
+    |
+    | const point = record \{
+    |     x: int,
+    |     y: int
+    | \}
+    |
+    |"
+
+test "raw gives pointers, which are read, written, moved and seen as other types" {
+    let source =
+        |"
+        | const fill = (block: raw.ptr(point), count: int) \{
+        |     let next = block.offset(count)
+        |
+        |     next.value = \{x = 1, y = 2\}
+        |     next.value.x = 3
+        |     block.offset(1).value.y = 4
+        |
+        |     let y = block.value.y
+        |     let bytes = block.cast(raw.ptr(u8))
+        |     let place = block.address()
+        |     let back: raw.ptr(point) = raw.from_address(place)
+        |     let same = back == block
+        | \}
+        |"
+
+    std.check.equal(messages(raw_source + source), "")?
+
+    std.check.equal(
+        checked(raw_source + source),
+        "raw: raw\n" +
+            "write: (i32, raw.ptr(u8), uint) -> int\n" +
+            "allocate: (uint) -> ?raw.ptr(u8)\n" +
+            "point: type\n" +
+            "fill: (raw.ptr(point), int) -> void\n" +
+            "block: raw.ptr(point)\n" +
+            "count: int\n" +
+            "next: raw.ptr(point)\n" +
+            "y: int\n" +
+            "bytes: raw.ptr(u8)\n" +
+            "place: uint\n" +
+            "back: raw.ptr(point)\n" +
+            "same: bool"
+    )?
+}
+
+test "raw gives the addresses of Ruka's own data, and functions from outside" {
+    let source =
+        |"
+        | const show = (text: string) \{
+        |     var cells: [4]u8 = @fill(0)
+        |     var status: i32 = 0
+        |
+        |     let first = raw.items(cells)
+        |     let letters = raw.bytes(text)
+        |     let place = raw.address_of(var status)
+        |     let size = @size_of(point)
+        |     let step = @align_of(u16)
+        |     let wrote = write(1, letters, @cast(text.len()))
+        |     let block = allocate(size)
+        | \}
+        |"
+
+    std.check.equal(messages(raw_source + source), "")?
+
+    std.check.equal(
+        checked(raw_source + source),
+        "raw: raw\n" +
+            "write: (i32, raw.ptr(u8), uint) -> int\n" +
+            "allocate: (uint) -> ?raw.ptr(u8)\n" +
+            "point: type\n" +
+            "show: (string) -> void\n" +
+            "text: string\n" +
+            "cells: [4]u8\n" +
+            "status: i32\n" +
+            "first: raw.ptr(u8)\n" +
+            "letters: raw.ptr(u8)\n" +
+            "place: raw.ptr(i32)\n" +
+            "size: uint\n" +
+            "step: uint\n" +
+            "wrote: int\n" +
+            "block: ?raw.ptr(u8)"
+    )?
+}
+
+test "what raw is given wrongly is reported" {
+    let source =
+        |"
+        | const exit = raw.extern("exit")
+        | const open: (raw.ptr(u8)) -> i32 = raw.extern(1)
+        |
+        | const wrong = (block: raw.ptr(point), count: int) \{
+        |     let lost = raw.from_address(8)
+        |     let missing = raw.nothing
+        |     let field = block.x
+        |     let seen = block.cast(int)
+        |     let place = raw.address_of(count)
+        |     let items = raw.items(count)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(raw_source + source),
+        "a function from outside needs its type written where it is declared\n" +
+            "raw.extern takes the name of the function, as a string\n" +
+            "the type of this pointer is not known\n" +
+            "raw has nothing named nothing\n" +
+            "a pointer has nothing named x\n" +
+            "a pointer is seen as another pointer, not as an int\n" +
+            "raw.address_of takes a variable that is marked var\n" +
+            "raw.items takes an array, and this is an int\n" +
+            ""
+    )?
 }

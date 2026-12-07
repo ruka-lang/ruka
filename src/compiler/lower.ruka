@@ -18,7 +18,9 @@
 const std = @import("std")
 const check = @import("check.ruka")
 const error = @import("error.ruka")
+const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
+const load = @import("load.ruka")
 const parse = @import("parse.ruka")
 const token = @import("token.ruka")
 const tree = @import("tree.ruka")
@@ -74,6 +76,11 @@ const lowerer = record {
     functions: [..]linear.function,
     /** The function each declaration is lowered to, at the declaration's own place. */
     function_of: [..]?function_id,
+    /**
+     * The name of the function from outside the program that each declaration
+     * stands for, when it is declared with `raw.extern`.
+     */
+    outside_of: [..]?string,
     /** The temporary that holds each parameter and local, at its declaration's place. */
     temporary_of: [..]?temporary,
     errors: [..]failure,
@@ -116,6 +123,8 @@ const program = (checked: []check.t): t {
 
     // Every function has its place before any is lowered, so that each can call any.
     for (id in 0..state.declarations.len()) {
+        state.outside_of[id] = state.outside_name(@cast(id))
+
         if (not state.is_function(@cast(id))) continue
 
         state.function_of[id] = some(@cast(state.functions.len()))
@@ -159,12 +168,14 @@ const program = (checked: []check.t): t {
 const new_lowerer = (checked: []check.t): lowerer {
     let first = checked[0]
     var function_of: [..]?function_id = {}
+    var outside_of: [..]?string = {}
     var temporary_of: [..]?temporary = {}
     var member_of: [..]?u32 = {}
     var by_address: [..]bool = {}
 
     for (0..first.declarations.len()) {
         function_of.push(none)
+        outside_of.push(none)
         temporary_of.push(none)
         member_of.push(none)
         by_address.push(false)
@@ -183,6 +194,7 @@ const new_lowerer = (checked: []check.t): lowerer {
         store = first.types,
         functions = {},
         function_of,
+        outside_of,
         temporary_of,
         errors = {},
         file = 0,
@@ -228,6 +240,36 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     match (home.nodes[written.value]) {
         function_literal(found) => true,
         else => false
+    }
+}
+
+/**
+ * The name of the function from outside that a declaration stands for, when it is
+ * one at the top of a file whose value is `raw.extern(name)`.
+ */
+const outside_name (self: lowerer) = (id: declaration_id): ?string {
+    let declared = self.declarations[id]
+
+    if (not declared.is_file_level or declared.whole != none) return none
+
+    let home = self.files[declared.file]
+
+    let written = match (home.tree.nodes[declared.node]) {
+        declaration(found) => found,
+        else => return none
+    }
+
+    let called = match (home.tree.nodes[written.value]) {
+        call(found) => found,
+        else => return none
+    }
+
+    match (self.store.kind_of(home.node_types[called.callee])) {
+        raw_member(which) => match (which) {
+            types.raw_member.outside => load.import_path(home.tree, called.arguments),
+            else => none
+        },
+        else => none
     }
 }
 
@@ -443,6 +485,7 @@ const is_scalar (self: lowerer) = (found: type_id): bool {
         floating(bits) => true,
         type_kind.boolean => true,
         type_kind.character => true,
+        pointer(held) => true,
         else => false
     }
 }
@@ -1868,7 +1911,7 @@ const is_through_address (self: lowerer) = (id: node_id): bool {
     match (self.tree.nodes[id]) {
         node.self_value => self.self_is_address,
         name(literal) => self.is_held_by_address(id),
-        field(parts) => self.is_through_address(parts.target),
+        field(parts) => self.is_pointer(parts.target) or self.is_through_address(parts.target),
         // The items of a dynamic array or a view are shared, so one is changed
         // where it is. A fixed array holds its own.
         index(parts) => {
@@ -1885,6 +1928,14 @@ const is_through_address (self: lowerer) = (id: node_id): bool {
                 else => false
             }
         },
+        else => false
+    }
+}
+
+/** Whether what is written at a node is a pointer, whose `value` is what it points at. */
+const is_pointer (self: lowerer) = (id: node_id): bool {
+    match (self.store.kind_of(self.node_types[id])) {
+        pointer(held) => true,
         else => false
     }
 }
@@ -1946,6 +1997,9 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             self.item_address(source, place, element)
         },
         field(parts) => {
+            // What a pointer points at is at the address the pointer holds.
+            if (self.is_pointer(parts.target)) return self.lower(parts.target)
+
             let owner = self.node_types[parts.target]
 
             let place = match (self.field_place(owner, parts.name)) {
@@ -1980,6 +2034,14 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
         meta(inner) => match (self.references[id]) {
             some(found) => return self.lower_constant(id, found),
             none => return self.lower_bare_tag(id)
+        },
+        // What a pointer points at is read from the address it holds.
+        pointer(held) => {
+            let read = self.new_temporary(self.found_types[id])
+
+            self.add(instruction.load({target = read, source = self.lower(target)}))
+
+            return operand.held(read)
         },
         else => false
     }
@@ -2343,6 +2405,12 @@ const lower_call (var self: lowerer) = (
 
             return self.call_runtime("host.check_equal", given, self.found_types[id])
         },
+        raw_member(which) => return self.lower_raw_call(id, which, arguments),
+        // The same address, in a temporary of the other pointer type.
+        pointer_cast(from) => match (self.tree.nodes[callee]) {
+            field(parts) => return self.copied(self.lower(parts.target), self.found_types[id]),
+            else => return self.not_handled(id)
+        },
         else => {}
     }
 
@@ -2356,6 +2424,11 @@ const lower_call (var self: lowerer) = (
             if (text == "@cast") return self.lower_cast(id, arguments)
             if (text == "@fill") return self.lower_fill(id, arguments)
             if (text == "@panic") return self.lower_panic(id, arguments)
+
+            if (text == "@size_of" or text == "@align_of") {
+                return self.lower_size(id, text, arguments)
+            }
+
 
             if (text == "@print" or text == "@println") {
                 var given: [..]operand = {}
@@ -2393,6 +2466,9 @@ const lower_call (var self: lowerer) = (
                     },
                     // A field that holds a function.
                     record_of(place) => return self.lower_value_call(id, callee, arguments),
+                    pointer(held) => {
+                        return self.lower_pointer_method(id, parts.target, text, held, arguments)
+                    },
                     else => {}
                 }
 
@@ -2411,6 +2487,26 @@ const lower_call (var self: lowerer) = (
     let declared = match (self.references[callee]) {
         some(found) => self.aliased(found),
         none => return self.not_handled(callee)
+    }
+
+    if (some(name) = self.outside_of[declared]) {
+        var passed: [..]operand = {}
+
+        self.lower_arguments(arguments, var passed)
+
+        let given_back = self.found_types[id]
+
+        if (not self.gives_value(given_back)) {
+            self.add(instruction.call_outside({target = none, name, arguments = passed}))
+
+            return operand.nothing
+        }
+
+        let kept = self.new_temporary(given_back)
+
+        self.add(instruction.call_outside({target = some(kept), name, arguments = passed}))
+
+        return operand.held(kept)
     }
 
     let target_function = match (self.function_of[declared]) {
@@ -2450,6 +2546,99 @@ const lower_call (var self: lowerer) = (
     self.add(instruction.call({target = some(target), callee = target_function, arguments = given}))
 
     operand.held(target)
+}
+
+/** A value in a temporary of its own, of the type given. */
+const copied (var self: lowerer) = (value: operand, held_as: type_id): operand {
+    let target = self.new_temporary(held_as)
+
+    self.assign(target, value)
+
+    operand.held(target)
+}
+
+/** The one value written in the arguments of a call, if there is just one. */
+const only_argument (self: lowerer) = (arguments: node_range): ?node_id {
+    let given = self.tree.children(arguments)
+
+    if (given.len() != 1) return none
+
+    match (self.tree.nodes[given[0]]) {
+        argument(parts) => some(parts.value),
+        else => some(given[0])
+    }
+}
+
+/** Lowers a call of something the layer of raw memory provides. */
+const lower_raw_call (var self: lowerer) = (
+    id: node_id,
+    which: types.raw_member,
+    arguments: node_range
+): operand {
+    let value = match (self.only_argument(arguments)) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    match (which) {
+        // A number that is an address is the pointer.
+        types.raw_member.from_address => self.copied(self.lower(value), self.found_types[id]),
+        // The address of a fixed array is the address of its first item. The items
+        // of an array that grows are the runtime's to find.
+        types.raw_member.items => match (self.store.kind_of(self.node_types[value])) {
+            fixed_array(parts) => self.copied(self.lower_address(value), self.found_types[id]),
+            else => self.not_handled(id)
+        },
+        types.raw_member.bytes => {
+            let first = operand.whole({magnitude = 0, is_negative = false})
+
+            self.item_address(self.lower(value), first, self.store.integer(8, false))
+        },
+        types.raw_member.address_of => self.lower_address(value),
+        else => self.not_handled(id)
+    }
+}
+
+/** Lowers a function called on a pointer: `offset`, or `address`. */
+const lower_pointer_method (var self: lowerer) = (
+    id: node_id,
+    target: node_id,
+    name: string,
+    held: type_id,
+    arguments: node_range
+): operand {
+    let source = self.lower(target)
+
+    if (name == "address") return self.copied(source, types.uint_type)
+
+    if (name == "offset") {
+        let count = match (self.only_argument(arguments)) {
+            some(found) => found,
+            none => return self.not_handled(id)
+        }
+
+        return self.item_address(source, self.lower(count), held)
+    }
+
+    self.not_handled(id)
+}
+
+/** Lowers `@size_of(type)` and `@align_of(type)`, which are numbers known here. */
+const lower_size (var self: lowerer) = (id: node_id, name: string, arguments: node_range): operand {
+    let given = self.tree.children(arguments)
+
+    if (given.len() != 1) return self.not_handled(id)
+
+    let measured = match (self.store.kind_of(self.node_types[given[0]])) {
+        meta(inner) => inner,
+        else => return self.not_handled(id)
+    }
+
+    var layouts = layout.new(self.store)
+    let found = layouts.of(measured)
+    let magnitude = if (name == "@size_of") found.size else found.alignment
+
+    operand.whole({magnitude, is_negative = false})
 }
 
 /** Lowers a call of the function that a value holds. */
@@ -4165,5 +4354,121 @@ test "an item of a fixed array in a field or behind an address is changed there"
             "    t7 = item_address t5, 2\n" +
             "    t8 = load t7\n" +
             "    return t8"
+    )?
+}
+
+private raw_source =
+    |"
+    | const raw = @import("raw")
+    |
+    | const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+    | const allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
+    |
+    | const point = record \{
+    |     x: int,
+    |     y: int
+    | \}
+    |
+    |"
+
+test "a pointer is read and written through, moved on, and seen as another type" {
+    let source =
+        |"
+        | const fill = (block: raw.ptr(point), count: int): bool \{
+        |     let next = block.offset(count)
+        |
+        |     next.value = \{x = 1, y = 2\}
+        |     next.value.x = 3
+        |
+        |     let y = block.value.y
+        |     let whole = block.value
+        |     let bytes = block.cast(raw.ptr(u8))
+        |     let place = block.address()
+        |     let back: raw.ptr(point) = raw.from_address(place)
+        |
+        |     back == block
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(raw_source + source),
+        "function fill(t0: raw.ptr(point), t1: int): bool\n" +
+            "block0:\n" +
+            "    t2 = item_address t0, t1\n" +
+            "    t3 = copy t2\n" +
+            "    set_field t4, x, 1\n" +
+            "    set_field t4, y, 2\n" +
+            "    store t3, t4\n" +
+            "    t5 = field_address t3, x\n" +
+            "    store t5, 3\n" +
+            "    t7 = field_address t0, y\n" +
+            "    t6 = load t7\n" +
+            "    t8 = copy t6\n" +
+            "    t9 = load t0\n" +
+            "    t10 = copy t9\n" +
+            "    t11 = copy t0\n" +
+            "    t12 = copy t11\n" +
+            "    t13 = copy t0\n" +
+            "    t14 = copy t13\n" +
+            "    t15 = copy t14\n" +
+            "    t16 = copy t15\n" +
+            "    t17 = equal t16, t0\n" +
+            "    return t17"
+    )?
+}
+
+test "the addresses of a program's own data are taken, and a function from outside is called" {
+    let source =
+        |"
+        | const show = (text: string): int \{
+        |     var cells: [4]u8 = @fill(0)
+        |     var status: i32 = 0
+        |
+        |     let first = raw.items(cells)
+        |     let letters = raw.bytes(text)
+        |     let place = raw.address_of(var status)
+        |     let size = @size_of(point)
+        |     let step = @align_of(u16)
+        |
+        |     if (some(block) = allocate(size)) \{
+        |         block.value = 1
+        |     \}
+        |
+        |     write(1, letters, @cast(text.len()))
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(raw_source + source),
+        "function show(t0: string): int\n" +
+            "block0:\n" +
+            "    t1 = call runtime.fill(0)\n" +
+            "    t2 = copy t1\n" +
+            "    t3 = constant 0\n" +
+            "    t4 = address_of t2\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = copy t5\n" +
+            "    t7 = item_address t0, 0\n" +
+            "    t8 = copy t7\n" +
+            "    t9 = address_of t3\n" +
+            "    t10 = copy t9\n" +
+            "    t11 = constant 16\n" +
+            "    t12 = constant 2\n" +
+            "    t13 = call outside.malloc(t11)\n" +
+            "    t14 = tag t13\n" +
+            "    t15 = equal t14, 1\n" +
+            "    branch t15, block3, block2\n" +
+            "block1:\n" +
+            "    store t17, 1\n" +
+            "    jump block2\n" +
+            "block2:\n" +
+            "    t18 = length t0\n" +
+            "    t19 = narrow t18\n" +
+            "    t20 = call outside.write(1, t8, t19)\n" +
+            "    return t20\n" +
+            "block3:\n" +
+            "    t16 = payload t13, some\n" +
+            "    t17 = copy t16\n" +
+            "    jump block1"
     )?
 }

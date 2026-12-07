@@ -5,8 +5,12 @@
  *
  * - a header and the load commands, which say what is where;
  * - the code, straight after them, in the `__TEXT` segment;
- * - the `__LINKEDIT` segment, which holds what the loader reads: an empty table of
- *   fixups, an empty symbol table, and the signature.
+ * - when the program calls functions from outside, the `__DATA_CONST` segment: a
+ *   page of slots, one for each such function, which the loader fills with the
+ *   function's address before the program starts;
+ * - the `__LINKEDIT` segment, which holds what the loader reads: the table of
+ *   fixups, which says what goes in each slot, an empty symbol table, and the
+ *   signature.
  *
  * Two rules of the platform shape it. A program is started by `dyld` and must link
  * `libSystem`, so the file names both. And the system runs only signed code, so the
@@ -63,9 +67,18 @@ const code_offset = header_size + commands_size
 /** How many bytes the pages are that an instruction counts in to reach an address. */
 const reach_page_size = 4096
 
-/** The sizes of the two tables in `__LINKEDIT` that come before the signature. */
+/**
+ * The sizes of the two tables in `__LINKEDIT` that come before the signature. The
+ * table of fixups is this size when the program calls nothing from outside.
+ */
 const fixups_size = 56
 const strings_size = 8
+
+/** Where the names of the outside functions start in a table of fixups that has some. */
+const fixups_names_offset = 0x50
+
+/** How many bytes a slot for the address of an outside function is. */
+const slot_size = 8
 
 /** The size of the signature's code directory before the name and the hashes. */
 const directory_size = 88
@@ -120,7 +133,10 @@ const pad_to = (var bytes: [..]u8, size: int) {
     }
 }
 
-/** Adds the load command of a segment, without its sections. */
+/**
+ * Adds the load command of a segment, without its sections. `flags` is 0x10 for a
+ * segment the loader makes read-only once it has filled it, and otherwise zero.
+ */
 const put_segment = (
     var bytes: [..]u8,
     name: string,
@@ -129,7 +145,8 @@ const put_segment = (
     file_offset: int,
     file_size: int,
     protection: int,
-    section_count: int
+    section_count: int,
+    flags: int
 ) {
     // LC_SEGMENT_64
     put(var bytes, 0x19, 4)
@@ -144,7 +161,7 @@ const put_segment = (
     put(var bytes, protection, 4)
     put(var bytes, protection, 4)
     put(var bytes, section_count, 4)
-    put(var bytes, 0, 4)
+    put(var bytes, flags, 4)
 }
 
 /** The instructions of the entry point, which calls the function at `main_start`. */
@@ -177,6 +194,14 @@ const find = (image: emit.image, name: string): ?int {
     none
 }
 
+/** An executable up to where its signature goes, which is all the signature covers. */
+const unsigned = record {
+    bytes: [..]u8,
+    /** How many bytes the segment that is executed takes, which the signature says. */
+    text_size: int,
+    signature_size: int
+}
+
 /**
  * The bytes of an executable that runs the function called `entry`. Its exit code is
  * what the function gives when `gives_code` is set, and otherwise zero. `name` is
@@ -188,10 +213,42 @@ const executable = (
     name: string,
     gives_code: bool
 ): [..]u8!string {
+    let made = lay_out(image, entry, name, gives_code)?
+    var bytes = made.bytes
+    let signature_offset = bytes.len()
+    let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
+
+    put_signature(var bytes, name, made.text_size, page_count)
+    pad_to(var bytes, signature_offset + made.signature_size)
+
+    ok(bytes)
+}
+
+/**
+ * Lays an executable out up to its signature: the header, the commands, the code,
+ * the slots and the tables. The commands already say where the signature will be
+ * and how long, since both follow from what comes before it.
+ */
+const lay_out = (
+    image: emit.image,
+    entry: string,
+    name: string,
+    gives_code: bool
+): unsigned!string {
     let main_start = match (find(image, entry)) {
         some(found) => found,
         none => return err("the program has no function named {entry[1..entry.len()]}")
     }
+
+    // A program that calls functions from outside has one more segment, with a slot
+    // for each, and so one more command before its code.
+    let has_outside = image.outside.len() > 0
+
+    if (image.outside.len() * slot_size > page_size) {
+        return err("the program calls more functions from outside than one page of slots holds")
+    }
+
+    let code_start = if (has_outside) code_offset + segment_size + section_size else code_offset
 
     // Every call is finished now that every function has its place.
     var words: [..]u32 = {}
@@ -220,13 +277,13 @@ const executable = (
     // The texts follow the code, and each instruction that reaches one is finished
     // with where it is from the instruction's own page. A page here is the 4096
     // bytes the instruction counts in, whatever size the system's pages are.
-    let text_start = code_offset + words.len() * 4
+    let text_start = code_start + words.len() * 4
 
     for (found in image.text_fixups) {
         let place: int = found.place
         let offset: int = found.offset
         let wanted = text_start + offset
-        let from = code_offset + place * 4
+        let from = code_start + place * 4
         let target: arm.register = @cast(words[place] & 31)
 
         words[place] =
@@ -241,12 +298,52 @@ const executable = (
     }
 
     let text_size = rounded(text_start + image.text.len(), page_size)
-    let symbols_offset = text_size + fixups_size
+
+    // The slots are the page after the code. An instruction that reaches one is
+    // finished as one that reaches a text is.
+    for (found in image.outside_fixups) {
+        let place: int = found.place
+        let outside: int = found.outside
+        let wanted = text_size + outside * slot_size
+        let from = code_start + place * 4
+        let target: arm.register = @cast(words[place] & 31)
+
+        words[place] =
+            if (found.is_page) {
+                arm.encode(
+                    arm.code.outside_page({target, name = ""}),
+                    wanted / reach_page_size - from / reach_page_size
+                )
+            } else {
+                arm.encode(
+                    arm.code.outside_address({target, name = ""}),
+                    wanted % reach_page_size
+                )
+            }
+    }
+
+    var names_size = 1
+
+    for (found in image.outside) {
+        names_size = names_size + found.len() + 1
+    }
+
+    let slots_size = if (has_outside) page_size else 0
+    let link_offset = text_size + slots_size
+
+    let table_size =
+        if (has_outside) {
+            rounded(fixups_names_offset + image.outside.len() * 4 + names_size, 8)
+        } else {
+            fixups_size
+        }
+
+    let symbols_offset = link_offset + table_size
     let signature_offset = symbols_offset + strings_size
     let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
     let hashes_offset = directory_size + name.len() + 1
     let signature_size = rounded(wrapper_size + hashes_offset + page_count * 32, 16)
-    let link_size = fixups_size + strings_size + signature_size
+    let link_size = table_size + strings_size + signature_size
 
     var bytes: [..]u8 = {}
 
@@ -255,23 +352,23 @@ const executable = (
     put(var bytes, 0x0100000c, 4)
     put(var bytes, 0, 4)
     put(var bytes, 2, 4)
-    put(var bytes, command_count, 4)
-    put(var bytes, commands_size, 4)
+    put(var bytes, if (has_outside) command_count + 1 else command_count, 4)
+    put(var bytes, code_start - header_size, 4)
 
     // It has no undefined symbols, is loaded by dyld, and may be loaded anywhere.
     put(var bytes, 0x00200085, 4)
     put(var bytes, 0, 4)
 
-    put_segment(var bytes, "__PAGEZERO", 0, base_address, 0, 0, 0, 0)
+    put_segment(var bytes, "__PAGEZERO", 0, base_address, 0, 0, 0, 0, 0)
 
     // Read and execute.
-    put_segment(var bytes, "__TEXT", base_address, text_size, 0, text_size, 5, 1)
+    put_segment(var bytes, "__TEXT", base_address, text_size, 0, text_size, 5, 1, 0)
 
     put_text(var bytes, "__text", 16)
     put_text(var bytes, "__TEXT", 16)
-    put(var bytes, base_address + code_offset, 8)
+    put(var bytes, base_address + code_start, 8)
     put(var bytes, words.len() * 4, 8)
-    put(var bytes, code_offset, 4)
+    put(var bytes, code_start, 4)
 
     // Aligned to 4 bytes, and holding only instructions.
     put(var bytes, 2, 4)
@@ -282,23 +379,54 @@ const executable = (
     put(var bytes, 0, 4)
     put(var bytes, 0, 4)
 
+    if (has_outside) {
+        // Read and write, until the loader has filled the slots and closes it.
+        put_segment(
+            var bytes,
+            "__DATA_CONST",
+            base_address + text_size,
+            slots_size,
+            text_size,
+            slots_size,
+            3,
+            1,
+            0x10
+        )
+
+        put_text(var bytes, "__got", 16)
+        put_text(var bytes, "__DATA_CONST", 16)
+        put(var bytes, base_address + text_size, 8)
+        put(var bytes, image.outside.len() * slot_size, 8)
+        put(var bytes, text_size, 4)
+
+        // Aligned to 8 bytes, and holding addresses of what is outside the program.
+        put(var bytes, 3, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0x6, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+    }
+
     // Read only.
     put_segment(
         var bytes,
         "__LINKEDIT",
-        base_address + text_size,
+        base_address + link_offset,
         rounded(link_size, page_size),
-        text_size,
+        link_offset,
         link_size,
         1,
+        0,
         0
     )
 
-    // LC_DYLD_CHAINED_FIXUPS: the addresses the loader must fill in. There are none.
+    // LC_DYLD_CHAINED_FIXUPS: the addresses the loader must fill in.
     put(var bytes, 0x80000034, 4)
     put(var bytes, fixups_command_size, 4)
-    put(var bytes, text_size, 4)
-    put(var bytes, fixups_size, 4)
+    put(var bytes, link_offset, 4)
+    put(var bytes, table_size, 4)
 
     // LC_SYMTAB: no symbols, and a table of names that holds none.
     put(var bytes, 0x2, 4)
@@ -330,7 +458,7 @@ const executable = (
     // LC_MAIN: where the program starts, as an offset in the file.
     put(var bytes, 0x80000028, 4)
     put(var bytes, entry_command_size, 4)
-    put(var bytes, code_offset + entry_place * 4, 8)
+    put(var bytes, code_start + entry_place * 4, 8)
     put(var bytes, 0, 8)
 
     // LC_LOAD_DYLIB: the system library, which every program must link.
@@ -358,22 +486,91 @@ const executable = (
 
     pad_to(var bytes, text_size)
 
-    // The table of fixups: its header, then a list of segments with none to fix.
-    put(var bytes, 0, 4)
-    put(var bytes, 32, 4)
-    put(var bytes, 48, 4)
-    put(var bytes, 48, 4)
-    put(var bytes, 0, 4)
-    put(var bytes, 1, 4)
-    put(var bytes, 0, 4)
-    put(var bytes, 0, 4)
-    put(var bytes, 3, 4)
+    if (has_outside) {
+        put_slots(var bytes, image.outside.len())
+        pad_to(var bytes, link_offset)
+        put_fixups(var bytes, image.outside, text_size)
+    } else {
+        // The table of fixups: its header, then a list of segments with none to fix.
+        put(var bytes, 0, 4)
+        put(var bytes, 32, 4)
+        put(var bytes, 48, 4)
+        put(var bytes, 48, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 1, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 3, 4)
+    }
+
     pad_to(var bytes, signature_offset)
 
-    put_signature(var bytes, name, text_size, page_count)
-    pad_to(var bytes, signature_offset + signature_size)
+    ok({bytes, text_size, signature_size})
+}
 
-    ok(bytes)
+/**
+ * Adds the slots of the outside functions as the loader finds them: each holds the
+ * number of the function it wants, a mark that it is to be filled, and how many
+ * steps of four bytes on the next slot is, which is none for the last.
+ */
+const put_slots = (var bytes: [..]u8, count: int) {
+    for (place in 0..count) {
+        let next = if (place + 1 < count) slot_size / 4 else 0
+
+        put(var bytes, place, 4)
+        put(var bytes, 0x80000000 + next * 0x80000, 4)
+    }
+}
+
+/**
+ * Adds the table of fixups of a program with outside functions: a header, where
+ * each segment's slots start, and each function's library and name. The slots are
+ * in the third segment, `slots_offset` bytes from the start of the program.
+ */
+const put_fixups = (var bytes: [..]u8, outside: []string, slots_offset: int) {
+    let start = bytes.len()
+    let names_offset = fixups_names_offset + outside.len() * 4
+
+    // The header: where the segments, the functions and their names are.
+    put(var bytes, 0, 4)
+    put(var bytes, 0x20, 4)
+    put(var bytes, fixups_names_offset, 4)
+    put(var bytes, names_offset, 4)
+    put(var bytes, outside.len(), 4)
+    put(var bytes, 1, 4)
+    put(var bytes, 0, 4)
+    pad_to(var bytes, start + 0x20)
+
+    // Four segments, of which only the third has anything to fill.
+    put(var bytes, 4, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0x18, 4)
+    put(var bytes, 0, 4)
+    pad_to(var bytes, start + 0x38)
+
+    // The third segment: one page of plain 64-bit slots, the first at its start.
+    put(var bytes, 0x18, 4)
+    put(var bytes, page_size, 2)
+    put(var bytes, 6, 2)
+    put(var bytes, slots_offset, 8)
+    put(var bytes, 0, 4)
+    put(var bytes, 1, 2)
+    put(var bytes, 0, 2)
+
+    // Each function is in the first library, and its name is so far into the names.
+    var name_place = 1
+
+    for (found in outside) {
+        put(var bytes, 1 + name_place * 512, 4)
+        name_place = name_place + found.len() + 1
+    }
+
+    bytes.push(0)
+
+    for (found in outside) {
+        put_text(var bytes, found, found.len() + 1)
+    }
 }
 
 /**
@@ -556,4 +753,68 @@ test "a text is after the code, and the instructions that reach it are finished"
         read(bytes, code_offset + (place + 1) * 4, 4),
         arm.encode(arm.code.text_in_page({target = 9, text = 0}), text_start)
     )?
+}
+
+/** A program that prints a letter through `libSystem` and ends with the code 7. */
+private printing = (): emit.image {
+    let letter = arm.code.move_wide({target = 0, value = 65, shift = 0, keeps_rest = false})
+    let given = arm.code.move_wide({target = 0, value = 7, shift = 0, keeps_rest = false})
+
+    let lines: [..]emit.line = {
+        emit.line.code(arm.code.push_frame),
+        emit.line.code(arm.code.frame_pointer),
+        emit.line.code(letter),
+        emit.line.code(arm.code.outside_page({target = 16, name = "_putchar"})),
+        emit.line.code(arm.code.outside_address({target = 16, name = "_putchar"})),
+        emit.line.code(arm.code.call_register(16)),
+        emit.line.code(arm.code.outside_page({target = 16, name = "_getpid"})),
+        emit.line.code(arm.code.outside_address({target = 16, name = "_getpid"})),
+        emit.line.code(arm.code.call_register(16)),
+        emit.line.code(given),
+        emit.line.code(arm.code.pop_frame),
+        emit.line.code(arm.code.give)
+    }
+
+    let made: emit.t = {routines = {{symbol = "_main", lines}}, texts = {}, errors = {}}
+
+    made.assemble()
+}
+
+test "a function from outside has a slot the loader fills, in a segment of its own" {
+    let bytes = lay_out(printing(), "_main", "test", true)!.bytes
+    let code_start = code_offset + segment_size + section_size
+
+    // One more command, for the segment of slots, which is the page after the code.
+    std.check.equal(read(bytes, 16, 4), command_count + 1)?
+    std.check.equal(read(bytes, 20, 4), commands_size + segment_size + section_size)?
+    std.check.equal(read(bytes, code_start, 4), 0xa9bf7bfd)?
+
+    // The slots are four pages of 4096 bytes on from the code, and a word each.
+    std.check.equal(read(bytes, code_start + 3 * 4, 4), 0x90000030)?
+    std.check.equal(read(bytes, code_start + 4 * 4, 4), 0xf9400210)?
+    std.check.equal(read(bytes, code_start + 6 * 4, 4), 0x90000030)?
+    std.check.equal(read(bytes, code_start + 7 * 4, 4), 0xf9400610)?
+
+    // Each slot holds which function it wants, and how far on the next slot is.
+    std.check.equal(read(bytes, page_size, 4), 0)?
+    std.check.equal(read(bytes, page_size + 4, 4), 0x80100000)?
+    std.check.equal(read(bytes, page_size + 8, 4), 1)?
+    std.check.equal(read(bytes, page_size + 12, 4), 0x80000000)?
+
+    // The table of fixups names the two functions, both from the first library.
+    let table = 2 * page_size
+
+    std.check.equal(read(bytes, table + 8, 4), 0x50)?
+    std.check.equal(read(bytes, table + 12, 4), 0x58)?
+    std.check.equal(read(bytes, table + 16, 4), 2)?
+    std.check.equal(read(bytes, table + 0x2c, 4), 0x18)?
+    std.check.equal(read(bytes, table + 0x38, 4), 0x18)?
+    std.check.equal(read(bytes, table + 0x40, 4), page_size)?
+    std.check.equal(read(bytes, table + 0x4c, 4), 1)?
+    std.check.equal(read(bytes, table + 0x50, 4), 0x201)?
+    std.check.equal(read(bytes, table + 0x54, 4), 0x1401)?
+    std.check.equal(bytes[table + 0x59], '_')?
+    std.check.equal(bytes[table + 0x5a], 'p')?
+    std.check.equal(bytes[table + 0x62], '_')?
+    std.check.equal(bytes[table + 0x63], 'g')?
 }

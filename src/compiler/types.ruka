@@ -34,6 +34,30 @@ const type_range = record {
  *   since the checker has to know which type a name such as `u8` stands for.
  * - `variable`: a type the checker has yet to work out, known by its number.
  */
+/** What the layer of raw memory provides to be called. */
+const raw_member = variant {
+    /** `raw.ptr(t)`: the type of a pointer to a `t`. */
+    pointer_type,
+    /** `raw.extern(name)`: a function from outside the program. */
+    outside,
+    from_address,
+    items,
+    bytes,
+    address_of
+}
+
+/** The name a member of the raw layer is written with. */
+const raw_name = (found: raw_member): string {
+    match (found) {
+        raw_member.pointer_type => "ptr",
+        raw_member.outside => "extern",
+        raw_member.from_address => "from_address",
+        raw_member.items => "items",
+        raw_member.bytes => "bytes",
+        raw_member.address_of => "address_of"
+    }
+}
+
 const kind = variant {
     unknown,
     nothing,
@@ -70,10 +94,16 @@ const kind = variant {
     /** A file, as `@import` gives it: what it declares is reached through it. */
     module: u32,
     /**
-     * The address of a value of this type. Only the compiler makes one so far, for a
-     * `var self` that a method changes in place.
+     * The address of a value of this type: a `raw.ptr(t)`, or what the compiler
+     * makes for a `var self` or a `var` parameter that is changed in place.
      */
     pointer: type_id,
+    /** The layer of raw memory, as `@import("raw")` gives it. */
+    raw_module,
+    /** Something the layer of raw memory provides, which is only ever called. */
+    raw_member: raw_member,
+    /** `cast` on a pointer of this type, which is called with the type to see it as. */
+    pointer_cast: type_id,
     /** The layer under std, as `@import("host")` gives it. */
     host_module,
     /** A value of any type, which only a function of the host takes. */
@@ -201,6 +231,9 @@ const key_of (self: t) = (made: kind): string {
         range_of(element) => "range {element}",
         module(place) => "module {place}",
         pointer(target) => "pointer {target}",
+        kind.raw_module => "raw",
+        raw_member(found) => "raw.{raw_name(found)}",
+        pointer_cast(from) => "cast of {from}",
         kind.host_module => "host",
         kind.anything => "any",
         kind.equality_check => "equality check",
@@ -474,6 +507,9 @@ const print (self: t) = (id: type_id): string {
         range_of(element) => "range(" + self.print(element) + ")",
         module(place) => "file",
         pointer(target) => "raw.ptr(" + self.print(target) + ")",
+        kind.raw_module => "raw",
+        raw_member(found) => "raw.{raw_name(found)}",
+        pointer_cast(from) => "(type) -> pointer",
         kind.host_module => "host",
         kind.anything => "any",
         kind.equality_check => "(value, value) -> !void",
@@ -545,6 +581,10 @@ const describe (self: t) = (id: type_id): string {
         meta(inner) => "a type",
         module(place) => "a file",
         kind.host_module => "the host",
+        kind.raw_module => "the layer of raw memory",
+        raw_member(found) => printed + ", which is only called",
+        pointer_cast(from) => "the cast of a pointer, which is only called",
+        pointer(target) => "a pointer, " + printed,
         kind.anything => "any value",
         kind.equality_check => "a function " + printed,
         function(parts) => "a function " + printed,

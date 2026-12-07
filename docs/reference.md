@@ -1676,7 +1676,7 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `@read_file(path)` | Read a file at compile time. |
 | `@list_dir(path)` | List a directory at compile time. |
 | `@target()` | The target's operating system and architecture. |
-| `@size_of(t)`, `@align_of(t)` | Size and alignment of a type. |
+| `@size_of(t)`, `@align_of(t)` | Size and alignment of a type, in bytes, as a `uint`. |
 | `@uint(width)`, `@int(width)` | An unsigned or signed integer type with a compile-time width. |
 | `@location()` | The current file and line. |
 

@@ -216,6 +216,8 @@ const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 | `raw.from_address(number)` | a pointer to that address; its type comes from where it is used |
 | `first == second` | whether two pointers hold the same address |
 
+**Writing through a pointer does not need `var`.** `block.value = 5` changes what the pointer points at, not the pointer, so it is accepted whether `block` is a `let` or a `var`, and also where the pointer comes straight from a call, as in `block.offset(1).value = 5`. A pointer held in a `let` still cannot be made to point elsewhere.
+
 **A missing pointer is an option.** An outside function that may return null is declared as returning `?raw.ptr(t)`. `none` is stored as zero, so the option costs nothing, and null is handled with `if (some(block) = …)`, `or` and `!` like any other option.
 
 ### Addresses of Ruka's own data
@@ -236,11 +238,13 @@ const read_some = (file: i32, var buffer: [4096]u8): !uint {
 }
 ```
 
-A variable whose address is taken is kept in memory, not in a register. The size and alignment of a type come from the prelude's `@size_of` and `@align_of`.
+A variable whose address is taken is kept in memory, not in a register. `raw.address_of` takes its argument marked `var`, since the address lets the variable be changed. The size and alignment of a type come from the prelude's `@size_of` and `@align_of`, which give a `uint`, the type `libSystem` takes a size as.
 
 ### Outside functions
 
-`raw.extern(name)` is a compile-time value: a function whose code is the named symbol in `libSystem`. Its type comes from the declaration's annotation, because the grammar allows a function type only where a type is expected, not as an argument. It is called like any function, with the platform's calling convention.
+`raw.extern(name)` is a compile-time value: a function whose code is the named symbol in `libSystem`. Its type comes from the declaration's annotation, because the grammar allows a function type only where a type is expected, not as an argument. It is called like any function, with the platform's calling convention. A declaration without the annotation is an error, since nothing else says what the function takes and gives.
+
+A function that takes a varying number of arguments, as `printf` and `open` do, cannot be declared this way: the platform passes those arguments on the stack, not in registers, and nothing here says which they are. The runtime uses the functions with a fixed list.
 
 ### What the compiler does not check
 
@@ -248,6 +252,8 @@ A variable whose address is taken is kept in memory, not in a register. The size
 - Nothing checks that a pointer is in bounds, or that the memory holds the type it claims.
 - A pointer to a variable must not be used after the variable's function returns.
 - A record laid over memory has the compiler's reordered layout, so it is only laid over memory that Ruka code wrote. A structure from outside is read and written at explicit offsets (see *Values in memory*).
+
+**Built so far:** all of the layer but `raw.items` of an array that grows, which waits on the runtime that lays such an array out. The checker knows `raw` and its members by name, as it knows `host`. Lower turns `value` into `load` and `store`, `offset` into `item_address`, `cast`, `address` and `from_address` into a copy, the addresses of data into `address_of` and `item_address`, and a call of a declared outside function into `call_outside`. A program has used it on the machine to print through `write` and to fill and read a block from `malloc`.
 
 **The interpreter does not implement this layer.** Only the runtime uses it, and the runtime is never interpreted: under the interpreter, allocation and system calls are the interpreter's own. So the bottom of `std` exists twice, once on the interpreter and once on the runtime, behind the same functions.
 
@@ -423,7 +429,7 @@ L1:
 - **A string and a view are a pointer and a length in a slot; a fixed array is its items in a slot.** The address of an item is the start, which is the pointer or the slot itself, and the index times the size of one item. An index is tested against the length before it is used, read without a sign, so that one below zero fails the same test. A part of a string or of an array is tested the same way and is the start moved on, with the number of items between its ends. `@fill` stores the value in each item in turn.
 - **A cast to a wider type only moves the value to a larger slot.** A cast that may lose the value stops the program when it would: to a narrower type by the test of its width, between a signed and an unsigned type of 64 bits by the top bit, and from an unsigned type to a narrower signed one by the bits at and above the new sign.
 
-Built so far: functions over integers of up to 64 bits, booleans and runes, and over records, variants, options and results made of those, with arithmetic in its checked and wrapping modes, bit operations, shifts, comparisons, `not`, casts between integers, fields, tags and what they hold, methods and parameters that change a value in place, branches, and calls whose arguments fit in eight registers. A function that uses anything else is reported by name and left out. Strings, views and fixed arrays are built where no memory has to be found: a text that is written out, a length, an item read or changed, a part, a view of a fixed array, and `@fill`. Not built yet: everything that waits on the runtime, which is an array that grows, joining and comparing strings, printing, a field kept on the heap, an option with no flag, and comparing two records or variants. A function that needs one of those names it: `it needs runtime.join, and there is no runtime yet`.
+Built so far: functions over integers of up to 64 bits, booleans and runes, and over records, variants, options and results made of those, with arithmetic in its checked and wrapping modes, bit operations, shifts, comparisons, `not`, casts between integers, fields, tags and what they hold, methods and parameters that change a value in place, branches, and calls whose arguments fit in eight registers. A function that uses anything else is reported by name and left out. Strings, views and fixed arrays are built where no memory has to be found: a text that is written out, a length, an item read or changed, a part, a view of a fixed array, and `@fill`. An option of a pointer has no flag: `none` is stored as zero, `some` as the pointer, and its tag is whether the word is zero. A call of a function from outside passes its arguments as any call does, then takes the page of the function's slot, reads the slot and calls the address in `x16`. Not built yet: everything that waits on the runtime, which is an array that grows, joining and comparing strings, printing, a field kept on the heap, an option with no flag, and comparing two records or variants. A function that needs one of those names it: `it needs runtime.join, and there is no runtime yet`.
 
 **Encoding.** `arm.encode` turns one instruction into the 32 bits the machine reads. Emit's `assemble` encodes every function into one run of words, with a symbol for where each function starts. A branch inside a function is finished there, since both of its ends are known; a call is encoded as going nowhere and recorded as a fixup, for Write. The encoder's tests hold the words the system assembler gives for the same instructions.
 
@@ -438,18 +444,20 @@ The file is a Mach-O executable, as small as the system accepts (`src/compiler/w
 
 | Part | Holds |
 | --- | --- |
-| header and load commands | what is where: 600 bytes |
+| header and load commands | what is where: 600 bytes, or 752 when there are slots |
 | `__TEXT` | the header, the commands, the code straight after them and then the bytes of the program's texts, made up to a 16 KB page |
-| `__LINKEDIT` | an empty table of fixups, an empty table of names, and the signature |
+| `__DATA_CONST` | one page of slots, one for each function from outside. Only a program that calls such a function has it. |
+| `__LINKEDIT` | the table of fixups, an empty table of names, and the signature |
 
-- **Eleven load commands:** the three segments (`__PAGEZERO`, `__TEXT`, `__LINKEDIT`), the chained fixups, the symbol table and its grouping, the loader (`/usr/lib/dyld`), the build version (macOS 11.0), the entry point, `libSystem`, and the signature. There is no exports table, no UUID and no unwind information.
+- **Eleven load commands, or twelve:** the three segments (`__PAGEZERO`, `__TEXT`, `__LINKEDIT`) and `__DATA_CONST` when there are slots, the chained fixups, the symbol table and its grouping, the loader (`/usr/lib/dyld`), the build version (macOS 11.0), the entry point, `libSystem`, and the signature. There is no exports table, no UUID and no unwind information.
 - **The program is loaded at 4 GB,** above an empty `__PAGEZERO` that catches null pointers, and may be moved by the loader. Its code reaches everything by distance, so nothing needs fixing when it moves.
 - **Calls are finished here.** Each fixup from Emit becomes the distance from the call to its target's symbol.
 - **So are the addresses of texts.** The texts are read-only, so they sit in `__TEXT` after the last instruction, outside any section. An instruction that takes a text's page is finished with the number of 4096-byte pages from its own page to the text's, and the one after it with the text's place in that page.
+- **A function from outside is called through a slot.** `dyld` cannot change the code, so the program keeps a word for each outside function in `__DATA_CONST`, and the table of fixups tells `dyld` which function of which library belongs in each. `dyld` writes the addresses before the program starts and then makes the page read-only. A call takes the page of the slot, reads the slot, and calls the address it held, in `x16`, which the platform sets aside for this. Each function has one slot however often it is called, and every one is looked for in `libSystem`.
 - **The entry point is a few instructions Write adds** after the program's functions. `dyld` calls it as C's `main`; it calls the program's `main` and returns, and what it returns is the exit code: what `main` gave, or zero for a `main` that gives nothing. The runtime's `start` will take its place.
 - **The signature is ad hoc:** a code directory with the SHA-256 of each 4096-byte page of the file before it, in a wrapper that holds only it. The hash is `src/compiler/sha256.ruka`.
 
-Built so far: an executable from any program Emit handles. It has been run on the machine: a `main` that returns a number ends with that exit code, and `codesign -v` accepts the file. `ruka build <file>` in `src/main.ruka` runs every stage and writes the program to `.ruka/build/` under the file's name, through `std.files.write_program`.
+Built so far: an executable from any program Emit handles, and the slots and fixups for functions from outside. `raw.extern` is what reaches one from Ruka. `dyld_info` lists the slots of such a program as the system linker's are listed. An executable has been run on the machine: a `main` that returns a number ends with that exit code, and `codesign -v` accepts the file. `ruka build <file>` in `src/main.ruka` runs every stage and writes the program to `.ruka/build/` under the file's name, through `std.files.write_program`.
 
 ## The linear form
 

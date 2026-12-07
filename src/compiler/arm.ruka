@@ -161,6 +161,25 @@ const code = variant {
         target: register,
         text: u32
     },
+    /**
+     * The start of the page that holds the address of a function from outside the
+     * program. The loader writes that address in a slot of the program's own when
+     * it starts, and this is encoded with how many pages on the slot's page is.
+     */
+    outside_page: record {
+        target: register,
+        name: string
+    },
+    /**
+     * Reads the address of a function from outside the program from its slot, into
+     * the register that holds the start of the slot's page.
+     */
+    outside_address: record {
+        target: register,
+        name: string
+    },
+    /** Calls the function whose address a register holds. */
+    call_register: register,
     /** Shifts a register by a fixed number of bits, under 64. */
     shift_by: record {
         operation: operation,
@@ -296,6 +315,10 @@ const print = (found: code): string {
             "ldr{letter} w{parts.target}, {slot}"
         },
         address(parts) => "add x{parts.target}, {print_base(parts.base)}, #{parts.offset}",
+        outside_page(parts) => "adrp x{parts.target}, {parts.name}@GOTPAGE",
+        outside_address(parts) =>
+            "ldr x{parts.target}, [x{parts.target}, {parts.name}@GOTPAGEOFF]",
+        call_register(target) => "blr x{target}",
         text_page(parts) => "adrp x{parts.target}, text{parts.text}@PAGE",
         text_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, text{parts.text}@PAGEOFF",
@@ -304,12 +327,15 @@ const print = (found: code): string {
         store(parts) => {
             let slot = print_place(parts.base, parts.offset)
 
-            if (parts.size == 8) return "str x{parts.source}, {slot}"
-            if (parts.size == 4) return "str w{parts.source}, {slot}"
+            // Where a value is read, the last register is the one that is always zero.
+            let held = if (parts.source == zero) "zr" else "{parts.source}"
+
+            if (parts.size == 8) return "str x{held}, {slot}"
+            if (parts.size == 4) return "str w{held}, {slot}"
 
             let letter = if (parts.size == 1) "b" else "h"
 
-            "str{letter} w{parts.source}, {slot}"
+            "str{letter} w{held}, {slot}"
         },
         jump(target) => "b {print_label(target)}",
         jump_if(parts) => "b.{print_condition(parts.condition)} {print_label(parts.target)}",
@@ -512,6 +538,24 @@ const encode = (found: code, distance: int): u32 {
             let pages = distance_bits(distance, 21)
 
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
+        },
+        outside_page(parts) => {
+            let target: u32 = parts.target
+            let pages = distance_bits(distance, 21)
+
+            0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
+        },
+        // The slot is a word, so its place in the page is counted in words.
+        outside_address(parts) => {
+            let target: u32 = parts.target
+            let within: u32 = @cast(distance / 8)
+
+            0xF9400000 | (within << 10) | (target << 5) | target
+        },
+        call_register(target) => {
+            let from: u32 = target
+
+            0xD63F0000 | (from << 5)
         },
         text_in_page(parts) => {
             let target: u32 = parts.target
@@ -776,6 +820,11 @@ test "a load or a store may start from the address in a register" {
     std.check.equal(print(read), "ldr x9, [x10, #8]")?
     std.check.equal(print(read_byte), "ldrb w12, [x10]")?
     std.check.equal(print(write_byte), "strb w9, [x11, #3]")?
+
+    let clear = code.store({source = zero, base = stack, offset = 0, size = 8})
+
+    std.check.equal(encode(clear, 0), 0xF90003FF)?
+    std.check.equal(print(clear), "str xzr, [sp]")?
 }
 
 test "an address is a register and an offset from it" {
@@ -802,4 +851,18 @@ test "the address of a text is its page, then its place in the page" {
 
     std.check.equal(print(page), "adrp x9, text0@PAGE")?
     std.check.equal(print(within), "add x9, x9, text0@PAGEOFF")?
+}
+
+test "a function from outside is called through the slot that holds its address" {
+    let page = code.outside_page({target = 16, name = "_putchar"})
+    let slot = code.outside_address({target = 16, name = "_putchar"})
+
+    std.check.equal(encode(page, 4), 0x90000030)?
+    std.check.equal(encode(slot, 8), 0xF9400610)?
+    std.check.equal(encode(slot, 0), 0xF9400210)?
+    std.check.equal(encode(code.call_register(16), 0), 0xD63F0200)?
+
+    std.check.equal(print(page), "adrp x16, _putchar@GOTPAGE")?
+    std.check.equal(print(slot), "ldr x16, [x16, _putchar@GOTPAGEOFF]")?
+    std.check.equal(print(code.call_register(16)), "blr x16")?
 }
