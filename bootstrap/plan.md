@@ -23,6 +23,7 @@ bootstrap/
         scan.ts         text to tokens
         syntax.ts       the token and node definitions
         parse.ts        tokens to a syntax tree
+        print.ts        a syntax tree as text, for tests and debugging
         values.ts       what a Ruka value is at run time
         interpret.ts    runs a syntax tree
         prelude.ts      the `@` functions and built-in methods
@@ -63,23 +64,25 @@ Text to tokens: names, keywords, numbers in every base with `_` separators, rune
 
 Not handled: the markup and CSS of the Bloom extension, which are outside the subset.
 
-### 3. Parser: expressions
+### 3. Parser: expressions (done)
 
 Literals, names, the operators with their precedence, calls with named arguments and trailing functions, field access, indexing and slicing, `?` and `!`, data literals with and without a prefix, and function expressions. The rule that a `(`, `[` or `{` at the start of a line begins a new statement lives here. Tests compare a printed tree with expected text.
 
 **Done when:** each expression rule of `docs/grammar.md` in the subset has a test, including the line-start cases.
 
+Left for later steps: `if`, `match`, loops, `return` and `break` as expressions (step 4), and type annotations on parameters, return types and the item types of array prefixes other than names (step 5).
+
 ### 4. Parser: statements and declarations
 
 `const`, `let`, `var` and their patterns, blocks, `if`, `while`, `for`, labels, `break`, `continue`, `return`, `defer`, `errdefer`, assignment, `match` with its arms, patterns, `test` blocks, and a whole file. After an error the parser skips to the next statement and carries on.
 
-**Done when:** every subset example in `docs/reference.md` parses, and a file with several mistakes reports each of them.
+**Done when:** each statement and declaration form has a test, and a file with several mistakes reports each of them.
 
 ### 5. Parser: types
 
 Type annotations, array, option, result and function types, and `record` and `variant` definitions. The interpreter only reads these where the table above says so, but it must parse them all.
 
-**Done when:** every type form in the subset has a test.
+**Done when:** every type form in the subset has a test, and every subset example in `docs/reference.md` parses.
 
 ### 6. Interpreter: core
 

@@ -484,6 +484,10 @@ function scanText(scanner: Scanner, endsAtQuote: boolean) {
 		if (character === "\n" || character === "{") break;
 		if (character === '"' && endsAtQuote) break;
 
+		// A file saved with Windows line endings has a carriage return before each
+		// line break, which is part of the break and not of the text.
+		if (character === "\r" && source[scanner.position + 1] === "\n") break;
+
 		if (character === "\\") {
 			const escape = readEscape(source, scanner.position, true);
 
@@ -600,6 +604,8 @@ function scanMultilineText(
 	}
 
 	// At the end of a line: step over the line break and the next line's indentation.
+	if (source[scanner.position] === "\r") scanner.position++;
+
 	const lineBreak = scanner.position;
 
 	if (source[scanner.position] === "\n") {

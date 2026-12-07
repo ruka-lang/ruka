@@ -220,6 +220,21 @@ describe("multiline strings", () => {
 		]);
 	});
 
+	test("the text is exactly what is typed after the bar and its space", () => {
+		const source = `|"\n    | first  \n    |   second\n    |\n    | "third"\n    |"`;
+
+		expect(texts(source).slice(1, -1).join("")).toBe(`first  \n  second\n\n"third"`);
+	});
+
+	test("the end of the last line is not part of the text", () => {
+		expect(texts(`|"\n| only\n|"`)).toEqual([`|"`, "only", `|"`]);
+	});
+
+	test("a carriage return before a line break is not part of the text", () => {
+		expect(texts(`|"\r\n| one\r\n| two\r\n|"`)).toEqual([`|"`, "one", "\n", "two", `|"`]);
+		expect(errors(`|"\r\n| one\r\n| two\r\n|"`)).toEqual([]);
+	});
+
 	test("braces hold code and quotes are plain text", () => {
 		expect(kinds(`|"\n| say "{word}" twice\n|"`)).toBe(
 			"multiline_start string_text interpolation_start name interpolation_end string_text multiline_end"
