@@ -329,6 +329,27 @@ describe("brackets at the start of a line", () => {
 		expect(tree("() {\n    point\n    {x}\n}")).toBe("(fn () point (literal x))");
 	});
 
+	test("a minus attached to what follows it starts a new statement, as a negation", () => {
+		expect(tree("() {\n    let total = 9.0\n    -1 * total\n}")).toBe(
+			"(fn () (let total 9.0) (* (- 1) total))"
+		);
+		expect(tree("() {\n    first\n    -second\n}")).toBe("(fn () first (- second))");
+	});
+
+	test("a minus with a space after it continues the line above, as a subtraction", () => {
+		expect(tree("price\n    + shipping\n    - discount")).toBe(
+			"(- (+ price shipping) discount)"
+		);
+		expect(tree("price\n- discount")).toBe("(- price discount)");
+	});
+
+	test("a minus that is not first on its line subtracts, however it is spaced", () => {
+		expect(tree("a -1")).toBe("(- a 1)");
+		expect(tree("a - 1")).toBe("(- a 1)");
+		expect(tree("a-1")).toBe("(- a 1)");
+		expect(tree("a -\n1")).toBe("(- a 1)");
+	});
+
 	test("a function on the next line is not a trailing function", () => {
 		expect(tree("() {\n    run()\n    () { 1 }\n}")).toBe("(fn () (call run) (fn () 1))");
 	});

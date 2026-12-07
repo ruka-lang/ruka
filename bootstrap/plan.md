@@ -27,6 +27,8 @@ bootstrap/
         diagnostic.ts   an error shown with its source line and a suggestion
         values.ts       what a Ruka value is at run time
         interpret.ts    runs a syntax tree
+        numbers.ts      number types, their operators and methods, and `@cast`
+        data.ts         records, arrays and strings, and which values copy or share
         prelude.ts      the `@` functions and built-in methods
         library.ts      the bottom of `std`: files, arguments, testing
         report.ts       the test report
@@ -87,19 +89,21 @@ Type annotations, array, option, result and function types, and `record` and `va
 
 **Done when:** every type form in the subset has a test, and every subset example in `docs/reference.md` parses.
 
-### 6. Interpreter: core
+### 6. Interpreter: core (done)
 
 Values and scopes, declarations, arithmetic and comparison on `int`, `float` and `bool`, strings and interpolation, `if`, `while`, `for` over ranges, functions, closures, and `@println`. Every evaluation counts against a step limit.
 
 **Done when:** a recursive function and a closure that captures a variable both give the right answer, and an endless loop stops at the limit with an error.
 
-### 7. Interpreter: numbers
+### 7. Interpreter: numbers (done)
 
 Integer widths from annotations, the checked, wrapping and saturating operators, overflow and division by zero as panics, shifts and bit operators, floats, and `@cast`.
 
+Left for step 10: the `checked_` methods, which give an option.
+
 **Done when:** each operator has tests at the edges of `u8`, `i8`, `int` and `u64`.
 
-### 8. Interpreter: data
+### 8. Interpreter: data (done)
 
 Records, fixed arrays as values that copy, dynamic arrays as handles that share, strings and runes, ranges, slices, `ref`, `@fill`, `var` parameters, and the built-in methods of arrays and strings that the compiler needs.
 

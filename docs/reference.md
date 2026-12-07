@@ -300,7 +300,7 @@ sum(rgb)
 sum(xs[1..3])
 ```
 
-`xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. A constant out-of-range index into a fixed array is a compile error.
+`xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. An index may be of any integer type. `xs.len()` is an `int`. `xs.pop()` removes the last element of a dynamic array and returns it as `?T`: `none` when the array is empty. A constant out-of-range index into a fixed array is a compile error.
 
 ### Comprehensions
 
@@ -336,7 +336,7 @@ var grid: [4][4]f32 = @fill(@fill(0.0))
 
 ### Strings
 
-Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes, `s[i]` is a `u8`, and `s[a..b]` is a substring that panics if it would split a character. `s.runes()` iterates over runes and `s.rune_count()` counts them. `+` concatenates strings; `std` provides a string builder for loops.
+Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes and is an `int`, `s[i]` is a `u8`, and `s[a..b]` is a substring that panics if it would split a character. `s.runes()` iterates over runes and `s.rune_count()` counts them. `+` concatenates strings; `std` provides a string builder for loops.
 
 ### Option and result
 
@@ -529,6 +529,18 @@ Assignment is a statement, not an expression: `x = value` has no value, so `a = 
 
 Invalid casts are compile errors, reported through `@error`.
 
+A numeric cast keeps the value or panics; it never changes it quietly. Casting an integer to a type it does not fit in panics, as overflow does. Casting a float to an integer drops the fraction, toward zero, and panics when the result does not fit or the float is not a number. Cutting an integer down on purpose is the `truncate` method, which keeps the low bits:
+
+```ruka
+let big = 300
+
+// panics: 300 does not fit in a u8
+let small: u8 = @cast(big)
+
+// gives 44, the low 8 bits of 300
+let low = big.truncate(u8)
+```
+
 ## Blocks
 
 `{ … }` is a block: statements separated by newlines, whose value is its last expression. A block is not an expression. It appears only as a body:
@@ -553,6 +565,21 @@ var n = 0
 
 // a new statement, not a call of `0`
 (n + 1).abs()
+```
+
+A `-` at the start of a line can be read two ways, so the space after it decides. Attached to what follows, it is a negation and begins a new statement. Followed by a space, it is a subtraction and continues the line above. A `-` anywhere else on a line subtracts however it is spaced.
+
+```ruka
+let total = price
+    + shipping
+    - discount
+
+const owed = (price: float, count: float) {
+    let cost = price * count
+
+    // a new statement, and the value of the function: `cost` negated
+    -cost
+}
 ```
 
 ```ruka
@@ -606,7 +633,7 @@ if (ready) {
 }
 
 if (cache.is_empty()) refill() else {
-    let entry = cache.pop()
+    let entry = cache.pop()!
 
     process(entry)
 }

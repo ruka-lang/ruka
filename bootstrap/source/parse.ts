@@ -288,11 +288,23 @@ function parseExpressionNode(parser: Parser): Node {
 	return parsePipe(parser);
 }
 
+/**
+ * Whether a `-` is being looked at that negates what follows it: one that is first on
+ * its line and has no space after it. Such a `-` starts a new statement. With a space
+ * after it, it subtracts from the line above.
+ */
+function atLineStartNegation(parser: Parser): boolean {
+	const token = current(parser);
+	const isAttached = peek(parser, 1).start === token.start + token.length;
+
+	return token.kind === "-" && token.firstOnLine && isAttached;
+}
+
 /** Parses one level of binary operators that group from the left. */
 function parseLevel(parser: Parser, level: Level): Node {
 	let left = level.next(parser);
 
-	while (level.operators.includes(current(parser).kind)) {
+	while (level.operators.includes(current(parser).kind) && !atLineStartNegation(parser)) {
 		const operator = advance(parser).kind;
 		const right = level.next(parser);
 

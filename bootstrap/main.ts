@@ -6,6 +6,10 @@
  * Created: 2026-12-06
  */
 
+import { readFileSync } from "node:fs";
+import { renderError } from "./source/diagnostic.ts";
+import { runFile } from "./source/interpret.ts";
+
 export const usage = `\
 usage: bun main.ts <command>
 
@@ -33,8 +37,10 @@ export function run(commandArguments: string[], write: (line: string) => void): 
 		return 0;
 	}
 
-	if (command === "run" || command === "test") {
-		write(`${command} is not built yet`);
+	if (command === "run") return runProgram(commandArguments[1], write);
+
+	if (command === "test") {
+		write("test is not built yet");
 
 		return 1;
 	}
@@ -42,6 +48,35 @@ export function run(commandArguments: string[], write: (line: string) => void): 
 	write(`unknown command: ${command}\n\n${usage}`);
 
 	return 1;
+}
+
+/** Runs the program in the file at `path`, and shows what it prints and what goes wrong. */
+function runProgram(path: string | undefined, write: (line: string) => void): number {
+	if (path === undefined) {
+		write(`run needs the file to run\n\n${usage}`);
+
+		return 1;
+	}
+
+	let source: string;
+
+	try {
+		source = readFileSync(path, "utf8");
+	} catch {
+		write(`cannot read ${path}`);
+
+		return 1;
+	}
+
+	const result = runFile(source);
+
+	// `write` ends each thing it is given with a line break, so the program's own
+	// last one is left off.
+	if (result.output !== "") write(result.output.replace(/\n$/, ""));
+
+	for (const error of result.errors) write(renderError(path, source, error));
+
+	return result.errors.length === 0 ? 0 : 1;
 }
 
 if (import.meta.main) {

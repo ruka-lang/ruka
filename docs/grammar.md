@@ -397,7 +397,7 @@ trailing-fn   ::=  function-expr
 
 A bare identifier argument after all positional parameters are filled is shorthand for `name = name`; this is resolved by the type checker.
 
-A postfix operator that opens with a bracket must start on the same line as the expression it follows: the `(` of a call, the `[` of an index, the `{` of a typed literal, and a trailing function. A `(`, `[`, or `{` at the start of a line begins a new statement. The other postfix operators (`.name`, `.await`, `?`, `!`) and binary operators may start a line and continue the expression above.
+A postfix operator that opens with a bracket must start on the same line as the expression it follows: the `(` of a call, the `[` of an index, the `{` of a typed literal, and a trailing function. A `(`, `[`, or `{` at the start of a line begins a new statement. The other postfix operators (`.name`, `.await`, `?`, `!`) and binary operators may start a line and continue the expression above. The one exception is `-`: at the start of a line and with no space after it, it is the unary operator and begins a new statement; with a space after it, it is the binary operator.
 
 ### Primary expressions
 
