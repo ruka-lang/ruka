@@ -262,6 +262,165 @@ const print = (found: code): string {
     }
 }
 
+/** The four bits a condition is encoded as. */
+const condition_bits = (found: condition): u32 {
+    match (found) {
+        condition.equal => 0,
+        condition.not_equal => 1,
+        condition.unsigned_greater_equal => 2,
+        condition.unsigned_less => 3,
+        condition.overflowed => 6,
+        condition.unsigned_greater => 8,
+        condition.unsigned_less_equal => 9,
+        condition.signed_greater_equal => 10,
+        condition.signed_less => 11,
+        condition.signed_greater => 12,
+        condition.signed_less_equal => 13
+    }
+}
+
+/** The bits of an instruction of three registers, before its registers are put in. */
+const operation_bits = (found: operation): u32 {
+    match (found) {
+        operation.add => 0x8B000000,
+        operation.subtract => 0xCB000000,
+        operation.add_flags => 0xAB000000,
+        operation.subtract_flags => 0xEB000000,
+        operation.bit_and => 0x8A000000,
+        operation.bit_or => 0xAA000000,
+        operation.bit_xor => 0xCA000000,
+        operation.multiply => 0x9B007C00,
+        operation.signed_divide => 0x9AC00C00,
+        operation.unsigned_divide => 0x9AC00800,
+        operation.shift_left => 0x9AC02000,
+        operation.shift_right => 0x9AC02400,
+        operation.shift_right_signed => 0x9AC02800,
+        operation.signed_high => 0x9B407C00,
+        operation.unsigned_high => 0x9BC07C00
+    }
+}
+
+/**
+ * A distance to a branch's target as the low `width` bits of an instruction. A
+ * target that is behind has a negative distance, stored as the machine holds it.
+ */
+const distance_bits = (distance: int, width: u32): u32 {
+    let one: u32 = 1
+    let limit = one << width
+
+    if (distance < 0) {
+        let back: u32 = @cast(0 - distance)
+
+        return limit - back
+    }
+
+    @cast(distance)
+}
+
+/**
+ * One instruction as the four bytes the machine reads, as one number. `distance`
+ * is how many instructions on its target is, for an instruction that has one, and
+ * is negative for a target that is behind. A call whose target has no place yet is
+ * encoded with a distance of zero, and filled in later.
+ */
+const encode = (found: code, distance: int): u32 {
+    match (found) {
+        code.push_frame => 0xA9BF7BFD,
+        code.pop_frame => 0xA8C17BFD,
+        code.frame_pointer => 0x910003FD,
+        adjust_stack(parts) => {
+            let base: u32 = if (parts.makes_room) 0xD10003FF else 0x910003FF
+            let amount: u32 = @cast(parts.amount)
+
+            base | (amount << 10)
+        },
+        move_wide(parts) => {
+            let base: u32 = if (parts.keeps_rest) 0xF2800000 else 0xD2800000
+            let part: u32 = parts.shift / 16
+            let value: u32 = parts.value
+            let target: u32 = parts.target
+
+            base | (part << 21) | (value << 5) | target
+        },
+        three(parts) => {
+            let target: u32 = parts.target
+            let left: u32 = parts.left
+            let right: u32 = parts.right
+
+            operation_bits(parts.operation) | (right << 16) | (left << 5) | target
+        },
+        multiply_subtract(parts) => {
+            let target: u32 = parts.target
+            let first: u32 = parts.first
+            let second: u32 = parts.second
+            let from: u32 = parts.from
+
+            0x9B008000 | (second << 16) | (from << 10) | (first << 5) | target
+        },
+        invert(parts) => {
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            0xAA2003E0 | (source << 16) | target
+        },
+        compare(parts) => {
+            let left: u32 = parts.left
+            let right: u32 = parts.right
+
+            0xEB00001F | (right << 16) | (left << 5)
+        },
+        compare_sign(parts) => {
+            let high: u32 = parts.high
+            let low: u32 = parts.low
+
+            0xEB80FC1F | (low << 16) | (high << 5)
+        },
+        compare_immediate(parts) => {
+            let base: u32 = if (parts.is_negated) 0xB100001F else 0xF100001F
+            let left: u32 = parts.left
+            let amount: u32 = parts.amount
+
+            base | (amount << 10) | (left << 5)
+        },
+        // The machine sets a register when a condition does not hold, so the
+        // condition is turned round, which is its lowest bit.
+        set(parts) => {
+            let target: u32 = parts.target
+            let turned = condition_bits(parts.condition) ^ 1
+
+            0x9A9F07E0 | (turned << 12) | target
+        },
+        load(parts) => {
+            let target: u32 = parts.target
+            let offset: u32 = @cast(parts.offset)
+
+            if (parts.size == 1) return 0x394003E0 | (offset << 10) | target
+
+            0xF94003E0 | ((offset / 8) << 10) | target
+        },
+        store(parts) => {
+            let source: u32 = parts.source
+            let offset: u32 = @cast(parts.offset)
+
+            if (parts.size == 1) return 0x390003E0 | (offset << 10) | source
+
+            0xF90003E0 | ((offset / 8) << 10) | source
+        },
+        jump(target) => 0x14000000 | distance_bits(distance, 26),
+        jump_if(parts) =>
+            0x54000000 | (distance_bits(distance, 19) << 5) | condition_bits(parts.condition),
+        jump_on_zero(parts) => {
+            let base: u32 = if (parts.when_zero) 0xB4000000 else 0xB5000000
+            let source: u32 = parts.source
+
+            base | (distance_bits(distance, 19) << 5) | source
+        },
+        call(symbol) => 0x94000000 | distance_bits(distance, 26),
+        code.give => 0xD65F03C0,
+        code.trap => 0xD4200020
+    }
+}
+
 test "an instruction is printed as it is written in assembly" {
     std.check.equal(print(code.push_frame), "stp x29, x30, [sp, #-16]!")?
     std.check.equal(print(code.adjust_stack({amount = 32, makes_room = true})), "sub sp, sp, #32")?
@@ -294,4 +453,146 @@ test "an instruction is printed as it is written in assembly" {
     )?
 
     std.check.equal(print(code.call("_main")), "bl _main")?
+}
+
+/** An instruction of three registers, for the tests below. */
+private of_three = (what: operation, target: register, left: register, right: register): code {
+    code.three({operation = what, target, left, right})
+}
+
+test "the frame's instructions are encoded as the assembler encodes them" {
+    std.check.equal(encode(code.push_frame, 0), 0xA9BF7BFD)?
+    std.check.equal(encode(code.pop_frame, 0), 0xA8C17BFD)?
+    std.check.equal(encode(code.frame_pointer, 0), 0x910003FD)?
+    std.check.equal(encode(code.adjust_stack({amount = 48, makes_room = true}), 0), 0xD100C3FF)?
+    std.check.equal(encode(code.adjust_stack({amount = 4080, makes_room = false}), 0), 0x913FC3FF)?
+    std.check.equal(encode(code.give, 0), 0xD65F03C0)?
+    std.check.equal(encode(code.trap, 0), 0xD4200020)?
+}
+
+test "a number's parts are encoded with where they go" {
+    let low = code.move_wide({target = 9, value = 22136, shift = 0, keeps_rest = false})
+    let middle = code.move_wide({target = 12, value = 4660, shift = 16, keeps_rest = true})
+    let top = code.move_wide({target = 0, value = 65535, shift = 48, keeps_rest = true})
+
+    std.check.equal(encode(low, 0), 0xD28ACF09)?
+    std.check.equal(encode(middle, 0), 0xF2A2468C)?
+    std.check.equal(encode(top, 0), 0xF2FFFFE0)?
+}
+
+test "each instruction of three registers is encoded" {
+    std.check.equal(encode(of_three(operation.add, 9, 10, 11), 0), 0x8B0B0149)?
+    std.check.equal(encode(of_three(operation.subtract, 9, 10, 11), 0), 0xCB0B0149)?
+    std.check.equal(encode(of_three(operation.add_flags, 9, 9, 10), 0), 0xAB0A0129)?
+    std.check.equal(encode(of_three(operation.subtract_flags, 11, zero, 9), 0), 0xEB0903EB)?
+    std.check.equal(encode(of_three(operation.bit_and, 1, 2, 3), 0), 0x8A030041)?
+    std.check.equal(encode(of_three(operation.bit_or, 9, zero, 11), 0), 0xAA0B03E9)?
+    std.check.equal(encode(of_three(operation.bit_xor, 9, 9, 10), 0), 0xCA0A0129)?
+    std.check.equal(encode(of_three(operation.multiply, 11, 9, 10), 0), 0x9B0A7D2B)?
+    std.check.equal(encode(of_three(operation.signed_divide, 9, 9, 10), 0), 0x9ACA0D29)?
+    std.check.equal(encode(of_three(operation.unsigned_divide, 11, 9, 10), 0), 0x9ACA092B)?
+    std.check.equal(encode(of_three(operation.shift_left, 9, 9, 10), 0), 0x9ACA2129)?
+    std.check.equal(encode(of_three(operation.shift_right, 9, 9, 10), 0), 0x9ACA2529)?
+    std.check.equal(encode(of_three(operation.shift_right_signed, 9, 9, 10), 0), 0x9ACA2929)?
+    std.check.equal(encode(of_three(operation.signed_high, 12, 9, 10), 0), 0x9B4A7D2C)?
+    std.check.equal(encode(of_three(operation.unsigned_high, 12, 9, 10), 0), 0x9BCA7D2C)?
+
+    let remainder = code.multiply_subtract({target = 9, first = 11, second = 10, from = 9})
+
+    std.check.equal(encode(remainder, 0), 0x9B0AA569)?
+    std.check.equal(encode(code.invert({target = 9, source = 9}), 0), 0xAA2903E9)?
+}
+
+test "comparisons and the conditions they set are encoded" {
+    let against_zero = code.compare_immediate({left = 9, amount = 0, is_negated = false})
+    let against_width = code.compare_immediate({left = 10, amount = 64, is_negated = false})
+    let against_minus_one = code.compare_immediate({left = 10, amount = 1, is_negated = true})
+
+    std.check.equal(encode(code.compare({left = 9, right = 10}), 0), 0xEB0A013F)?
+    std.check.equal(encode(code.compare_sign({high = 12, low = 11}), 0), 0xEB8BFD9F)?
+    std.check.equal(encode(against_zero, 0), 0xF100013F)?
+    std.check.equal(encode(against_width, 0), 0xF101015F)?
+    std.check.equal(encode(against_minus_one, 0), 0xB100055F)?
+
+    std.check.equal(
+        encode(code.set({target = 9, condition = condition.signed_less}), 0),
+        0x9A9FA7E9
+    )?
+    std.check.equal(encode(code.set({target = 9, condition = condition.equal}), 0), 0x9A9F17E9)?
+
+    std.check.equal(
+        encode(code.set({target = 9, condition = condition.unsigned_greater_equal}), 0),
+        0x9A9F37E9
+    )?
+
+    std.check.equal(
+        encode(code.set({target = 9, condition = condition.overflowed}), 0),
+        0x9A9F77E9
+    )?
+}
+
+test "loads and stores are encoded with their slot's offset" {
+    std.check.equal(encode(code.load({target = 9, offset = 0, size = 8}), 0), 0xF94003E9)?
+    std.check.equal(encode(code.load({target = 10, offset = 8, size = 8}), 0), 0xF94007EA)?
+    std.check.equal(encode(code.load({target = 9, offset = 25, size = 1}), 0), 0x394067E9)?
+    std.check.equal(encode(code.store({source = 0, offset = 16, size = 8}), 0), 0xF9000BE0)?
+    std.check.equal(encode(code.store({source = 9, offset = 24, size = 1}), 0), 0x390063E9)?
+}
+
+test "a branch is encoded with the distance to its target, ahead or behind" {
+    let on_zero = code.jump_on_zero({source = 9, target = 0, when_zero = true})
+    let on_other = code.jump_on_zero({source = 12, target = 0, when_zero = false})
+
+    std.check.equal(encode(code.jump(0), 7), 0x14000007)?
+    std.check.equal(encode(code.jump(0), -1), 0x17FFFFFF)?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.overflowed, target = 0}), 5),
+        0x540000A6
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.not_equal, target = 0}), -3),
+        0x54FFFFA1
+    )?
+    std.check.equal(encode(on_zero, 3), 0xB4000069)?
+    std.check.equal(encode(on_other, -5), 0xB5FFFF6C)?
+    std.check.equal(encode(code.call("_f"), 1), 0x94000001)?
+}
+
+test "each condition of a branch has its own bits" {
+    std.check.equal(
+        encode(code.jump_if({condition = condition.signed_less, target = 0}), -2),
+        0x54FFFFCB
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.signed_less_equal, target = 0}), -3),
+        0x54FFFFAD
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.signed_greater, target = 0}), -4),
+        0x54FFFF8C
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.signed_greater_equal, target = 0}), -5),
+        0x54FFFF6A
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.unsigned_less, target = 0}), -6),
+        0x54FFFF43
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.unsigned_less_equal, target = 0}), -7),
+        0x54FFFF29
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.unsigned_greater, target = 0}), -8),
+        0x54FFFF08
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.unsigned_greater_equal, target = 0}), -9),
+        0x54FFFEE2
+    )?
+    std.check.equal(
+        encode(code.jump_if({condition = condition.equal, target = 0}), -10),
+        0x54FFFEC0
+    )?
 }

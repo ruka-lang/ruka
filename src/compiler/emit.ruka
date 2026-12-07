@@ -61,6 +61,31 @@ const t = record {
     errors: [..]failure
 }
 
+/** Where a function's code starts in an image, counted in instructions. */
+const symbol = record {
+    name: string,
+    start: u32
+}
+
+/**
+ * A call that could not be finished, because where its target is was not known.
+ * The instruction at `place` is encoded as a call that goes nowhere.
+ */
+const fixup = record {
+    place: u32,
+    symbol: string
+}
+
+/**
+ * The instructions of a program as the machine reads them, one function after
+ * another, with what Write needs in order to place them and finish their calls.
+ */
+const image = record {
+    words: [..]u32,
+    symbols: [..]symbol,
+    fixups: [..]fixup
+}
+
 /** Everything emitting changes as it goes. */
 const emitter = record {
     program: linear.program,
@@ -612,6 +637,113 @@ const emit_unary (var self: emitter) = (
     self.store(first, target)
 }
 
+/**
+ * Encodes every function. A branch inside a function is finished here, since both
+ * of its ends are in the function; a call is left for Write, as a fixup.
+ */
+const assemble (self: t) = (): image {
+    var words: [..]u32 = {}
+    var symbols: [..]symbol = {}
+    var fixups: [..]fixup = {}
+
+    for (found in self.routines) {
+        let start = words.len()
+
+        symbols.push({name = found.symbol, start = @cast(start)})
+
+        // A label takes no room: it is the place of the instruction after it.
+        var places: [..]int = {}
+        var count = 0
+
+        for (one in found.lines) {
+            match (one) {
+                label(target) => {
+                    while (places.len() <= target) {
+                        places.push(0)
+                    }
+
+                    places[target] = count
+                },
+                code(made) => {
+                    count = count + 1
+                }
+            }
+        }
+
+        var place = 0
+
+        for (one in found.lines) {
+            let made = match (one) {
+                code(written) => written,
+                label(target) => continue
+            }
+
+            let distance = match (made) {
+                jump(target) => places[target] - place,
+                jump_if(parts) => places[parts.target] - place,
+                jump_on_zero(parts) => places[parts.target] - place,
+                call(wanted) => {
+                    fixups.push({place = @cast(start + place), symbol = wanted})
+
+                    0
+                },
+                else => 0
+            }
+
+            words.push(arm.encode(made, distance))
+            place = place + 1
+        }
+    }
+
+    {words, symbols, fixups}
+}
+
+/** A word as the eight digits it is written with in base 16. */
+const hex = (word: u32): string {
+    let digits = "0123456789abcdef"
+    var printed = ""
+    var shift: u32 = 32
+
+    while (shift > 0) {
+        shift = shift - 4
+
+        let digit = (word >> shift) & 15
+
+        printed = printed + digits[digit..digit + 1]
+    }
+
+    printed
+}
+
+/** An image as text: each function's words under its symbol, then the calls to finish. */
+const print_image (self: image) = (): string {
+    var printed = ""
+
+    for (place in 0..self.symbols.len()) {
+        let found = self.symbols[place]
+
+        let end =
+            if (place + 1 < self.symbols.len()) self.symbols[place + 1].start
+            else self.words.len()
+
+        if (place > 0) {
+            printed = printed + "\n"
+        }
+
+        printed = printed + found.name + ":"
+
+        for (at in found.start..end) {
+            printed = printed + "\n    " + hex(self.words[at])
+        }
+    }
+
+    for (found in self.fixups) {
+        printed = printed + "\ncall at {found.place}: {found.symbol}"
+    }
+
+    printed
+}
+
 /** The instructions of every function as assembly, with what could not be emitted. */
 const print (self: t) = (): string {
     var printed = ""
@@ -973,5 +1105,68 @@ test "a function that uses what emitting does not handle is reported" {
         ),
         "error: f is not emitted: it uses a value of type string, which is not handled yet\n" +
             "error: g is not emitted: it gives a value of type u8, which is not handled yet"
+    )?
+}
+
+test "a function is encoded, with its branches finished and its calls left to fill in" {
+    let source =
+        |"
+        | const add = (a: int, b: int): int \{
+        |     a + b
+        | \}
+        |
+        | const f = (n: int): int \{
+        |     if (n < 3) add(n, 1) else n
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+
+    std.check.equal(
+        program(made.program).assemble().print_image(),
+        "_add:\n" +
+            "    a9bf7bfd\n" +
+            "    910003fd\n" +
+            "    d10083ff\n" +
+            "    f90003e0\n" +
+            "    f90007e1\n" +
+            "    f94003e9\n" +
+            "    f94007ea\n" +
+            "    ab0a0129\n" +
+            "    540000c6\n" +
+            "    f9000be9\n" +
+            "    f9400be0\n" +
+            "    910083ff\n" +
+            "    a8c17bfd\n" +
+            "    d65f03c0\n" +
+            "    d4200020\n" +
+            "_f:\n" +
+            "    a9bf7bfd\n" +
+            "    910003fd\n" +
+            "    d10083ff\n" +
+            "    f90003e0\n" +
+            "    f94003e9\n" +
+            "    d280006a\n" +
+            "    eb0a013f\n" +
+            "    9a9fa7e9\n" +
+            "    390063e9\n" +
+            "    394063e9\n" +
+            "    b4000129\n" +
+            "    14000001\n" +
+            "    f94003e0\n" +
+            "    d2800021\n" +
+            "    94000000\n" +
+            "    f9000be0\n" +
+            "    f9400be9\n" +
+            "    f90007e9\n" +
+            "    14000004\n" +
+            "    f94003e9\n" +
+            "    f90007e9\n" +
+            "    14000001\n" +
+            "    f94007e0\n" +
+            "    910083ff\n" +
+            "    a8c17bfd\n" +
+            "    d65f03c0\n" +
+            "call at 29: _add"
     )?
 }

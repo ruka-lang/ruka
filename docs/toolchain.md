@@ -414,7 +414,9 @@ L1:
 - **A checked instruction tests the flags** and branches to one label at the end of the function where the program stops. Signed addition and subtraction test the overflow flag, and unsigned ones the carry. A product is tested through its upper 64 bits. Division tests for a zero divisor in every mode, and a checked signed division for the smallest number divided by -1. A checked shift tests that the amount is under 64.
 - **A panic is `brk #1`** until there is a runtime to print its message.
 
-Built so far: functions over 64-bit integers and booleans, with arithmetic in its checked and wrapping modes, bit operations, shifts, comparisons, `not`, branches, and calls with up to eight arguments. A function that uses anything else is reported by name and left out. Instructions are not encoded as bytes yet.
+Built so far: functions over 64-bit integers and booleans, with arithmetic in its checked and wrapping modes, bit operations, shifts, comparisons, `not`, branches, and calls with up to eight arguments. A function that uses anything else is reported by name and left out.
+
+**Encoding.** `arm.encode` turns one instruction into the 32 bits the machine reads. Emit's `assemble` encodes every function into one run of words, with a symbol for where each function starts. A branch inside a function is finished there, since both of its ends are known; a call is encoded as going nowhere and recorded as a fixup, for Write. The encoder's tests hold the words the system assembler gives for the same instructions.
 
 ### Write
 
