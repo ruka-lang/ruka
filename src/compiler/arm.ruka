@@ -147,6 +147,20 @@ const code = variant {
         base: register,
         offset: u64
     },
+    /**
+     * The start of the page that one of the program's texts is in. It is encoded with
+     * how many pages on from this instruction's own page that is, so the program
+     * may be loaded anywhere.
+     */
+    text_page: record {
+        target: register,
+        text: u32
+    },
+    /** Adds to a register how far into its page one of the program's texts is. */
+    text_in_page: record {
+        target: register,
+        text: u32
+    },
     /** Shifts a register by a fixed number of bits, under 64. */
     shift_by: record {
         operation: operation,
@@ -282,6 +296,9 @@ const print = (found: code): string {
             "ldr{letter} w{parts.target}, {slot}"
         },
         address(parts) => "add x{parts.target}, {print_base(parts.base)}, #{parts.offset}",
+        text_page(parts) => "adrp x{parts.target}, text{parts.text}@PAGE",
+        text_in_page(parts) =>
+            "add x{parts.target}, x{parts.target}, text{parts.text}@PAGEOFF",
         shift_by(parts) =>
             "{print_operation(parts.operation)} x{parts.target}, x{parts.source}, #{parts.amount}",
         store(parts) => {
@@ -489,6 +506,18 @@ const encode = (found: code, distance: int): u32 {
                 else 0x39000000
 
             base | (offset << 10) | (to << 5) | source
+        },
+        text_page(parts) => {
+            let target: u32 = parts.target
+            let pages = distance_bits(distance, 21)
+
+            0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
+        },
+        text_in_page(parts) => {
+            let target: u32 = parts.target
+            let within: u32 = @cast(distance)
+
+            0x91000000 | (within << 10) | (target << 5) | target
         },
         jump(target) => 0x14000000 | distance_bits(distance, 26),
         jump_if(parts) =>
@@ -759,4 +788,18 @@ test "an address is a register and an offset from it" {
 
     std.check.equal(print(of_slot), "add x9, sp, #16")?
     std.check.equal(print(of_field), "add x9, x10, #8")?
+}
+
+test "the address of a text is its page, then its place in the page" {
+    let page = code.text_page({target = 9, text = 0})
+    let within = code.text_in_page({target = 9, text = 0})
+
+    std.check.equal(encode(page, 2), 0xD0000009)?
+    std.check.equal(encode(code.text_page({target = 0, text = 3}), 2), 0xD0000000)?
+    std.check.equal(encode(page, 0), 0x90000009)?
+    std.check.equal(encode(page, -1), 0xF0FFFFE9)?
+    std.check.equal(encode(within, 0x2E4), 0x910B9129)?
+
+    std.check.equal(print(page), "adrp x9, text0@PAGE")?
+    std.check.equal(print(within), "add x9, x9, text0@PAGEOFF")?
 }

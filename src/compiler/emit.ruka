@@ -21,7 +21,9 @@
  * Emitting is not whole yet. It handles functions over integers of up to 64 bits,
  * booleans and runes, and over records, variants, options and results made of
  * those: arithmetic with its overflow tests, comparisons, casts between integers,
- * fields, tags and what they hold, addresses, branches and calls.
+ * fields, tags and what they hold, addresses, branches and calls. A string, a view
+ * and a fixed array are handled where no memory has to be found for them: a text
+ * that was written, a length, an item, a part, and filling an array.
  * A function that uses anything else is reported and left out. A panic stops the
  * program where it is, until there is a runtime to print its message.
  *
@@ -69,6 +71,8 @@ const routine = record {
 /** What emitting a program gives. */
 const t = record {
     routines: [..]routine,
+    /** Each text the program has written out, once, at the number it is known by. */
+    texts: [..]string,
     errors: [..]failure
 }
 
@@ -88,13 +92,27 @@ const fixup = record {
 }
 
 /**
+ * An instruction that could not be finished, because where a text is was not
+ * known: the one that takes its page, or the one that adds its place in the page.
+ */
+const text_fixup = record {
+    place: u32,
+    /** Where the text starts among the bytes of every text. */
+    offset: u32,
+    is_page: bool
+}
+
+/**
  * The instructions of a program as the machine reads them, one function after
  * another, with what Write needs in order to place them and finish their calls.
  */
 const image = record {
     words: [..]u32,
     symbols: [..]symbol,
-    fixups: [..]fixup
+    fixups: [..]fixup,
+    /** The bytes of every text the program has written out, one after another. */
+    text: [..]u8,
+    text_fixups: [..]text_fixup
 }
 
 /** Everything emitting changes as it goes. */
@@ -103,6 +121,8 @@ const emitter = record {
     /** The symbol each function is called by, at the function's own number. */
     symbols: [..]string,
     layouts: layout.t,
+    /** The texts written out so far. A text's number is the one this table gives it. */
+    texts: names.t,
     /** The function being emitted. */
     current: linear.function,
     lines: [..]line,
@@ -173,6 +193,7 @@ const program = (lowered: linear.program): t {
         program = lowered,
         symbols = symbols_of(lowered),
         layouts = layout.new(lowered.types),
+        texts = names.t.new(),
         current = {
             name = "",
             is_test = false,
@@ -207,7 +228,7 @@ const program = (lowered: linear.program): t {
         }
     }
 
-    {routines, errors}
+    {routines, texts = state.texts.texts, errors}
 }
 
 /** Notes why the function cannot be emitted. The first reason is the one kept. */
@@ -264,6 +285,10 @@ const is_handled (var self: emitter) = (found: type_id): bool {
         type_kind.character => true,
         type_kind.nothing => true,
         pointer(target) => true,
+        type_kind.text => true,
+        // What a view shows is elsewhere, and is only ever reached an item at a time.
+        view(element) => true,
+        fixed_array(parts) => self.is_handled(parts.element),
         record_of(number) => {
             let fields = self.program.types.fields_of(found)
 
@@ -837,6 +862,176 @@ const pointed_at (self: emitter) = (found: type_id): type_id {
     }
 }
 
+/** Puts the address of the first item of a string, a view or a fixed array in a register. */
+const start_of (var self: emitter) = (source: operand, target: register) {
+    let found = match (source) {
+        held(holder) => holder,
+        else => {
+            self.fail("it reads a value that emitting does not handle yet")
+
+            return
+        }
+    }
+
+    let from = self.slot_of(found)
+
+    match (self.program.types.kind_of(self.current.temporaries[found])) {
+        // A fixed array holds its items itself.
+        fixed_array(parts) => {
+            self.add(code.address({target, base = from.base, offset = from.offset}))
+        },
+        type_kind.text => self.load_word(from, target),
+        view(element) => self.load_word(from, target),
+        // The address of a fixed array is the address of its first item.
+        pointer(held_as) => self.load_word(from, target),
+        else => self.fail("it reaches into an array that grows, which waits on the runtime")
+    }
+}
+
+/** Puts how many items a string, a view or a fixed array has in a register. */
+const length_into (var self: emitter) = (source: operand, target: register) {
+    let found = match (source) {
+        held(holder) => holder,
+        else => {
+            self.fail("it reads a value that emitting does not handle yet")
+
+            return
+        }
+    }
+
+    match (self.program.types.kind_of(self.current.temporaries[found])) {
+        fixed_array(parts) => self.load_number(parts.length, target),
+        type_kind.text => self.load_word(further(self.slot_of(found), layout.word), target),
+        view(element) => self.load_word(further(self.slot_of(found), layout.word), target),
+        else => self.fail("it measures an array that grows, which waits on the runtime")
+    }
+}
+
+/**
+ * Adds to the address in `first` the room that so many items take, the number of
+ * items being what `index` holds. This works in `second` and `third`.
+ */
+const step_over (var self: emitter) = (index: operand, item_size: u64) {
+    self.read(index, second)
+
+    if (item_size != 1) {
+        self.load_number(item_size, third)
+        self.three(operation.multiply, second, second, third)
+    }
+
+    self.three(operation.add, first, first, second)
+}
+
+/** Writes a pointer and a length, which is what a string and a view are. */
+const store_pair (var self: emitter) = (
+    start: register,
+    length: register,
+    target: temporary
+) {
+    let to = self.slot_of(target)
+
+    self.store_word(start, to)
+    self.store_word(length, further(to, layout.word))
+}
+
+/** How many bytes one item of a string, a view or a fixed array takes. */
+const item_size (var self: emitter) = (found: type_id): u64 {
+    match (self.program.types.kind_of(found)) {
+        fixed_array(parts) => self.layouts.of(parts.element).size,
+        view(element) => self.layouts.of(element).size,
+        else => 1
+    }
+}
+
+/** Emits `@fill`: every item of a fixed array is given one value. */
+const emit_fill (var self: emitter) = (target: temporary, value: operand) {
+    let owner = self.current.temporaries[target]
+
+    let shape = match (self.program.types.kind_of(owner)) {
+        fixed_array(parts) => parts,
+        else => {
+            self.fail("it fills an array that grows, which waits on the runtime")
+
+            return
+        }
+    }
+
+    let size = self.layouts.of(shape.element).size
+
+    if (size == 0 or shape.length == 0) return
+
+    if (size > 4095) {
+        self.fail("it fills an array of items larger than one step reaches so far")
+
+        return
+    }
+
+    let again = self.new_label()
+    let done = self.new_label()
+    let to = self.slot_of(target)
+
+    // `second` goes from the first item to the place after the last, in `third`.
+    self.add(code.address({target = second, base = to.base, offset = to.offset}))
+    self.load_number(size * shape.length, third)
+    self.three(operation.add, third, second, third)
+
+    self.lines.push(line.label(again))
+    self.add(code.compare({left = second, right = third}))
+    self.add(code.jump_if({condition = condition.equal, target = done}))
+    self.put_value(value, {base = second, offset = 0}, shape.element)
+    self.add(code.address({target = second, base = second, offset = size}))
+    self.add(code.jump(again))
+    self.lines.push(line.label(done))
+}
+
+/**
+ * Emits what Lower left to the runtime, where it needs no memory found for it and
+ * so no runtime: a view of a fixed array, a part of a string or of an array, and
+ * `@fill`. The rest is reported until there is a runtime.
+ */
+const emit_runtime_call (var self: emitter) = (
+    target: ?temporary,
+    name: string,
+    arguments: [..]operand
+) {
+    let kept = match (target) {
+        some(found) => found,
+        none => {
+            self.fail("it needs runtime.{name}, and there is no runtime yet")
+
+            return
+        }
+    }
+
+    if (name == "fill" and arguments.len() == 1) {
+        self.emit_fill(kept, arguments[0])
+
+        return
+    }
+
+    if (name == "view" and arguments.len() == 1) {
+        self.start_of(arguments[0], first)
+        self.length_into(arguments[0], second)
+        self.store_pair(first, second, kept)
+
+        return
+    }
+
+    if (name == "slice" and arguments.len() == 3) {
+        // The part starts so many items in, and holds the items up to its end.
+        self.start_of(arguments[0], first)
+        self.step_over(arguments[1], self.item_size(self.current.temporaries[kept]))
+        self.read(arguments[2], second)
+        self.read(arguments[1], third)
+        self.three(operation.subtract, second, second, third)
+        self.store_pair(first, second, kept)
+
+        return
+    }
+
+    self.fail("it needs runtime.{name}, and there is no runtime yet")
+}
+
 /** Emits one instruction of the linear form. */
 const emit_instruction (var self: emitter) = (found: linear.instruction) {
     match (found) {
@@ -944,7 +1139,46 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.read(parts.address, second)
             self.put_value(parts.value, {base = second, offset = 0}, held_as)
         },
+        text(parts) => {
+            let found = self.texts.intern(parts.value)
+            let size: u64 = @cast(parts.value.len())
+
+            self.add(code.text_page({target = first, text = found}))
+            self.add(code.text_in_page({target = first, text = found}))
+            self.load_number(size, second)
+            self.store_pair(first, second, parts.target)
+        },
+        length(parts) => {
+            self.length_into(parts.source, first)
+            self.store(first, parts.target)
+        },
+        // An index below zero is a very large number when it is read without a sign.
+        check_index(parts) => {
+            self.read(parts.index, first)
+            self.read(parts.length, second)
+            self.add(code.compare({left = first, right = second}))
+            self.panic_if(condition.unsigned_greater_equal)
+        },
+        check_range(parts) => {
+            self.read(parts.from, first)
+            self.read(parts.to, second)
+            self.add(code.compare({left = first, right = second}))
+            self.panic_if(condition.unsigned_greater)
+            self.read(parts.length, first)
+            self.add(code.compare({left = second, right = first}))
+            self.panic_if(condition.unsigned_greater)
+        },
+        item_address(parts) => {
+            let held_as = self.pointed_at(self.current.temporaries[parts.target])
+
+            self.start_of(parts.source, first)
+            self.step_over(parts.index, self.layouts.of(held_as).size)
+            self.store(first, parts.target)
+        },
+        call_runtime(parts) => self.emit_runtime_call(parts.target, parts.name, parts.arguments),
         call(parts) => self.emit_call(parts.target, parts.callee, parts.arguments),
+        // The message waits on a runtime that can print it.
+        panic(message) => self.add(code.jump(self.panic_target())),
         jump(target) => self.add(code.jump(target)),
         branch(parts) => {
             self.read(parts.condition, first)
@@ -1293,6 +1527,17 @@ const assemble (self: t) = (): image {
     var words: [..]u32 = {}
     var symbols: [..]symbol = {}
     var fixups: [..]fixup = {}
+    var text: [..]u8 = {}
+    var text_starts: [..]u32 = {}
+    var text_fixups: [..]text_fixup = {}
+
+    for (found in self.texts) {
+        text_starts.push(@cast(text.len()))
+
+        for (place in 0..found.len()) {
+            text.push(found[place])
+        }
+    }
 
     for (found in self.routines) {
         let start = words.len()
@@ -1335,6 +1580,24 @@ const assemble (self: t) = (): image {
 
                     0
                 },
+                text_page(parts) => {
+                    text_fixups.push({
+                        place = @cast(start + place),
+                        offset = text_starts[parts.text],
+                        is_page = true
+                    })
+
+                    0
+                },
+                text_in_page(parts) => {
+                    text_fixups.push({
+                        place = @cast(start + place),
+                        offset = text_starts[parts.text],
+                        is_page = false
+                    })
+
+                    0
+                },
                 else => 0
             }
 
@@ -1343,7 +1606,7 @@ const assemble (self: t) = (): image {
         }
     }
 
-    {words, symbols, fixups}
+    {words, symbols, fixups, text, text_fixups}
 }
 
 /** A word as the eight digits it is written with in base 16. */
@@ -1389,6 +1652,16 @@ const print_image (self: image) = (): string {
         printed = printed + "\ncall at {found.place}: {found.symbol}"
     }
 
+    for (found in self.text_fixups) {
+        let wanted = if (found.is_page) "the page of" else "the place in its page of"
+
+        printed = printed + "\ntext at {found.place}: {wanted} byte {found.offset}"
+    }
+
+    if (self.text.len() > 0) {
+        printed = printed + "\ntext: {self.text.len()} bytes"
+    }
+
     printed
 }
 
@@ -1409,6 +1682,10 @@ const print (self: t) = (): string {
                 code(made) => "\n    " + arm.print(made)
             }
         }
+    }
+
+    for (place in 0..self.texts.len()) {
+        printed = printed + "\n\ntext{place}:\n    .ascii \"{linear.escaped(self.texts[place])}\""
     }
 
     for (problem in self.errors) {
@@ -1748,10 +2025,10 @@ test "a call passes its arguments in registers" {
 test "a function that uses what emitting does not handle is reported" {
     std.check.equal(
         emitted(
-            "const f = (text: string): int \{\n    text.len()\n\}\n\n" +
+            "const f = (items: [..]int): int \{\n    items.len()\n\}\n\n" +
                 "const g = (n: f64): f64 \{\n    n\n\}"
         ),
-        "error: f is not emitted: it uses a value of type string, which is not handled yet\n" +
+        "error: f is not emitted: it uses a value of type [..]int, which is not handled yet\n" +
             "error: g is not emitted: it gives a value of type f64, which is not handled yet"
     )?
 }
@@ -2247,4 +2524,206 @@ test "a field kept on the heap and more arguments than registers are reported" {
             "error: g is not emitted: it takes more arguments than registers hold, " +
             "which is not handled yet"
     )?
+}
+
+test "a text that is written out is reached by its page, and an item is checked and read" {
+    std.check.equal(
+        emitted(
+            "const second = (): u8 \{\n" +
+                "    let text = \"hi\"\n" +
+                "\n" +
+                "    text[1]\n" +
+                "\}"
+        ),
+        "_second:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #64\n" +
+            "L0:\n" +
+            "    adrp x9, text0@PAGE\n" +
+            "    add x9, x9, text0@PAGEOFF\n" +
+            "    movz x10, #2\n" +
+            "    str x9, [sp]\n" +
+            "    str x10, [sp, #8]\n" +
+            "    ldr x12, [sp]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x12, [sp, #8]\n" +
+            "    str x12, [sp, #24]\n" +
+            "    ldr x9, [sp, #24]\n" +
+            "    str x9, [sp, #32]\n" +
+            "    movz x9, #1\n" +
+            "    ldr x10, [sp, #32]\n" +
+            "    cmp x9, x10\n" +
+            "    b.hs L1\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    movz x10, #1\n" +
+            "    add x9, x9, x10\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x10, [sp, #40]\n" +
+            "    ldrb w9, [x10]\n" +
+            "    strb w9, [sp, #48]\n" +
+            "    ldrb w0, [sp, #48]\n" +
+            "    add sp, sp, #64\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "text0:\n" +
+            "    .ascii \"hi\""
+    )?
+}
+
+test "a part of a fixed array is checked, then is where it starts and how many items it has" {
+    std.check.equal(
+        emitted(
+            "const rest = (items: [3]int, from: int): int \{\n" +
+                "    let part = items[from..3]\n" +
+                "\n" +
+                "    part.len()\n" +
+                "\}"
+        ),
+        "_rest:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #80\n" +
+            "    ldr x12, [x0]\n" +
+            "    str x12, [sp]\n" +
+            "    ldr x12, [x0, #8]\n" +
+            "    str x12, [sp, #8]\n" +
+            "    ldr x12, [x0, #16]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    str x1, [sp, #24]\n" +
+            "L0:\n" +
+            "    movz x9, #3\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x9, [sp, #24]\n" +
+            "    movz x10, #3\n" +
+            "    cmp x9, x10\n" +
+            "    b.hi L1\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    cmp x10, x9\n" +
+            "    b.hi L1\n" +
+            "    add x9, sp, #0\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    movz x11, #8\n" +
+            "    mul x10, x10, x11\n" +
+            "    add x9, x9, x10\n" +
+            "    movz x10, #3\n" +
+            "    ldr x11, [sp, #24]\n" +
+            "    sub x10, x10, x11\n" +
+            "    str x9, [sp, #40]\n" +
+            "    str x10, [sp, #48]\n" +
+            "    ldr x12, [sp, #40]\n" +
+            "    str x12, [sp, #56]\n" +
+            "    ldr x12, [sp, #48]\n" +
+            "    str x12, [sp, #64]\n" +
+            "    ldr x9, [sp, #64]\n" +
+            "    str x9, [sp, #72]\n" +
+            "    ldr x0, [sp, #72]\n" +
+            "    add sp, sp, #80\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
+}
+
+test "filling a fixed array stores the value in each item in turn" {
+    std.check.equal(
+        emitted(
+            "const third = (): i16 \{\n" +
+                "    let cells: [4]i16 = @fill(7)\n" +
+                "\n" +
+                "    cells[2]\n" +
+                "\}"
+        ),
+        "_third:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "L0:\n" +
+            "    add x10, sp, #0\n" +
+            "    movz x11, #8\n" +
+            "    add x11, x10, x11\n" +
+            "L1:\n" +
+            "    cmp x10, x11\n" +
+            "    b.eq L2\n" +
+            "    movz x9, #7\n" +
+            "    strh w9, [x10]\n" +
+            "    add x10, x10, #2\n" +
+            "    b L1\n" +
+            "L2:\n" +
+            "    ldr x12, [sp]\n" +
+            "    str x12, [sp, #8]\n" +
+            "    movz x9, #4\n" +
+            "    str x9, [sp, #16]\n" +
+            "    movz x9, #2\n" +
+            "    ldr x10, [sp, #16]\n" +
+            "    cmp x9, x10\n" +
+            "    b.hs L3\n" +
+            "    add x9, sp, #8\n" +
+            "    movz x10, #2\n" +
+            "    movz x11, #2\n" +
+            "    mul x10, x10, x11\n" +
+            "    add x9, x9, x10\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    ldrsh x9, [x10]\n" +
+            "    strh w9, [sp, #32]\n" +
+            "    ldrsh x0, [sp, #32]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L3:\n" +
+            "    brk #1"
+    )?
+}
+
+test "a panic stops the program, and what waits on the runtime is reported" {
+    std.check.equal(
+        emitted(
+            "const both = (left: string, right: string): string \{\n" +
+                "    left + right\n" +
+                "\}\n" +
+                "\n" +
+                "const stop = (): int \{\n" +
+                "    @panic(\"no\")\n" +
+                "\}"
+        ),
+        "_stop:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "L0:\n" +
+            "    adrp x9, text0@PAGE\n" +
+            "    add x9, x9, text0@PAGEOFF\n" +
+            "    movz x10, #2\n" +
+            "    str x9, [sp]\n" +
+            "    str x10, [sp, #8]\n" +
+            "    b L1\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "text0:\n" +
+            "    .ascii \"no\"\n" +
+            "error: both is not emitted: it needs runtime.join, and there is no runtime yet"
+    )?
+}
+
+test "an image holds the bytes of each text, and where the instructions that reach it are" {
+    let made = lower.program({check.file(parse.file(
+        "const two = (): int \{\n    \"ab\".len() + \"cde\".len() + \"ab\".len()\n\}"
+    ))})
+
+    let found = program(made.program).assemble()
+
+    // A text written twice is kept once.
+    std.check.equal(found.text.len(), 5)?
+    std.check.equal(found.text[2], 'c')?
+    std.check.equal(found.text_fixups.len(), 6)?
+    std.check.equal(found.text_fixups[2].offset, 2)?
+    std.check.equal(found.text_fixups[2].is_page, true)?
+    std.check.equal(found.text_fixups[3].is_page, false)?
+    std.check.equal(found.text_fixups[4].offset, 0)?
 }

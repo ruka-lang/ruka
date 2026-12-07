@@ -222,7 +222,7 @@ test("the tool says what it cannot build yet", () => {
 	const result = capture(["run", tool, "--", "build", built]);
 
 	expect(result.errors).toBe(
-		`${built}: main is not built: it uses a value of type string, which is not handled yet`
+		`${built}: main is not built: it needs runtime.join, and there is no runtime yet`
 	);
 	expect(result.exitCode).toBe(1);
 });

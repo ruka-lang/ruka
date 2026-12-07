@@ -2609,16 +2609,28 @@ const lower_assignment (var self: lowerer) = (
 
             // A fixed array holds its items itself, so only one a local holds is
             // changed where it is; the others share their items with every copy.
-            let is_in_place = match (self.store.kind_of(self.node_types[parts.target])) {
-                fixed_array(shape) => match (self.tree.nodes[parts.target]) {
-                    name(literal) => true,
-                    else => false
-                },
-                type_kind.text => false,
-                else => true
-            }
+            match (self.store.kind_of(self.node_types[parts.target])) {
+                fixed_array(shape) => {
+                    let is_local = match (self.tree.nodes[parts.target]) {
+                        name(literal) => not self.is_through_address(parts.target),
+                        else => false
+                    }
 
-            if (not is_in_place) return self.not_handled(id)
+                    if (not is_local) {
+                        self.lower_held_item(
+                            parts.target,
+                            parts.index,
+                            shape.length,
+                            shape.element,
+                            given
+                        )
+
+                        return operand.nothing
+                    }
+                },
+                type_kind.text => return self.not_handled(id),
+                else => {}
+            }
 
             let source = self.lower(parts.target)
             let place = self.lower(parts.index)
@@ -2646,6 +2658,44 @@ const lower_assignment (var self: lowerer) = (
     self.put(target, given)
 
     operand.nothing
+}
+
+/**
+ * Changes an item of a fixed array that is not a local of its own: one behind an
+ * address is changed where it is, and one in a field is changed in a copy of the
+ * array, which is then put back in the field.
+ */
+const lower_held_item (var self: lowerer) = (
+    target: node_id,
+    index: node_id,
+    count: u64,
+    element: type_id,
+    value: operand
+) {
+    let place = self.lower(index)
+    let length = operand.whole({magnitude = count, is_negative = false})
+
+    self.add(instruction.check_index({index = place, length}))
+
+    if (self.is_through_address(target)) {
+        let source = self.lower_address(target)
+
+        self.add(instruction.store({
+            address = self.item_address(source, place, element),
+            value
+        }))
+
+        return
+    }
+
+    let copied = self.lower(target)
+
+    self.add(instruction.store({
+        address = self.item_address(copied, place, element),
+        value
+    }))
+
+    self.put(target, copied)
 }
 
 /**
@@ -4066,5 +4116,54 @@ test "std.check.equal is a call of the runtime" {
             "block2:\n" +
             "    t6 = make_variant ok\n" +
             "    return t6"
+    )?
+}
+
+test "an item of a fixed array in a field or behind an address is changed there" {
+    let source =
+        |"
+        | const grid = record \{
+        |     cells: [4]u8
+        | \}
+        |
+        | const mark (var self: grid) = () \{
+        |     self.cells[0] = 1
+        | \}
+        |
+        | const use = (): u8 \{
+        |     var made: grid = \{cells = @fill(0)\}
+        |
+        |     made.cells[2] = 5
+        |
+        |     made.cells[2]
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function grid.mark(t0: raw.ptr(grid)): void\n" +
+            "block0:\n" +
+            "    check_index 0, 4\n" +
+            "    t1 = field_address t0, cells\n" +
+            "    t2 = item_address t1, 0\n" +
+            "    store t2, 1\n" +
+            "    return\n" +
+            "\n" +
+            "function use(): u8\n" +
+            "block0:\n" +
+            "    t1 = call runtime.fill(0)\n" +
+            "    set_field t0, cells, t1\n" +
+            "    t2 = copy t0\n" +
+            "    check_index 2, 4\n" +
+            "    t3 = field t2, cells\n" +
+            "    t4 = item_address t3, 2\n" +
+            "    store t4, 5\n" +
+            "    set_field t2, cells, t3\n" +
+            "    t5 = field t2, cells\n" +
+            "    t6 = length t5\n" +
+            "    check_index 2, t6\n" +
+            "    t7 = item_address t5, 2\n" +
+            "    t8 = load t7\n" +
+            "    return t8"
     )?
 }

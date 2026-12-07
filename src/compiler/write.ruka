@@ -60,6 +60,9 @@ const commands_size =
 /** Where the code starts in the file: after the header and the load commands. */
 const code_offset = header_size + commands_size
 
+/** How many bytes the pages are that an instruction counts in to reach an address. */
+const reach_page_size = 4096
+
 /** The sizes of the two tables in `__LINKEDIT` that come before the signature. */
 const fixups_size = 56
 const strings_size = 8
@@ -214,7 +217,30 @@ const executable = (
         words.push(word)
     }
 
-    let text_size = rounded(code_offset + words.len() * 4, page_size)
+    // The texts follow the code, and each instruction that reaches one is finished
+    // with where it is from the instruction's own page. A page here is the 4096
+    // bytes the instruction counts in, whatever size the system's pages are.
+    let text_start = code_offset + words.len() * 4
+
+    for (found in image.text_fixups) {
+        let place: int = found.place
+        let offset: int = found.offset
+        let wanted = text_start + offset
+        let from = code_offset + place * 4
+        let target: arm.register = @cast(words[place] & 31)
+
+        words[place] =
+            if (found.is_page) {
+                arm.encode(
+                    arm.code.text_page({target, text = 0}),
+                    wanted / reach_page_size - from / reach_page_size
+                )
+            } else {
+                arm.encode(arm.code.text_in_page({target, text = 0}), wanted % reach_page_size)
+            }
+    }
+
+    let text_size = rounded(text_start + image.text.len(), page_size)
     let symbols_offset = text_size + fixups_size
     let signature_offset = symbols_offset + strings_size
     let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
@@ -324,6 +350,10 @@ const executable = (
 
     for (word in words) {
         put(var bytes, word, 4)
+    }
+
+    for (one in image.text) {
+        bytes.push(one)
     }
 
     pad_to(var bytes, text_size)
@@ -493,4 +523,37 @@ test "a program without the entry function is an error" {
     let made = built("const start = (): int \{\n    1\n\}", true)
 
     std.check.equal(made, err("the program has no function named main"))?
+}
+
+test "a text is after the code, and the instructions that reach it are finished" {
+    let source =
+        |"
+        | const main = (): int \{
+        |     let text = "hi"
+        |
+        |     text.len()
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let image = emit.program(made.program).assemble()
+    let bytes = executable(image, "_main", "test", true)!
+
+    // The entry point is five instructions, and the text follows it.
+    let text_start = code_offset + (image.words.len() + 5) * 4
+    let place: int = image.text_fixups[0].place
+
+    std.check.equal(bytes[text_start], 'h')?
+    std.check.equal(bytes[text_start + 1], 'i')?
+
+    // So small a program is all in one page, so the page is this one.
+    std.check.equal(
+        read(bytes, code_offset + place * 4, 4),
+        arm.encode(arm.code.text_page({target = 9, text = 0}), 0)
+    )?
+
+    std.check.equal(
+        read(bytes, code_offset + (place + 1) * 4, 4),
+        arm.encode(arm.code.text_in_page({target = 9, text = 0}), text_start)
+    )?
 }
