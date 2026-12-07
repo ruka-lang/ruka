@@ -1,0 +1,634 @@
+/*!
+ * How each type is stored: its size, its alignment, and where its parts are.
+ *
+ * Lower says what a program does to its values; this says where their bytes are.
+ * Emit and the runtime both read it, so that they agree. The rules are those of
+ * "Values in memory" in `docs/toolchain.md`.
+ *
+ * - A record's fields are stored largest alignment first, in the order written
+ *   among fields of one alignment, so that no record has padding between fields.
+ * - A variant, an option and a result are a tag and then room for the largest
+ *   thing a tag holds.
+ * - A part of a type that contains the type itself cannot be stored inside it, so
+ *   it is stored in a heap block, and the type holds a pointer to that.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const check = @import("check.ruka")
+const parse = @import("parse.ruka")
+const types = @import("types.ruka")
+
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** How many bytes a value takes, and what its address must be a multiple of. */
+const layout = record {
+    size: u64,
+    alignment: u64
+}
+
+/** Where one part of a value is: a field of a record, or what a tag holds. */
+const placed = record {
+    /** How many bytes from the start of the value it is. */
+    offset: u64,
+    size: u64,
+    alignment: u64,
+    /**
+     * Whether the value holds a pointer to a heap block with the part in it, as it
+     * does for a part that contains the type it is a part of.
+     */
+    is_boxed: bool
+}
+
+/** How a variant, an option or a result is stored. */
+const tagged = record {
+    whole: layout,
+    /** How many bytes the tag takes, at the start. None when zero stands for `none`. */
+    tag_size: u64,
+    /** Where what a tag holds starts. Every tag's payload starts here. */
+    payload_offset: u64
+}
+
+/** The layouts worked out so far, each at its type's own number. */
+const t = record {
+    types: types.t,
+    known: [..]?layout,
+    /** The fields of each record in the order written, once they are placed. */
+    known_fields: [..]?[..]placed
+}
+
+/** The size and alignment of a pointer, and of a word. */
+const word: u64 = 8
+
+/** Layouts for the types of a table, with none worked out yet. */
+const new = (table: types.t): t {
+    {types = table, known = {}, known_fields = {}}
+}
+
+/** `amount` made up to the next multiple of `alignment`. */
+const rounded = (amount: u64, alignment: u64): u64 {
+    let over = amount % alignment
+
+    if (over == 0) amount else amount + alignment - over
+}
+
+/** How many bytes an integer of `bits` bits is stored in. */
+const integer_size = (bits: u16): u64 {
+    if (bits <= 8) return 1
+    if (bits <= 16) return 2
+    if (bits <= 32) return 4
+    if (bits <= 64) return 8
+
+    16
+}
+
+/** How many bytes the tag of a type with `count` tags is stored in. */
+const tag_size_for = (count: int): u64 {
+    if (count <= 256) return 1
+    if (count <= 65536) return 2
+
+    4
+}
+
+/** The size and alignment of a type. */
+const of (var self: t) = (id: type_id): layout {
+    while (self.known.len() <= id) {
+        self.known.push(none)
+    }
+
+    if (some(found) = self.known[id]) return found
+
+    let made = self.work_out(id)
+
+    self.known[id] = some(made)
+
+    made
+}
+
+/** Works out the size and alignment of a type that is not known yet. */
+const work_out (var self: t) = (id: type_id): layout {
+    match (self.types.kind_of(id)) {
+        type_kind.boolean => {size = 1, alignment = 1},
+        type_kind.character => {size = 4, alignment = 4},
+        // A string is a pointer to its bytes and a length.
+        type_kind.text => {size = 2 * word, alignment = word},
+        integer(parts) => {
+            let size = integer_size(parts.bits)
+
+            {size, alignment = size}
+        },
+        floating(bits) => {
+            let size: u64 = if (bits == 32) 4 else 8
+
+            {size, alignment = size}
+        },
+        // One pointer to a heap block that holds the items, a length and a capacity.
+        dynamic_array(element) => {size = word, alignment = word},
+        fixed_array(parts) => {
+            let one = self.of(parts.element)
+
+            {size = one.size * parts.length, alignment = one.alignment}
+        },
+        // A pointer to the first item and a length.
+        view(element) => {size = 2 * word, alignment = word},
+        // A pointer to the code and a pointer to what it captured.
+        function(parts) => {size = 2 * word, alignment = word},
+        pointer(target) => {size = word, alignment = word},
+        // A pointer to a heap block, whose header says what it holds.
+        type_kind.anything => {size = word, alignment = word},
+        record_of(place) => self.record_layout(id),
+        variant_of(place) => self.tagged_layout(id).whole,
+        option(inner) => self.tagged_layout(id).whole,
+        result(parts) => self.tagged_layout(id).whole,
+        // Nothing else is held by a program as it runs.
+        else => {size = 0, alignment = 1}
+    }
+}
+
+/**
+ * Whether a value of type `from` holds a value of type `target` inside itself, not
+ * behind a pointer. An array that grows, a view, a string and a function are
+ * pointers, so the search stops at them.
+ */
+const holds (self: t) = (from: type_id, target: type_id): bool {
+    var waiting: [..]type_id = {from}
+    var seen: [..]type_id = {}
+
+    while (waiting.len() > 0) {
+        let next = waiting.pop()!
+
+        if (next == target) return true
+
+        var is_seen = false
+
+        for (one in seen) {
+            if (one == next) {
+                is_seen = true
+            }
+        }
+
+        if (is_seen) continue
+
+        seen.push(next)
+
+        match (self.types.kind_of(next)) {
+            record_of(place) => {
+                for (one in self.types.fields_of(next)) waiting.push(one.field_type)
+            },
+            variant_of(place) => {
+                for (one in self.types.tags_of(next)) waiting.push(one.payload)
+            },
+            option(inner) => waiting.push(inner),
+            result(parts) => {
+                waiting.push(parts.value)
+                waiting.push(parts.error)
+            },
+            fixed_array(parts) => waiting.push(parts.element),
+            else => {}
+        }
+    }
+
+    false
+}
+
+/**
+ * How a part of type `part` is stored in a value of type `owner`: as itself, or as
+ * a pointer to a heap block when it holds the owner. Its offset is not set here.
+ */
+const part_of (var self: t) = (owner: type_id, part: type_id): placed {
+    if (self.holds(part, owner)) {
+        return {offset = 0, size = word, alignment = word, is_boxed = true}
+    }
+
+    let own = self.of(part)
+
+    {offset = 0, size = own.size, alignment = own.alignment, is_boxed = false}
+}
+
+/** Where each field of a record is, in the order the fields were written. */
+const fields_of (var self: t) = (owner: type_id): [..]placed {
+    while (self.known_fields.len() <= owner) {
+        self.known_fields.push(none)
+    }
+
+    if (some(found) = self.known_fields[owner]) return found
+
+    var parts: [..]placed = {}
+
+    for (one in self.types.fields_of(owner)) {
+        parts.push(self.part_of(owner, one.field_type))
+    }
+
+    // Largest alignment first; among fields of one alignment, the order written.
+    var offset: u64 = 0
+    var alignment: u64 = 16
+
+    while (alignment > 0) {
+        for (place in 0..parts.len()) {
+            if (parts[place].alignment != alignment) continue
+
+            parts[place].offset = offset
+            offset = offset + parts[place].size
+        }
+
+        alignment = alignment / 2
+    }
+
+    self.known_fields[owner] = some(parts)
+
+    parts
+}
+
+/** Where the field at `place`, counted in the order written, is in a record. */
+const field_at (var self: t) = (owner: type_id, place: u32): placed {
+    self.fields_of(owner)[place]
+}
+
+/** The size and alignment of a record: its fields, and padding only at the end. */
+const record_layout (var self: t) = (owner: type_id): layout {
+    var size: u64 = 0
+    var alignment: u64 = 1
+
+    for (one in self.fields_of(owner)) {
+        if (one.offset + one.size > size) {
+            size = one.offset + one.size
+        }
+
+        if (one.alignment > alignment) {
+            alignment = one.alignment
+        }
+    }
+
+    {size = rounded(size, alignment), alignment}
+}
+
+/**
+ * The type of what each tag holds, in the order of the tags. An option is `none`
+ * then `some`, and a result is `ok` then `err`, as Lower numbers them.
+ */
+const payloads_of (self: t) = (owner: type_id): [..]type_id {
+    var found: [..]type_id = {}
+
+    match (self.types.kind_of(owner)) {
+        option(inner) => {
+            found.push(types.void_type)
+            found.push(inner)
+        },
+        result(parts) => {
+            found.push(parts.value)
+            found.push(parts.error)
+        },
+        variant_of(place) => {
+            for (one in self.types.tags_of(owner)) found.push(one.payload)
+        },
+        else => {}
+    }
+
+    found
+}
+
+/**
+ * Whether an option has no flag of its own, because what it holds is a pointer,
+ * which is never zero, so that zero can stand for `none`.
+ */
+const has_no_flag (self: t) = (owner: type_id): bool {
+    let inner = match (self.types.kind_of(owner)) {
+        option(found) => found,
+        else => return false
+    }
+
+    match (self.types.kind_of(inner)) {
+        pointer(target) => true,
+        dynamic_array(element) => true,
+        else => false
+    }
+}
+
+/** How a variant, an option or a result is stored: a tag, then what a tag holds. */
+const tagged_layout (var self: t) = (owner: type_id): tagged {
+    if (self.has_no_flag(owner)) {
+        return {whole = {size = word, alignment = word}, tag_size = 0, payload_offset = 0}
+    }
+
+    let payloads = self.payloads_of(owner)
+    let tag_size = tag_size_for(payloads.len())
+    var largest: u64 = 0
+    var alignment: u64 = 1
+
+    for (one in payloads) {
+        let part = self.part_of(owner, one)
+
+        if (part.size > largest) {
+            largest = part.size
+        }
+
+        if (part.alignment > alignment) {
+            alignment = part.alignment
+        }
+    }
+
+    let payload_offset = rounded(tag_size, alignment)
+    let whole_alignment = if (tag_size > alignment) tag_size else alignment
+
+    let size = rounded(payload_offset + largest, whole_alignment)
+
+    {whole = {size, alignment = whole_alignment}, tag_size, payload_offset}
+}
+
+/** Where what the tag at `place` holds is, in a variant, an option or a result. */
+const payload_at (var self: t) = (owner: type_id, place: u32): placed {
+    var part = self.part_of(owner, self.payloads_of(owner)[place])
+
+    part.offset = self.tagged_layout(owner).payload_offset
+
+    part
+}
+
+/** A number of bytes as it is said: `1 byte`, `8 bytes`. */
+const counted = (amount: u64): string {
+    if (amount == 1) "1 byte" else "{amount} bytes"
+}
+
+/** One part of a value as a line of text. */
+const print_part = (name: string, part: placed): string {
+    if (part.size == 0) return "\n    {name} holds nothing"
+
+    let where = if (part.is_boxed) ", in a heap block" else ""
+
+    "\n    {name} at {part.offset}, {counted(part.size)}{where}"
+}
+
+/**
+ * A type's layout as text: its size and alignment, then its parts in the order
+ * they are stored.
+ */
+const print (var self: t) = (id: type_id): string {
+    let own = self.of(id)
+    var printed = "{self.types.print(id)}: {counted(own.size)}, aligned to {own.alignment}"
+
+    match (self.types.kind_of(id)) {
+        record_of(place) => {
+            let written = self.types.fields_of(id)
+            let parts = self.fields_of(id)
+            var offset: u64 = 0
+
+            // The fields are listed as they are stored, which is by offset.
+            while (offset < own.size) {
+                var next = own.size
+
+                for (place in 0..parts.len()) {
+                    let part = parts[place]
+
+                    if (part.offset == offset and part.size > 0) {
+                        let name = self.types.names.text(written[place].name)
+
+                        printed = printed + print_part(name, part)
+                    }
+
+                    if (part.offset > offset and part.offset < next) {
+                        next = part.offset
+                    }
+                }
+
+                offset = next
+            }
+
+            return printed
+        },
+        variant_of(place) => {},
+        option(inner) => {},
+        result(parts) => {},
+        else => return printed
+    }
+
+    let shape = self.tagged_layout(id)
+
+    if (shape.tag_size == 0) return printed + "\n    no tag: zero is none"
+
+    printed = printed + "\n    tag at 0, {counted(shape.tag_size)}"
+
+    let payloads = self.payloads_of(id)
+
+    for (place in 0..payloads.len()) {
+        let name = match (self.types.kind_of(id)) {
+            option(inner) => if (place == 0) "none" else "some",
+            result(parts) => if (place == 0) "ok" else "err",
+            else => self.types.names.text(self.types.tags_of(id)[place].name)
+        }
+
+        printed = printed + print_part(name, self.payload_at(id, @cast(place)))
+    }
+
+    printed
+}
+
+/** The layout of the type a file declares under `name`, as text. */
+private laid_out = (source: string, name: string): string {
+    let checked = check.file(parse.file(source))
+    var layouts = new(checked.types)
+
+    for (declared in checked.declarations) {
+        if (checked.types.names.text(declared.name) != name) continue
+
+        match (checked.types.kind_of(declared.declared_type)) {
+            meta(inner) => return layouts.print(inner),
+            else => return layouts.print(declared.declared_type)
+        }
+    }
+
+    "nothing is named {name}"
+}
+
+test "a number takes the smallest size that holds its bits" {
+    let source =
+        |"
+        | const a: int = 0
+        | const b: u8 = 0
+        | const c: i17 = 0
+        | const d: u64 = 0
+        | const e: i128 = 0
+        | const f: f32 = 0.0
+        | const g = 0.5
+        | const h = true
+        | const i = 'x'
+        |"
+
+    std.check.equal(laid_out(source, "a"), "int: 8 bytes, aligned to 8")?
+    std.check.equal(laid_out(source, "b"), "u8: 1 byte, aligned to 1")?
+    std.check.equal(laid_out(source, "c"), "i17: 4 bytes, aligned to 4")?
+    std.check.equal(laid_out(source, "d"), "u64: 8 bytes, aligned to 8")?
+    std.check.equal(laid_out(source, "e"), "i128: 16 bytes, aligned to 16")?
+    std.check.equal(laid_out(source, "f"), "f32: 4 bytes, aligned to 4")?
+    std.check.equal(laid_out(source, "g"), "f64: 8 bytes, aligned to 8")?
+    std.check.equal(laid_out(source, "h"), "bool: 1 byte, aligned to 1")?
+    std.check.equal(laid_out(source, "i"), "rune: 4 bytes, aligned to 4")?
+}
+
+test "strings, arrays and functions are pointers, and a fixed array is its items" {
+    let source =
+        |"
+        | const a = "text"
+        | const b: [..]u8 = \{\}
+        | const c: [5]u16 = @fill(0)
+        | const d = (items: []u8, action: (int) -> int) \{\}
+        |"
+
+    std.check.equal(laid_out(source, "a"), "string: 16 bytes, aligned to 8")?
+    std.check.equal(laid_out(source, "b"), "[..]u8: 8 bytes, aligned to 8")?
+    std.check.equal(laid_out(source, "c"), "[5]u16: 10 bytes, aligned to 2")?
+    std.check.equal(
+        laid_out(source, "d"),
+        "([]u8, (int) -> int) -> void: 16 bytes, aligned to 8"
+    )?
+}
+
+test "a record's fields are stored largest alignment first" {
+    let source =
+        |"
+        | const mixed = record \{
+        |     flag: bool,
+        |     count: int,
+        |     small: u8,
+        |     letter: rune,
+        |     name: string,
+        |     half: u16
+        | \}
+        |
+        | const empty = record \{\}
+        | const pair = record \{left: mixed, right: u8\}
+        |"
+
+    std.check.equal(
+        laid_out(source, "mixed"),
+        "mixed: 32 bytes, aligned to 8\n" +
+            "    count at 0, 8 bytes\n" +
+            "    name at 8, 16 bytes\n" +
+            "    letter at 24, 4 bytes\n" +
+            "    half at 28, 2 bytes\n" +
+            "    flag at 30, 1 byte\n" +
+            "    small at 31, 1 byte"
+    )?
+
+    std.check.equal(laid_out(source, "empty"), "empty: 0 bytes, aligned to 1")?
+
+    std.check.equal(
+        laid_out(source, "pair"),
+        "pair: 40 bytes, aligned to 8\n" +
+            "    left at 0, 32 bytes\n" +
+            "    right at 32, 1 byte"
+    )?
+}
+
+test "a variant is a tag and room for the largest thing a tag holds" {
+    let source =
+        |"
+        | const shape = variant \{dot, circle: f64, label: string\}
+        | const color = variant \{red, green, blue\}
+        | const small = variant \{off, level: u8\}
+        |"
+
+    std.check.equal(
+        laid_out(source, "shape"),
+        "shape: 24 bytes, aligned to 8\n" +
+            "    tag at 0, 1 byte\n" +
+            "    dot holds nothing\n" +
+            "    circle at 8, 8 bytes\n" +
+            "    label at 8, 16 bytes"
+    )?
+
+    std.check.equal(
+        laid_out(source, "color"),
+        "color: 1 byte, aligned to 1\n" +
+            "    tag at 0, 1 byte\n" +
+            "    red holds nothing\n" +
+            "    green holds nothing\n" +
+            "    blue holds nothing"
+    )?
+
+    std.check.equal(
+        laid_out(source, "small"),
+        "small: 2 bytes, aligned to 1\n" +
+            "    tag at 0, 1 byte\n" +
+            "    off holds nothing\n" +
+            "    level at 1, 1 byte"
+    )?
+}
+
+test "an option is a flag and a value, unless the value is a pointer" {
+    let source =
+        |"
+        | const a: ?int = none
+        | const b: ?[..]int = none
+        | const c: ?u8 = none
+        |"
+
+    std.check.equal(
+        laid_out(source, "a"),
+        "?int: 16 bytes, aligned to 8\n" +
+            "    tag at 0, 1 byte\n" +
+            "    none holds nothing\n" +
+            "    some at 8, 8 bytes"
+    )?
+
+    std.check.equal(
+        laid_out(source, "b"),
+        "?[..]int: 8 bytes, aligned to 8\n" +
+            "    no tag: zero is none"
+    )?
+
+    std.check.equal(
+        laid_out(source, "c"),
+        "?u8: 2 bytes, aligned to 1\n" +
+            "    tag at 0, 1 byte\n" +
+            "    none holds nothing\n" +
+            "    some at 1, 1 byte"
+    )?
+}
+
+test "a result is stored as a variant of ok and err" {
+    let source = "const f = (n: int): string!u8 \{\n    err(1)\n\}\n\nconst made = f(1)"
+
+    std.check.equal(
+        laid_out(source, "made"),
+        "string!u8: 24 bytes, aligned to 8\n" +
+            "    tag at 0, 1 byte\n" +
+            "    ok at 8, 16 bytes\n" +
+            "    err at 8, 1 byte"
+    )?
+}
+
+test "a part that holds the type it is in is stored in a heap block" {
+    let source =
+        |"
+        | const node = record \{value: u8, next: ?node, others: [..]node\}
+        | const tree = variant \{leaf: int, both: pair\}
+        | const pair = record \{left: tree, right: tree, depth: u8\}
+        |"
+
+    std.check.equal(
+        laid_out(source, "node"),
+        "node: 24 bytes, aligned to 8\n" +
+            "    next at 0, 8 bytes, in a heap block\n" +
+            "    others at 8, 8 bytes\n" +
+            "    value at 16, 1 byte"
+    )?
+
+    std.check.equal(
+        laid_out(source, "tree"),
+        "tree: 16 bytes, aligned to 8\n" +
+            "    tag at 0, 1 byte\n" +
+            "    leaf at 8, 8 bytes\n" +
+            "    both at 8, 8 bytes, in a heap block"
+    )?
+
+    std.check.equal(
+        laid_out(source, "pair"),
+        "pair: 24 bytes, aligned to 8\n" +
+            "    left at 0, 8 bytes, in a heap block\n" +
+            "    right at 8, 8 bytes, in a heap block\n" +
+            "    depth at 16, 1 byte"
+    )?
+}

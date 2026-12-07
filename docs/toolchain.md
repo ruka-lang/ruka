@@ -454,10 +454,11 @@ How each kind of value is stored. Lower, Emit and the runtime all rely on this.
 | record | its fields, inline |
 | fixed array `[n]t` | its items, inline |
 | string | a pointer to its bytes and a length: 16 bytes. The bytes are UTF-8, never change, and have no terminator. |
+| view `[]t` | a pointer to the first item and a length: 16 bytes |
 | dynamic array `[..]t` | one pointer to a heap block holding a pointer to the items, a length and a capacity. Copies of the array share that block, which is what makes a `push` through one visible through the other. |
 | `ref(t)` | one pointer to a heap block holding the `t` |
 | variant | a tag, then room for its largest payload. The tag is the smallest unsigned integer that can number the cases. |
-| option `?t` | a one-byte flag, then the `t`. Where `t` is itself a pointer, there is no flag and zero means `none`. |
+| option `?t` | a one-byte flag, then the `t`. Where `t` is itself one pointer (a dynamic array, a `ref`, a `raw.ptr`), there is no flag and zero means `none`. |
 | result `t!e` | as a variant of two cases |
 | function value | a pointer to the code and a pointer to what it captured: 16 bytes. A plain function captures nothing and the second pointer is zero. |
 
@@ -465,7 +466,23 @@ How each kind of value is stored. Lower, Emit and the runtime all rely on this.
 
 **A structure from outside the program is not a record.** `libSystem` reads and fills memory at offsets fixed by its C definitions. The few functions that call it read and write values at those offsets through a pointer, and convert to and from ordinary records. A record is only ever laid over memory that Ruka code itself wrote.
 
-**A recursive type is stored behind a pointer.** A variant that contains itself cannot be inline, so the compiler puts the recursive part in a heap block. This is not visible in the language.
+**A recursive type is stored behind a pointer.** A type that contains itself cannot be inline, so the compiler puts the recursive part in a heap block. The part is a whole field of a record, or the whole of what a tag holds: when a value of the field's type holds a value of the record inside itself, the record stores a pointer to a heap block with the field in it. In `record {value: u8, next: ?node}` the `next` field is a pointer to a block that holds the `?node`. Deciding by the field, not by the place inside it where the type comes round again, keeps one layout for each type wherever it is used. This is not visible in the language.
+
+**A variant's tag is first,** in one byte for up to 256 tags, and what a tag holds starts at the first offset after it that suits every tag's payload. An option numbers `none` 0 and `some` 1, and a result `ok` 0 and `err` 1.
+
+**A value of any type,** which is what `std.console` takes to print, is one pointer to a heap block, whose header says what it holds.
+
+These rules are `src/compiler/layout.ruka`, which works out a size, an alignment and the offset of each part for any type, and prints them as the text its tests compare:
+
+```
+mixed: 32 bytes, aligned to 8
+    count at 0, 8 bytes
+    name at 8, 16 bytes
+    letter at 24, 4 bytes
+    half at 28, 2 bytes
+    flag at 30, 1 byte
+    small at 31, 1 byte
+```
 
 **Every heap block starts with a header word** that names the type of what it holds. The collector will need it to find the pointers inside a block. How the collector finds pointers on the stack is decided when the collector is built.
 
