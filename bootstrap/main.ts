@@ -6,7 +6,7 @@
  * Created: 2026-12-06
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { renderError } from "./source/diagnostic.ts";
 import { runFile } from "./source/interpret.ts";
 import type { FileFailure, FileSystem } from "./source/library.ts";
@@ -82,6 +82,27 @@ const diskFiles: FileSystem = {
 	write: (path, bytes) => {
 		try {
 			writeFileSync(path, bytes);
+
+			return undefined;
+		} catch (error) {
+			return failureOf(error);
+		}
+	},
+	writeProgram: (path, bytes) => {
+		try {
+			// The system keeps what it knows of a signed program with the file itself,
+			// so a program is written as a new file, never over the old one.
+			rmSync(path, { force: true });
+			writeFileSync(path, bytes, { mode: 0o755 });
+
+			return undefined;
+		} catch (error) {
+			return failureOf(error);
+		}
+	},
+	makeFolder: (path) => {
+		try {
+			mkdirSync(path, { recursive: true });
 
 			return undefined;
 		} catch (error) {

@@ -257,6 +257,8 @@ Those functions are the package `host`, which only the files of `std` may import
 | --- | --- |
 | `host.read_text(path)`, `host.read_bytes(path)` | a file as a `string` or a `[..]u8`, or an `err` holding the reason |
 | `host.write_text(path, text)`, `host.write_bytes(path, bytes)` | `ok(void)`, or an `err` holding the reason |
+| `host.write_program(path, bytes)` | as `write_bytes`, and the file may be run. It is written as a new file, never over the old one, because the system keeps what it knows of a signed program with the file itself. |
+| `host.make_folder(path)` | makes a folder and the folders above it that are missing; `ok(void)`, or an `err` holding the reason |
 | `host.write(handle, value)` | prints a value of any type, as `@print` does, to standard output (1) or standard error (2) |
 | `host.arguments()` | the program's arguments |
 | `host.path()` | the full path of the program's own binary; under the interpreter, `bin/ruka` in the repository, so that the tool finds `std` beside it as it will when installed |
@@ -424,6 +426,22 @@ Lays the functions and data out in the executable, fills in the fixups, and writ
 
 - An executable must be loaded by `dyld` and reach the system through `libSystem`; fully static executables are not supported. Outside functions are therefore imports that `dyld` binds.
 - An executable must carry a code signature. An ad-hoc signature is enough, and this stage writes it.
+
+The file is a Mach-O executable, as small as the system accepts (`src/compiler/write.ruka`):
+
+| Part | Holds |
+| --- | --- |
+| header and load commands | what is where: 600 bytes |
+| `__TEXT` | the header, the commands and the code straight after them, made up to a 16 KB page |
+| `__LINKEDIT` | an empty table of fixups, an empty table of names, and the signature |
+
+- **Eleven load commands:** the three segments (`__PAGEZERO`, `__TEXT`, `__LINKEDIT`), the chained fixups, the symbol table and its grouping, the loader (`/usr/lib/dyld`), the build version (macOS 11.0), the entry point, `libSystem`, and the signature. There is no exports table, no UUID and no unwind information.
+- **The program is loaded at 4 GB,** above an empty `__PAGEZERO` that catches null pointers, and may be moved by the loader. Its code reaches everything by distance, so nothing needs fixing when it moves.
+- **Calls are finished here.** Each fixup from Emit becomes the distance from the call to its target's symbol.
+- **The entry point is a few instructions Write adds** after the program's functions. `dyld` calls it as C's `main`; it calls the program's `main` and returns, and what it returns is the exit code: what `main` gave, or zero for a `main` that gives nothing. The runtime's `start` will take its place.
+- **The signature is ad hoc:** a code directory with the SHA-256 of each 4096-byte page of the file before it, in a wrapper that holds only it. The hash is `src/compiler/sha256.ruka`.
+
+Built so far: an executable from any program Emit handles. It has been run on the machine: a `main` that returns a number ends with that exit code, and `codesign -v` accepts the file. `ruka build <file>` in `src/main.ruka` runs every stage and writes the program to `.ruka/build/` under the file's name, through `std.files.write_program`.
 
 ## The linear form
 

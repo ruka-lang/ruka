@@ -1,0 +1,496 @@
+/*!
+ * Write: lays a program's instructions out as an executable file for aarch64 macOS.
+ *
+ * The file is a Mach-O executable. It is as small as the system accepts:
+ *
+ * - a header and the load commands, which say what is where;
+ * - the code, straight after them, in the `__TEXT` segment;
+ * - the `__LINKEDIT` segment, which holds what the loader reads: an empty table of
+ *   fixups, an empty symbol table, and the signature.
+ *
+ * Two rules of the platform shape it. A program is started by `dyld` and must link
+ * `libSystem`, so the file names both. And the system runs only signed code, so the
+ * file ends in an ad-hoc signature: the SHA-256 of each of its pages.
+ *
+ * `dyld` calls the entry point as C's `main`, and what it returns is the exit code.
+ * The entry point here is a few instructions that call the program's own `main`.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const arm = @import("arm.ruka")
+const check = @import("check.ruka")
+const emit = @import("emit.ruka")
+const lower = @import("lower.ruka")
+const parse = @import("parse.ruka")
+const sha256 = @import("sha256.ruka")
+
+/** The size of a page of memory on the machine, which every segment is a number of. */
+const page_size = 0x4000
+
+/** The size of a page the signature hashes. It is not the machine's. */
+const signed_page_size = 4096
+
+/** Where the program is loaded. The 4 GB below it is left empty to catch null pointers. */
+const base_address = 0x100000000
+
+/** The sizes of the header and of each load command. */
+const header_size = 32
+const segment_size = 72
+const section_size = 80
+const fixups_command_size = 16
+const symbols_command_size = 24
+const dynamic_symbols_command_size = 80
+const loader_command_size = 32
+const version_command_size = 24
+const entry_command_size = 24
+const library_command_size = 56
+const signature_command_size = 16
+
+/** How many load commands the file has, and how many bytes they take. */
+const command_count = 11
+
+const commands_size =
+    segment_size + (segment_size + section_size) + segment_size + fixups_command_size +
+    symbols_command_size + dynamic_symbols_command_size + loader_command_size +
+    version_command_size + entry_command_size + library_command_size + signature_command_size
+
+/** Where the code starts in the file: after the header and the load commands. */
+const code_offset = header_size + commands_size
+
+/** The sizes of the two tables in `__LINKEDIT` that come before the signature. */
+const fixups_size = 56
+const strings_size = 8
+
+/** The size of the signature's code directory before the name and the hashes. */
+const directory_size = 88
+
+/** The size of the signature's outer wrapper: its header and its one entry. */
+const wrapper_size = 20
+
+/** `amount` made up to the next multiple of `step`. */
+const rounded = (amount: int, step: int): int {
+    let over = amount % step
+
+    if (over == 0) amount else amount + step - over
+}
+
+/** Adds a number as `count` bytes, lowest byte first, as the machine holds it. */
+const put = (var bytes: [..]u8, value: int, count: int) {
+    let bits: u64 = @cast(value)
+
+    for (place in 0..count) {
+        let shift: u64 = @cast(place * 8)
+
+        bytes.push(@cast((bits >> shift) & 0xff))
+    }
+}
+
+/** Adds a number as `count` bytes, highest byte first, as the signature holds them. */
+const put_big = (var bytes: [..]u8, value: int, count: int) {
+    let bits: u64 = @cast(value)
+
+    for (place in 0..count) {
+        let shift: u64 = @cast((count - 1 - place) * 8)
+
+        bytes.push(@cast((bits >> shift) & 0xff))
+    }
+}
+
+/** Adds text, followed by zeroes up to `size` bytes in all. */
+const put_text = (var bytes: [..]u8, text: string, size: int) {
+    for (place in 0..text.len()) {
+        bytes.push(text[place])
+    }
+
+    for (text.len()..size) {
+        bytes.push(0)
+    }
+}
+
+/** Adds zeroes until there are `size` bytes. */
+const pad_to = (var bytes: [..]u8, size: int) {
+    while (bytes.len() < size) {
+        bytes.push(0)
+    }
+}
+
+/** Adds the load command of a segment, without its sections. */
+const put_segment = (
+    var bytes: [..]u8,
+    name: string,
+    address: int,
+    memory_size: int,
+    file_offset: int,
+    file_size: int,
+    protection: int,
+    section_count: int
+) {
+    // LC_SEGMENT_64
+    put(var bytes, 0x19, 4)
+    put(var bytes, segment_size + section_count * section_size, 4)
+    put_text(var bytes, name, 16)
+    put(var bytes, address, 8)
+    put(var bytes, memory_size, 8)
+    put(var bytes, file_offset, 8)
+    put(var bytes, file_size, 8)
+
+    // The most the memory may be allowed, and what it is allowed at the start.
+    put(var bytes, protection, 4)
+    put(var bytes, protection, 4)
+    put(var bytes, section_count, 4)
+    put(var bytes, 0, 4)
+}
+
+/** The instructions of the entry point, which calls the function at `main_start`. */
+const entry_words = (place: int, main_start: int, gives_code: bool): [..]u32 {
+    var words: [..]u32 = {}
+
+    words.push(arm.encode(arm.code.push_frame, 0))
+    words.push(arm.encode(arm.code.frame_pointer, 0))
+    words.push(arm.encode(arm.code.call(""), main_start - (place + 2)))
+
+    // A `main` that gives nothing ends the program with the code for success.
+    if (not gives_code) {
+        let clear = arm.code.move_wide({target = 0, value = 0, shift = 0, keeps_rest = false})
+
+        words.push(arm.encode(clear, 0))
+    }
+
+    words.push(arm.encode(arm.code.pop_frame, 0))
+    words.push(arm.encode(arm.code.give, 0))
+
+    words
+}
+
+/** Where a symbol's code starts in an image, counted in instructions. */
+const find = (image: emit.image, name: string): ?int {
+    for (found in image.symbols) {
+        if (found.name == name) return some(found.start)
+    }
+
+    none
+}
+
+/**
+ * The bytes of an executable that runs the function called `entry`. Its exit code is
+ * what the function gives when `gives_code` is set, and otherwise zero. `name` is
+ * the name the signature gives the program.
+ */
+const executable = (
+    image: emit.image,
+    entry: string,
+    name: string,
+    gives_code: bool
+): [..]u8!string {
+    let main_start = match (find(image, entry)) {
+        some(found) => found,
+        none => return err("the program has no function named {entry[1..entry.len()]}")
+    }
+
+    // Every call is finished now that every function has its place.
+    var words: [..]u32 = {}
+
+    for (word in image.words) {
+        words.push(word)
+    }
+
+    for (found in image.fixups) {
+        let target = match (find(image, found.symbol)) {
+            some(start) => start,
+            none => return err("a call is to {found.symbol}, which is not in the program")
+        }
+
+        let place: int = found.place
+
+        words[place] = arm.encode(arm.code.call(found.symbol), target - place)
+    }
+
+    let entry_place = words.len()
+
+    for (word in entry_words(entry_place, main_start, gives_code)) {
+        words.push(word)
+    }
+
+    let text_size = rounded(code_offset + words.len() * 4, page_size)
+    let symbols_offset = text_size + fixups_size
+    let signature_offset = symbols_offset + strings_size
+    let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
+    let hashes_offset = directory_size + name.len() + 1
+    let signature_size = rounded(wrapper_size + hashes_offset + page_count * 32, 16)
+    let link_size = fixups_size + strings_size + signature_size
+
+    var bytes: [..]u8 = {}
+
+    // The header: a 64-bit Mach-O file for arm64 that is an executable.
+    put(var bytes, 0xfeedfacf, 4)
+    put(var bytes, 0x0100000c, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 2, 4)
+    put(var bytes, command_count, 4)
+    put(var bytes, commands_size, 4)
+
+    // It has no undefined symbols, is loaded by dyld, and may be loaded anywhere.
+    put(var bytes, 0x00200085, 4)
+    put(var bytes, 0, 4)
+
+    put_segment(var bytes, "__PAGEZERO", 0, base_address, 0, 0, 0, 0)
+
+    // Read and execute.
+    put_segment(var bytes, "__TEXT", base_address, text_size, 0, text_size, 5, 1)
+
+    put_text(var bytes, "__text", 16)
+    put_text(var bytes, "__TEXT", 16)
+    put(var bytes, base_address + code_offset, 8)
+    put(var bytes, words.len() * 4, 8)
+    put(var bytes, code_offset, 4)
+
+    // Aligned to 4 bytes, and holding only instructions.
+    put(var bytes, 2, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0x80000400, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+
+    // Read only.
+    put_segment(
+        var bytes,
+        "__LINKEDIT",
+        base_address + text_size,
+        rounded(link_size, page_size),
+        text_size,
+        link_size,
+        1,
+        0
+    )
+
+    // LC_DYLD_CHAINED_FIXUPS: the addresses the loader must fill in. There are none.
+    put(var bytes, 0x80000034, 4)
+    put(var bytes, fixups_command_size, 4)
+    put(var bytes, text_size, 4)
+    put(var bytes, fixups_size, 4)
+
+    // LC_SYMTAB: no symbols, and a table of names that holds none.
+    put(var bytes, 0x2, 4)
+    put(var bytes, symbols_command_size, 4)
+    put(var bytes, symbols_offset, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, symbols_offset, 4)
+    put(var bytes, strings_size, 4)
+
+    // LC_DYSYMTAB: how the symbols are grouped, which is not at all.
+    put(var bytes, 0xb, 4)
+    put(var bytes, dynamic_symbols_command_size, 4)
+    pad_to(var bytes, bytes.len() + dynamic_symbols_command_size - 8)
+
+    // LC_LOAD_DYLINKER: the program that loads this one.
+    put(var bytes, 0xe, 4)
+    put(var bytes, loader_command_size, 4)
+    put(var bytes, 12, 4)
+    put_text(var bytes, "/usr/lib/dyld", loader_command_size - 12)
+
+    // LC_BUILD_VERSION: for macOS 11.0 or later, the first to run on this machine.
+    put(var bytes, 0x32, 4)
+    put(var bytes, version_command_size, 4)
+    put(var bytes, 1, 4)
+    put(var bytes, 0x000b0000, 4)
+    put(var bytes, 0x000b0000, 4)
+    put(var bytes, 0, 4)
+
+    // LC_MAIN: where the program starts, as an offset in the file.
+    put(var bytes, 0x80000028, 4)
+    put(var bytes, entry_command_size, 4)
+    put(var bytes, code_offset + entry_place * 4, 8)
+    put(var bytes, 0, 8)
+
+    // LC_LOAD_DYLIB: the system library, which every program must link.
+    put(var bytes, 0xc, 4)
+    put(var bytes, library_command_size, 4)
+    put(var bytes, 24, 4)
+    put(var bytes, 2, 4)
+    put(var bytes, 0x00010000, 4)
+    put(var bytes, 0x00010000, 4)
+    put_text(var bytes, "/usr/lib/libSystem.B.dylib", library_command_size - 24)
+
+    // LC_CODE_SIGNATURE
+    put(var bytes, 0x1d, 4)
+    put(var bytes, signature_command_size, 4)
+    put(var bytes, signature_offset, 4)
+    put(var bytes, signature_size, 4)
+
+    for (word in words) {
+        put(var bytes, word, 4)
+    }
+
+    pad_to(var bytes, text_size)
+
+    // The table of fixups: its header, then a list of segments with none to fix.
+    put(var bytes, 0, 4)
+    put(var bytes, 32, 4)
+    put(var bytes, 48, 4)
+    put(var bytes, 48, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 1, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 3, 4)
+    pad_to(var bytes, signature_offset)
+
+    put_signature(var bytes, name, text_size, page_count)
+    pad_to(var bytes, signature_offset + signature_size)
+
+    ok(bytes)
+}
+
+/**
+ * Adds an ad-hoc signature for the bytes so far: a code directory holding the
+ * SHA-256 of each page, in a wrapper that holds only it. Its numbers are stored
+ * highest byte first.
+ */
+const put_signature = (var bytes: [..]u8, name: string, text_size: int, page_count: int) {
+    let signed_size = bytes.len()
+    let hashes_offset = directory_size + name.len() + 1
+    let directory_length = hashes_offset + page_count * 32
+
+    // The wrapper: an embedded signature with one part, the code directory.
+    put_big(var bytes, 0xfade0cc0, 4)
+    put_big(var bytes, wrapper_size + directory_length, 4)
+    put_big(var bytes, 1, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, wrapper_size, 4)
+
+    put_big(var bytes, 0xfade0c02, 4)
+    put_big(var bytes, directory_length, 4)
+    put_big(var bytes, 0x20400, 4)
+
+    // Signed ad hoc, by the linker.
+    put_big(var bytes, 0x20002, 4)
+    put_big(var bytes, hashes_offset, 4)
+    put_big(var bytes, directory_size, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, page_count, 4)
+    put_big(var bytes, signed_size, 4)
+
+    // Each hash is 32 bytes of SHA-256, over a page of 2^12 bytes.
+    put_big(var bytes, 32, 1)
+    put_big(var bytes, 2, 1)
+    put_big(var bytes, 0, 1)
+    put_big(var bytes, 12, 1)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 8)
+
+    // The segment that is executed: where it is, how long, and that it is the
+    // program's own.
+    put_big(var bytes, 0, 8)
+    put_big(var bytes, text_size, 8)
+    put_big(var bytes, 1, 8)
+
+    put_text(var bytes, name, name.len() + 1)
+
+    for (page in 0..page_count) {
+        let start = page * signed_page_size
+        var end = start + signed_page_size
+
+        if (end > signed_size) {
+            end = signed_size
+        }
+
+        for (one in sha256.digest(bytes[start..end])) {
+            bytes.push(one)
+        }
+    }
+}
+
+/** A number read from `count` bytes at `place`, lowest byte first. */
+private read = (bytes: []u8, place: int, count: int): int {
+    var value = 0
+
+    for (at in 0..count) {
+        let one: int = bytes[place + count - 1 - at]
+
+        value = value * 256 + one
+    }
+
+    value
+}
+
+/** The executable of a file on its own, which runs its `main`. */
+private built = (source: string, gives_code: bool): [..]u8!string {
+    let made = lower.program({check.file(parse.file(source))})
+
+    executable(emit.program(made.program).assemble(), "_main", "test", gives_code)
+}
+
+test "an executable is a header, the commands, the code, and a signature of its pages" {
+    let bytes = built("const main = (): int \{\n    42\n\}", true)!
+
+    // One page of code, then the fixups, the names, and a signature of five pages.
+    std.check.equal(bytes.len(), 16384 + 56 + 8 + 288)?
+    std.check.equal(read(bytes, 0, 4), 0xfeedfacf)?
+    std.check.equal(read(bytes, 16, 4), command_count)?
+    std.check.equal(read(bytes, 20, 4), commands_size)?
+    std.check.equal(code_offset, 600)?
+
+    // The first instruction of `main` saves the frame.
+    std.check.equal(read(bytes, code_offset, 4), 0xa9bf7bfd)?
+
+    // The signature starts with its mark, and its last hash is of the part of a
+    // page that is left before it.
+    let signature_offset = 16384 + 56 + 8
+    let hashes = signature_offset + wrapper_size + directory_size + 5
+
+    std.check.equal(bytes[signature_offset], 0xfa)?
+    std.check.equal(bytes[signature_offset + 1], 0xde)?
+
+    std.check.equal(
+        sha256.hex(bytes[hashes + 4 * 32..hashes + 5 * 32]),
+        sha256.hex(sha256.digest(bytes[16384..signature_offset]))
+    )?
+}
+
+test "the entry point calls main, and a call is finished with where its target is" {
+    let source =
+        |"
+        | const seven = (): int \{
+        |     7
+        | \}
+        |
+        | const main = () \{
+        |     seven()
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let image = emit.program(made.program).assemble()
+    let bytes = executable(image, "_main", "test", false)!
+    let call_place: int = image.fixups[0].place
+    let main_start: int = image.symbols[1].start
+    let entry_place = image.words.len()
+
+    // `main` calls `seven`, which is at the start, so the call goes back.
+    std.check.equal(
+        read(bytes, code_offset + call_place * 4, 4),
+        arm.encode(arm.code.call(""), 0 - call_place)
+    )?
+
+    // The entry point's third instruction calls `main`, then clears the result.
+    std.check.equal(
+        read(bytes, code_offset + (entry_place + 2) * 4, 4),
+        arm.encode(arm.code.call(""), main_start - (entry_place + 2))
+    )?
+
+    std.check.equal(read(bytes, code_offset + (entry_place + 3) * 4, 4), 0xd2800000)?
+}
+
+test "a program without the entry function is an error" {
+    let made = built("const start = (): int \{\n    1\n\}", true)
+
+    std.check.equal(made, err("the program has no function named main"))?
+}

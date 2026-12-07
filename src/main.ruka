@@ -1,10 +1,11 @@
 /*!
  * The command line of the `ruka` tool.
  *
- * The commands in docs/toolchain.md are not built yet. Until the first of them is,
- * this shows what the stages of the compiler make of a file: `ruka tokens <file>`
- * prints its tokens, `ruka tree <file>` prints its syntax tree, and
- * `ruka check <file>` prints the errors in it and in every file it imports.
+ * The commands in docs/toolchain.md are being built. So far `ruka check <file>`
+ * prints the errors in a file and in every file it imports, and `ruka build <file>`
+ * writes the program to `.ruka/build/`. Two more show what the first stages of the
+ * compiler make of a file: `ruka tokens <file>` prints its tokens, and
+ * `ruka tree <file>` its syntax tree.
  *
  * Author: dwclake
  * Created: 2026-12-07
@@ -12,10 +13,14 @@
 
 const std = @import("std")
 const check = @import("compiler/check.ruka")
+const emit = @import("compiler/emit.ruka")
 const error = @import("compiler/error.ruka")
 const load = @import("compiler/load.ruka")
+const lower = @import("compiler/lower.ruka")
 const parse = @import("compiler/parse.ruka")
 const scan = @import("compiler/scan.ruka")
+const types = @import("compiler/types.ruka")
+const write = @import("compiler/write.ruka")
 
 const main = (): !void {
     let arguments = std.process.arguments()
@@ -28,6 +33,12 @@ const main = (): !void {
 
     if (arguments[0] == "check") {
         check_program(path)
+
+        return
+    }
+
+    if (arguments[0] == "build") {
+        build_program(path)?
 
         return
     }
@@ -74,10 +85,10 @@ const read_source = (path: string): ?string {
 }
 
 /**
- * Prints every error in the program that starts in the file at `path`, and ends the
- * program if there were any.
+ * Checks the program that starts in the file at `path`. Prints every error in it,
+ * and ends the program if there were any.
  */
-const check_program = (path: string) {
+const check_program = (path: string): [..]check.t {
     let files = load.program(path, read_source)
 
     if (files.len() == 0) {
@@ -94,7 +105,9 @@ const check_program = (path: string) {
         }
     }
 
-    for (checked in check.program(files)) {
+    let every = check.program(files)
+
+    for (checked in every) {
         for (found in checked.errors) {
             std.console.error.println("{checked.path}: {found.message}, at byte {found.start}")
             count = count + 1
@@ -104,6 +117,77 @@ const check_program = (path: string) {
     if (count > 0) {
         std.process.exit(1)
     }
+
+    every
+}
+
+/** The name of a program: the name of its file, without the folders and the `.ruka`. */
+const program_name = (path: string): string {
+    var start = 0
+
+    for (place in 0..path.len()) {
+        if (path[place] == '/') {
+            start = place + 1
+        }
+    }
+
+    let name = path[start..path.len()]
+    let has_ending = name.len() > 5 and name[name.len() - 5..name.len()] == ".ruka"
+
+    if (has_ending) name[0..name.len() - 5] else name
+}
+
+/**
+ * Builds the program that starts in the file at `path`, and writes it to
+ * `.ruka/build/` under the name of the file. Ends the program if the code has
+ * errors, or uses what the compiler does not handle yet.
+ */
+const build_program = (path: string): void!std.files.error {
+    let checked = check_program(path)
+    let lowered = lower.program(checked)
+    var count = 0
+
+    for (problem in lowered.errors) {
+        let found = problem.found
+
+        std.console.error.println(
+            "{checked[problem.file].path}: {found.message}, at byte {found.start}"
+        )
+
+        count = count + 1
+    }
+
+    let code = emit.program(lowered.program)
+
+    for (problem in code.errors) {
+        std.console.error.println("{path}: {problem.function} is not built: {problem.message}")
+        count = count + 1
+    }
+
+    if (count > 0) {
+        std.process.exit(1)
+    }
+
+    // The exit code is what `main` gives, when it gives a number.
+    var gives_code = false
+
+    for (found in lowered.program.functions) {
+        if (found.name == "main" and not found.is_test) {
+            gives_code = found.result == types.int_type
+
+            break
+        }
+    }
+
+    let name = program_name(path)
+
+    let bytes = write.executable(code.assemble(), "_main", name, gives_code) catch (message) {
+        std.console.error.println("{path}: {message}")
+        std.process.exit(1)
+    }
+
+    std.files.make_folder(".ruka/build")?
+    std.files.write_program(".ruka/build/" + name, bytes)?
 }
 
 /** Says how the tool is used, and ends the program as a wrong command does. */
@@ -111,6 +195,7 @@ const print_usage = () {
     std.console.error.println("usage: ruka tokens <file>")
     std.console.error.println("       ruka tree <file>")
     std.console.error.println("       ruka check <file>")
+    std.console.error.println("       ruka build <file>")
     std.process.exit(2)
 }
 

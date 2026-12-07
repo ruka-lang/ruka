@@ -24,6 +24,7 @@ const arm = @import("arm.ruka")
 const check = @import("check.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
+const names = @import("names.ruka")
 const lower = @import("lower.ruka")
 const parse = @import("parse.ruka")
 const types = @import("types.ruka")
@@ -89,6 +90,8 @@ const image = record {
 /** Everything emitting changes as it goes. */
 const emitter = record {
     program: linear.program,
+    /** The symbol each function is called by, at the function's own number. */
+    symbols: [..]string,
     layouts: layout.t,
     /** The function being emitted. */
     current: linear.function,
@@ -114,15 +117,34 @@ const fourth: register = 12
 /** How many arguments are passed in registers. */
 const register_arguments = 8
 
-/** The symbol a function is called by. */
-const symbol_of = (name: string): string {
-    "_" + name
+/**
+ * The symbol each function is called by: its name after an underscore, as C's are.
+ * Two files may each have a function of one name, so a name that is already taken
+ * has the function's number added.
+ */
+const symbols_of = (lowered: linear.program): [..]string {
+    var taken = names.t.new()
+    var symbols: [..]string = {}
+
+    for (place in 0..lowered.functions.len()) {
+        var made = "_" + lowered.functions[place].name
+
+        if (taken.find(made) != none) {
+            made = made + ".{place}"
+        }
+
+        taken.intern(made)
+        symbols.push(made)
+    }
+
+    symbols
 }
 
 /** Emits every function of a program. */
 const program = (lowered: linear.program): t {
     var state: emitter = {
         program = lowered,
+        symbols = symbols_of(lowered),
         layouts = layout.new(lowered.types),
         current = {
             name = "",
@@ -143,7 +165,9 @@ const program = (lowered: linear.program): t {
     var routines: [..]routine = {}
     var errors: [..]failure = {}
 
-    for (found in lowered.functions) {
+    for (place in 0..lowered.functions.len()) {
+        let found = lowered.functions[place]
+
         // A function with no blocks is one Lower could not handle, and reported.
         if (found.blocks.len() == 0) continue
 
@@ -151,7 +175,7 @@ const program = (lowered: linear.program): t {
 
         match (state.problem) {
             some(message) => errors.push({function = found.name, message}),
-            none => routines.push({symbol = symbol_of(found.name), lines = state.lines})
+            none => routines.push({symbol = state.symbols[place], lines = state.lines})
         }
     }
 
@@ -401,7 +425,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 self.read(parts.arguments[place], @cast(place))
             }
 
-            self.add(code.call(symbol_of(self.program.functions[parts.callee].name)))
+            self.add(code.call(self.symbols[parts.callee]))
 
             if (some(target) = parts.target) {
                 self.store(0, target)

@@ -33,12 +33,18 @@ export type FileFailure = { failure: string };
 export type FileSystem = {
 	read: (path: string) => Uint8Array | FileFailure;
 	write: (path: string, bytes: Uint8Array) => FileFailure | undefined;
+	/** Writes a file that may be run as a program. */
+	writeProgram: (path: string, bytes: Uint8Array) => FileFailure | undefined;
+	/** Makes a folder, and the folders above it that are missing. One that is there is left. */
+	makeFolder: (path: string) => FileFailure | undefined;
 };
 
 /** The file system of a program that is given none: every operation fails. */
 export const noFiles: FileSystem = {
 	read: () => ({ failure: "files cannot be reached here" }),
-	write: () => ({ failure: "files cannot be reached here" })
+	write: () => ({ failure: "files cannot be reached here" }),
+	writeProgram: () => ({ failure: "files cannot be reached here" }),
+	makeFolder: () => ({ failure: "files cannot be reached here" })
 };
 
 /** What the host functions need from the program that is running. */
@@ -157,6 +163,24 @@ const checkEqual: Value = {
 	}
 };
 
+/** The bytes of an array of `u8` that the host function called `name` was given. */
+function bytesOf(written: Value | undefined, name: string, node: Node): Uint8Array {
+	const items = written?.kind === "array" ? itemsOf(written) : [];
+	const bytes = new Uint8Array(items.length);
+
+	items.forEach((item, index) => {
+		const isByte = item.kind === "int" && item.value >= 0n && item.value <= 255n;
+
+		if (!isByte) {
+			throw new RuntimeError(`${name} takes an array of u8`, node);
+		}
+
+		bytes[index] = Number(item.value);
+	});
+
+	return bytes;
+}
+
 /** What `@import("host")` gives the files of `std`. */
 export function hostLibrary(host: Host): Value {
 	return namespace({
@@ -198,24 +222,29 @@ export function hostLibrary(host: Host): Value {
 			"write_bytes",
 			["string", "array"],
 			([path, written], node) => {
-				const items = written?.kind === "array" ? itemsOf(written) : [];
-				const bytes = new Uint8Array(items.length);
-
-				items.forEach((item, index) => {
-					const isByte = item.kind === "int" && item.value >= 0n && item.value <= 255n;
-
-					if (!isByte) {
-						throw new RuntimeError("write_bytes takes an array of u8", node);
-					}
-
-					bytes[index] = Number(item.value);
-				});
-
+				const bytes = bytesOf(written, "write_bytes", node);
 				const failure = host.files.write(stringOf(path), bytes);
 
 				return failure === undefined ? succeed(voidValue) : fail(failure.failure);
 			}
 		),
+
+		write_program: hostFunction(
+			"write_program",
+			["string", "array"],
+			([path, written], node) => {
+				const bytes = bytesOf(written, "write_program", node);
+				const failure = host.files.writeProgram(stringOf(path), bytes);
+
+				return failure === undefined ? succeed(voidValue) : fail(failure.failure);
+			}
+		),
+
+		make_folder: hostFunction("make_folder", ["string"], ([path]) => {
+			const failure = host.files.makeFolder(stringOf(path));
+
+			return failure === undefined ? succeed(voidValue) : fail(failure.failure);
+		}),
 
 		write: {
 			kind: "builtin",

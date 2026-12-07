@@ -6,7 +6,7 @@
  */
 
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, usage } from "./main.ts";
@@ -176,7 +176,7 @@ test("the tool says how it is used when it is given no file", () => {
 	const result = capture(["run", tool]);
 
 	expect(result.errors).toBe(
-		"usage: ruka tokens <file>\n       ruka tree <file>\n       ruka check <file>"
+		"usage: ruka tokens <file>\n       ruka tree <file>\n       ruka check <file>\n       ruka build <file>"
 	);
 	expect(result.exitCode).toBe(2);
 });
@@ -187,6 +187,43 @@ test("the tool checks a file and the files it imports", () => {
 	const result = capture(["run", tool, "--", "check", checked]);
 
 	expect(result.errors).toBe(`${checked}: expected a string, found an int, at byte 85`);
+	expect(result.exitCode).toBe(1);
+});
+
+test("the tool builds a file into a program in .ruka/build", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const built = new URL("fixtures/build/answer.ruka", import.meta.url).pathname;
+	const folder = mkdtempSync(join(tmpdir(), "ruka-"));
+	const startedIn = process.cwd();
+
+	try {
+		// The program is written in the folder the tool is run from.
+		process.chdir(folder);
+
+		const result = capture(["run", tool, "--", "build", built]);
+		const program = join(folder, ".ruka/build/answer");
+		const bytes = readFileSync(program);
+
+		expect(result.errors).toBe("");
+		expect(result.exitCode).toBe(0);
+
+		// A Mach-O file for arm64, which its owner may run.
+		expect(bytes.readUInt32LE(0)).toBe(0xfeedfacf);
+		expect(statSync(program).mode & 0o100).toBe(0o100);
+	} finally {
+		process.chdir(startedIn);
+		rmSync(folder, { recursive: true });
+	}
+});
+
+test("the tool says what it cannot build yet", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const built = new URL("fixtures/build/words.ruka", import.meta.url).pathname;
+	const result = capture(["run", tool, "--", "build", built]);
+
+	expect(result.errors).toBe(
+		`${built}: main is not built: it uses a value of type string, which is not handled yet`
+	);
 	expect(result.exitCode).toBe(1);
 });
 

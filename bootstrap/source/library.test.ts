@@ -12,10 +12,15 @@ import { standardRoot, type FileSystem } from "./library.ts";
 import { posix } from "node:path";
 
 /** A file system held in memory. A path that ends in `/` is a folder. */
-function memoryFiles(
-	start: Record<string, string>
-): FileSystem & { held: Map<string, Uint8Array> } {
+function memoryFiles(start: Record<string, string>): FileSystem & {
+	held: Map<string, Uint8Array>;
+	runnable: Set<string>;
+	folders: Set<string>;
+} {
 	const held = new Map<string, Uint8Array>();
+
+	const runnable = new Set<string>();
+	const folders = new Set<string>();
 
 	for (const [path, text] of Object.entries(start)) {
 		held.set(path, new TextEncoder().encode(text));
@@ -23,6 +28,8 @@ function memoryFiles(
 
 	return {
 		held,
+		runnable,
+		folders,
 		read: (path) => {
 			if (held.has(`${path}/`)) return { failure: "is_directory" };
 
@@ -33,6 +40,21 @@ function memoryFiles(
 			if (path.startsWith("full/")) return { failure: "no space left on device" };
 
 			held.set(path, bytes);
+
+			return undefined;
+		},
+		writeProgram: (path, bytes) => {
+			if (path.startsWith("locked/")) return { failure: "permission_denied" };
+
+			held.set(path, bytes);
+			runnable.add(path);
+
+			return undefined;
+		},
+		makeFolder: (path) => {
+			if (path.startsWith("locked/")) return { failure: "permission_denied" };
+
+			folders.add(path);
 
 			return undefined;
 		}
@@ -54,7 +76,9 @@ function program(
 		errorOutput: run.errorOutput,
 		exitCode: run.exitCode,
 		errors: run.errors.map((error) => error.message),
-		text: (path: string) => new TextDecoder().decode(fileSystem.held.get(path))
+		text: (path: string) => new TextDecoder().decode(fileSystem.held.get(path)),
+		isRunnable: (path: string) => fileSystem.runnable.has(path),
+		hasFolder: (path: string) => fileSystem.folders.has(path)
 	};
 }
 
@@ -87,6 +111,29 @@ describe("std.files", () => {
 		expect(run.output).toBe("4\n");
 		expect(run.text("out.bin")).toBe("hé!");
 		expect(run.text("fixed.bin")).toBe("Hi!");
+	});
+
+	test("write_program writes bytes to a file that may be run", () => {
+		const run = program(
+			'    std.files.write_program("tool", [3]u8 {72, 105, 33})?\n    std.files.write_bytes("data", [1]u8 {72})?'
+		);
+
+		expect(run.errors).toEqual([]);
+		expect(run.text("tool")).toBe("Hi!");
+		expect(run.isRunnable("tool")).toBe(true);
+		expect(run.isRunnable("data")).toBe(false);
+	});
+
+	test("make_folder makes a folder, and says why when it cannot", () => {
+		const made = program('    std.files.make_folder(".ruka/build")?');
+
+		const refused = program(
+			'    match (std.files.make_folder("locked/in")) {\n        err(permission_denied) => @println("locked"),\n        else => @println("other")\n    }'
+		);
+
+		expect(made.errors).toEqual([]);
+		expect(made.hasFolder(".ruka/build")).toBe(true);
+		expect(refused.output).toBe("locked\n");
 	});
 
 	test("the bytes read are u8, so their arithmetic is checked at that width", () => {

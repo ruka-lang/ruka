@@ -1,0 +1,204 @@
+/*!
+ * SHA-256: the 32 bytes that stand for a run of bytes.
+ *
+ * An executable on macOS carries a signature that holds the SHA-256 of each of its
+ * pages, and the system will not run one without it. This is the hash, written out
+ * as the standard gives it (FIPS 180-4).
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+
+/** The first 32 bits of the fractional parts of the cube roots of the first 64 primes. */
+const round_constants: [64]u32 = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+}
+
+/** A word with its bits moved right by `amount`, those pushed off coming back at the top. */
+const rotated = (word: u32, amount: u32): u32 {
+    (word >> amount) | (word << (32 - amount))
+}
+
+/** Mixes one block of 64 bytes, which starts at `start` in `data`, into the state. */
+const mix = (var state: [..]u32, data: []u8, start: int) {
+    var schedule: [..]u32 = {}
+
+    for (place in 0..16) {
+        let at = start + place * 4
+        let first: u32 = data[at]
+        let second: u32 = data[at + 1]
+        let third: u32 = data[at + 2]
+        let fourth: u32 = data[at + 3]
+
+        schedule.push((first << 24) | (second << 16) | (third << 8) | fourth)
+    }
+
+    for (place in 16..64) {
+        let early = schedule[place - 15]
+        let late = schedule[place - 2]
+        let small = rotated(early, 7) ^ rotated(early, 18) ^ (early >> 3)
+        let large = rotated(late, 17) ^ rotated(late, 19) ^ (late >> 10)
+
+        schedule.push(schedule[place - 16] +% small +% schedule[place - 7] +% large)
+    }
+
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var h = state[7]
+
+    for (place in 0..64) {
+        let upper = rotated(e, 6) ^ rotated(e, 11) ^ rotated(e, 25)
+        let choice = (e & f) ^ ((e ^ 0xffffffff) & g)
+        let first = h +% upper +% choice +% round_constants[place] +% schedule[place]
+        let lower = rotated(a, 2) ^ rotated(a, 13) ^ rotated(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let second = lower +% majority
+
+        h = g
+        g = f
+        f = e
+        e = d +% first
+        d = c
+        c = b
+        b = a
+        a = first +% second
+    }
+
+    state[0] = state[0] +% a
+    state[1] = state[1] +% b
+    state[2] = state[2] +% c
+    state[3] = state[3] +% d
+    state[4] = state[4] +% e
+    state[5] = state[5] +% f
+    state[6] = state[6] +% g
+    state[7] = state[7] +% h
+}
+
+/** The SHA-256 of `data`: 32 bytes. */
+const digest = (data: []u8): [..]u8 {
+    // The first 32 bits of the fractional parts of the square roots of the first 8 primes.
+    var state: [..]u32 = {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    }
+
+    var whole = 0
+
+    while (whole + 64 <= data.len()) {
+        mix(var state, data, whole)
+        whole = whole + 64
+    }
+
+    // What is left is followed by one set bit, zeroes, and the length in bits as
+    // eight bytes, so that the whole is a number of blocks.
+    var last: [..]u8 = {}
+
+    for (place in whole..data.len()) {
+        last.push(data[place])
+    }
+
+    last.push(0x80)
+
+    while (last.len() % 64 != 56) {
+        last.push(0)
+    }
+
+    let bits: u64 = @cast(data.len() * 8)
+    var shift: u64 = 64
+
+    while (shift > 0) {
+        shift = shift - 8
+        last.push(@cast((bits >> shift) & 0xff))
+    }
+
+    var start = 0
+
+    while (start < last.len()) {
+        mix(var state, last, start)
+        start = start + 64
+    }
+
+    var result: [..]u8 = {}
+
+    for (word in state) {
+        result.push(@cast(word >> 24))
+        result.push(@cast((word >> 16) & 0xff))
+        result.push(@cast((word >> 8) & 0xff))
+        result.push(@cast(word & 0xff))
+    }
+
+    result
+}
+
+/** Bytes as the digits they are written with in base 16. */
+const hex = (bytes: []u8): string {
+    let digits = "0123456789abcdef"
+    var printed = ""
+
+    for (one in bytes) {
+        let high = one >> 4
+        let low = one & 15
+
+        printed = printed + digits[high..high + 1] + digits[low..low + 1]
+    }
+
+    printed
+}
+
+/** The bytes of a string. */
+private bytes_of = (text: string): [..]u8 {
+    var bytes: [..]u8 = {}
+
+    for (place in 0..text.len()) {
+        bytes.push(text[place])
+    }
+
+    bytes
+}
+
+test "the hash of nothing and of a short text are the standard's" {
+    std.check.equal(
+        hex(digest(bytes_of(""))),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )?
+
+    std.check.equal(
+        hex(digest(bytes_of("abc"))),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )?
+}
+
+test "a text longer than one block is hashed block by block" {
+    let text = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+
+    std.check.equal(
+        hex(digest(bytes_of(text))),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    )?
+
+    // 64 bytes is one whole block, so the padding is a block of its own.
+    var block: [..]u8 = {}
+
+    for (0..64) {
+        block.push('a')
+    }
+
+    std.check.equal(
+        hex(digest(block)),
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    )?
+}
