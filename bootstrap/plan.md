@@ -31,7 +31,7 @@ bootstrap/
         data.ts         records, arrays and strings, and which values copy or share
         patterns.ts     whether a value fits a pattern, and the names it binds
         prelude.ts      the `@` functions and built-in methods
-        library.ts      the bottom of `std`: files, arguments, testing
+        library.ts      the `host` package under `std`: files, streams, arguments, exit
         report.ts       the test report
 ```
 
@@ -129,7 +129,7 @@ Options and results, `?`, `!`, `or`, `catch` with and without a binding, `defer`
 
 ### 11. Test runner (done)
 
-`bun main.ts test [section]` finds the `test` blocks under a folder, runs each as a function returning `!void`, and prints the report from `docs/toolchain.md`: sections by folder, each test with its result and time, the error of each failure, and totals. `std.testing` arrives here.
+`bun main.ts test [section]` finds the `test` blocks under a folder, runs each as a function returning `!void`, and prints the report from `docs/toolchain.md`: sections by folder, each test with its result and time, the error of each failure, and totals. `std.check` arrives here.
 
 From this step on, each feature also gets tests written in Ruka under `tests/language/`, and steps 6 to 10 are covered there before moving on.
 
@@ -143,17 +143,23 @@ Methods and associated functions with receivers, method values, a file as a reco
 
 Left out: extending a type of another file or of the prelude (`const meters = f64` with methods), `override`, importing a package by name, and checking `private`. A method value of a `var self` method is not built.
 
-### 13. The bottom of `std`
+### 13. The bottom of `std` (done)
 
 What the compiler needs from outside itself: reading and writing files, command-line arguments, exit codes, standard output and error, and whatever of `std`'s string and array helpers is written in Ruka on top of them.
 
 **Done when:** a Ruka program can read a file named on the command line and write a changed copy of it.
 
-### 14. Ready for the compiler
+`std` is written in Ruka, in `std/`, on the `host` package that `source/library.ts` provides. Tests give the interpreter a file system held in memory; `bun main.ts run` gives it the disk. The test runner also runs the tests in `std/`, under the heading `std`.
+
+Left out: string and array helpers in `std`, since nothing needs one yet, and file handles.
+
+### 14. Ready for the compiler (done)
 
 `bun main.ts run src/main.ruka -- <arguments>` runs the tool's own entry point with arguments. The plan for `src/compiler/` starts here, with its scanner written in Ruka and tested through step 11's runner.
 
 **Done when:** a first `src/compiler/scan.ruka` with tests runs under `bun main.ts test compiler`.
+
+`src/main.ruka` takes the path of a file and prints its tokens, until the first of the tool's commands is built. `src/compiler/` has `error.ruka`, `token.ruka` and `scan.ruka`. The scanner does not read multiline strings yet. A Bun test runs it on its own source and compares the tokens it finds with the ones `source/scan.ts` finds.
 
 ## Not in the interpreter
 

@@ -43,7 +43,14 @@ import {
 	unknownName
 } from "./data.ts";
 import { posix } from "node:path";
-import { standardLibrary } from "./library.ts";
+import {
+	hostLibrary,
+	noFiles,
+	readStandard,
+	standardRoot,
+	type FileSystem,
+	type Host
+} from "./library.ts";
 import { matchPattern } from "./patterns.ts";
 import {
 	describe,
@@ -81,15 +88,28 @@ export type Options = {
 	path?: string | undefined;
 	/** Gives the text of the file at a path, or nothing when there is none. */
 	read?: ((path: string) => string | undefined) | undefined;
+	/** The files the program can read and write through `std.files`. */
+	files?: FileSystem | undefined;
+	/** What the program was started with, for `std.process.arguments`. */
+	arguments?: string[] | undefined;
 };
 
 /** What running a program gave: what it printed, and what went wrong. */
 export type Run = {
+	/** What the program printed to standard output, and to standard error. */
 	output: string;
+	errorOutput: string;
+	/** 0 when the program ended by itself, 1 when an error stopped it, or what it gave `exit`. */
+	exitCode: number;
 	errors: SourceError[];
 	/** The text of each file that was read, by path, for showing the errors. */
 	sources: Map<string, string>;
 };
+
+/** Thrown by `std.process.exit`, and caught by whatever started the program. */
+class ExitSignal {
+	constructor(readonly code: number) {}
+}
 
 /** Thrown when a file does not parse, with the mistakes found in it. */
 class FileErrors {
@@ -129,10 +149,18 @@ type Interpreter = {
 	timeLimit: number | undefined;
 	depth: number;
 	output: string;
+	errorOutput: string;
+	/**
+	 * What is shared by a program and the tests of its files: the `host` package, and
+	 * which interpreter is running now, since that is the one `host` prints through.
+	 */
+	session: { running: Interpreter | undefined; host: Value | undefined };
+	files: FileSystem;
+	arguments: string[];
 	/** The `return` or `?` that a function last returned through, for test reports. */
 	returnedAt: Node | undefined;
 	/** The files loaded so far, by path. A file is loaded once however often it is imported. */
-	files: Map<string, FileValue>;
+	loaded: Map<string, FileValue>;
 	sources: Map<string, string>;
 	read: (path: string) => string | undefined;
 };
@@ -150,18 +178,26 @@ function createInterpreter(
 	const stepLimit = options?.stepLimit ?? defaultStepLimit;
 	const timeLimit = options?.timeLimit;
 
-	return {
+	const interpreter: Interpreter = {
 		stepsLeft: stepLimit,
 		stepLimit,
 		deadline: timeLimit === undefined ? Infinity : performance.now() + timeLimit,
 		timeLimit,
 		depth: 0,
 		output: "",
+		errorOutput: "",
+		session: shared?.session ?? { running: undefined, host: undefined },
+		files: options?.files ?? noFiles,
+		arguments: options?.arguments ?? [],
 		returnedAt: undefined,
-		files: shared?.files ?? new Map(),
+		loaded: shared?.loaded ?? new Map(),
 		sources: shared?.sources ?? new Map(),
 		read: options?.read ?? (() => undefined)
 	};
+
+	interpreter.session.running = interpreter;
+
+	return interpreter;
 }
 
 /** A new scope inside `parent`. */
@@ -177,6 +213,13 @@ export function runFile(source: string, options?: Options): Run {
 	const interpreter = createInterpreter(options);
 	const { sources } = interpreter;
 	const path = options?.path ?? defaultPath;
+
+	/** What the run gave, as it stands when the program ends. */
+	const finish = (exitCode: number, errors: SourceError[]): Run => {
+		const { output, errorOutput } = interpreter;
+
+		return { output, errorOutput, exitCode, errors, sources };
+	};
 
 	try {
 		const file = loadFile(interpreter, path, source);
@@ -194,13 +237,21 @@ export function runFile(source: string, options?: Options): Run {
 		}
 
 		const entry: Node = { kind: "file", declarations: [], start: 0, end: 0 };
+		const result = callFunction(interpreter, main, [], entry, true);
 
-		callFunction(interpreter, main, [], entry, true);
+		// An error that `main` gives back is printed, and ends the program with code 1.
+		if (result.kind === "result" && !result.isOk) {
+			interpreter.errorOutput += `error: ${show(result.value)}\n`;
+
+			return finish(1, []);
+		}
 	} catch (error) {
-		return { output: interpreter.output, errors: errorsOf(error), sources };
+		if (error instanceof ExitSignal) return finish(error.code, []);
+
+		return finish(1, errorsOf(error));
 	}
 
-	return { output: interpreter.output, errors: [], sources };
+	return finish(0, []);
 }
 
 /** What was thrown, as the errors to report. Anything else is a fault of the interpreter. */
@@ -280,7 +331,7 @@ function loadFile(interpreter: Interpreter, path: string, source: string): FileV
 	const scope: Scope = { ...createScope(undefined), pending, declarations, file: path };
 	const file: FileValue = { kind: "file", path, scope };
 
-	interpreter.files.set(path, file);
+	interpreter.loaded.set(path, file);
 
 	/** Runs `work`, and says which file an error it meets is in. */
 	const inThisFile = (work: () => void): void => {
@@ -331,6 +382,28 @@ function loadFile(interpreter: Interpreter, path: string, source: string): FileV
 	return file;
 }
 
+/**
+ * What the `host` package does its work through. It prints through whichever
+ * interpreter is running, since a test runs on one of its own.
+ */
+function hostOf(interpreter: Interpreter): Host {
+	const { session } = interpreter;
+
+	return {
+		arguments: interpreter.arguments,
+		files: interpreter.files,
+		write: (handle, text) => {
+			const running = session.running ?? interpreter;
+
+			if (handle === 2) running.errorOutput += text;
+			else running.output += text;
+		},
+		exit: (code) => {
+			throw new ExitSignal(code);
+		}
+	};
+}
+
 /** What `@import` gives for `path`, written in a file of `scope`. */
 function importFile(
 	interpreter: Interpreter,
@@ -342,15 +415,36 @@ function importFile(
 		throw new RuntimeError("@import takes the path of a file, as a string", node);
 	}
 
-	if (path.value === "std") return standardLibrary;
-	if (!path.value.endsWith(".ruka")) throw notBuilt("importing a package", node);
-
 	const importer = fileOf(scope) ?? defaultPath;
-	const resolved = posix.normalize(posix.join(posix.dirname(importer), path.value));
-	const loaded = interpreter.files.get(resolved);
+
+	if (path.value === "host") {
+		if (!importer.startsWith(standardRoot)) {
+			throw new RuntimeError(
+				"host is the layer under std, and only std imports it",
+				node
+			);
+		}
+
+		return (interpreter.session.host ??= hostLibrary(hostOf(interpreter)));
+	}
+
+	const isStandard = path.value === "std";
+
+	if (!isStandard && !path.value.endsWith(".ruka")) {
+		throw notBuilt("importing a package", node);
+	}
+
+	const resolved = isStandard
+		? posix.join(standardRoot, "root.ruka")
+		: posix.normalize(posix.join(posix.dirname(importer), path.value));
+
+	const loaded = interpreter.loaded.get(resolved);
 	if (loaded !== undefined) return loaded;
 
-	const source = interpreter.read(resolved);
+	// `std` ships with the interpreter, so it is found whatever the program can read.
+	const source = resolved.startsWith(standardRoot)
+		? readStandard(resolved)
+		: interpreter.read(resolved);
 	if (source === undefined)
 		throw new RuntimeError(`there is no file at ${resolved}`, node);
 
@@ -540,6 +634,15 @@ function runTest(
 			failure: { message: show(failed), start, file }
 		};
 	} catch (error) {
+		if (error instanceof ExitSignal) {
+			const message = `the test ended the program, with exit code ${error.code}`;
+
+			return {
+				output: interpreter.output,
+				failure: { message, start: declaration.start, file }
+			};
+		}
+
 		if (!(error instanceof RuntimeError)) throw error;
 
 		return {
@@ -1191,6 +1294,10 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 		case "name": {
 			const binding = findBinding(scope, node.name);
 			if (binding !== undefined) return binding.value;
+
+			// `void` is a type and also that type's only value. Where a value is
+			// worked out, it is the value; a written type does not come this way.
+			if (node.name === "void") return voidValue;
 
 			// The names of the prelude's types are not declared anywhere.
 			const type = preludeType(node.name);

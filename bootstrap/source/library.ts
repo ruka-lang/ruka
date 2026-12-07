@@ -1,13 +1,70 @@
 /**
- * The part of `std` that the interpreter provides itself, because it cannot be written
- * in Ruka yet. For now that is `std.testing`.
+ * The layer under `std`. The standard library is written in Ruka, in `std/`, on top of
+ * a handful of functions that cannot be: reading and writing files, the two output
+ * streams, the program's arguments and its exit. Those are here, as the package
+ * `host`, which only the files of `std` may import. The runtime will provide the same
+ * functions for compiled programs.
  *
  * Author: dwclake
  * Created: 2026-12-07
  */
 
-import { binaryOperation } from "./data.ts";
-import { showInside, voidValue, type Value } from "./values.ts";
+import { readFileSync } from "node:fs";
+import { binaryOperation, makeArray } from "./data.ts";
+import { integerType } from "./numbers.ts";
+import type { Node } from "./syntax.ts";
+import { itemsOf, RuntimeError, showInside, voidValue, type Value } from "./values.ts";
+
+/**
+ * Why a file operation failed: `not_found`, `permission_denied` or `is_directory`,
+ * which `std.files` has tags for, or else what the system said.
+ */
+export type FileFailure = { failure: string };
+
+/** The files a program can reach. Tests give one that is held in memory. */
+export type FileSystem = {
+	read: (path: string) => Uint8Array | FileFailure;
+	write: (path: string, bytes: Uint8Array) => FileFailure | undefined;
+};
+
+/** The file system of a program that is given none: every operation fails. */
+export const noFiles: FileSystem = {
+	read: () => ({ failure: "files cannot be reached here" }),
+	write: () => ({ failure: "files cannot be reached here" })
+};
+
+/** What the host functions need from the program that is running. */
+export type Host = {
+	arguments: string[];
+	files: FileSystem;
+	/** Prints to standard output when `handle` is 1, and to standard error when it is 2. */
+	write: (handle: number, text: string) => void;
+	exit: (code: number) => never;
+};
+
+/** The folder that holds `std`, which ships with the interpreter. */
+export const standardRoot = new URL("../../std/", import.meta.url).pathname;
+
+const standardSources = new Map<string, string | undefined>();
+
+/** The text of a file of `std`, read from the disk once. */
+export function readStandard(path: string): string | undefined {
+	if (!standardSources.has(path)) {
+		let source: string | undefined;
+
+		try {
+			source = readFileSync(path, "utf8");
+		} catch {
+			source = undefined;
+		}
+
+		standardSources.set(path, source);
+	}
+
+	return standardSources.get(path);
+}
+
+const byteType = integerType(8, false);
 
 /** A record whose fields are the given values, as a file's declarations are. */
 function namespace(fields: Record<string, Value>): Value {
@@ -19,40 +76,144 @@ function namespace(fields: Record<string, Value>): Value {
 	};
 }
 
+/** A string value. */
+function text(value: string): Value {
+	return { kind: "string", value };
+}
+
+/** The result of a host function that worked. */
+function succeed(value: Value): Value {
+	return { kind: "result", isOk: true, value };
+}
+
+/** The result of a host function that failed, holding the reason as a string. */
+function fail(reason: string): Value {
+	return { kind: "result", isOk: false, value: text(reason) };
+}
+
+/** A host function, which is given exactly the values in `shape`. */
+function hostFunction(
+	name: string,
+	shape: Value["kind"][],
+	call: (values: Value[], node: Node) => Value
+): Value {
+	return {
+		kind: "builtin",
+		name,
+		call: (values, node) => {
+			const fits =
+				values.length === shape.length &&
+				values.every((value, index) => value.kind === shape[index]);
+
+			if (!fits) {
+				throw new RuntimeError(`host.${name} was given the wrong arguments`, node);
+			}
+
+			return call(values, node);
+		}
+	};
+}
+
+/** The string in `value`, which `hostFunction` has checked is one. */
+function stringOf(value: Value | undefined): string {
+	return value?.kind === "string" ? value.value : "";
+}
+
 /**
- * `std.testing.expect_eq(actual, expected)`: `ok` when the two are equal, and otherwise
- * an `err` that says what was expected and what was found.
+ * `check_equal(actual, expected)`: `ok` when the two are equal, and otherwise an `err`
+ * that says what was expected and what was found.
  */
-const expectEqual: Value = {
+const checkEqual: Value = {
 	kind: "builtin",
-	name: "expect_eq",
+	name: "check_equal",
 	// A tag may be compared with a variant, which is what gives the tag its type.
 	takesTags: true,
 	call: (callArguments, node) => {
 		const [actual, expected] = callArguments;
 
 		if (actual === undefined || expected === undefined || callArguments.length !== 2) {
-			return {
-				kind: "result",
-				isOk: false,
-				value: {
-					kind: "string",
-					value: "expect_eq takes the value found and the value expected"
-				}
-			};
+			return fail("std.check.equal takes the value found and the value expected");
 		}
 
 		const areEqual = binaryOperation("==", actual, expected, node);
-		if (areEqual.kind === "bool" && areEqual.value)
-			return { kind: "result", isOk: true, value: voidValue };
+		if (areEqual.kind === "bool" && areEqual.value) return succeed(voidValue);
 
-		const message = `expected ${showInside(expected)}, found ${showInside(actual)}`;
-
-		return { kind: "result", isOk: false, value: { kind: "string", value: message } };
+		return fail(`expected ${showInside(expected)}, found ${showInside(actual)}`);
 	}
 };
 
-/** What `@import("std")` gives. */
-export const standardLibrary: Value = namespace({
-	testing: namespace({ expect_eq: expectEqual })
-});
+/** What `@import("host")` gives the files of `std`. */
+export function hostLibrary(host: Host): Value {
+	return namespace({
+		check_equal: checkEqual,
+
+		read_text: hostFunction("read_text", ["string"], ([path]) => {
+			const bytes = host.files.read(stringOf(path));
+			if (!(bytes instanceof Uint8Array)) return fail(bytes.failure);
+
+			try {
+				return succeed(text(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+			} catch {
+				return fail(`${stringOf(path)} is not UTF-8 text`);
+			}
+		}),
+
+		read_bytes: hostFunction("read_bytes", ["string"], ([path]) => {
+			const bytes = host.files.read(stringOf(path));
+			if (!(bytes instanceof Uint8Array)) return fail(bytes.failure);
+
+			const items = Array.from(bytes, (byte): Value => ({
+				kind: "int",
+				value: BigInt(byte),
+				type: byteType,
+				isLiteral: false
+			}));
+
+			return succeed(makeArray("dynamic", items, byteType));
+		}),
+
+		write_text: hostFunction("write_text", ["string", "string"], ([path, written]) => {
+			const bytes = new TextEncoder().encode(stringOf(written));
+			const failure = host.files.write(stringOf(path), bytes);
+
+			return failure === undefined ? succeed(voidValue) : fail(failure.failure);
+		}),
+
+		write_bytes: hostFunction(
+			"write_bytes",
+			["string", "array"],
+			([path, written], node) => {
+				const items = written?.kind === "array" ? itemsOf(written) : [];
+				const bytes = new Uint8Array(items.length);
+
+				items.forEach((item, index) => {
+					const isByte = item.kind === "int" && item.value >= 0n && item.value <= 255n;
+
+					if (!isByte) {
+						throw new RuntimeError("write_bytes takes an array of u8", node);
+					}
+
+					bytes[index] = Number(item.value);
+				});
+
+				const failure = host.files.write(stringOf(path), bytes);
+
+				return failure === undefined ? succeed(voidValue) : fail(failure.failure);
+			}
+		),
+
+		write: hostFunction("write", ["int", "string"], ([handle, written]) => {
+			host.write(handle?.kind === "int" ? Number(handle.value) : 1, stringOf(written));
+
+			return voidValue;
+		}),
+
+		arguments: hostFunction("arguments", [], () =>
+			makeArray("dynamic", host.arguments.map(text), { kind: "string" })
+		),
+
+		exit: hostFunction("exit", ["int"], ([code]) =>
+			host.exit(code?.kind === "int" ? Number(code.value) : 1)
+		)
+	});
+}

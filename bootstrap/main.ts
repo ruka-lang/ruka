@@ -6,9 +6,10 @@
  * Created: 2026-12-06
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { renderError } from "./source/diagnostic.ts";
 import { runFile } from "./source/interpret.ts";
+import type { FileFailure, FileSystem } from "./source/library.ts";
 import { runTests } from "./source/report.ts";
 
 export const usage = `\
@@ -21,9 +22,14 @@ commands:
 
 /**
  * Carries out one command and gives the exit code. What it prints goes through
- * `write`, a line at a time, so tests can read it.
+ * `write`, a line at a time, so tests can read it, and what a program prints to
+ * standard error goes through `writeError`.
  */
-export function run(commandArguments: string[], write: (line: string) => void): number {
+export function run(
+	commandArguments: string[],
+	write: (line: string) => void,
+	writeError: (line: string) => void = write
+): number {
 	const command = commandArguments[0];
 
 	if (command === undefined) {
@@ -38,7 +44,13 @@ export function run(commandArguments: string[], write: (line: string) => void): 
 		return 0;
 	}
 
-	if (command === "run") return runProgram(commandArguments[1], write);
+	if (command === "run") {
+		// What follows `--` is for the program, not for this command.
+		const divider = commandArguments.indexOf("--");
+		const programArguments = divider === -1 ? [] : commandArguments.slice(divider + 1);
+
+		return runProgram(commandArguments[1], programArguments, write, writeError);
+	}
 
 	if (command === "test") return runProjectTests(commandArguments.slice(1), write);
 
@@ -47,8 +59,44 @@ export function run(commandArguments: string[], write: (line: string) => void): 
 	return 1;
 }
 
+/** Why the system refused a file operation, as `std.files` names it. */
+function failureOf(error: unknown): FileFailure {
+	const code = (error as { code?: string }).code;
+
+	if (code === "ENOENT") return { failure: "not_found" };
+	if (code === "EACCES" || code === "EPERM") return { failure: "permission_denied" };
+	if (code === "EISDIR") return { failure: "is_directory" };
+
+	return { failure: error instanceof Error ? error.message : String(error) };
+}
+
+/** The files of the machine the interpreter runs on. */
+const diskFiles: FileSystem = {
+	read: (path) => {
+		try {
+			return readFileSync(path);
+		} catch (error) {
+			return failureOf(error);
+		}
+	},
+	write: (path, bytes) => {
+		try {
+			writeFileSync(path, bytes);
+
+			return undefined;
+		} catch (error) {
+			return failureOf(error);
+		}
+	}
+};
+
 /** Runs the program in the file at `path`, and shows what it prints and what goes wrong. */
-function runProgram(path: string | undefined, write: (line: string) => void): number {
+function runProgram(
+	path: string | undefined,
+	programArguments: string[],
+	write: (line: string) => void,
+	writeError: (line: string) => void
+): number {
 	if (path === undefined) {
 		write(`run needs the file to run\n\n${usage}`);
 
@@ -72,7 +120,12 @@ function runProgram(path: string | undefined, write: (line: string) => void): nu
 			return undefined;
 		}
 	};
-	const result = runFile(source, { path, read });
+	const result = runFile(source, {
+		path,
+		read,
+		files: diskFiles,
+		arguments: programArguments
+	});
 
 	// `write` ends each thing it is given with a line break, so the program's own
 	// last one is left off.
@@ -85,7 +138,9 @@ function runProgram(path: string | undefined, write: (line: string) => void): nu
 		write(renderError(errorPath, errorSource, error, result.sources));
 	}
 
-	return result.errors.length === 0 ? 0 : 1;
+	if (result.errorOutput !== "") writeError(result.errorOutput.replace(/\n$/, ""));
+
+	return result.exitCode;
 }
 
 /**
@@ -113,5 +168,11 @@ function runProjectTests(testArguments: string[], write: (line: string) => void)
 }
 
 if (import.meta.main) {
-	process.exit(run(process.argv.slice(2), (line) => console.log(line)));
+	const exitCode = run(
+		process.argv.slice(2),
+		(line) => console.log(line),
+		(line) => console.error(line)
+	);
+
+	process.exit(exitCode);
 }

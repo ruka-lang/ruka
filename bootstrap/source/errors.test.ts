@@ -408,3 +408,19 @@ describe("panics", () => {
 		expect(lines.filter((line) => line.startsWith("   = in ")).length).toBe(8);
 	});
 });
+
+describe("a tag named like a type of the prelude", () => {
+	test("is the type wherever it is written bare, which a variant place refuses", () => {
+		expect(
+			failure("const kind = variant {\n    float,\n    other\n}\nlet found: kind = float")
+		).toBe("float is a type of the prelude here, not a tag of kind; write kind.float");
+	});
+
+	test("can still be named through its type", () => {
+		expect(
+			result(
+				"const kind = variant {\n    float,\n    other\n}\nlet found: kind = kind.float\nfound == kind.float"
+			)
+		).toBe("true");
+	});
+});

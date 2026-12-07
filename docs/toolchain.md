@@ -1,6 +1,6 @@
 # Toolchain
 
-This document plans the `ruka` tool: what it does, how it is built, and the order it is built in. It records decisions as they are made. Anything under *Open decisions* is not settled, and nothing here about packages or manifests is settled until that section says so.
+This document plans the `ruka` tool: what it does, how it is built, and the order it is built in. It records decisions as they are made.
 
 ## Goals
 
@@ -13,14 +13,101 @@ This document plans the `ruka` tool: what it does, how it is built, and the orde
 
 One binary, `ruka`, with four jobs. Each has its own folder under `src/`.
 
-| Job | Folder | Command |
+| Job | Folder | Commands |
 | --- | --- | --- |
-| Compilation | `src/compiler/` | to be decided |
-| Package management | `src/package/` | to be decided |
-| Testing | `src/test/` | to be decided |
+| Compilation | `src/compiler/` | `ruka build`, `ruka run`, `ruka check` |
+| Package management | `src/package/` | `ruka new`, `ruka add`, `ruka remove` |
+| Testing | `src/test/` | `ruka test` |
 | Language server | `src/lsp/` | `ruka lsp` |
 
 The language server is part of the same binary, so it is always the same version as the compiler and uses the compiler's front end directly.
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `ruka build [file]` | Compiles and writes the executable. |
+| `ruka run [file or program] [-- arguments]` | Builds, then runs what was built. What follows `--` is given to the program. |
+| `ruka check [file]` | Reports every error and writes nothing. |
+| `ruka test [section[/file]]` | Builds and runs the tests, and prints the report under [Tests](#tests). |
+| `ruka new name` | Makes a package in a new folder `name`. |
+| `ruka add name` | Adds a dependency to the manifest and fetches it. |
+| `ruka remove name` | Takes a dependency out of the manifest. |
+| `ruka lsp` | Runs the language server, speaking to an editor over standard input and output. |
+| `ruka help` | Prints the commands. `ruka` alone does the same. |
+
+- **Command names are whole words.** There is no command to format code.
+- **With no file, a command works on the package the current folder is in:** the nearest folder, going upward, that holds a `package.ruka`.
+- **With a file, it works on that file alone:** `ruka run notes.ruka`, `ruka test notes.ruka`. A lone file may import `std` and other files by relative path, but no other package.
+- **An argument of `ruka run` that does not end in `.ruka`** names one of the package's programs, when it has more than one.
+- **Everything the tool makes goes in a hidden `.ruka/` folder,** beside the manifest, or in the current folder for a lone file. `ruka build` in the package `shapes` writes `.ruka/build/shapes`; `ruka build notes.ruka` writes `.ruka/build/notes`. Deleting `.ruka/` loses nothing that cannot be made again.
+- **The exit code** is 0 when the command did what it was asked, 1 when the code has errors or a test failed, and 2 when the command itself was wrong. `ruka run` gives the program's own exit code.
+
+## Packages
+
+A package is a folder with a manifest, `package.ruka`, at its top.
+
+### The manifest
+
+The manifest is a Ruka file of `const` declarations, each a literal: a string, a number, a bool, or a record or an array of those. It holds no calls, no imports and no arithmetic. So the tool reads a manifest without running anything, `ruka add` can rewrite it, and the manifest of a fetched package cannot run code.
+
+```ruka
+const name = "shapes"
+const version = "0.1.0"
+
+const program = "src/main.ruka"
+const library = "src/shapes.ruka"
+
+const dependencies = {
+    {name = "geometry", git = "https://example.com/geometry", version = "1.2.0"},
+    {name = "units", path = "../units"}
+}
+```
+
+| Declaration | Holds |
+| --- | --- |
+| `name` | The package's name, which is the name it is imported by and the name of its executable. Required. |
+| `version` | Three numbers, `major.minor.patch`. Required. |
+| `program` | The file a program starts in, which declares `main`. |
+| `programs` | For more than one program, in place of `program`: `{{name = "shapes", file = "src/main.ruka"}, {name = "shapes_check", file = "src/check.ruka"}}`. |
+| `library` | The file whose public declarations another package gets from `@import("shapes")`. |
+| `dependencies` | The packages this one imports. |
+
+No file name is special: a package says where its code starts, and lays out its folders as it likes. A package has a `program`, a `library`, or both. Files within a package import each other by relative path.
+
+### Dependencies
+
+A dependency says where it lives.
+
+- `{name, git, version}` is a git repository. The version is exact, and is the tag `1.2.0` or `v1.2.0` of that repository.
+- `{name, path}` is a folder on this machine, relative to the manifest. It has no version: it is used as it is.
+
+There is no registry. One can be added later as a way to find a package's repository by name, without changing any of this.
+
+**Versions are exact.** A manifest names one version of each dependency, and moving to a newer one is changing the number. There are no ranges and nothing to solve. When two packages of a build ask for different versions of a third, the higher is used if their major versions match, and otherwise the build stops with an error that names both.
+
+**The lock file** is `package.lock.ruka`, beside the manifest. The tool writes it and nobody edits it; it is committed with the code. It lists every package of the build, the dependencies of dependencies included, each with the version used, the git commit that version's tag pointed at, and a checksum of its files. A build that finds a different commit or checksum stops with an error, so every machine builds the same code.
+
+**Fetched packages are shared.** Each version of each package is fetched once, into `~/.ruka/packages/<name>/<version>/`, and used by every project on the machine. A build fetches whatever is missing, so there is no command to install.
+
+### The package commands
+
+- `ruka new shapes` makes the folder `shapes` with a manifest, `src/main.ruka` holding a `main` that prints a line, and a `.gitignore` that leaves out `.ruka/`. `ruka new shapes --library` makes `src/shapes.ruka` in place of a program.
+- `ruka add geometry --git https://example.com/geometry` adds the newest version tagged there, or the one given with `--version 1.2.0`. `ruka add units --path ../units` adds a folder. Both rewrite `dependencies` in the manifest and update the lock file.
+- `ruka remove geometry` takes it out of both.
+
+## Language server
+
+`ruka lsp` serves one package, or one lone file, to an editor. It keeps the scanned, parsed and checked form of each file and redoes only what an edit changes. Its features, in the order the compiler's stages make them possible:
+
+| Feature | Needs |
+| --- | --- |
+| Errors as you type: every error `ruka check` would print, with the same message, place and suggested fix | Scan, Parse, Check |
+| Go to definition, and hover that shows a name's type and doc comment | Check |
+| Find references and rename, across the package | Check |
+| Completion: names in scope, fields and methods after a dot, tags where a variant is expected, named arguments | Check, on a file that may not parse |
+
+Formatting is not a feature, since the tool has no formatter.
 
 ## Repository layout
 
@@ -145,6 +232,19 @@ A variable whose address is taken is kept in memory, not in a register. The size
 - A record laid over memory has the compiler's reordered layout, so it is only laid over memory that Ruka code wrote. A structure from outside is read and written at explicit offsets (see *Values in memory*).
 
 **The interpreter does not implement this layer.** Only the runtime uses it, and the runtime is never interpreted: under the interpreter, allocation and system calls are the interpreter's own. So the bottom of `std` exists twice, once on the interpreter and once on the runtime, behind the same functions.
+
+Those functions are the package `host`, which only the files of `std` may import. `std` itself is written in Ruka on top of it, and is the same source under the interpreter and when compiled.
+
+| Function | Gives |
+| --- | --- |
+| `host.read_text(path)`, `host.read_bytes(path)` | a file as a `string` or a `[..]u8`, or an `err` holding the reason |
+| `host.write_text(path, text)`, `host.write_bytes(path, bytes)` | `ok(void)`, or an `err` holding the reason |
+| `host.write(handle, text)` | prints to standard output (1) or standard error (2) |
+| `host.arguments()` | the program's arguments |
+| `host.exit(code)` | ends the program |
+| `host.check_equal(actual, expected)` | the check behind `std.check.equal` |
+
+The reason for a failure is the string `not_found`, `permission_denied` or `is_directory`, or else what the system said; `std.files` turns it into its `error` variant. `check_equal` is in `host` until generics and interfaces exist to write it in Ruka.
 
 When this layer has been used enough to trust, it is added to the language reference.
 
@@ -356,14 +456,14 @@ Tests are written before the code they cover.
 
 ### Writing tests
 
-A test is a `test` block in the file whose code it checks, so it can use that file's private declarations. Its block is the body of a function returning `!void`: `ok` is a pass and an `err` is a fail. The functions of `std.testing` return results, and each check is followed by `?`.
+A test is a `test` block in the file whose code it checks, so it can use that file's private declarations. Its block is the body of a function returning `!void`: `ok` is a pass and an `err` is a fail. The functions of `std.check` return results, and each check is followed by `?`.
 
 ```ruka
 test "skips a line comment" {
     let tokens = scan("// note\nlet")?
 
-    std.testing.expect_eq(tokens.len(), 1)?
-    std.testing.expect_eq(tokens[0].kind, keyword_let)?
+    std.check.equal(tokens.len(), 1)?
+    std.check.equal(tokens[0].kind, keyword_let)?
 }
 ```
 
@@ -371,7 +471,7 @@ test "skips a line comment" {
 
 ```ruka
 test "multiplication binds tighter than addition" {
-    std.testing.expect_eq(print_tree(parse("1 + 2 * 3")?), "(+ 1 (* 2 3))")?
+    std.check.equal(print_tree(parse("1 + 2 * 3")?), "(+ 1 (* 2 3))")?
 }
 ```
 
@@ -418,11 +518,3 @@ An earlier attempt at this tool started too many processes from its tests and ov
 ### Before self-hosting
 
 Until there is a `ruka` binary, the interpreter runs the tests: it executes `test` blocks in its own single process and prints the same report. The interpreter's own TypeScript code is tested with Bun's test runner, also in one process.
-
-## Open decisions
-
-In the order they block work:
-
-1. Commands and their names.
-2. Packages: the manifest, its name, dependencies, where they are fetched from and stored.
-3. The language server's first features.

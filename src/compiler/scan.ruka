@@ -1,0 +1,913 @@
+/*!
+ * The first stage of the compiler: turns a file's source text into tokens. It works
+ * on one file and knows nothing of any other.
+ *
+ * The scanner never stops at a mistake. It records an error, makes the best token it
+ * can, and carries on, so that one run reports every mistake it can see and the
+ * parser always has tokens to read.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const error = @import("error.ruka")
+const token = @import("token.ruka")
+
+/** What scanning a file gives: its tokens, the last of which is `end`, and its errors. */
+const scanned = record {
+    tokens: [..]token.t,
+    errors: [..]error.t
+}
+
+/**
+ * What the scanner is inside, apart from plain code. Text inside a string is read by
+ * different rules from code, and code inside a string's braces ends at the brace that
+ * closes it.
+ *
+ * - `text`: the text of an ordinary string.
+ * - `code`: code in a string's braces, with how many braces it has opened and not closed.
+ * - `multiline_line`: a line of a multiline string.
+ * - `multiline_gap`: between two lines of a multiline string, with whether a line has
+ *   been read, since the next one is then joined to it by a line break.
+ */
+const context = variant {
+    text,
+    code: int,
+    multiline_line,
+    multiline_gap: bool
+}
+
+/** Everything the scanner changes as it goes. */
+const scanner = record {
+    source: string,
+    position: int,
+    tokens: [..]token.t,
+    errors: [..]error.t,
+    contexts: [..]context,
+    /// Whether a token has yet to be found on the current line.
+    line_is_empty: bool
+}
+
+/** Turns `source` into tokens. */
+const scan = (source: string): scanned {
+    var state = scanner {
+        source,
+        position = 0,
+        tokens = {},
+        errors = {},
+        contexts = {},
+        line_is_empty = true
+    }
+
+    while (state.position < source.len()) {
+        match (state.innermost()) {
+            some(text) => state.scan_text(),
+            some(multiline_line) => state.scan_multiline_line(),
+            some(multiline_gap(has_line)) => state.scan_multiline_gap(has_line),
+            else => state.scan_code()
+        }
+    }
+
+    state.report_unclosed()
+
+    state.add_token(end, state.position)
+
+    {tokens = state.tokens, errors = state.errors}
+}
+
+/** Whether `byte` can start a name. */
+const is_letter = (byte: u8): bool {
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or byte == '_'
+}
+
+/** Whether `byte` is a decimal digit. */
+const is_digit = (byte: u8): bool {
+    byte >= '0' and byte <= '9'
+}
+
+/** Whether `byte` is a digit of a number written in `base`, which is 2, 8, 10 or 16. */
+const is_digit_of = (byte: u8, base: int): bool {
+    if (base == 16) {
+        let is_small = byte >= 'a' and byte <= 'f'
+        let is_capital = byte >= 'A' and byte <= 'F'
+
+        return is_digit(byte) or is_small or is_capital
+    }
+
+    if (base == 8) return byte >= '0' and byte <= '7'
+    if (base == 2) return byte == '0' or byte == '1'
+
+    is_digit(byte)
+}
+
+/** How many bytes the UTF-8 character that starts with `first` takes up. */
+const character_length = (first: u8): int {
+    if (first < 0x80) return 1
+    if (first < 0xE0) return 2
+    if (first < 0xF0) return 3
+
+    4
+}
+
+/** The byte `ahead` places past the scanner's position, or 0 past the end of the text. */
+const peek (self: scanner) = (ahead: int): u8 {
+    let index = self.position + ahead
+    if (index >= self.source.len()) return 0
+
+    self.source[index]
+}
+
+/** Whether the text at the scanner's position starts with `expected`. */
+const is_at (self: scanner) = (expected: string): bool {
+    for (index in 0..expected.len()) {
+        if (self.peek(index) != expected[index]) return false
+    }
+
+    true
+}
+
+/** The innermost thing the scanner is inside, or `none` in plain code. */
+const innermost (self: scanner) = (): ?context {
+    let depth = self.contexts.len()
+    if (depth == 0) return none
+
+    some(self.contexts[depth - 1])
+}
+
+/** Reports whatever was still open when the text ran out. */
+const report_unclosed (var self: scanner) = () {
+    let message = match (self.innermost()) {
+        none => return,
+        some(multiline_line) => "this multiline string is not closed",
+        some(multiline_gap(has_line)) => "this multiline string is not closed",
+        else => "this string is not closed"
+    }
+
+    self.add_error(message, self.position, self.position)
+}
+
+/** Adds a token that runs from `start` to the scanner's position. */
+const add_token (var self: scanner) = (kind: token.kind, start: int) {
+    self.tokens.push({
+        kind,
+        start = @cast(start),
+        length = @cast(self.position - start),
+        starts_line = self.line_is_empty
+    })
+
+    self.line_is_empty = false
+}
+
+/** Records a mistake in the text from `start` up to `end`. */
+const add_error (var self: scanner) = (message: string, start: int, end: int) {
+    self.errors.push(error.t.new(message, start, end))
+}
+
+/** Reads the next thing in code: a token, or space or a comment, which give none. */
+const scan_code (var self: scanner) = () {
+    let start = self.position
+    let byte = self.peek(0)
+
+    if (byte == '\n') {
+        self.scan_line_break()
+    } else if (byte == ' ' or byte == '\t' or byte == '\r') {
+        self.position = self.position + 1
+    } else if (self.is_at("//")) {
+        self.skip_line_comment()
+    } else if (self.is_at("/*")) {
+        self.skip_block_comment()
+    } else if (is_letter(byte)) {
+        self.scan_name()
+    } else if (is_digit(byte)) {
+        self.scan_number()
+    } else if (byte == '@') {
+        self.scan_prelude_name()
+    } else if (byte == '\'') {
+        self.scan_rune()
+    } else if (byte == '"') {
+        self.position = self.position + 1
+        self.add_token(string_start, start)
+        self.contexts.push(text)
+    } else if (self.is_at("|\"")) {
+        self.scan_multiline_start()
+    } else {
+        self.scan_operator()
+    }
+}
+
+/**
+ * Passes a line break in code. Code inside a string's braces has to close on the line
+ * it opened on, so a line break there ends the string with an error.
+ */
+const scan_line_break (var self: scanner) = () {
+    if (self.contexts.len() > 0) {
+        self.add_error("this string is not closed", self.position, self.position)
+        self.contexts.clear()
+    }
+
+    self.position = self.position + 1
+    self.line_is_empty = true
+}
+
+/** Skips a comment that runs to the end of its line. */
+const skip_line_comment (var self: scanner) = () {
+    while (self.position < self.source.len() and self.peek(0) != '\n') {
+        self.position = self.position + 1
+    }
+}
+
+/** Skips a block comment, and the block comments inside it. */
+const skip_block_comment (var self: scanner) = () {
+    let start = self.position
+    var depth = 0
+
+    while (self.position < self.source.len()) {
+        if (self.is_at("/*")) {
+            depth = depth + 1
+            self.position = self.position + 2
+        } else if (self.is_at("*/")) {
+            depth = depth - 1
+            self.position = self.position + 2
+
+            if (depth == 0) return
+        } else {
+            self.position = self.position + 1
+        }
+    }
+
+    self.add_error("this comment is not closed", start, start + 2)
+}
+
+/** Moves past the letters, digits and underscores of a name. */
+const skip_name (var self: scanner) = () {
+    while (is_letter(self.peek(0)) or is_digit(self.peek(0))) {
+        self.position = self.position + 1
+    }
+}
+
+/** Reads a name or a keyword. */
+const scan_name (var self: scanner) = () {
+    let start = self.position
+
+    self.skip_name()
+
+    let spelled = self.source[start..self.position]
+
+    self.add_token(token.keyword(spelled) or name, start)
+}
+
+/** Reads a name of the prelude, which starts with `@`. */
+const scan_prelude_name (var self: scanner) = () {
+    let start = self.position
+
+    self.position = self.position + 1
+
+    if (not is_letter(self.peek(0))) {
+        self.add_error("a name is expected after @", start, self.position)
+
+        return
+    }
+
+    self.skip_name()
+    self.add_token(prelude_name, start)
+}
+
+/**
+ * Moves past a run of digits of `base`, in which single underscores may separate
+ * digits. Gives whether there was at least one digit.
+ */
+const skip_digits (var self: scanner) = (base: int): bool {
+    let start = self.position
+
+    while (true) {
+        let byte = self.peek(0)
+        let is_separator =
+            byte == '_' and self.position > start and is_digit_of(self.peek(1), base)
+
+        if (not is_digit_of(byte, base) and not is_separator) break
+
+        self.position = self.position + 1
+    }
+
+    self.position > start
+}
+
+/** Whether an exponent starts at the scanner's position: `e`, an optional sign, a digit. */
+const is_at_exponent (self: scanner) = (): bool {
+    let letter = self.peek(0)
+    if (letter != 'e' and letter != 'E') return false
+
+    let sign = self.peek(1)
+    let has_sign = sign == '+' or sign == '-'
+
+    is_digit(self.peek(if (has_sign) 2 else 1))
+}
+
+/** Reads an integer or a float. */
+const scan_number (var self: scanner) = () {
+    let start = self.position
+
+    var kind: token.kind = integer_literal
+    var is_valid = true
+
+    if (self.is_at("0x")) {
+        self.position = self.position + 2
+        is_valid = self.skip_digits(16)
+    } else if (self.is_at("0o")) {
+        self.position = self.position + 2
+        is_valid = self.skip_digits(8)
+    } else if (self.is_at("0b")) {
+        self.position = self.position + 2
+        is_valid = self.skip_digits(2)
+    } else {
+        self.skip_digits(10)
+
+        // A dot is a fraction only with a digit after it: `0..10` is a range and
+        // `1.max` is a method.
+        if (self.peek(0) == '.' and is_digit(self.peek(1))) {
+            kind = float_literal
+            self.position = self.position + 1
+            self.skip_digits(10)
+        }
+
+        if (self.is_at_exponent()) {
+            kind = float_literal
+            self.position = self.position + 1
+
+            if (self.peek(0) == '+' or self.peek(0) == '-') {
+                self.position = self.position + 1
+            }
+
+            self.skip_digits(10)
+        }
+    }
+
+    // Anything that could continue a name or a number here is part of a wrong one.
+    let end = self.position
+
+    self.skip_name()
+
+    if (not is_valid or self.position > end) {
+        self.add_error("this is not a number", start, self.position)
+    }
+
+    self.add_token(kind, start)
+}
+
+/**
+ * The length of the escape at the scanner's position, which holds a backslash, or
+ * `none` when it is not an escape. `\{` and `\}` are escapes only inside a string.
+ */
+const escape_length (self: scanner) = (is_in_string: bool): ?int {
+    let letter = self.peek(1)
+
+    let is_simple =
+        letter == 'n' or letter == 't' or letter == 'r' or letter == '0' or
+        letter == '\\' or letter == '\'' or letter == '"'
+
+    if (is_simple) return some(2)
+    if (is_in_string and (letter == '{' or letter == '}')) return some(2)
+    if (letter != 'u' or self.peek(2) != '{') return none
+
+    // `\u{…}` holds one to six hex digits that name a character.
+    var digits = 0
+    var code_point = 0
+
+    while (is_digit_of(self.peek(3 + digits), 16)) {
+        let digit = self.peek(3 + digits)
+
+        let value: int =
+            if (is_digit(digit)) digit - '0'
+            else if (digit >= 'a') digit - 'a' + 10
+            else digit - 'A' + 10
+
+        code_point = code_point * 16 + value
+        digits = digits + 1
+
+        if (digits > 6) return none
+    }
+
+    if (digits == 0 or self.peek(3 + digits) != '}') return none
+
+    let is_surrogate = code_point >= 0xD800 and code_point <= 0xDFFF
+    if (code_point > 0x10FFFF or is_surrogate) return none
+
+    some(digits + 4)
+}
+
+/** Reads a rune: one character or one escape between single quotes. */
+const scan_rune (var self: scanner) = () {
+    let start = self.position
+
+    self.position = self.position + 1
+
+    var character_count = 0
+    var has_bad_escape = false
+
+    while (self.position < self.source.len()) {
+        let byte = self.peek(0)
+        if (byte == '\'' or byte == '\n') break
+
+        if (byte == '\\') {
+            // A bad escape is passed as the backslash and the character after it,
+            // so that a quote after a backslash does not end the rune early.
+            let length = self.escape_length(false) or 2
+
+            if (self.escape_length(false) == none) {
+                has_bad_escape = true
+            }
+
+            self.position = self.position + length
+        } else {
+            self.position = self.position + character_length(byte)
+        }
+
+        character_count = character_count + 1
+    }
+
+    if (self.peek(0) != '\'') {
+        self.add_error("this rune is not closed", start, self.position)
+        self.add_token(rune_literal, start)
+
+        return
+    }
+
+    self.position = self.position + 1
+
+    if (has_bad_escape) {
+        self.add_error("this is not an escape", start, self.position)
+    } else if (character_count != 1) {
+        self.add_error("a rune holds exactly one character", start, self.position)
+    }
+
+    self.add_token(rune_literal, start)
+}
+
+/** Reads an operator or a piece of punctuation, keeping count of a string's braces. */
+const scan_operator (var self: scanner) = () {
+    let start = self.position
+
+    for (operator in token.operators) {
+        if (not self.is_at(operator.text)) continue
+
+        self.position = self.position + operator.text.len()
+        self.add_operator(operator.kind, start)
+
+        return
+    }
+
+    self.position = self.position + character_length(self.peek(0))
+
+    let character = self.source[start..self.position]
+
+    self.add_error("unexpected character: {character}", start, self.position)
+}
+
+/**
+ * Adds the token of an operator. Inside a string's braces, a `}` that closes no brace
+ * of the code ends the code, and every other brace is counted.
+ */
+const add_operator (var self: scanner) = (kind: token.kind, start: int) {
+    let depth = self.contexts.len()
+
+    if (depth == 0) {
+        self.add_token(kind, start)
+
+        return
+    }
+
+    let open_braces = match (self.contexts[depth - 1]) {
+        code(count) => count,
+        text => 0
+    }
+
+    if (kind == right_brace and open_braces == 0) {
+        self.contexts.pop()
+        self.add_token(interpolation_end, start)
+
+        return
+    }
+
+    if (kind == left_brace) {
+        self.contexts[depth - 1] = code(open_braces + 1)
+    }
+
+    if (kind == right_brace) {
+        self.contexts[depth - 1] = code(open_braces - 1)
+    }
+
+    self.add_token(kind, start)
+}
+
+/**
+ * Reads text inside a string up to something that is not text: the start of code in
+ * braces, the end of the line, or for an ordinary string the quote that ends it. Adds
+ * the token for the text if there was any.
+ */
+const scan_text_run (var self: scanner) = (stops_at_quote: bool) {
+    let start = self.position
+
+    while (self.position < self.source.len()) {
+        let byte = self.peek(0)
+        if (byte == '\n' or byte == '{') break
+        if (byte == '"' and stops_at_quote) break
+
+        // A file saved with Windows line endings has a carriage return before each
+        // line break, which is part of the break and not of the text.
+        if (byte == '\r' and self.peek(1) == '\n') break
+
+        if (byte == '\\') {
+            let length = self.escape_length(true) or 2
+
+            if (self.escape_length(true) == none) {
+                self.add_error("this is not an escape", self.position, self.position + 2)
+            }
+
+            self.position = self.position + length
+
+            continue
+        }
+
+        if (byte == '}') {
+            self.add_error(
+                "write \\\} for a brace in a string",
+                self.position,
+                self.position + 1
+            )
+        }
+
+        self.position = self.position + 1
+    }
+
+    if (self.position > start) {
+        self.add_token(string_text, start)
+    }
+}
+
+/** Starts the code inside a string's braces. */
+const scan_interpolation_start (var self: scanner) = () {
+    let start = self.position
+
+    self.position = self.position + 1
+    self.add_token(interpolation_start, start)
+    self.contexts.push(code(0))
+}
+
+/** Reads the next part of an ordinary string. */
+const scan_text (var self: scanner) = () {
+    self.scan_text_run(true)
+
+    let start = self.position
+    let byte = self.peek(0)
+
+    if (byte == '"') {
+        self.position = self.position + 1
+        self.contexts.pop()
+        self.add_token(string_end, start)
+    } else if (byte == '{') {
+        self.scan_interpolation_start()
+    } else {
+        self.add_error("this string is not closed", start, start)
+        self.contexts.pop()
+    }
+}
+
+/** Reads the `|"` that opens a multiline string. Its text starts on the next line. */
+const scan_multiline_start (var self: scanner) = () {
+    let start = self.position
+
+    self.position = self.position + 2
+    self.add_token(multiline_start, start)
+
+    let rest_start = self.position
+    var has_text = false
+
+    while (self.position < self.source.len() and self.peek(0) != '\n') {
+        let byte = self.peek(0)
+
+        if (byte != ' ' and byte != '\t' and byte != '\r') {
+            has_text = true
+        }
+
+        self.position = self.position + 1
+    }
+
+    if (has_text) {
+        self.add_error(
+            "the text of a multiline string starts on the next line",
+            rest_start,
+            self.position
+        )
+    }
+
+    self.contexts.push(multiline_gap(false))
+}
+
+/** Reads the next part of a line of a multiline string, in which a quote is text. */
+const scan_multiline_line (var self: scanner) = () {
+    self.scan_text_run(false)
+
+    if (self.peek(0) == '{') {
+        self.scan_interpolation_start()
+    } else {
+        self.contexts[self.contexts.len() - 1] = multiline_gap(true)
+    }
+}
+
+/**
+ * Passes from the end of one line of a multiline string to the text of the next. Each
+ * line starts with a bar, and a line that starts with `|"` closes the string. The line
+ * break between two lines of text is given as text of its own, once the second line is
+ * known to exist.
+ */
+const scan_multiline_gap (var self: scanner) = (has_line: bool) {
+    if (self.peek(0) == '\r') {
+        self.position = self.position + 1
+    }
+
+    let line_break = self.position
+
+    if (self.peek(0) == '\n') {
+        self.position = self.position + 1
+        self.line_is_empty = true
+    }
+
+    while (self.peek(0) == ' ' or self.peek(0) == '\t') {
+        self.position = self.position + 1
+    }
+
+    let start = self.position
+
+    if (self.is_at("|\"")) {
+        self.position = self.position + 2
+        self.contexts.pop()
+        self.add_token(multiline_end, start)
+
+        return
+    }
+
+    if (self.peek(0) != '|') {
+        self.add_error("this multiline string is not closed", start, start)
+        self.contexts.pop()
+
+        return
+    }
+
+    if (has_line) {
+        self.tokens.push({
+            kind = string_text,
+            start = @cast(line_break),
+            length = 1,
+            starts_line = false
+        })
+    }
+
+    self.position = self.position + 1
+
+    // One space after the bar belongs to the bar, not to the text.
+    if (self.peek(0) == ' ') {
+        self.position = self.position + 1
+    }
+
+    self.contexts[self.contexts.len() - 1] = multiline_line
+}
+
+/** The kinds of the tokens of `source`, without the final `end`, as text. */
+private kinds = (source: string): string {
+    let tokens = scan(source).tokens
+    var listed = ""
+
+    for (index in 0..tokens.len() - 1) {
+        if (index > 0) {
+            listed = listed + " "
+        }
+
+        listed = listed + "{tokens[index].kind}"
+    }
+
+    listed
+}
+
+/** The message of each error found in `source`, one to a line. */
+private messages = (source: string): string {
+    var listed = ""
+
+    for (found in scan(source).errors) {
+        listed = listed + "{found.message}\n"
+    }
+
+    listed
+}
+
+test "the last token is always end" {
+    std.check.equal(kinds(""), "")?
+    std.check.equal(scan("").tokens.len(), 1)?
+    std.check.equal(scan("a").tokens[1].kind, token.kind.end)?
+}
+
+test "a name is letters, digits and underscores" {
+    std.check.equal(kinds("total _unused item_2 _"), "name name name name")?
+}
+
+test "a keyword is its own kind" {
+    std.check.equal(kinds("const let iffy if"), "keyword_const keyword_let name keyword_if")?
+}
+
+test "a prelude name starts with @" {
+    std.check.equal(kinds("@println @cast"), "prelude_name prelude_name")?
+    std.check.equal(messages("@ 1"), "a name is expected after @\n")?
+}
+
+test "a token knows where it is and how long" {
+    let tokens = scan("let total").tokens
+
+    std.check.equal(tokens[1].start, 4)?
+    std.check.equal(tokens[1].length, 5)?
+}
+
+test "a token knows whether it starts its line" {
+    let tokens = scan("a b\n  c").tokens
+
+    std.check.equal(tokens[0].starts_line, true)?
+    std.check.equal(tokens[1].starts_line, false)?
+    std.check.equal(tokens[2].starts_line, true)?
+}
+
+test "integers in every base" {
+    std.check.equal(kinds("42 1_000 0xFF_80 0o755 0b1010"), "integer_literal integer_literal integer_literal integer_literal integer_literal")?
+    std.check.equal(messages("42 1_000 0xFF_80 0o755 0b1010"), "")?
+}
+
+test "floats have a fraction, an exponent, or both" {
+    std.check.equal(kinds("0.5 6.022e23 1e-9"), "float_literal float_literal float_literal")?
+}
+
+test "a dot after a number is a fraction only before a digit" {
+    std.check.equal(kinds("0..10"), "integer_literal range_exclusive integer_literal")?
+    std.check.equal(kinds("1.max"), "integer_literal dot name")?
+}
+
+test "a number that runs into letters is not a number" {
+    std.check.equal(messages("12abc"), "this is not a number\n")?
+    std.check.equal(messages("0x"), "this is not a number\n")?
+    std.check.equal(messages("0b12"), "this is not a number\n")?
+    std.check.equal(kinds("12abc"), "integer_literal")?
+}
+
+test "a rune is one character or one escape" {
+    std.check.equal(kinds("'a' '\\n' '\\'' '\\u\{1F600\}' 'é'"), "rune_literal rune_literal rune_literal rune_literal rune_literal")?
+    std.check.equal(messages("'a' '\\n' '\\'' '\\u\{1F600\}' 'é'"), "")?
+}
+
+test "the mistakes of a rune" {
+    std.check.equal(messages("'ab'"), "a rune holds exactly one character\n")?
+    std.check.equal(messages("''"), "a rune holds exactly one character\n")?
+    std.check.equal(messages("'\\q'"), "this is not an escape\n")?
+    std.check.equal(messages("'\\u\{D800\}'"), "this is not an escape\n")?
+    std.check.equal(messages("'a"), "this rune is not closed\n")?
+}
+
+test "the longest operator that fits is the one read" {
+    std.check.equal(kinds("..= .. ."), "range_inclusive range_exclusive dot")?
+    std.check.equal(kinds("a|>b"), "name pipe name")?
+    std.check.equal(kinds("+% ** => -> !="), "plus_wrap star_star fat_arrow arrow bang_equal")?
+}
+
+test "punctuation" {
+    std.check.equal(
+        kinds("( ) [ ] \{ \} , :"),
+        "left_parenthesis right_parenthesis left_bracket right_bracket left_brace right_brace comma colon"
+    )?
+}
+
+test "comments give no tokens" {
+    std.check.equal(kinds("a // b c\nd"), "name name")?
+    std.check.equal(kinds("a /* b */ c"), "name name")?
+    std.check.equal(kinds("/** doc */ a /*! file */"), "name")?
+}
+
+test "block comments nest" {
+    std.check.equal(kinds("a /* b /* c */ d */ e"), "name name")?
+    std.check.equal(messages("a /* b /* c */ d"), "this comment is not closed\n")?
+}
+
+test "a string is its start, its text and its end" {
+    std.check.equal(kinds("\"hello\""), "string_start string_text string_end")?
+    std.check.equal(kinds("\"\""), "string_start string_end")?
+    std.check.equal(kinds("\"a // not a comment\""), "string_start string_text string_end")?
+}
+
+test "code in a string's braces is scanned as code" {
+    std.check.equal(
+        kinds("\"a \{b + 1\} c\""),
+        "string_start string_text interpolation_start name plus integer_literal interpolation_end string_text string_end"
+    )?
+}
+
+test "braces inside a string's code are counted" {
+    std.check.equal(
+        kinds("\"\{point \{x = 1\}\}\""),
+        "string_start interpolation_start name left_brace name equal integer_literal right_brace interpolation_end string_end"
+    )?
+}
+
+test "a string inside a string's code" {
+    std.check.equal(
+        kinds("\"\{\"in\"\}\""),
+        "string_start interpolation_start string_start string_text string_end interpolation_end string_end"
+    )?
+}
+
+test "escapes in a string" {
+    std.check.equal(messages("\"a\\n\\\{b\\\}\\\"\""), "")?
+    std.check.equal(kinds("\"a\\\"b\""), "string_start string_text string_end")?
+    std.check.equal(messages("\"\\q\""), "this is not an escape\n")?
+    std.check.equal(messages("\"a \} b\""), "write \\\} for a brace in a string\n")?
+}
+
+test "a string that is not closed" {
+    std.check.equal(messages("\"abc"), "this string is not closed\n")?
+    std.check.equal(messages("\"abc\nlet"), "this string is not closed\n")?
+    std.check.equal(kinds("\"abc\nlet"), "string_start string_text keyword_let")?
+    std.check.equal(messages("\"a \{b\n\""), "this string is not closed\nthis string is not closed\n")?
+}
+
+test "a character that starts nothing" {
+    std.check.equal(messages("a # b"), "unexpected character: #\n")?
+    std.check.equal(messages("a é b"), "unexpected character: é\n")?
+    std.check.equal(kinds("a # b"), "name name")?
+}
+
+test "an error says where it is" {
+    let found = scan("let 12abc").errors[0]
+
+    std.check.equal(found.start, 4)?
+    std.check.equal(found.length, 5)?
+    std.check.equal(found.help, none)?
+}
+
+/** The text of each token of `source`, without the final `end`, between commas. */
+private texts = (source: string): string {
+    let tokens = scan(source).tokens
+    var listed = ""
+
+    for (index in 0..tokens.len() - 1) {
+        let start = tokens[index].start
+        let end = start + tokens[index].length
+
+        if (index > 0) {
+            listed = listed + ","
+        }
+
+        listed = listed + source[start..end]
+    }
+
+    listed
+}
+
+test "a multiline string is its lines, with the line breaks between" {
+    let source = "|\"\n    | one\n    | two\n    |\""
+
+    std.check.equal(
+        kinds(source),
+        "multiline_start string_text string_text string_text multiline_end"
+    )?
+    std.check.equal(texts(source), "|\",one,\n,two,|\"")?
+    std.check.equal(messages(source), "")?
+}
+
+test "only one space after the bar is dropped" {
+    std.check.equal(texts("|\"\n|   indented\n|\""), "|\",  indented,|\"")?
+}
+
+test "an empty line of a multiline string is kept" {
+    std.check.equal(texts("|\"\n| one\n|\n| two\n|\""), "|\",one,\n,\n,two,|\"")?
+}
+
+test "in a multiline string braces hold code and quotes are text" {
+    std.check.equal(
+        kinds("|\"\n| say \"\{word\}\" twice\n|\""),
+        "multiline_start string_text interpolation_start name interpolation_end string_text multiline_end"
+    )?
+}
+
+test "code follows a multiline string" {
+    std.check.equal(
+        kinds("let text =\n    |\"\n    | one\n    |\"\nlet"),
+        "keyword_let name equal multiline_start string_text multiline_end keyword_let"
+    )?
+}
+
+test "a multiline string that is not closed" {
+    std.check.equal(messages("|\"\n| one\nlet"), "this multiline string is not closed\n")?
+    std.check.equal(messages("|\"\n| one"), "this multiline string is not closed\n")?
+    std.check.equal(kinds("|\"\n| one\nlet"), "multiline_start string_text keyword_let")?
+}
+
+test "text after the opening of a multiline string is an error" {
+    std.check.equal(
+        messages("|\" one\n|\""),
+        "the text of a multiline string starts on the next line\n"
+    )?
+}

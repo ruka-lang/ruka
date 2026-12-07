@@ -460,7 +460,7 @@ A `move` parameter or receiver consumes its argument: the caller's variable cann
 const close (move self) = () { ... }
 const consume = (move buf: [..]u8) { ... }
 
-let f = std.fs.open(path)!
+let f = std.files.open(path)!
 f.close()
 
 // error: f was moved by close
@@ -729,9 +729,9 @@ defer {
 
 ```ruka
 const save = (path: string, data: string): !void {
-    let file = std.fs.create(path)?
+    let file = std.files.create(path)?
     defer file.close()
-    errdefer std.fs.remove(path)
+    errdefer std.files.remove(path)
     file.write(data)?
 }
 ```
@@ -1215,7 +1215,7 @@ A function returning `!void` that reaches its end returns `ok(void)`; it does no
 Postfix `?` unwraps a value or returns early: from a `!T` it returns the `err`, and from a `?T` it returns `none` (in a function returning an option). When the caller's error type differs, `?` converts the error through its `cast` method; if there is no conversion it is a compile error suggesting `catch`.
 
 ```ruka
-let text = std.fs.open(path)?.read_all()?
+let text = std.files.open(path)?.read_all()?
 ```
 
 ### Unused results
@@ -1224,9 +1224,9 @@ A result that is not used is a compile error, so a failure cannot be dropped by 
 
 ```ruka
 // error: this result is not used
-std.fs.remove(path)
+std.files.remove(path)
 
-let _ = std.fs.remove(path)
+let _ = std.files.remove(path)
 ```
 
 ### Fallbacks
@@ -1575,29 +1575,34 @@ Files may import each other in cycles; only a definition that depends on itself 
 
 ### Packages
 
-A package is a directory with a `package.ruka` manifest, a compile-time record literal:
+A package is a directory with a manifest, `package.ruka`, at its top. The manifest is a Ruka file of `const` declarations, each a literal: it holds no calls, no imports and no arithmetic, so it is read without being run.
 
 ```ruka
-{
-    name = "shapes",
-    version = "0.1.0",
-    dependencies = {
-        {name = "geometry", version = "1.2"}
-    }
+const name = "shapes"
+const version = "0.1.0"
+
+const program = "src/main.ruka"
+const library = "src/shapes.ruka"
+
+const dependencies = {
+    {name = "geometry", git = "https://example.com/geometry", version = "1.2.0"},
+    {name = "units", path = "../units"}
 }
 ```
 
-A library's entry file is `src/lib.ruka`; an executable's is `src/main.ruka`. A package may have both, plus extra executables in `src/bin/`. Other packages can only `@import("shapes")`, which returns `lib.ruka`'s public declarations; files within a package import each other by relative path.
+`program` is the file a program starts in, which declares `main`, and `library` is the file other packages see; a package has either or both, and no file name is special. Another package writes `@import("shapes")`, which returns the public declarations of the library file. Files within a package import each other by relative path.
+
+A dependency is a git repository at an exact version, or a folder by its path. The full rules for manifests, versions and the lock file are in the [toolchain document](toolchain.md#packages).
 
 `main` returns `void` or `!void`. An error returned from `main` is printed and the program exits with code 1.
 
-Packages are managed with the `ruka` tool: `ruka new`, `ruka add`, `ruka build`, `ruka run`, `ruka test`.
+Packages are worked on with the `ruka` tool: `ruka new`, `ruka add`, `ruka remove`, `ruka build`, `ruka run`, `ruka check`, `ruka test`.
 
 ## Tests
 
 A test is a description and a block. Tests are compiled only in debug and test builds. A test sits in the file whose code it checks, and can use that file's private declarations.
 
-A test's block is the body of a function that returns `!void`, with `ok` supplied at its end: the test passes when it returns `ok` and fails when it returns an `err`. The functions of `std.testing` return results, so each check is followed by `?` and a test stops at its first failed check.
+A test's block is the body of a function that returns `!void`, with `ok` supplied at its end: the test passes when it returns `ok` and fails when it returns an `err`. The functions of `std.check` return results, so each check is followed by `?` and a test stops at its first failed check.
 
 ```ruka
 const std = @import("std")
@@ -1607,8 +1612,8 @@ const add = (a: int, b: int) {
 }
 
 test "add combines two numbers" {
-    std.testing.expect_eq(add(1, 2), 3)?
-    std.testing.expect_eq(add(0, 0), 0)?
+    std.check.equal(add(1, 2), 3)?
+    std.check.equal(add(0, 0), 0)?
 }
 ```
 
@@ -1650,7 +1655,52 @@ The **standard library** is the package `std`. It is imported like any other pac
 const std = @import("std")
 ```
 
-It holds everything that is not in the prelude, including `std.io`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.fs`, and `std.testing`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
+It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
+
+### Files, streams, and the process
+
+The parts of `std` that reach outside the program:
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.files.read(path)` | `string!std.files.error` | the text of a file, which must be UTF-8 |
+| `std.files.read_bytes(path)` | `[..]u8!std.files.error` | the bytes of a file |
+| `std.files.write(path, text)` | `void!std.files.error` | makes the file hold `text`, replacing what it held |
+| `std.files.write_bytes(path, bytes)` | `void!std.files.error` | the same, from a `[]u8` |
+| `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
+| `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `@print` and `@println` do |
+| `std.process.arguments()` | `[]string` | what follows the program's name on the command line |
+| `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
+
+`std.files.error` says why a file operation failed:
+
+```ruka
+const error = variant {
+    not_found,
+    permission_denied,
+    is_directory,
+    other: string
+}
+```
+
+`other` holds what the system said. Text that is not UTF-8 is an `other` error from `read`, never a damaged string.
+
+```ruka
+const main = (): !void {
+    let arguments = std.process.arguments()
+
+    if (arguments.len() != 1) {
+        std.console.error.println("usage: count <file>")
+        std.process.exit(2)
+    }
+
+    let text = std.files.read(arguments[0])?
+
+    @println("{text.len()} bytes")
+}
+```
+
+A program that ends by reaching the end of `main` exits with code 0. Files that are read or written in pieces, through a handle that is opened and closed, are a later addition.
 
 ## Extensions
 

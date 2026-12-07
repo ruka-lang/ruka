@@ -6,14 +6,23 @@
  */
 
 import { expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { run, usage } from "./main.ts";
+import { scan } from "./source/scan.ts";
 
 /** Runs the command line and gathers what it would have printed. */
 function capture(commandArguments: string[]) {
 	const lines: string[] = [];
-	const exitCode = run(commandArguments, (line) => lines.push(line));
+	const errorLines: string[] = [];
+	const exitCode = run(
+		commandArguments,
+		(line) => lines.push(line),
+		(line) => errorLines.push(line)
+	);
 
-	return { exitCode, output: lines.join("\n") };
+	return { exitCode, output: lines.join("\n"), errors: errorLines.join("\n") };
 }
 
 test("prints the usage and fails when no command is given", () => {
@@ -101,4 +110,69 @@ test("runs a program made of several files", () => {
 
 	expect(result.output).toBe("(6.0, 8.0)\n100.0");
 	expect(result.exitCode).toBe(0);
+});
+
+test("a program reads the file it is given and writes a changed copy", () => {
+	const folder = mkdtempSync(join(tmpdir(), "ruka-"));
+	const input = join(folder, "notes.txt");
+	const program = new URL("./fixtures/shout/main.ruka", import.meta.url).pathname;
+
+	try {
+		writeFileSync(input, "hello, ruka\n");
+
+		const result = capture(["run", program, "--", input]);
+
+		expect(result.output).toBe(`wrote ${input}.loud`);
+		expect(result.exitCode).toBe(0);
+		expect(readFileSync(`${input}.loud`, "utf8")).toBe("HELLO, RUKA\n");
+	} finally {
+		rmSync(folder, { recursive: true });
+	}
+});
+
+test("a program's exit code and what it writes to standard error come through", () => {
+	const program = new URL("./fixtures/shout/main.ruka", import.meta.url).pathname;
+	const result = capture(["run", program]);
+
+	expect(result.errors).toBe("usage: shout <file>");
+	expect(result.output).toBe("");
+	expect(result.exitCode).toBe(2);
+});
+
+test("the tool's own scanner finds the tokens this interpreter's scanner finds", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+
+	for (const file of ["../src/compiler/scan.ruka", "./fixtures/strings.ruka"]) {
+		const scanned = new URL(file, import.meta.url).pathname;
+		const result = capture(["run", tool, "--", scanned]);
+		const source = readFileSync(scanned, "utf8");
+
+		// The tool counts in bytes, and this interpreter's scanner in the units of a
+		// JavaScript string, so each of its positions is turned into a byte offset.
+		const byteOffsets: number[] = [];
+		let bytes = 0;
+
+		for (const character of source) {
+			// A character outside the basic plane takes two units of the string.
+			for (let unit = 0; unit < character.length; unit++) byteOffsets.push(bytes);
+
+			bytes += Buffer.byteLength(character);
+		}
+
+		byteOffsets.push(bytes);
+
+		const found = result.output.split("\n").map((line) => Number(line.split(" ")[0]));
+		const expected = scan(source).tokens.map((token) => byteOffsets[token.start]!);
+
+		expect(result.exitCode).toBe(0);
+		expect(found).toEqual(expected);
+	}
+});
+
+test("the tool says how it is used when it is given no file", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const result = capture(["run", tool]);
+
+	expect(result.errors).toBe("usage: ruka <file>");
+	expect(result.exitCode).toBe(2);
 });

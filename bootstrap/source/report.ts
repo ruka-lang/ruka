@@ -11,7 +11,12 @@ import { join, relative } from "node:path";
 import { loadTests } from "./interpret.ts";
 
 /** The folders of a project that hold code with tests, in the order they are reported. */
-const roots = ["src", "tests"];
+const roots = [
+	{ folder: "src", sections: [] },
+	{ folder: "tests", sections: [] },
+	// The tests of `std` are set apart from those of the tool, under their own heading.
+	{ folder: "std", sections: ["std"] }
+];
 
 /** How many steps and milliseconds one test may take, unless told otherwise. */
 const testStepLimit = 5_000_000;
@@ -98,12 +103,12 @@ export function runTests(run: TestRun): Summary {
 	};
 
 	for (const root of roots) {
-		for (const file of findFiles(join(run.project, root))) {
-			const sections = file.slice(0, -".ruka".length).split("/");
+		for (const file of findFiles(join(run.project, root.folder))) {
+			const sections = [...root.sections, ...file.slice(0, -".ruka".length).split("/")];
 			const isWanted = wanted.every((section, depth) => sections[depth] === section);
 			if (!isWanted) continue;
 
-			const absolute = join(run.project, root, file);
+			const absolute = join(run.project, root.folder, file);
 			const source = readFileSync(absolute, "utf8");
 			const loaded = loadTests(source, { ...limits, path: absolute, read: readSource });
 			const [fileError] = loaded.errors;

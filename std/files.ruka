@@ -1,0 +1,82 @@
+/*!
+ * Reading and writing whole files.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const host = @import("host")
+const check = @import("check.ruka")
+
+/// Why a file operation failed. `other` holds what the system said.
+const error = variant {
+    not_found,
+    permission_denied,
+    is_directory,
+    other: string
+}
+
+/// The error that the host's `code` for a failure stands for.
+private failure = (code: string): error {
+    match (code) {
+        "not_found" => not_found,
+        "permission_denied" => permission_denied,
+        "is_directory" => is_directory,
+        else => other(code)
+    }
+}
+
+/// The text of the file at `path`, which must be UTF-8.
+const read = (path: string): string!error {
+    let text = host.read_text(path) catch (code) {
+        return err(failure(code))
+    }
+
+    ok(text)
+}
+
+/// The bytes of the file at `path`.
+const read_bytes = (path: string): [..]u8!error {
+    let bytes = host.read_bytes(path) catch (code) {
+        return err(failure(code))
+    }
+
+    ok(bytes)
+}
+
+/// Makes the file at `path` hold `text`, replacing what it held.
+const write = (path: string, text: string): void!error {
+    host.write_text(path, text) catch (code) {
+        return err(failure(code))
+    }
+
+    ok(void)
+}
+
+/// Makes the file at `path` hold `bytes`, replacing what it held.
+const write_bytes = (path: string, bytes: []u8): void!error {
+    host.write_bytes(path, bytes) catch (code) {
+        return err(failure(code))
+    }
+
+    ok(void)
+}
+
+test "a failure the host names becomes its tag" {
+    check.equal(failure("not_found"), error.not_found)?
+    check.equal(failure("permission_denied"), error.permission_denied)?
+    check.equal(failure("is_directory"), error.is_directory)?
+}
+
+test "any other failure keeps what the host said" {
+    check.equal(failure("disk full"), error.other("disk full"))?
+}
+
+test "reading a file that is not there fails" {
+    let is_error = match (read("no/such/file.txt")) {
+        ok(text) => false,
+        err(problem) => true
+    }
+
+    check.equal(is_error, true)?
+}

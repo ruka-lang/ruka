@@ -268,7 +268,7 @@ describe("imports", () => {
 	test("std is imported by name", () => {
 		const run = program({
 			"main.ruka":
-				'const std = @import("std")\nconst main = () {\n    @println(std.testing.expect_eq(1, 1))\n}\n'
+				'const std = @import("std")\nconst main = () {\n    @println(std.check.equal(1, 1))\n}\n'
 		});
 
 		expect(run.output).toBe("ok(void)\n");
@@ -331,7 +331,7 @@ describe("tests in a file that imports", () => {
 			"math.ruka": "const double = (n: int): int {\n    n * 2\n}\n"
 		};
 		const loaded = loadTests(
-			'const std = @import("std")\nconst math = @import("math.ruka")\ntest "doubles" {\n    std.testing.expect_eq(math.double(2), 4)?\n}\n',
+			'const std = @import("std")\nconst math = @import("math.ruka")\ntest "doubles" {\n    std.check.equal(math.double(2), 4)?\n}\n',
 			{ path: "main.ruka", read: (path) => files[path] }
 		);
 

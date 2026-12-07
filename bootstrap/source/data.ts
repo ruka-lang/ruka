@@ -135,6 +135,17 @@ export function enter(
 		if (value.kind === "variant" && value.type !== type)
 			throw cannotBeUsedAs(value, type, node);
 
+		// A tag that shares its name with a type of the prelude, such as `float`,
+		// is that type when it is written bare.
+		if (value.kind === "type") {
+			const name = typeName(value.type);
+
+			throw new RuntimeError(
+				`${name} is a type of the prelude here, not a tag of ${typeName(type)}; write ${typeName(type)}.${name}`,
+				node
+			);
+		}
+
 		return value;
 	}
 
@@ -296,11 +307,7 @@ function isEqual(left: Value, right: Value): boolean | undefined {
 	if (left.kind === "string" && right.kind === "string")
 		return left.value === right.value;
 	if (left.kind === "rune" && right.kind === "rune") return left.value === right.value;
-	// `void` is both a type and that type's only value, so the name compares as the value.
-	const isVoid = (value: Value): boolean =>
-		value.kind === "void" || (value.kind === "type" && value.type.kind === "void");
-
-	if (isVoid(left) && isVoid(right)) return true;
+	if (left.kind === "void" && right.kind === "void") return true;
 	if (left.kind === "ref" && right.kind === "ref") return left.cell === right.cell;
 	if (left.kind === "type" && right.kind === "type") return left.type === right.type;
 
