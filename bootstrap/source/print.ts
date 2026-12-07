@@ -16,7 +16,8 @@ import type {
 	Node,
 	Parameter,
 	Pattern,
-	Receiver
+	Receiver,
+	TypeNode
 } from "./syntax.ts";
 
 /** The text of a node and everything beneath it. */
@@ -92,9 +93,14 @@ export function print(node: Node): string {
 
 		case "function": {
 			const parameters = node.parameters.map(printParameter).join(", ");
+			const returnType =
+				node.returnType === undefined ? "" : `: ${printType(node.returnType)}`;
 
-			return `(fn (${parameters})${printStatements(node.body)})`;
+			return `(fn (${parameters})${returnType}${printStatements(node.body)})`;
 		}
+
+		case "type":
+			return printType(node.type);
 
 		case "block":
 			return `(block${printStatements(node)})`;
@@ -104,8 +110,9 @@ export function print(node: Node): string {
 			const receiver =
 				node.receiver === undefined ? "" : `[${printReceiver(node.receiver)}]`;
 			const pattern = printPattern(node.pattern);
+			const type = node.type === undefined ? "" : `: ${printType(node.type)}`;
 
-			return `(${local}${node.keyword} ${pattern}${receiver} ${print(node.value)})`;
+			return `(${local}${node.keyword} ${pattern}${receiver}${type} ${print(node.value)})`;
 		}
 
 		case "assignment":
@@ -198,23 +205,91 @@ function printItem(item: Item): string {
 	return item.name === undefined ? value : `${item.name}=${value}`;
 }
 
-/** A parameter as it is written: its qualifiers, then its name. */
+/** A parameter as it is written: its qualifiers, its name, and its type if it has one. */
 function printParameter(parameter: Parameter): string {
 	const name = parameter.isNamed ? `~${parameter.name}` : parameter.name;
+	const type = parameter.type === undefined ? "" : `: ${printType(parameter.type)}`;
 
-	return [...parameter.qualifiers, name].join(" ");
+	return [...parameter.qualifiers, name].join(" ") + type;
 }
 
 /** The type in front of a literal. */
 function printLiteralType(type: Node | ArrayPrefix): string {
 	if (type.kind !== "array_prefix") return print(type);
 
-	const element = type.element === undefined ? "" : printLiteralType(type.element);
+	const element = type.element === undefined ? "" : printType(type.element);
 
 	if (type.form === "dynamic") return `[..]${element}`;
 	if (type.length === undefined) return `[]${element}`;
 
 	return `[${print(type.length)}]${element}`;
+}
+
+/** A type, written much as it is in source. */
+export function printType(type: TypeNode): string {
+	switch (type.kind) {
+		case "named":
+			return type.path.join(".");
+
+		case "call": {
+			const callee =
+				type.callee.kind === "prelude_name"
+					? `@${type.callee.name}`
+					: printType(type.callee);
+
+			return `${callee}(${type.arguments.map(printArgument).join(", ")})`;
+		}
+
+		case "option":
+			return `?${printType(type.inner)}`;
+
+		case "result":
+			return type.error === undefined
+				? `!${printType(type.value)}`
+				: `${printType(type.value)}!${printType(type.error)}`;
+
+		case "array": {
+			const element = printType(type.element);
+
+			if (type.form === "dynamic") return `[..]${element}`;
+			if (type.length === undefined) return `[]${element}`;
+
+			return `[${print(type.length)}]${element}`;
+		}
+
+		case "function": {
+			const parameters = type.parameters.map((parameter) =>
+				parameter.name === undefined
+					? printType(parameter.type)
+					: `~${parameter.name}: ${printType(parameter.type)}`
+			);
+
+			return `(${parameters.join(", ")}) -> ${printType(type.result)}`;
+		}
+
+		case "record": {
+			const fields = type.fields.map((field) => {
+				const visibility = field.isPrivate ? "private " : "";
+				const initial = field.initial === undefined ? "" : ` = ${print(field.initial)}`;
+
+				return `${visibility}${field.name}: ${printType(field.type)}${initial}`;
+			});
+
+			return `record {${fields.join(", ")}}`;
+		}
+
+		case "variant": {
+			const backing = type.backing === undefined ? "" : `(${printType(type.backing)})`;
+			const tags = type.tags.map((tag) => {
+				const held = tag.type === undefined ? "" : `: ${printType(tag.type)}`;
+				const value = tag.value === undefined ? "" : ` = ${print(tag.value)}`;
+
+				return `${tag.name}${held}${value}`;
+			});
+
+			return `variant${backing} {${tags.join(", ")}}`;
+		}
+	}
 }
 
 /** A label as `:name`, with `before` in front of it, or nothing when there is none. */
@@ -241,9 +316,12 @@ function printArm(arm: Arm): string {
 
 /** What a method or associated function is declared on. */
 function printReceiver(receiver: Receiver): string {
-	if (receiver.kind === "type") return print(receiver.type);
+	if (receiver.kind === "type") return printType(receiver.type);
 
-	return receiver.qualifier === undefined ? "self" : `${receiver.qualifier} self`;
+	const qualifier = receiver.qualifier === undefined ? "" : `${receiver.qualifier} `;
+	const type = receiver.type === undefined ? "" : `: ${printType(receiver.type)}`;
+
+	return `${qualifier}self${type}`;
 }
 
 /** A pattern, written much as it is in source. */

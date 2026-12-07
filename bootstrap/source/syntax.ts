@@ -142,9 +142,58 @@ export type Item = {
 	value: Node;
 };
 
+/** A type as it is written. */
+export type TypeNode =
+	| { kind: "named"; path: string[] }
+	| {
+			/** A call that builds a type, such as `list(int)` or `@uint(8)`. */
+			kind: "call";
+			callee: TypeNode | { kind: "prelude_name"; name: string };
+			arguments: Argument[];
+	  }
+	| { kind: "option"; inner: TypeNode }
+	| {
+			/** `!T` leaves the error type to be worked out; `T!E` writes it. */
+			kind: "result";
+			value: TypeNode;
+			error: TypeNode | undefined;
+	  }
+	| {
+			kind: "array";
+			form: "dynamic" | "fixed" | "view";
+			length: Node | undefined;
+			element: TypeNode;
+	  }
+	| {
+			kind: "function";
+			parameters: { name: string | undefined; type: TypeNode }[];
+			result: TypeNode;
+	  }
+	| { kind: "record"; fields: Field[] }
+	| { kind: "variant"; backing: TypeNode | undefined; tags: Tag[] };
+
+/** A field of a record type. */
+export type Field = {
+	name: string;
+	isPrivate: boolean;
+	type: TypeNode;
+	/** The value the field has when a literal leaves it out. */
+	initial: Node | undefined;
+};
+
+/** A tag of a variant type. */
+export type Tag = {
+	name: string;
+	/** The type of what the tag holds, if it holds anything. */
+	type: TypeNode | undefined;
+	/** The number the tag is stored as, in a variant with a backing type. */
+	value: Node | undefined;
+};
+
 /** A parameter of a function expression. */
 export type Parameter = {
 	name: string;
+	type: TypeNode | undefined;
 	/** Whether it is written `~name`, and so must be passed by name. */
 	isNamed: boolean;
 	qualifiers: ("local" | "var" | "move" | "const")[];
@@ -158,7 +207,7 @@ export type ArrayPrefix = {
 	kind: "array_prefix";
 	form: "dynamic" | "fixed" | "counted";
 	length: Node | undefined;
-	element: Node | ArrayPrefix | undefined;
+	element: TypeNode | undefined;
 	start: number;
 	end: number;
 };
@@ -192,7 +241,8 @@ export type Arm = { pattern: Pattern | undefined; guard: Node | undefined; body:
 
 /** What a method or an associated function is declared on. */
 export type Receiver =
-	{ kind: "self"; qualifier: "var" | "move" | undefined } | { kind: "type"; type: Node };
+	| { kind: "self"; qualifier: "var" | "move" | undefined; type: TypeNode | undefined }
+	| { kind: "type"; type: TypeNode };
 
 /** What every node carries: the stretch of source text it was read from. */
 type Span = { start: number; end: number };
@@ -231,13 +281,24 @@ export type Node = Span &
 		| { kind: "propagate"; operand: Node }
 		| { kind: "unwrap"; operand: Node }
 		| { kind: "literal"; type: Node | ArrayPrefix | undefined; items: Item[] }
-		| { kind: "function"; parameters: Parameter[]; body: Node }
+		| {
+				kind: "function";
+				parameters: Parameter[];
+				returnType: TypeNode | undefined;
+				body: Node;
+		  }
+		| {
+				/** A type used as a value, as in `const point = record { … }`. */
+				kind: "type";
+				type: TypeNode;
+		  }
 		| { kind: "block"; statements: Node[] }
 		| {
 				kind: "declaration";
 				keyword: "const" | "let" | "var" | "private" | "override";
 				isLocal: boolean;
 				pattern: Pattern;
+				type: TypeNode | undefined;
 				receiver: Receiver | undefined;
 				value: Node;
 		  }

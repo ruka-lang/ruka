@@ -200,6 +200,9 @@ stmt          ::=  local-decl
                |   expr
 
 local-decl    ::=  "local"? decl-keyword pattern type-annot? "=" expr
+               |   "const" identifier receiver "=" expr
+                   -- a method or associated function, declared in a function
+                   -- that builds a type
 decl-keyword  ::=  "const" | "let" | "var"
 
 assignment    ::=  place "=" expr

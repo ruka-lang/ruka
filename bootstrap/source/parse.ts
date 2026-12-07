@@ -1,6 +1,5 @@
 /**
- * The parser: turns tokens into a syntax tree, following docs/grammar.md. Types come
- * in a later step.
+ * The parser: turns tokens into a syntax tree, following docs/grammar.md.
  *
  * Each level of operator precedence is one function that calls the next tighter one,
  * in the order the grammar lists them. Like the scanner, the parser records a mistake
@@ -20,10 +19,13 @@ import type {
 	Node,
 	Parameter,
 	Pattern,
+	Field,
 	Receiver,
 	SourceError,
+	Tag,
 	Token,
-	TokenKind
+	TokenKind,
+	TypeNode
 } from "./syntax.ts";
 
 /** Everything the parser changes as it goes. */
@@ -75,7 +77,11 @@ const expressionStarts = new Set<TokenKind>([
 	"for",
 	"return",
 	"break",
-	"continue"
+	"continue",
+	"record",
+	"variant",
+	"interface",
+	"move"
 ]);
 
 /** The token kinds a literal in a pattern can start with. */
@@ -215,6 +221,13 @@ function atSameLine(parser: Parser, kind: TokenKind): boolean {
 	const token = current(parser);
 
 	return token.kind === kind && !token.firstOnLine;
+}
+
+/** Whether the token after the one being looked at is of `kind` and on the same line. */
+function atSameLineAfter(parser: Parser, kind: TokenKind): boolean {
+	const next = peek(parser, 1);
+
+	return next.kind === kind && !next.firstOnLine;
 }
 
 /** Moves past a token of `kind` if one is being looked at, and says whether it did. */
@@ -547,6 +560,21 @@ function parseField(parser: Parser, target: Node): Node {
 
 /** Parses the arguments of a call, and the function that may trail it. */
 function parseCall(parser: Parser, callee: Node): Node {
+	const callArguments = parseArguments(parser);
+	const trailing = atSameLine(parser, "(") ? tryParseFunction(parser) : undefined;
+
+	return {
+		kind: "call",
+		callee,
+		arguments: callArguments,
+		trailing,
+		start: callee.start,
+		end: previousEnd(parser)
+	};
+}
+
+/** Parses arguments in parentheses, starting at the opening one. */
+function parseArguments(parser: Parser): Argument[] {
 	const callArguments: Argument[] = [];
 
 	parser.index++;
@@ -559,16 +587,7 @@ function parseCall(parser: Parser, callee: Node): Node {
 
 	expectClose(parser, ")");
 
-	const trailing = atSameLine(parser, "(") ? tryParseFunction(parser) : undefined;
-
-	return {
-		kind: "call",
-		callee,
-		arguments: callArguments,
-		trailing,
-		start: callee.start,
-		end: previousEnd(parser)
-	};
+	return callArguments;
 }
 
 /** Parses one argument: `name = value`, `var value`, `move value`, or a value. */
@@ -622,6 +641,26 @@ function parsePrimary(parser: Parser): Node {
 			parser.index++;
 
 			return { kind: "name", name: textOf(parser, token), start, end };
+
+		case "record":
+		case "variant": {
+			const type = parseTypePrimary(parser);
+
+			return { kind: "type", type, start, end: previousEnd(parser) };
+		}
+
+		case "interface":
+			return parseInterface(parser);
+
+		case "move":
+			// The interpreter collects garbage, so a closure that takes ownership
+			// of its captures behaves as any other closure does.
+			parser.index++;
+
+			return (
+				(at(parser, "(") ? tryParseFunction(parser) : undefined) ??
+				errorNode(parser, "expected a function after move")
+			);
 
 		case "if":
 			return parseIf(parser);
@@ -797,15 +836,27 @@ function skipToClosingBrace(parser: Parser) {
 	}
 }
 
-/** Parses a literal with an array type in front of it, such as `[..]u8 {1, 2}`. */
+/**
+ * Parses what starts with an array type: a literal such as `[..]u8 {1, 2}`, or the
+ * type on its own, used as a value.
+ */
 function parseArrayLiteral(parser: Parser): Node {
 	const prefix = parseArrayPrefix(parser);
 
-	if (!atSameLine(parser, "{")) {
-		return errorNode(parser, "expected { after an array type");
+	if (atSameLine(parser, "{")) return parseLiteral(parser, prefix);
+
+	if (prefix.element === undefined) {
+		return errorNode(parser, "expected { or the type of the items after an array type");
 	}
 
-	return parseLiteral(parser, prefix);
+	const type: TypeNode = {
+		kind: "array",
+		form: prefix.form === "counted" ? "view" : prefix.form,
+		length: prefix.length,
+		element: prefix.element
+	};
+
+	return { kind: "type", type, start: prefix.start, end: prefix.end };
 }
 
 /** Parses an array type: `[..]`, `[]` or `[length]`, then the type of its items if given. */
@@ -824,47 +875,318 @@ function parseArrayPrefix(parser: Parser): ArrayPrefix {
 
 	expectClose(parser, "]");
 
-	let element: Node | ArrayPrefix | undefined;
-
-	if (at(parser, "[")) {
-		element = parseArrayPrefix(parser);
-	} else if (at(parser, "name")) {
-		element = parseTypeName(parser);
-	}
+	// In front of a literal the item type may be left out: `[..] {1, 2}`.
+	const next = current(parser);
+	const element =
+		!next.firstOnLine && typeStarts.has(next.kind) ? parseTypePrefix(parser) : undefined;
 
 	return { kind: "array_prefix", form, length, element, start, end: previousEnd(parser) };
 }
 
-/**
- * Parses the type of an array's items: a name, the fields after it, and the arguments
- * of a type-building call. This stands in for the type parser until that is written.
- */
-function parseTypeName(parser: Parser): Node {
-	let node = parsePrimary(parser);
+/** The token kinds a type can start with. */
+const typeStarts = new Set<TokenKind>([
+	"name",
+	"prelude_name",
+	"?",
+	"!",
+	"[",
+	"(",
+	"record",
+	"variant"
+]);
 
-	while (true) {
-		if (atSameLine(parser, "(")) {
-			node = parseCall(parser, node);
-		} else if (accept(parser, ".")) {
-			node = parseField(parser, node);
-		} else {
-			return node;
-		}
+/** Parses a type. */
+function parseType(parser: Parser): TypeNode {
+	const value = parseTypePrefix(parser);
+
+	// `T!E` is a result whose error type is written.
+	if (!atSameLine(parser, "!")) return value;
+
+	parser.index++;
+
+	return { kind: "result", value, error: parseTypePrefix(parser) };
+}
+
+/** Stands in for a type that is missing, after reporting that it is. */
+function missingType(parser: Parser): TypeNode {
+	addError(parser, "expected a type");
+
+	return { kind: "named", path: [] };
+}
+
+/** Parses a type with the marks that go in front of one: `?`, `!` and array brackets. */
+function parseTypePrefix(parser: Parser): TypeNode {
+	if (accept(parser, "?")) return { kind: "option", inner: parseTypePrefix(parser) };
+
+	if (accept(parser, "!")) {
+		return { kind: "result", value: parseTypePrefix(parser), error: undefined };
 	}
+
+	if (!at(parser, "[")) return parseTypePrimary(parser);
+
+	parser.index++;
+
+	let form: "dynamic" | "fixed" | "view" = "view";
+	let length: Node | undefined;
+
+	if (accept(parser, "..")) {
+		form = "dynamic";
+	} else if (!at(parser, "]")) {
+		form = "fixed";
+		length = parseExpressionNode(parser);
+	}
+
+	expectClose(parser, "]");
+
+	return { kind: "array", form, length, element: parseTypePrefix(parser) };
+}
+
+/** Parses a type with nothing in front of it, and the calls that build on it. */
+function parseTypePrimary(parser: Parser): TypeNode {
+	const token = current(parser);
+	let type: TypeNode;
+
+	if (token.kind === "name") {
+		type = parseTypePath(parser);
+	} else if (token.kind === "prelude_name") {
+		parser.index++;
+
+		if (!atSameLine(parser, "(")) return missingType(parser);
+
+		type = {
+			kind: "call",
+			callee: { kind: "prelude_name", name: textOf(parser, token).slice(1) },
+			arguments: parseArguments(parser)
+		};
+	} else if (token.kind === "record") {
+		type = parseRecordType(parser);
+	} else if (token.kind === "variant") {
+		type = parseVariantType(parser);
+	} else if (token.kind === "(") {
+		type = parseParenthesisedType(parser);
+	} else {
+		return missingType(parser);
+	}
+
+	while (atSameLine(parser, "(")) {
+		type = { kind: "call", callee: type, arguments: parseArguments(parser) };
+	}
+
+	return type;
+}
+
+/** Parses a type's name, and the names after dots. */
+function parseTypePath(parser: Parser): TypeNode {
+	const path = [textOf(parser, advance(parser))];
+
+	while (at(parser, ".") && peek(parser, 1).kind === "name") {
+		parser.index++;
+		path.push(textOf(parser, advance(parser)));
+	}
+
+	return { kind: "named", path };
+}
+
+/**
+ * Parses what starts with a parenthesis in a type: a function type when `->` follows
+ * the closing parenthesis, and otherwise a type in parentheses.
+ */
+function parseParenthesisedType(parser: Parser): TypeNode {
+	if (!closingParenthesisIsFollowedByArrow(parser)) {
+		parser.index++;
+
+		const inner = parseType(parser);
+		expectClose(parser, ")");
+
+		return inner;
+	}
+
+	const parameters: { name: string | undefined; type: TypeNode }[] = [];
+
+	parser.index++;
+
+	while (!at(parser, ")") && !at(parser, "end")) {
+		let name: string | undefined;
+
+		if (accept(parser, "~")) {
+			name = at(parser, "name") ? textOf(parser, advance(parser)) : undefined;
+
+			if (name === undefined || !accept(parser, ":")) {
+				addError(parser, "expected a name and : after ~");
+			}
+		}
+
+		parameters.push({ name, type: parseType(parser) });
+
+		if (!accept(parser, ",")) break;
+	}
+
+	expectClose(parser, ")");
+	accept(parser, "->");
+
+	return { kind: "function", parameters, result: parseType(parser) };
+}
+
+/** Whether `->` comes after the parenthesis that closes the one being looked at. */
+function closingParenthesisIsFollowedByArrow(parser: Parser): boolean {
+	let depth = 0;
+
+	for (let index = parser.index; index < parser.tokens.length; index++) {
+		const kind = parser.tokens[index]!.kind;
+
+		if (kind === "(") depth++;
+		if (kind === ")") depth--;
+
+		if (depth === 0) return parser.tokens[index + 1]?.kind === "->";
+	}
+
+	return false;
+}
+
+/** Parses the members of a type definition: `parseMember` for each, between braces. */
+function parseMembers<Member>(
+	parser: Parser,
+	parseMember: (parser: Parser) => Member | undefined
+): Member[] {
+	const members: Member[] = [];
+
+	if (!accept(parser, "{")) {
+		addError(parser, "expected {");
+
+		return members;
+	}
+
+	while (!at(parser, "}") && !at(parser, "end")) {
+		const member = parseMember(parser);
+
+		if (member === undefined) {
+			skipToClosingBrace(parser);
+
+			break;
+		}
+
+		members.push(member);
+
+		if (!accept(parser, ",")) break;
+	}
+
+	expectClose(parser, "}");
+
+	return members;
+}
+
+/** Parses a record type: `record`, then its fields between braces. */
+function parseRecordType(parser: Parser): TypeNode {
+	const keyword = advance(parser);
+	const errorsBefore = parser.errors.length;
+	const fields = parseMembers(parser, parseRecordField);
+
+	if (fields.length === 0 && parser.errors.length === errorsBefore) {
+		parser.errors.push({
+			message: "a record needs at least one field",
+			start: keyword.start,
+			length: keyword.length
+		});
+	}
+
+	return { kind: "record", fields };
+}
+
+/** Parses one field of a record type: `name: type`, perhaps private, perhaps with a value. */
+function parseRecordField(parser: Parser): Field | undefined {
+	const isPrivate = accept(parser, "private");
+
+	if (!at(parser, "name")) {
+		addError(parser, "expected the name of a field");
+
+		return undefined;
+	}
+
+	const name = textOf(parser, advance(parser));
+
+	if (!accept(parser, ":")) {
+		addError(parser, "expected : and the type of the field");
+
+		return undefined;
+	}
+
+	const type = parseType(parser);
+	const initial = accept(parser, "=") ? parseExpressionNode(parser) : undefined;
+
+	return { name, isPrivate, type, initial };
+}
+
+/** Parses a variant type: `variant`, a backing type if given, then its tags. */
+function parseVariantType(parser: Parser): TypeNode {
+	parser.index++;
+
+	let backing: TypeNode | undefined;
+
+	if (accept(parser, "(")) {
+		backing = parseType(parser);
+		expectClose(parser, ")");
+	}
+
+	return { kind: "variant", backing, tags: parseMembers(parser, parseVariantTag) };
+}
+
+/** Parses one tag of a variant type: a name, and the type of what it holds if anything. */
+function parseVariantTag(parser: Parser): Tag | undefined {
+	if (!at(parser, "name")) {
+		addError(parser, "expected the name of a tag");
+
+		return undefined;
+	}
+
+	const name = textOf(parser, advance(parser));
+	const type = accept(parser, ":") ? parseType(parser) : undefined;
+	const value = accept(parser, "=") ? parseExpressionNode(parser) : undefined;
+
+	return { name, type, value };
+}
+
+/** Reports an interface, which the interpreter does not have, and passes over it. */
+function parseInterface(parser: Parser): Node {
+	const node = errorNode(parser, "interfaces are not part of the bootstrap subset");
+
+	parser.index++;
+
+	if (accept(parser, "{")) {
+		skipToClosingBrace(parser);
+		accept(parser, "}");
+	}
+
+	return node;
 }
 
 /**
  * Parses a function expression if one starts here, and otherwise leaves the parser
- * where it was. A function is a parameter list directly followed by a block, so
- * `(x) { … }` is a function and `(x)` on its own is a value in parentheses.
+ * where it was. A function is a parameter list, perhaps the type it gives back, and
+ * then a block, so `(x) { … }` is a function and `(x)` on its own is a value in
+ * parentheses.
  */
 function tryParseFunction(parser: Parser): Node | undefined {
 	const startIndex = parser.index;
+	const errorsBefore = parser.errors.length;
 	const start = current(parser).start;
+
 	const parameters = tryParseParameters(parser);
+	const returnType =
+		parameters !== undefined && accept(parser, ":") ? parseType(parser) : undefined;
 
 	if (parameters === undefined || !atSameLine(parser, "{")) {
+		// Parameters followed by `:` can only be a function, so what went wrong
+		// with it is worth reporting. Anything else was only a guess.
+		if (returnType !== undefined) {
+			if (parser.errors.length > errorsBefore) {
+				return { kind: "error", start, end: previousEnd(parser) };
+			}
+
+			return errorNode(parser, "expected { to start the function");
+		}
+
 		parser.index = startIndex;
+		parser.errors.length = errorsBefore;
 
 		return undefined;
 	}
@@ -877,7 +1199,7 @@ function tryParseFunction(parser: Parser): Node | undefined {
 
 	parser.labels = outerLabels;
 
-	return { kind: "function", parameters, body, start, end: body.end };
+	return { kind: "function", parameters, returnType, body, start, end: body.end };
 }
 
 /** Reads a parameter list, or gives nothing if what is here is not one. */
@@ -896,7 +1218,10 @@ function tryParseParameters(parser: Parser): Parameter[] | undefined {
 
 		if (!at(parser, "name")) return undefined;
 
-		parameters.push({ name: textOf(parser, advance(parser)), isNamed, qualifiers });
+		const name = textOf(parser, advance(parser));
+		const type = accept(parser, ":") ? parseType(parser) : undefined;
+
+		parameters.push({ name, type, isNamed, qualifiers });
 
 		if (!accept(parser, ",")) break;
 	}
@@ -1024,6 +1349,19 @@ function parseLocalDeclaration(parser: Parser): Node {
 
 	parser.index++;
 
+	// `const name (receiver) = …` declares a method, as at the top of a file. A
+	// function that builds a type declares the type's methods this way.
+	if (keyword === "const" && at(parser, "name") && atSameLineAfter(parser, "(")) {
+		const pattern: Pattern = {
+			kind: "bind",
+			name: textOf(parser, advance(parser)),
+			qualifiers: []
+		};
+		const receiver = parseReceiver(parser);
+
+		return finishDeclaration(parser, { keyword, isLocal, pattern, receiver, start });
+	}
+
 	const pattern = tryParsePattern(parser);
 	if (pattern === undefined) return errorNode(parser, "expected a name or a pattern");
 
@@ -1036,7 +1374,7 @@ function parseLocalDeclaration(parser: Parser): Node {
 	});
 }
 
-/** Parses the `= value` that ends a declaration, and gives the declaration. */
+/** Parses the `: type` and `= value` that end a declaration, and gives the declaration. */
 function finishDeclaration(
 	parser: Parser,
 	head: {
@@ -1047,11 +1385,21 @@ function finishDeclaration(
 		start: number;
 	}
 ): Node {
-	if (!accept(parser, "=")) return errorNode(parser, "expected =");
+	const errorsBefore = parser.errors.length;
+	const type = accept(parser, ":") ? parseType(parser) : undefined;
+
+	if (!accept(parser, "=")) {
+		// A type that could not be read has already been reported.
+		if (parser.errors.length > errorsBefore) {
+			return { kind: "error", start: head.start, end: previousEnd(parser) };
+		}
+
+		return errorNode(parser, "expected =");
+	}
 
 	const value = parseExpressionNode(parser);
 
-	return { kind: "declaration", ...head, value, end: value.end };
+	return { kind: "declaration", ...head, type, value, end: value.end };
 }
 
 /** Parses a declaration or a test at the top of a file. */
@@ -1114,9 +1462,11 @@ function parseReceiver(parser: Parser): Receiver {
 	let receiver: Receiver;
 
 	if (accept(parser, "self")) {
-		receiver = { kind: "self", qualifier };
+		const type = accept(parser, ":") ? parseType(parser) : undefined;
+
+		receiver = { kind: "self", qualifier, type };
 	} else {
-		receiver = { kind: "type", type: parseTypeName(parser) };
+		receiver = { kind: "type", type: parseType(parser) };
 	}
 
 	expectClose(parser, ")");

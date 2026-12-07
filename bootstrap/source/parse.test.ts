@@ -247,7 +247,7 @@ describe("data literals", () => {
 
 	test("array types nest", () => {
 		expect(tree("[4][4]f32 {}")).toBe("(literal<[4][4]f32>)");
-		expect(tree("[..][2]shapes.point {}")).toBe("(literal<[..][2](. shapes point)>)");
+		expect(tree("[..][2]shapes.point {}")).toBe("(literal<[..][2]shapes.point>)");
 	});
 
 	test("a typed literal is a value like any other", () => {
@@ -281,6 +281,11 @@ describe("functions", () => {
 
 	test("two statements on one line are an error", () => {
 		expect(errors("() { a b }")).toEqual(["expected a new line before this"]);
+	});
+
+	test("a function may take ownership of what it captures", () => {
+		expect(tree("move () { file.close() }")).toBe("(fn () (call (. file close)))");
+		expect(errors("move file")).toEqual(["expected a function after move"]);
 	});
 
 	test("a function may be an argument", () => {

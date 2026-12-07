@@ -81,7 +81,7 @@ Left for later steps: `if`, `match`, loops, `return` and `break` as expressions 
 
 Also here: `source/diagnostic.ts`, which shows an error with its source line, a mark under the exact place, and a suggestion, in the form `docs/toolchain.md` describes.
 
-### 5. Parser: types
+### 5. Parser: types (done)
 
 Type annotations, array, option, result and function types, and `record` and `variant` definitions. The interpreter only reads these where the table above says so, but it must parse them all.
 

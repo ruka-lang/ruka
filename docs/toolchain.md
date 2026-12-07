@@ -106,7 +106,7 @@ const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 | --- | --- |
 | `pointer.value` | the `t` it points at, to read or to assign |
 | `pointer.offset(count)` | a pointer `count` items further on; `count` may be negative |
-| `pointer.as(raw.ptr(u8))` | the same address, seen as a pointer to another type |
+| `pointer.cast(raw.ptr(u8))` | the same address, seen as a pointer to another type |
 | `pointer.address()` | the address as a `uint` |
 | `raw.from_address(number)` | a pointer to that address; its type comes from where it is used |
 | `first == second` | whether two pointers hold the same address |
@@ -123,7 +123,7 @@ const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 
 ```ruka
 const read_some = (file: i32, var buffer: [4096]u8): !uint {
-    let count = read(file, raw.address_of(var buffer).as(raw.ptr(u8)), 4096)
+    let count = read(file, raw.address_of(var buffer).cast(raw.ptr(u8)), 4096)
 
     if (count < 0) return err(last_error())
 

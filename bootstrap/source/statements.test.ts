@@ -68,6 +68,13 @@ describe("local declarations", () => {
 		);
 	});
 
+	test("a const in a block may declare a method, as a function that builds a type does", () => {
+		expect(body("const push (var self) = (item) { 1 }")).toBe(
+			"(const push[var self] (fn (item) 1))"
+		);
+		expect(body("const empty (stack) = () { 1 }")).toBe("(const empty[stack] (fn () 1))");
+	});
+
 	test("a declaration needs a pattern and a value", () => {
 		expect(bodyErrors("let = 1")).toEqual(["expected a name or a pattern"]);
 		expect(bodyErrors("let total")).toEqual(["expected ="]);
@@ -411,9 +418,7 @@ describe("files", () => {
 		expect(file("const origin (point) = () { 1 }")).toBe(
 			"(const origin[point] (fn () 1))"
 		);
-		expect(file("const zero (shapes.point) = 0")).toBe(
-			"(const zero[(. shapes point)] 0)"
-		);
+		expect(file("const zero (shapes.point) = 0")).toBe("(const zero[shapes.point] 0)");
 	});
 
 	test("a test is a description and a block", () => {
