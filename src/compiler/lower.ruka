@@ -123,6 +123,7 @@ const program = (checked: []check.t): t {
 
         state.functions.push({
             name = state.name_of(@cast(id)),
+            is_test = false,
             parameter_count = 0,
             temporaries = {},
             result = types.void_type,
@@ -132,6 +133,23 @@ const program = (checked: []check.t): t {
 
     for (place in 0..owners.len()) {
         state.lower_function(owners[place], @cast(place))
+    }
+
+    // The tests of every file come after the functions, in the order written.
+    for (file in 0..checked.len()) {
+        state.enter(@cast(file))
+
+        let top = match (state.tree.nodes[state.tree.root]) {
+            file(found) => state.tree.children(found),
+            else => continue
+        }
+
+        for (id in top) {
+            match (state.tree.nodes[id]) {
+                test_block(parts) => state.lower_test_block(parts.description, parts.body),
+                else => {}
+            }
+        }
     }
 
     {program = {types = state.store, functions = state.functions}, errors = state.errors}
@@ -523,27 +541,8 @@ const fit (var self: lowerer) = (
     operand.held(target)
 }
 
-/** Lowers one function into the place it was given. */
-const lower_function (var self: lowerer) = (owner: declaration_id, id: function_id) {
-    let declared = self.declarations[owner]
-
-    self.enter(declared.file)
-
-    let written = match (self.tree.nodes[declared.node]) {
-        declaration(found) => found,
-        else => return
-    }
-
-    let parts = match (self.tree.nodes[written.value]) {
-        function_literal(found) => found,
-        else => return
-    }
-
-    let result = match (self.store.kind_of(declared.declared_type)) {
-        function(found) => found.result,
-        else => types.unknown_type
-    }
-
+/** Starts a function that gives `result`, with nothing in it yet. */
+const begin (var self: lowerer) = (result: type_id) {
     self.temporaries = {}
     self.blocks = {}
     self.loops = {}
@@ -551,27 +550,58 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     self.self_is_address = false
     self.result_type = result
     self.start(self.new_block())
+}
 
-    var parameter_count: u32 = 0
-    var is_handled = self.is_simple(result)
+/**
+ * Lowers a `test` block of the file being lowered. It is a function that takes
+ * nothing and gives a result: `ok` when the test passes.
+ */
+const lower_test_block (var self: lowerer) = (description: node_id, body: node_id) {
+    var name = ""
 
-    // A method takes the value it is called on first, or the address of it when
-    // the method changes it.
-    if (some(place) = self.member_of[owner]) {
-        let own = self.members[place]
-
-        if (own.takes_self) {
-            let held_type =
-                if (own.changes_self) self.store.add(type_kind.pointer(own.owner))
-                else own.owner
-
-            self.self_holder = some(self.new_temporary(held_type))
-            self.self_is_address = own.changes_self
-            parameter_count = 1
-        }
+    match (self.tree.nodes[description]) {
+        string_literal(parts) => {
+            for (part in self.tree.children(parts)) {
+                match (self.tree.nodes[part]) {
+                    string_text(literal) => {
+                        name = name + tree.unescape(self.tree.token_text(literal), true)
+                    },
+                    else => {}
+                }
+            }
+        },
+        else => {}
     }
 
-    for (parameter in self.tree.children(parts.parameters)) {
+    let result = self.node_types[body]
+
+    self.begin(result)
+
+    if (self.is_simple(result)) {
+        self.leave(instruction.give(self.lower(body)))
+    } else {
+        self.not_handled(body)
+        self.blocks = {}
+    }
+
+    self.functions.push({
+        name,
+        is_test = true,
+        parameter_count = 0,
+        temporaries = self.temporaries,
+        result,
+        blocks = self.blocks
+    })
+}
+
+/**
+ * Gives each parameter of the function being built the next temporary. Gives
+ * whether every one of them is a parameter lowering handles.
+ */
+const take_parameters (var self: lowerer) = (parameters: node_range): bool {
+    var is_handled = true
+
+    for (parameter in self.tree.children(parameters)) {
         let found = match (self.references[parameter]) {
             some(made) => made,
             none => continue
@@ -599,8 +629,146 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
 
         self.temporary_of[found] = some(self.new_temporary(taken))
         self.by_address[found] = is_changed
-        parameter_count = parameter_count + 1
     }
+
+    is_handled
+}
+
+/**
+ * Lowers a function written where a value goes. It becomes a function of its own,
+ * and the value is that function. One that uses a local of the function it is
+ * written in would have to carry it along, which is not handled yet.
+ */
+const lower_function_literal (var self: lowerer) = (
+    id: node_id,
+    parameters: node_range,
+    body: node_id
+): operand {
+    let own = self.found_types[id]
+
+    let result = match (self.store.kind_of(own)) {
+        function(found) => found.result,
+        else => return self.not_handled(id)
+    }
+
+    // The function being built is put aside while this one is built.
+    let outer_temporaries = self.temporaries
+    let outer_blocks = self.blocks
+    let outer_loops = self.loops
+    let outer_self = self.self_holder
+    let outer_self_is_address = self.self_is_address
+    let outer_result = self.result_type
+    let outer_current = self.current
+    let outer_is_reachable = self.is_reachable
+    let outer_temporary_of = self.temporary_of
+
+    // Its locals are hidden, so that a use of one is found and reported.
+    var hidden: [..]?temporary = {}
+
+    for (0..outer_temporary_of.len()) {
+        hidden.push(none)
+    }
+
+    let made: function_id = @cast(self.functions.len())
+
+    self.functions.push({
+        name = "function{made}",
+        is_test = false,
+        parameter_count = 0,
+        temporaries = {},
+        result,
+        blocks = {}
+    })
+
+    self.temporary_of = hidden
+    self.begin(result)
+
+    let is_handled = self.take_parameters(parameters) and self.is_simple(result)
+
+    if (is_handled) {
+        let value = self.lower(body)
+
+        self.leave(instruction.give(if (self.gives_value(result)) value else operand.nothing))
+    } else {
+        self.not_handled(id)
+        self.blocks = {}
+    }
+
+    self.functions[made] = {
+        name = "function{made}",
+        is_test = false,
+        parameter_count = @cast(self.tree.children(parameters).len()),
+        temporaries = self.temporaries,
+        result,
+        blocks = self.blocks
+    }
+
+    self.temporaries = outer_temporaries
+    self.blocks = outer_blocks
+    self.loops = outer_loops
+    self.self_holder = outer_self
+    self.self_is_address = outer_self_is_address
+    self.result_type = outer_result
+    self.current = outer_current
+    self.is_reachable = outer_is_reachable
+    self.temporary_of = outer_temporary_of
+
+    let target = self.new_temporary(own)
+
+    self.add(instruction.function_value({target, callee = made}))
+
+    operand.held(target)
+}
+
+/** Lowers one function into the place it was given. */
+const lower_function (var self: lowerer) = (owner: declaration_id, id: function_id) {
+    let declared = self.declarations[owner]
+
+    self.enter(declared.file)
+
+    let written = match (self.tree.nodes[declared.node]) {
+        declaration(found) => found,
+        else => return
+    }
+
+    let parts = match (self.tree.nodes[written.value]) {
+        function_literal(found) => found,
+        else => return
+    }
+
+    let result = match (self.store.kind_of(declared.declared_type)) {
+        function(found) => found.result,
+        else => types.unknown_type
+    }
+
+    self.begin(result)
+
+    var parameter_count: u32 = 0
+    var is_handled = self.is_simple(result)
+
+    // A method takes the value it is called on first, or the address of it when
+    // the method changes it.
+    if (some(place) = self.member_of[owner]) {
+        let own = self.members[place]
+
+        if (own.takes_self) {
+            let held_type =
+                if (own.changes_self) self.store.add(type_kind.pointer(own.owner))
+                else own.owner
+
+            self.self_holder = some(self.new_temporary(held_type))
+            self.self_is_address = own.changes_self
+            parameter_count = 1
+        }
+    }
+
+    if (not self.take_parameters(parts.parameters)) {
+        is_handled = false
+    }
+
+    let written_count: u32 = @cast(self.tree.children(parts.parameters).len())
+
+    parameter_count = parameter_count + written_count
 
     if (is_handled) {
         let value = self.lower(parts.body)
@@ -614,6 +782,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
 
     self.functions[id] = {
         name = self.functions[id].name,
+        is_test = false,
         parameter_count,
         temporaries = self.temporaries,
         result,
@@ -643,6 +812,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         node.self_value => self.lower_self(id),
         field(parts) => self.lower_field(id, parts.target, parts.name),
         string_literal(parts) => self.lower_string(parts),
+        function_literal(parts) => self.lower_function_literal(id, parts.parameters, parts.body),
         index(parts) => self.lower_index(id, parts.target, parts.index),
         for_expression(parts) => {
             if (parts.label != none) return self.not_handled(id)
@@ -2163,6 +2333,18 @@ const lower_call (var self: lowerer) = (
     trailing: ?node_id
 ): operand {
     if (trailing != none) return self.not_handled(id)
+
+    // `std.check.equal` is the runtime's, whatever name it is reached by.
+    match (self.store.kind_of(self.node_types[callee])) {
+        type_kind.equality_check => {
+            var given: [..]operand = {}
+
+            self.lower_arguments(arguments, var given)
+
+            return self.call_runtime("host.check_equal", given, self.found_types[id])
+        },
+        else => {}
+    }
 
     // The value a method is called on, when the callee is written `value.name`.
     var receiver: ?node_id = none
@@ -3751,5 +3933,138 @@ test "a var parameter takes the address of what it is given" {
             "    t4 = address_of t2\n" +
             "    call change(t3, t4)\n" +
             "    return t0"
+    )?
+}
+
+test "a test is a function that takes nothing and gives a result" {
+    let source =
+        |"
+        | const problem = variant \{wrong\}
+        |
+        | const expect = (passes: bool): void!problem \{
+        |     if (not passes) return err(wrong)
+        | \}
+        |
+        | test "one is one" \{
+        |     expect(1 == 1)?
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "test \"one is one\"(): void!problem\n" +
+            "block0:\n" +
+            "    t0 = equal 1, 1\n" +
+            "    t1 = call expect(t0)\n" +
+            "    t2 = tag t1\n" +
+            "    t3 = equal t2, 0\n" +
+            "    branch t3, block2, block1\n" +
+            "block1:\n" +
+            "    t4 = payload t1, err\n" +
+            "    t5 = make_variant err, t4\n" +
+            "    return t5\n" +
+            "block2:\n" +
+            "    t6 = make_variant ok\n" +
+            "    return t6"
+    )?
+}
+
+test "a function written in place is a function of its own" {
+    let source =
+        |"
+        | const apply = (action: (int) -> int, n: int): int \{
+        |     action(n)
+        | \}
+        |
+        | const f = (n: int): int \{
+        |     let twice = (m: int): int \{
+        |         m * 2
+        |     \}
+        |
+        |     apply(twice, n)
+        | \}
+        |
+        | const g = (n: int): int \{
+        |     let add = (m: int): int \{
+        |         m + n
+        |     \}
+        |
+        |     add(1)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function apply(t0: (int) -> int, t1: int): int\n" +
+            "block0:\n" +
+            "    t2 = call_value t0(t1)\n" +
+            "    return t2\n" +
+            "\n" +
+            "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = function function3\n" +
+            "    t2 = copy t1\n" +
+            "    t3 = call apply(t2, t0)\n" +
+            "    return t3\n" +
+            "\n" +
+            "function g(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = function function4\n" +
+            "    t2 = copy t1\n" +
+            "    t3 = call_value t2(1)\n" +
+            "    return t3\n" +
+            "\n" +
+            "function function3(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = multiply checked t0, 2\n" +
+            "    return t1\n" +
+            "\n" +
+            "function function4(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = add checked t0, nothing\n" +
+            "    return t1\n" +
+            "error: lowering does not handle this yet"
+    )?
+}
+
+test "std.check.equal is a call of the runtime" {
+    let library = "const host = @import(\"host\")\n\nconst equal = host.check_equal"
+
+    let main =
+        |"
+        | const check = @import("std:check.ruka")
+        |
+        | test "sums" \{
+        |     check.equal(1 + 1, 2)?
+        | \}
+        |"
+
+    let made = program(check.program({
+        {path = "main.ruka", tree = parse.file(main)},
+        {path = "std:check.ruka", tree = parse.file(library)}
+    }))
+
+    var printed = made.program.print()
+
+    for (problem in made.errors) {
+        printed = printed + "\nerror: {problem.found.message}"
+    }
+
+    std.check.equal(
+        printed,
+        "test \"sums\"(): void!string\n" +
+            "block0:\n" +
+            "    t0 = add checked 1, 1\n" +
+            "    t1 = call runtime.host.check_equal(t0, 2)\n" +
+            "    t2 = tag t1\n" +
+            "    t3 = equal t2, 0\n" +
+            "    branch t3, block2, block1\n" +
+            "block1:\n" +
+            "    t4 = payload t1, err\n" +
+            "    t5 = make_variant err, t4\n" +
+            "    return t5\n" +
+            "block2:\n" +
+            "    t6 = make_variant ok\n" +
+            "    return t6"
     )?
 }

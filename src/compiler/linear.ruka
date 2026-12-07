@@ -247,7 +247,10 @@ const block = record {
 
 /** One function in the linear form. */
 const function = record {
+    /** Its name, or for a test its description. */
     name: string,
+    /** Whether it is a `test` block, which takes nothing and gives a result. */
+    is_test: bool,
     parameter_count: u32,
     /** The type of each temporary, at the temporary's own number. */
     temporaries: [..]type_id,
@@ -265,7 +268,8 @@ const program = record {
 const print_operand = (value: operand): string {
     match (value) {
         held(number) => "t{number}",
-        whole(written) => if (written.is_negative) "-{written.magnitude}" else "{written.magnitude}",
+        whole(written) =>
+            if (written.is_negative) "-{written.magnitude}" else "{written.magnitude}",
         decimal(written) => written,
         truth(written) => if (written) "true" else "false",
         operand.nothing => "nothing"
@@ -479,7 +483,7 @@ const print_instruction (self: program) = (one: instruction): string {
  */
 const print_function (self: program) = (id: function_id): string {
     let found = self.functions[id]
-    var printed = "function {found.name}("
+    var printed = if (found.is_test) "test \"{escaped(found.name)}\"(" else "function {found.name}("
 
     for (place in 0..found.parameter_count) {
         if (place > 0) {
@@ -529,6 +533,7 @@ test "a function is printed as its blocks of instructions" {
         functions = {
             {
                 name = "double",
+                is_test = false,
                 parameter_count = 1,
                 temporaries = {types.int_type, types.int_type, types.bool_type},
                 result = types.int_type,
