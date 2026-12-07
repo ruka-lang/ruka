@@ -7,7 +7,17 @@
  * Created: 2026-12-06
  */
 
-import type { Argument, ArrayPrefix, Item, Node, Parameter } from "./syntax.ts";
+import type {
+	Argument,
+	Arm,
+	ArrayPrefix,
+	Condition,
+	Item,
+	Node,
+	Parameter,
+	Pattern,
+	Receiver
+} from "./syntax.ts";
 
 /** The text of a node and everything beneath it. */
 export function print(node: Node): string {
@@ -89,6 +99,64 @@ export function print(node: Node): string {
 		case "block":
 			return `(block${printStatements(node)})`;
 
+		case "declaration": {
+			const local = node.isLocal ? "local " : "";
+			const receiver =
+				node.receiver === undefined ? "" : `[${printReceiver(node.receiver)}]`;
+			const pattern = printPattern(node.pattern);
+
+			return `(${local}${node.keyword} ${pattern}${receiver} ${print(node.value)})`;
+		}
+
+		case "assignment":
+			return `(= ${print(node.target)} ${print(node.value)})`;
+
+		case "defer":
+			return `(defer ${print(node.body)})`;
+
+		case "errdefer": {
+			const binding = node.binding === undefined ? "" : ` as ${node.binding}`;
+
+			return `(errdefer${binding} ${print(node.body)})`;
+		}
+
+		case "if": {
+			const otherwise = node.otherwise === undefined ? "" : ` ${print(node.otherwise)}`;
+
+			return `(if ${printCondition(node.condition)} ${print(node.then)}${otherwise})`;
+		}
+
+		case "while":
+			return `(while${printLabel(node.label, "")} ${printCondition(node.condition)} ${print(node.body)})`;
+
+		case "for": {
+			const pattern = node.pattern === undefined ? "" : `${printPattern(node.pattern)} `;
+			const head = `(in ${pattern}${print(node.iterable)})`;
+
+			return `(for${printLabel(node.label, "")} ${head} ${print(node.body)})`;
+		}
+
+		case "return":
+			return node.value === undefined ? "(return)" : `(return ${print(node.value)})`;
+
+		case "break": {
+			const value = node.value === undefined ? "" : ` ${print(node.value)}`;
+
+			return `(break${printLabel(node.label, " ")}${value})`;
+		}
+
+		case "continue":
+			return `(continue${printLabel(node.label, " ")})`;
+
+		case "match":
+			return `(match ${print(node.subject)}${node.arms.map(printArm).join("")})`;
+
+		case "test":
+			return `(test ${JSON.stringify(node.name)}${printStatements(node.body)})`;
+
+		case "file":
+			return node.declarations.map(print).join("\n");
+
 		case "error":
 			return "<error>";
 	}
@@ -147,4 +215,74 @@ function printLiteralType(type: Node | ArrayPrefix): string {
 	if (type.length === undefined) return `[]${element}`;
 
 	return `[${print(type.length)}]${element}`;
+}
+
+/** A label as `:name`, with `before` in front of it, or nothing when there is none. */
+function printLabel(label: string | undefined, before: string): string {
+	return label === undefined ? "" : `${before}:${label}`;
+}
+
+/** A condition: its value, or `(is pattern value)` when it matches a pattern. */
+function printCondition(condition: Condition): string {
+	const value = print(condition.value);
+
+	return condition.pattern === undefined
+		? value
+		: `(is ${printPattern(condition.pattern)} ${value})`;
+}
+
+/** One arm of a match, with a space in front. */
+function printArm(arm: Arm): string {
+	const pattern = arm.pattern === undefined ? "else" : printPattern(arm.pattern);
+	const guard = arm.guard === undefined ? "" : ` if ${print(arm.guard)}`;
+
+	return ` (${pattern}${guard} => ${print(arm.body)})`;
+}
+
+/** What a method or associated function is declared on. */
+function printReceiver(receiver: Receiver): string {
+	if (receiver.kind === "type") return print(receiver.type);
+
+	return receiver.qualifier === undefined ? "self" : `${receiver.qualifier} self`;
+}
+
+/** A pattern, written much as it is in source. */
+export function printPattern(pattern: Pattern): string {
+	switch (pattern.kind) {
+		case "bind":
+			return [...pattern.qualifiers, pattern.name].join(" ");
+
+		case "wildcard":
+			return "_";
+
+		case "value":
+			return print(pattern.value);
+
+		case "range": {
+			const operator = pattern.isInclusive ? "..=" : "..";
+			const from = pattern.from === undefined ? "_" : print(pattern.from);
+			const to = pattern.to === undefined ? "_" : print(pattern.to);
+
+			return `(${operator} ${from} ${to})`;
+		}
+
+		case "collection": {
+			const qualifier = pattern.qualifier === undefined ? "" : `${pattern.qualifier} `;
+
+			return `${qualifier}{${pattern.items.map(printPattern).join(" ")}}`;
+		}
+
+		case "tag": {
+			const payload =
+				pattern.payload === undefined ? "" : `(${printPattern(pattern.payload)})`;
+
+			return `${pattern.path.join(".")}${payload}`;
+		}
+
+		case "as":
+			return `(as ${printPattern(pattern.left)} ${printPattern(pattern.right)})`;
+
+		case "alternatives":
+			return `(or ${pattern.options.map(printPattern).join(" ")})`;
+	}
 }

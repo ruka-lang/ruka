@@ -7,6 +7,7 @@ This document plans the `ruka` tool: what it does, how it is built, and the orde
 - **Self-hosting first.** The tool is written in Ruka. Everything before the tool can build itself is kept as small as it can be.
 - **Fast.** Compile speed is the first measure of the compiler. Optimisation of the code it produces comes later.
 - **Simple.** Each part uses the most direct solution that is fast enough. Code is written to be read.
+- **Errors that help.** An error shows the code it is about, marks the exact place, says what is wrong in plain words, and suggests a fix when there is an obvious one. This holds most of all for code that runs at compile time, where other languages' errors are hardest to follow.
 
 ## What the tool does
 
@@ -168,6 +169,35 @@ Scan and Parse work on one file and know nothing of other files. Check is the fi
 - **Names and types are stored once.** Every distinct name has one `name_id` and every distinct type one `type_id`, so comparing two names or two types is comparing two numbers.
 - **Positions are byte offsets.** A line and column are worked out only when an error is printed.
 - **Errors are collected.** Each stage adds what it finds to one list and carries on to the end of its work, so a build reports every error a stage can see. The next stage does not run if the list is not empty.
+
+### Errors
+
+Every error a stage reports is a value with the same parts:
+
+| Part | Holds |
+| --- | --- |
+| message | What is wrong, in one plain sentence, naming the things involved: `300 does not fit in a u8`, not `type mismatch`. |
+| place | The file and the stretch of source text the error is about: the exact token or expression, not the whole line. |
+| notes | Other places that explain the error, each with its own sentence: where a name was first declared, where a type was decided. |
+| help | A suggested fix, when there is an obvious one, written as the code to use. |
+| trail | For an error inside code running at compile time: each call that led there, outermost first, with the arguments it was given. |
+
+It is printed with the source line it is about, and the place marked beneath it:
+
+```
+error: 300 does not fit in a u8
+  --> src/main.ruka:4:21
+   |
+ 4 |     let level: u8 = 300
+   |                     ^^^ a u8 holds 0 to 255
+   |
+help: use a wider type, such as u16
+```
+
+- **An error is reported where the mistake is,** not where it was noticed. A wrong argument is marked at the argument, not at the line inside the function that could not use it.
+- **One mistake, one error.** A stage that has reported a problem does not report the problems that follow from it.
+- **Compile-time code keeps its trail.** When a function run at compile time fails, the error shows the failing line and then the chain of calls back to the code the programmer wrote, so an error inside a generic type points at the use that caused it.
+- **Messages are tested.** A test of an error compares the whole value: message, place and help.
 
 ### Scan
 

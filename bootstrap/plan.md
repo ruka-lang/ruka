@@ -8,7 +8,7 @@ It is throwaway code. It has to be correct and easy to change, not fast, and it 
 
 - **TypeScript, run with Bun.** No build step and no dependencies beyond Bun and Prettier.
 - **Tests first.** Each step starts with its tests. TypeScript tests sit beside the file they cover (`scan.ts`, `scan.test.ts`) and run with `bun test`, in one process.
-- **Light test runs.** No test starts a process. Everything that runs Ruka code takes a step limit, so a wrong program ends.
+- **Light test runs.** No test starts a process. Everything that runs Ruka code takes a step limit, so a wrong program ends. The parser has the same kind of limit: it counts how often it looks at a token and fails at once if it stops moving forward.
 - **`docs/styling-guide.md` applies:** file headers, doc comments, whole-word names, blank lines between steps, no trailing comments or commas.
 - **The spec decides.** `docs/reference.md` and `docs/grammar.md` say what Ruka code means. Where the interpreter cannot follow them without types, the rule is written under *Where types change behaviour* below.
 
@@ -24,6 +24,7 @@ bootstrap/
         syntax.ts       the token and node definitions
         parse.ts        tokens to a syntax tree
         print.ts        a syntax tree as text, for tests and debugging
+        diagnostic.ts   an error shown with its source line and a suggestion
         values.ts       what a Ruka value is at run time
         interpret.ts    runs a syntax tree
         prelude.ts      the `@` functions and built-in methods
@@ -72,11 +73,13 @@ Literals, names, the operators with their precedence, calls with named arguments
 
 Left for later steps: `if`, `match`, loops, `return` and `break` as expressions (step 4), and type annotations on parameters, return types and the item types of array prefixes other than names (step 5).
 
-### 4. Parser: statements and declarations
+### 4. Parser: statements and declarations (done)
 
 `const`, `let`, `var` and their patterns, blocks, `if`, `while`, `for`, labels, `break`, `continue`, `return`, `defer`, `errdefer`, assignment, `match` with its arms, patterns, `test` blocks, and a whole file. After an error the parser skips to the next statement and carries on.
 
 **Done when:** each statement and declaration form has a test, and a file with several mistakes reports each of them.
+
+Also here: `source/diagnostic.ts`, which shows an error with its source line, a mark under the exact place, and a suggestion, in the form `docs/toolchain.md` describes.
 
 ### 5. Parser: types
 

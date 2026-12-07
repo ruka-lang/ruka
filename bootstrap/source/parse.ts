@@ -1,6 +1,6 @@
 /**
- * The parser: turns tokens into a syntax tree, following docs/grammar.md. So far it
- * reads expressions; statements, declarations and types come in later steps.
+ * The parser: turns tokens into a syntax tree, following docs/grammar.md. Types come
+ * in a later step.
  *
  * Each level of operator precedence is one function that calls the next tighter one,
  * in the order the grammar lists them. Like the scanner, the parser records a mistake
@@ -13,10 +13,14 @@
 import { readEscape, scan } from "./scan.ts";
 import type {
 	Argument,
+	Arm,
 	ArrayPrefix,
+	Condition,
 	Item,
 	Node,
 	Parameter,
+	Pattern,
+	Receiver,
 	SourceError,
 	Token,
 	TokenKind
@@ -29,7 +33,18 @@ type Parser = {
 	/** The index of the token being looked at. */
 	index: number;
 	errors: SourceError[];
+	/** The labels of the loops around the code being parsed, in the current function. */
+	labels: string[];
+	/** How many more times a token may be looked at before the parser gives up. */
+	looksLeft: number;
 };
+
+/**
+ * How many times the parser may look at a token, for each token of the file. A parser
+ * that reads a file properly needs a handful. One that has stopped moving forward runs
+ * out and fails at once, where it would otherwise spin for ever.
+ */
+const looksPerToken = 500;
 
 /** One level of left-grouping binary operators, and the level that binds tighter. */
 type Level = { operators: TokenKind[]; next: (parser: Parser) => Node };
@@ -53,7 +68,34 @@ const expressionStarts = new Set<TokenKind>([
 	"not",
 	"async",
 	"..",
-	"..="
+	"..=",
+	"if",
+	"match",
+	"while",
+	"for",
+	"return",
+	"break",
+	"continue"
+]);
+
+/** The token kinds a literal in a pattern can start with. */
+const literalStarts = new Set<TokenKind>([
+	"integer",
+	"float",
+	"rune",
+	"string_start",
+	"multiline_start",
+	"true",
+	"false",
+	"-"
+]);
+
+/** The token kinds a declaration at the top of a file can start with. */
+const fileDeclarationStarts = new Set<TokenKind>([
+	"const",
+	"private",
+	"override",
+	"test"
 ]);
 
 const parameterQualifiers = new Set<TokenKind>(["local", "var", "move", "const"]);
@@ -63,9 +105,7 @@ const parameterQualifiers = new Set<TokenKind>(["local", "var", "move", "const"]
  * the scanner and the parser.
  */
 export function parseExpression(source: string): { node: Node; errors: SourceError[] } {
-	const scanned = scan(source);
-	const parser: Parser = { source, tokens: scanned.tokens, index: 0, errors: [] };
-
+	const { parser, scanErrors } = createParser(source);
 	const node = parseExpressionNode(parser);
 
 	// Text left over is only worth reporting when nothing else went wrong, since an
@@ -74,11 +114,73 @@ export function parseExpression(source: string): { node: Node; errors: SourceErr
 		addError(parser, "expected the end of the expression");
 	}
 
-	return { node, errors: [...scanned.errors, ...parser.errors] };
+	return { node, errors: [...scanErrors, ...parser.errors] };
+}
+
+/**
+ * Parses the source text of a whole file: its declarations and tests. Gives the tree,
+ * and the errors of both the scanner and the parser.
+ */
+export function parseFile(source: string): { node: Node; errors: SourceError[] } {
+	const { parser, scanErrors } = createParser(source);
+	const declarations: Node[] = [];
+
+	while (!at(parser, "end")) {
+		const indexBefore = parser.index;
+		const errorsBefore = parser.errors.length;
+
+		declarations.push(parseFileDeclaration(parser));
+
+		// What is not a declaration was reported and not read. Pass over it, or the
+		// same token would be looked at again for ever.
+		if (parser.index === indexBefore) {
+			parser.index++;
+			skipToFileDeclaration(parser);
+
+			continue;
+		}
+
+		if (at(parser, "end") || current(parser).firstOnLine) continue;
+
+		// What is left on the line of a declaration that already has an error is most
+		// likely part of the same mistake, so it is passed over without another one.
+		if (parser.errors.length === errorsBefore) {
+			addError(
+				parser,
+				"expected a new line before this",
+				"put each statement on its own line"
+			);
+		}
+
+		skipToFileDeclaration(parser);
+	}
+
+	const node: Node = { kind: "file", declarations, start: 0, end: source.length };
+
+	return { node, errors: [...scanErrors, ...parser.errors] };
+}
+
+/** Scans `source` and gives a parser at its first token. */
+function createParser(source: string): { parser: Parser; scanErrors: SourceError[] } {
+	const scanned = scan(source);
+	const parser: Parser = {
+		source,
+		tokens: scanned.tokens,
+		index: 0,
+		errors: [],
+		labels: [],
+		looksLeft: looksPerToken * (scanned.tokens.length + 1)
+	};
+
+	return { parser, scanErrors: scanned.errors };
 }
 
 /** The token being looked at. Past the last token it stays on `end`. */
 function current(parser: Parser): Token {
+	if (parser.looksLeft-- <= 0) {
+		throw new Error(`the parser stopped making progress at token ${parser.index}`);
+	}
+
 	return parser.tokens[Math.min(parser.index, parser.tokens.length - 1)]!;
 }
 
@@ -124,11 +226,14 @@ function accept(parser: Parser, kind: TokenKind): boolean {
 	return true;
 }
 
-/** Records an error about the token being looked at. */
-function addError(parser: Parser, message: string) {
+/** Records an error about the token being looked at, with a suggestion if there is one. */
+function addError(parser: Parser, message: string, help?: string) {
 	const token = current(parser);
+	const error: SourceError = { message, start: token.start, length: token.length };
 
-	parser.errors.push({ message, start: token.start, length: token.length });
+	if (help !== undefined) error.help = help;
+
+	parser.errors.push(error);
 }
 
 /** Where the source text of the last token read ends. */
@@ -157,10 +262,10 @@ function expectClose(parser: Parser, kind: ")" | "]" | "}") {
 }
 
 /** Reports that something is missing and gives a node to stand in for it. */
-function errorNode(parser: Parser, message: string): Node {
+function errorNode(parser: Parser, message: string, help?: string): Node {
 	const token = current(parser);
 
-	addError(parser, message);
+	addError(parser, message, help);
 
 	return { kind: "error", start: token.start, end: token.start };
 }
@@ -245,8 +350,17 @@ function parseOr(parser: Parser): Node {
  * otherwise it is a fallback value in parentheses.
  */
 function parseCatch(parser: Parser, operand: Node): Node {
-	let binding: string | undefined;
+	const binding = acceptBinding(parser);
+	const body = parseBranch(parser);
 
+	return { kind: "catch", operand, binding, body, start: operand.start, end: body.end };
+}
+
+/**
+ * Reads the `(name)` that names the error after `catch` or `errdefer`, if it is there.
+ * It is a binding only when a branch follows it on the same line.
+ */
+function acceptBinding(parser: Parser): string | undefined {
 	const afterBinding = peek(parser, 3);
 	const hasBinding =
 		at(parser, "(") &&
@@ -255,14 +369,12 @@ function parseCatch(parser: Parser, operand: Node): Node {
 		!afterBinding.firstOnLine &&
 		expressionStarts.has(afterBinding.kind);
 
-	if (hasBinding) {
-		binding = textOf(parser, peek(parser, 1));
-		parser.index += 3;
-	}
+	if (!hasBinding) return undefined;
 
-	const body = at(parser, "{") ? parseBlock(parser) : parseExpressionNode(parser);
+	const name = textOf(parser, peek(parser, 1));
+	parser.index += 3;
 
-	return { kind: "catch", operand, binding, body, start: operand.start, end: body.end };
+	return name;
 }
 
 /** `==` and `!=`, which do not chain. */
@@ -288,7 +400,11 @@ function parseUnchained(
 	const right = next(parser);
 
 	if (operators.includes(current(parser).kind)) {
-		addError(parser, "comparisons do not chain");
+		addError(
+			parser,
+			"comparisons do not chain",
+			"join two comparisons with and, as in a < b and b < c"
+		);
 
 		// Read the rest of the chain so that it does not give errors of its own.
 		while (operators.includes(current(parser).kind)) {
@@ -501,9 +617,32 @@ function parsePrimary(parser: Parser): Node {
 			};
 
 		case "name":
+			if (startsLabelledLoop(parser)) return parseLabelledLoop(parser);
+
 			parser.index++;
 
 			return { kind: "name", name: textOf(parser, token), start, end };
+
+		case "if":
+			return parseIf(parser);
+
+		case "match":
+			return parseMatch(parser);
+
+		case "while":
+			return parseWhile(parser, undefined);
+
+		case "for":
+			return parseFor(parser, undefined);
+
+		case "return":
+			return parseReturn(parser);
+
+		case "break":
+			return parseBreak(parser);
+
+		case "continue":
+			return parseContinue(parser);
 
 		case "self":
 			parser.index++;
@@ -730,7 +869,13 @@ function tryParseFunction(parser: Parser): Node | undefined {
 		return undefined;
 	}
 
+	// A label names a loop of the function it is in, so a function starts with none.
+	const outerLabels = parser.labels;
+	parser.labels = [];
+
 	const body = parseBlock(parser);
+
+	parser.labels = outerLabels;
 
 	return { kind: "function", parameters, body, start, end: body.end };
 }
@@ -759,32 +904,623 @@ function tryParseParameters(parser: Parser): Parameter[] | undefined {
 	return accept(parser, ")") ? parameters : undefined;
 }
 
-/**
- * Parses a block: statements between braces, one to a line. Until statements are
- * written, a statement is an expression.
- */
+/** Whether something can follow a statement here: a new line, or the end of its block. */
+function atStatementEnd(parser: Parser): boolean {
+	return at(parser, "}") || at(parser, "end") || current(parser).firstOnLine;
+}
+
+/** Parses a block: statements between braces, one to a line. */
 function parseBlock(parser: Parser): Node {
 	const start = advance(parser).start;
 	const statements: Node[] = [];
 
 	while (!at(parser, "}") && !at(parser, "end")) {
 		const indexBefore = parser.index;
+		const errorsBefore = parser.errors.length;
 
-		statements.push(parseExpressionNode(parser));
+		statements.push(parseStatement(parser));
 
 		// A statement that read nothing would be read again for ever.
 		if (parser.index === indexBefore) parser.index++;
 
-		if (at(parser, "}") || at(parser, "end") || current(parser).firstOnLine) continue;
+		if (atStatementEnd(parser)) continue;
 
-		addError(parser, "expected a new line before this");
-
-		while (!at(parser, "}") && !at(parser, "end") && !current(parser).firstOnLine) {
-			parser.index++;
+		// What is left on the line of a statement that already has an error is most
+		// likely part of the same mistake, so it is passed over without another one.
+		if (parser.errors.length === errorsBefore) {
+			addError(
+				parser,
+				"expected a new line before this",
+				"put each statement on its own line"
+			);
 		}
+
+		while (!atStatementEnd(parser)) parser.index++;
 	}
 
 	expectClose(parser, "}");
 
 	return { kind: "block", statements, start, end: previousEnd(parser) };
+}
+
+/** Parses one statement of a block. */
+function parseStatement(parser: Parser): Node {
+	const token = current(parser);
+	const next = peek(parser, 1).kind;
+
+	if (token.kind === "const" && (next === "if" || next === "for")) {
+		addError(parser, `const ${next} is not part of the bootstrap subset`);
+		parser.index++;
+	}
+
+	switch (current(parser).kind) {
+		case "local":
+		case "const":
+		case "let":
+		case "var":
+			return parseLocalDeclaration(parser);
+
+		case "defer": {
+			parser.index++;
+
+			const body = parseExpressionOrAssignment(parser);
+
+			return { kind: "defer", body, start: token.start, end: body.end };
+		}
+
+		case "errdefer": {
+			parser.index++;
+
+			const binding = acceptBinding(parser);
+			const body = parseExpressionOrAssignment(parser);
+
+			return { kind: "errdefer", binding, body, start: token.start, end: body.end };
+		}
+
+		default:
+			return parseExpressionOrAssignment(parser);
+	}
+}
+
+/** Parses an expression, or an assignment when `=` follows it. */
+function parseExpressionOrAssignment(parser: Parser): Node {
+	const target = parseExpressionNode(parser);
+	if (!at(parser, "=")) return target;
+
+	const isPlace =
+		target.kind === "name" || target.kind === "field" || target.kind === "index";
+	if (!isPlace) {
+		addError(
+			parser,
+			"this cannot be assigned to",
+			"only a variable, a field or an item of an array can be assigned to"
+		);
+	}
+
+	parser.index++;
+
+	const value = parseExpressionNode(parser);
+
+	return { kind: "assignment", target, value, start: target.start, end: value.end };
+}
+
+/**
+ * Parses the body of an `if`, a loop or a `catch`: a block when it starts with a
+ * brace, and otherwise one expression or assignment.
+ */
+function parseBranch(parser: Parser): Node {
+	return at(parser, "{") ? parseBlock(parser) : parseExpressionOrAssignment(parser);
+}
+
+/** Parses `let`, `var` or `const` in a block, with `local` in front of it if given. */
+function parseLocalDeclaration(parser: Parser): Node {
+	const start = current(parser).start;
+	const isLocal = accept(parser, "local");
+	const keyword = current(parser).kind;
+
+	if (keyword !== "const" && keyword !== "let" && keyword !== "var") {
+		return errorNode(parser, "expected let, var or const after local");
+	}
+
+	parser.index++;
+
+	const pattern = tryParsePattern(parser);
+	if (pattern === undefined) return errorNode(parser, "expected a name or a pattern");
+
+	return finishDeclaration(parser, {
+		keyword,
+		isLocal,
+		pattern,
+		receiver: undefined,
+		start
+	});
+}
+
+/** Parses the `= value` that ends a declaration, and gives the declaration. */
+function finishDeclaration(
+	parser: Parser,
+	head: {
+		keyword: "const" | "let" | "var" | "private" | "override";
+		isLocal: boolean;
+		pattern: Pattern;
+		receiver: Receiver | undefined;
+		start: number;
+	}
+): Node {
+	if (!accept(parser, "=")) return errorNode(parser, "expected =");
+
+	const value = parseExpressionNode(parser);
+
+	return { kind: "declaration", ...head, value, end: value.end };
+}
+
+/** Parses a declaration or a test at the top of a file. */
+function parseFileDeclaration(parser: Parser): Node {
+	const token = current(parser);
+	const start = token.start;
+
+	if (token.kind === "test") return parseTest(parser);
+
+	if (token.kind !== "const" && token.kind !== "private" && token.kind !== "override") {
+		return errorNode(
+			parser,
+			"expected a declaration or a test",
+			"the top of a file holds only const declarations and tests; code that runs goes inside a function"
+		);
+	}
+
+	const keyword = token.kind;
+	parser.index++;
+
+	// `const name (receiver) = …` declares a method or an associated function.
+	if (at(parser, "name") && peek(parser, 1).kind === "(") {
+		const pattern: Pattern = {
+			kind: "bind",
+			name: textOf(parser, advance(parser)),
+			qualifiers: []
+		};
+		const receiver = parseReceiver(parser);
+
+		return finishDeclaration(parser, {
+			keyword,
+			isLocal: false,
+			pattern,
+			receiver,
+			start
+		});
+	}
+
+	const pattern = tryParsePattern(parser);
+	if (pattern === undefined) return errorNode(parser, "expected a name or a pattern");
+
+	return finishDeclaration(parser, {
+		keyword,
+		isLocal: false,
+		pattern,
+		receiver: undefined,
+		start
+	});
+}
+
+/** Parses what a method is declared on: `(self)`, `(var self)`, or `(type)`. */
+function parseReceiver(parser: Parser): Receiver {
+	parser.index++;
+
+	const token = current(parser);
+	const qualifier =
+		token.kind === "var" || token.kind === "move" ? token.kind : undefined;
+	if (qualifier !== undefined) parser.index++;
+
+	let receiver: Receiver;
+
+	if (accept(parser, "self")) {
+		receiver = { kind: "self", qualifier };
+	} else {
+		receiver = { kind: "type", type: parseTypeName(parser) };
+	}
+
+	expectClose(parser, ")");
+
+	return receiver;
+}
+
+/** Parses a test: `test`, its description, and its block. */
+function parseTest(parser: Parser): Node {
+	const start = advance(parser).start;
+
+	if (!at(parser, "string_start")) {
+		return errorNode(parser, "expected the description of the test, in quotes");
+	}
+
+	const description = parseString(parser);
+	const name =
+		description.kind === "string"
+			? description.parts.filter((part) => typeof part === "string").join("")
+			: "";
+
+	if (!at(parser, "{")) return errorNode(parser, "expected { to start the test");
+
+	const body = parseBlock(parser);
+
+	return { kind: "test", name, body, start, end: body.end };
+}
+
+/** Skips to the next line that starts a declaration or a test, or to the end. */
+function skipToFileDeclaration(parser: Parser) {
+	while (!at(parser, "end")) {
+		const token = current(parser);
+		if (token.firstOnLine && fileDeclarationStarts.has(token.kind)) return;
+
+		parser.index++;
+	}
+}
+
+/** Parses the test in the parentheses of an `if` or a `while`. */
+function parseCondition(parser: Parser): Condition {
+	if (!accept(parser, "(")) addError(parser, "expected (");
+
+	// A pattern followed by `=` is a pattern condition; anything else is a value.
+	const startIndex = parser.index;
+	const pattern = tryParsePattern(parser);
+	const isPatternCondition = pattern !== undefined && accept(parser, "=");
+
+	if (!isPatternCondition) parser.index = startIndex;
+
+	const value = parseExpressionNode(parser);
+	expectClose(parser, ")");
+
+	return { pattern: isPatternCondition ? pattern : undefined, value };
+}
+
+/** Parses an `if`, and the `else` that may follow it on the same or the next line. */
+function parseIf(parser: Parser): Node {
+	const start = advance(parser).start;
+	const condition = parseCondition(parser);
+	const then = parseBranch(parser);
+
+	let otherwise: Node | undefined;
+
+	if (accept(parser, "else")) {
+		otherwise = at(parser, "if") ? parseIf(parser) : parseBranch(parser);
+	}
+
+	return { kind: "if", condition, then, otherwise, start, end: previousEnd(parser) };
+}
+
+/** Whether a loop with a label starts here: `name: while` or `name: for`. */
+function startsLabelledLoop(parser: Parser): boolean {
+	const loop = peek(parser, 2).kind;
+
+	return peek(parser, 1).kind === ":" && (loop === "while" || loop === "for");
+}
+
+/** Parses a loop that has a label in front of it. */
+function parseLabelledLoop(parser: Parser): Node {
+	const label = textOf(parser, advance(parser));
+	parser.index++;
+
+	return at(parser, "while") ? parseWhile(parser, label) : parseFor(parser, label);
+}
+
+/** Parses the body of a loop, during which its label can be named by `break`. */
+function parseLoopBody(parser: Parser, label: string | undefined): Node {
+	if (label !== undefined) parser.labels.push(label);
+
+	const body = parseBranch(parser);
+
+	if (label !== undefined) parser.labels.pop();
+
+	return body;
+}
+
+/** Parses a `while` loop. */
+function parseWhile(parser: Parser, label: string | undefined): Node {
+	const start = advance(parser).start;
+	const condition = parseCondition(parser);
+	const body = parseLoopBody(parser, label);
+
+	return { kind: "while", label, condition, body, start, end: body.end };
+}
+
+/** Parses a `for` loop: `for (pattern in items)`, or `for (items)` to only repeat. */
+function parseFor(parser: Parser, label: string | undefined): Node {
+	const start = advance(parser).start;
+
+	if (!accept(parser, "(")) addError(parser, "expected (");
+
+	const startIndex = parser.index;
+	let pattern = tryParsePattern(parser);
+
+	if (pattern === undefined || !accept(parser, "in")) {
+		parser.index = startIndex;
+		pattern = undefined;
+	}
+
+	const iterable = parseExpressionNode(parser);
+	expectClose(parser, ")");
+
+	const body = parseLoopBody(parser, label);
+
+	return { kind: "for", label, pattern, iterable, body, start, end: body.end };
+}
+
+/** Whether a value follows on the same line, as after `return` or `break`. */
+function valueFollows(parser: Parser): boolean {
+	const token = current(parser);
+
+	return !token.firstOnLine && expressionStarts.has(token.kind);
+}
+
+/** Parses `return`, with its value if one follows on the same line. */
+function parseReturn(parser: Parser): Node {
+	const start = advance(parser).start;
+	const value = valueFollows(parser) ? parseExpressionNode(parser) : undefined;
+
+	return { kind: "return", value, start, end: previousEnd(parser) };
+}
+
+/** Reads the label after `break` or `continue`: a name that a loop around it has. */
+function acceptLabel(parser: Parser): string | undefined {
+	const token = current(parser);
+	const isLabel =
+		token.kind === "name" &&
+		!token.firstOnLine &&
+		parser.labels.includes(textOf(parser, token));
+
+	if (!isLabel) return undefined;
+
+	parser.index++;
+
+	return textOf(parser, token);
+}
+
+/** Parses `break`, with the label and the value it may have. */
+function parseBreak(parser: Parser): Node {
+	const start = advance(parser).start;
+	const label = acceptLabel(parser);
+	const value = valueFollows(parser) ? parseExpressionNode(parser) : undefined;
+
+	return { kind: "break", label, value, start, end: previousEnd(parser) };
+}
+
+/** Parses `continue`, with the label it may have. */
+function parseContinue(parser: Parser): Node {
+	const start = advance(parser).start;
+	const label = acceptLabel(parser);
+
+	return { kind: "continue", label, start, end: previousEnd(parser) };
+}
+
+/** Parses a `match`: the value in its parentheses, then its arms between braces. */
+function parseMatch(parser: Parser): Node {
+	const start = advance(parser).start;
+
+	if (!accept(parser, "(")) addError(parser, "expected (");
+
+	const subject = parseExpressionNode(parser);
+	expectClose(parser, ")");
+
+	if (!accept(parser, "{")) return errorNode(parser, "expected { to start the arms");
+
+	const arms: Arm[] = [];
+
+	while (!at(parser, "}") && !at(parser, "end")) {
+		const arm = parseArm(parser);
+
+		if (arm === undefined) {
+			skipToClosingBrace(parser);
+
+			break;
+		}
+
+		arms.push(arm);
+
+		if (!accept(parser, ",")) break;
+	}
+
+	expectClose(parser, "}");
+
+	return { kind: "match", subject, arms, start, end: previousEnd(parser) };
+}
+
+/** Parses one arm of a match, or reports what is wrong with it and gives nothing. */
+function parseArm(parser: Parser): Arm | undefined {
+	let pattern: Pattern | undefined;
+
+	if (!accept(parser, "else")) {
+		pattern = tryParsePattern(parser);
+
+		if (pattern === undefined) {
+			addError(parser, "expected a pattern");
+
+			return undefined;
+		}
+	}
+
+	const guard = accept(parser, "if") ? parseExpressionNode(parser) : undefined;
+
+	if (!accept(parser, "=>")) {
+		addError(parser, "expected =>");
+
+		return undefined;
+	}
+
+	return { pattern, guard, body: parseArmBody(parser) };
+}
+
+/**
+ * Parses what follows `=>`. Braces here are a data literal when they hold a comma at
+ * their top level, and a block otherwise.
+ */
+function parseArmBody(parser: Parser): Node {
+	if (!at(parser, "{")) return parseExpressionOrAssignment(parser);
+
+	return bracesHoldComma(parser) ? parseLiteral(parser, undefined) : parseBlock(parser);
+}
+
+/** Whether the braces that start here have a comma directly inside them. */
+function bracesHoldComma(parser: Parser): boolean {
+	const opening = new Set<TokenKind>(["(", "[", "{", "interpolation_start"]);
+	const closing = new Set<TokenKind>([")", "]", "}", "interpolation_end"]);
+	let depth = 0;
+
+	for (let index = parser.index; index < parser.tokens.length; index++) {
+		const kind = parser.tokens[index]!.kind;
+
+		if (opening.has(kind)) depth++;
+		if (closing.has(kind)) depth--;
+
+		if (depth === 0) return false;
+		if (depth === 1 && kind === ",") return true;
+	}
+
+	return false;
+}
+
+/**
+ * Parses a pattern if one starts here. It reports nothing: when what is here is not a
+ * pattern it gives nothing, and the caller decides whether that is a mistake, since a
+ * pattern is often tried first where a value may stand instead.
+ */
+function tryParsePattern(parser: Parser): Pattern | undefined {
+	let left = tryParseAlternatives(parser);
+
+	while (left !== undefined && accept(parser, "as")) {
+		const right = tryParseAlternatives(parser);
+		if (right === undefined) return undefined;
+
+		left = { kind: "as", left, right };
+	}
+
+	return left;
+}
+
+/** Parses patterns joined by `or`. */
+function tryParseAlternatives(parser: Parser): Pattern | undefined {
+	const first = tryParseSimplePattern(parser);
+	if (first === undefined || !at(parser, "or")) return first;
+
+	const options = [first];
+
+	while (accept(parser, "or")) {
+		const option = tryParseSimplePattern(parser);
+		if (option === undefined) return undefined;
+
+		options.push(option);
+	}
+
+	return { kind: "alternatives", options };
+}
+
+/** Parses a pattern with no `or` or `as` outside it. */
+function tryParseSimplePattern(parser: Parser): Pattern | undefined {
+	const qualifiers: ("var" | "local")[] = [];
+
+	while (at(parser, "var") || at(parser, "local")) {
+		qualifiers.push(advance(parser).kind as "var" | "local");
+	}
+
+	const token = current(parser);
+
+	if (token.kind === "{") {
+		if (qualifiers.length > 1) return undefined;
+
+		return tryParseCollectionPattern(parser, qualifiers[0]);
+	}
+
+	if (token.kind === "name") {
+		const name = textOf(parser, advance(parser));
+
+		if (name === "_") return qualifiers.length === 0 ? { kind: "wildcard" } : undefined;
+
+		const isTag = at(parser, ".") || atSameLine(parser, "(");
+		if (!isTag) return { kind: "bind", name, qualifiers };
+
+		return qualifiers.length === 0 ? tryParseTagPattern(parser, name) : undefined;
+	}
+
+	if (qualifiers.length > 0) return undefined;
+
+	if (token.kind === "(") {
+		parser.index++;
+
+		const inner = tryParsePattern(parser);
+
+		return inner !== undefined && accept(parser, ")") ? inner : undefined;
+	}
+
+	return tryParseLiteralPattern(parser);
+}
+
+/** Parses the rest of a tag pattern: the names after dots, then what it holds. */
+function tryParseTagPattern(parser: Parser, firstName: string): Pattern | undefined {
+	const path = [firstName];
+
+	while (accept(parser, ".")) {
+		if (!at(parser, "name")) return undefined;
+
+		path.push(textOf(parser, advance(parser)));
+	}
+
+	if (!atSameLine(parser, "(")) return { kind: "tag", path, payload: undefined };
+
+	parser.index++;
+
+	const payload = tryParsePattern(parser);
+	if (payload === undefined || !accept(parser, ")")) return undefined;
+
+	return { kind: "tag", path, payload };
+}
+
+/** Parses a record or array pattern: patterns between braces. */
+function tryParseCollectionPattern(
+	parser: Parser,
+	qualifier: "var" | "local" | undefined
+): Pattern | undefined {
+	const items: Pattern[] = [];
+
+	parser.index++;
+
+	while (!at(parser, "}")) {
+		const item = tryParsePattern(parser);
+		if (item === undefined) return undefined;
+
+		items.push(item);
+
+		if (!accept(parser, ",")) break;
+	}
+
+	return accept(parser, "}") ? { kind: "collection", qualifier, items } : undefined;
+}
+
+/** Parses a literal used as a pattern, or a range of literals. */
+function tryParseLiteralPattern(parser: Parser): Pattern | undefined {
+	const from = atRangeOperator(parser) ? undefined : tryParsePatternLiteral(parser);
+	if (from === undefined && !atRangeOperator(parser)) return undefined;
+
+	if (!atRangeOperator(parser)) return { kind: "value", value: from! };
+
+	const isInclusive = advance(parser).kind === "..=";
+	const to = literalStarts.has(current(parser).kind)
+		? tryParsePatternLiteral(parser)
+		: undefined;
+
+	return { kind: "range", from, to, isInclusive };
+}
+
+/** Parses one literal of a pattern: a number, perhaps negative, a rune, a string or a boolean. */
+function tryParsePatternLiteral(parser: Parser): Node | undefined {
+	const token = current(parser);
+	if (!literalStarts.has(token.kind)) return undefined;
+
+	if (token.kind !== "-") return parsePrimary(parser);
+
+	const next = peek(parser, 1).kind;
+	if (next !== "integer" && next !== "float") return undefined;
+
+	parser.index++;
+
+	const operand = parsePrimary(parser);
+
+	return { kind: "unary", operator: "-", operand, start: token.start, end: operand.end };
 }

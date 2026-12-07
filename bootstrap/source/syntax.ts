@@ -125,6 +125,8 @@ export type SourceError = {
 	message: string;
 	start: number;
 	length: number;
+	/** A suggested fix, when there is an obvious one. */
+	help?: string;
 };
 
 /** An argument of a call: positional, named, or marked `var` or `move`. */
@@ -160,6 +162,37 @@ export type ArrayPrefix = {
 	start: number;
 	end: number;
 };
+
+/** A pattern: what a value is matched against, and the names it gives to its parts. */
+export type Pattern =
+	| { kind: "bind"; name: string; qualifiers: ("var" | "local")[] }
+	| { kind: "wildcard" }
+	| { kind: "value"; value: Node }
+	| {
+			kind: "range";
+			from: Node | undefined;
+			to: Node | undefined;
+			isInclusive: boolean;
+	  }
+	| {
+			/** A record or an array, told apart by the value it meets. */
+			kind: "collection";
+			qualifier: "var" | "local" | undefined;
+			items: Pattern[];
+	  }
+	| { kind: "tag"; path: string[]; payload: Pattern | undefined }
+	| { kind: "as"; left: Pattern; right: Pattern }
+	| { kind: "alternatives"; options: Pattern[] };
+
+/** The test of an `if` or `while`: a value, or a value matched against a pattern. */
+export type Condition = { pattern: Pattern | undefined; value: Node };
+
+/** One arm of a `match`. The `else` arm has no pattern. */
+export type Arm = { pattern: Pattern | undefined; guard: Node | undefined; body: Node };
+
+/** What a method or an associated function is declared on. */
+export type Receiver =
+	{ kind: "self"; qualifier: "var" | "move" | undefined } | { kind: "type"; type: Node };
 
 /** What every node carries: the stretch of source text it was read from. */
 type Span = { start: number; end: number };
@@ -200,5 +233,31 @@ export type Node = Span &
 		| { kind: "literal"; type: Node | ArrayPrefix | undefined; items: Item[] }
 		| { kind: "function"; parameters: Parameter[]; body: Node }
 		| { kind: "block"; statements: Node[] }
+		| {
+				kind: "declaration";
+				keyword: "const" | "let" | "var" | "private" | "override";
+				isLocal: boolean;
+				pattern: Pattern;
+				receiver: Receiver | undefined;
+				value: Node;
+		  }
+		| { kind: "assignment"; target: Node; value: Node }
+		| { kind: "defer"; body: Node }
+		| { kind: "errdefer"; binding: string | undefined; body: Node }
+		| { kind: "if"; condition: Condition; then: Node; otherwise: Node | undefined }
+		| { kind: "while"; label: string | undefined; condition: Condition; body: Node }
+		| {
+				kind: "for";
+				label: string | undefined;
+				pattern: Pattern | undefined;
+				iterable: Node;
+				body: Node;
+		  }
+		| { kind: "return"; value: Node | undefined }
+		| { kind: "break"; label: string | undefined; value: Node | undefined }
+		| { kind: "continue"; label: string | undefined }
+		| { kind: "match"; subject: Node; arms: Arm[] }
+		| { kind: "test"; name: string; body: Node }
+		| { kind: "file"; declarations: Node[] }
 		| { kind: "error" }
 	);
