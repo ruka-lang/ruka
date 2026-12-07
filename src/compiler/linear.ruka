@@ -44,12 +44,14 @@ const whole_number = record {
  *
  * - `held`: the value of a temporary.
  * - `whole`: a whole number written in place.
+ * - `decimal`: a number with a fraction written in place, as its source text.
  * - `truth`: `true` or `false` written in place.
  * - `nothing`: no value, which is what an expression of type `void` gives.
  */
 const operand = variant {
     held: temporary,
     whole: whole_number,
+    decimal: string,
     truth: bool,
     nothing
 }
@@ -119,6 +121,42 @@ const instruction = variant {
         operation: conversion,
         source: operand
     },
+    /** Reads a field of a record that a temporary holds. */
+    field: record {
+        target: temporary,
+        source: operand,
+        owner: type_id,
+        place: u32
+    },
+    /** Changes a field of the record that the temporary `target` holds. */
+    set_field: record {
+        target: temporary,
+        owner: type_id,
+        place: u32,
+        value: operand
+    },
+    /** The address of what a temporary holds. */
+    address_of: record {
+        target: temporary,
+        source: temporary
+    },
+    /** The address of a field of the record at an address. */
+    field_address: record {
+        target: temporary,
+        source: operand,
+        owner: type_id,
+        place: u32
+    },
+    /** Reads the value at an address. */
+    load: record {
+        target: temporary,
+        source: operand
+    },
+    /** Writes a value at an address. */
+    store: record {
+        address: operand,
+        value: operand
+    },
     call: record {
         /** Where the result goes, unless the function gives nothing. */
         target: ?temporary,
@@ -160,6 +198,7 @@ const print_operand = (value: operand): string {
     match (value) {
         held(number) => "t{number}",
         whole(written) => if (written.is_negative) "-{written.magnitude}" else "{written.magnitude}",
+        decimal(written) => written,
         truth(written) => if (written) "true" else "false",
         operand.nothing => "nothing"
     }
@@ -205,6 +244,11 @@ const mode_word = (mode: overflow): string {
     }
 }
 
+/** The name of the field at `place` among the fields of the record `owner`. */
+const field_name (self: program) = (owner: type_id, place: u32): string {
+    self.types.names.text(self.types.fields_of(owner)[place].name)
+}
+
 /** One instruction as text, without its indentation. */
 const print_instruction (self: program) = (one: instruction): string {
     match (one) {
@@ -231,6 +275,18 @@ const print_instruction (self: program) = (one: instruction): string {
 
             "t{parts.target} = {word} {print_operand(parts.source)}"
         },
+        field(parts) =>
+            "t{parts.target} = field {print_operand(parts.source)}, " +
+                self.field_name(parts.owner, parts.place),
+        set_field(parts) =>
+            "set_field t{parts.target}, {self.field_name(parts.owner, parts.place)}, " +
+                print_operand(parts.value),
+        address_of(parts) => "t{parts.target} = address_of t{parts.source}",
+        field_address(parts) =>
+            "t{parts.target} = field_address {print_operand(parts.source)}, " +
+                self.field_name(parts.owner, parts.place),
+        load(parts) => "t{parts.target} = load {print_operand(parts.source)}",
+        store(parts) => "store {print_operand(parts.address)}, {print_operand(parts.value)}",
         call(parts) => {
             var printed = "call {self.functions[parts.callee].name}("
 

@@ -6,10 +6,9 @@
  * becomes a branch between blocks, a loop becomes a block that is jumped back to,
  * and `and` and `or` become branches that skip their right side.
  *
- * Lowering is not whole yet. It handles functions over integers and booleans:
- * arithmetic, comparisons, locals, assignment, `if`, `while`, `break`, `continue`,
- * `return` and calls of other functions. What it does not handle yet it reports, so
- * that nothing is lowered wrongly.
+ * Lowering is not whole yet. It handles numbers, booleans, runes and records, with
+ * methods, constants and calls from one file to another. What it does not handle
+ * yet it reports, so that nothing is lowered wrongly.
  *
  * Author: dwclake
  * Created: 2026-12-07
@@ -62,6 +61,9 @@ const loop_target = record {
 const lowerer = record {
     files: []check.t,
     declarations: [..]check.declaration,
+    members: [..]check.member,
+    /** The member each declaration with a receiver declares, as a place in `members`. */
+    member_of: [..]?u32,
     store: types.t,
     functions: [..]linear.function,
     /** The function each declaration is lowered to, at the declaration's own place. */
@@ -78,6 +80,12 @@ const lowerer = record {
     /** The function being built. */
     temporaries: [..]type_id,
     blocks: [..]linear.block,
+    /**
+     * The temporary that holds `self` in the method being built. In a method
+     * declared with `(var self)` it holds the address of the value, not the value.
+     */
+    self_holder: ?temporary,
+    self_is_address: bool,
     /** The block instructions are being added to. */
     current: block_id,
     /**
@@ -106,7 +114,7 @@ const program = (checked: []check.t): t {
         owners.push(@cast(id))
 
         state.functions.push({
-            name = state.store.names.text(state.declarations[id].name),
+            name = state.name_of(@cast(id)),
             parameter_count = 0,
             temporaries = {},
             result = types.void_type,
@@ -126,15 +134,23 @@ const new_lowerer = (checked: []check.t): lowerer {
     let first = checked[0]
     var function_of: [..]?function_id = {}
     var temporary_of: [..]?temporary = {}
+    var member_of: [..]?u32 = {}
 
     for (0..first.declarations.len()) {
         function_of.push(none)
         temporary_of.push(none)
+        member_of.push(none)
+    }
+
+    for (place in 0..first.members.len()) {
+        member_of[first.members[place].declaration] = some(@cast(place))
     }
 
     {
         files = checked,
         declarations = first.declarations,
+        members = first.members,
+        member_of,
         store = first.types,
         functions = {},
         function_of,
@@ -147,6 +163,8 @@ const new_lowerer = (checked: []check.t): lowerer {
         references = first.references,
         temporaries = {},
         blocks = {},
+        self_holder = none,
+        self_is_address = false,
         current = 0,
         is_reachable = false,
         loops = {}
@@ -180,6 +198,16 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     match (home.nodes[written.value]) {
         function_literal(found) => true,
         else => false
+    }
+}
+
+/** The name a function is printed with: a member has its type's name in front. */
+const name_of (self: lowerer) = (id: declaration_id): string {
+    let name = self.store.names.text(self.declarations[id].name)
+
+    match (self.member_of[id]) {
+        some(place) => self.store.print(self.members[place].owner) + "." + name,
+        none => name
     }
 }
 
@@ -242,13 +270,51 @@ const assign (var self: lowerer) = (target: temporary, value: operand) {
     }
 }
 
-/** Whether a type is one lowering handles so far: an integer, a `bool`, or no value. */
+/** Whether a type is one lowering handles so far. */
 const is_simple (self: lowerer) = (found: type_id): bool {
+    if (self.is_scalar(found)) return true
+
     match (self.store.kind_of(found)) {
-        integer(parts) => true,
-        type_kind.boolean => true,
         type_kind.nothing => true,
         type_kind.no_return => true,
+        record_of(place) => true,
+        else => false
+    }
+}
+
+/** Whether a type is one that an operator works on directly: a number, a `bool` or a rune. */
+const is_scalar (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        integer(parts) => true,
+        floating(bits) => true,
+        type_kind.boolean => true,
+        type_kind.character => true,
+        else => false
+    }
+}
+
+/** Whether a type is a float type. */
+const is_float (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        floating(bits) => true,
+        else => false
+    }
+}
+
+/** How many bits a number or a rune is stored in. A rune is stored as a `u32`. */
+const bits_of (self: lowerer) = (found: type_id): u16 {
+    match (self.store.kind_of(found)) {
+        integer(parts) => parts.bits,
+        floating(bits) => bits,
+        type_kind.character => 32,
+        else => 0
+    }
+}
+
+/** Whether an integer type has a sign. A rune has none. */
+const is_signed (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        integer(parts) => parts.is_signed,
         else => false
     }
 }
@@ -278,17 +344,21 @@ const fit (var self: lowerer) = (
 ): operand {
     if (own == wanted or own == types.unknown_type or own == types.never_type) return value
 
-    if (not self.is_integer(own) or not self.is_integer(wanted)) return self.not_handled(id)
-
     // A number written in place has no width of its own to widen.
     match (value) {
         whole(written) => return value,
         else => {}
     }
 
+    let operation =
+        if (self.is_integer(own) and self.is_integer(wanted)) linear.conversion.widen
+        else if (self.is_integer(own) and self.is_float(wanted)) linear.conversion.to_float
+        else if (self.is_float(own) and self.is_float(wanted)) linear.conversion.widen
+        else return self.not_handled(id)
+
     let target = self.new_temporary(wanted)
 
-    self.add(instruction.convert({target, operation = linear.conversion.widen, source = value}))
+    self.add(instruction.convert({target, operation, source = value}))
 
     operand.held(target)
 }
@@ -317,10 +387,28 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     self.temporaries = {}
     self.blocks = {}
     self.loops = {}
+    self.self_holder = none
+    self.self_is_address = false
     self.start(self.new_block())
 
     var parameter_count: u32 = 0
-    var is_handled = written.receiver == none and self.is_simple(result)
+    var is_handled = self.is_simple(result)
+
+    // A method takes the value it is called on first, or the address of it when
+    // the method changes it.
+    if (some(place) = self.member_of[owner]) {
+        let own = self.members[place]
+
+        if (own.takes_self) {
+            let held_type =
+                if (own.changes_self) self.store.add(type_kind.pointer(own.owner))
+                else own.owner
+
+            self.self_holder = some(self.new_temporary(held_type))
+            self.self_is_address = own.changes_self
+            parameter_count = 1
+        }
+    }
 
     for (parameter in self.tree.children(parts.parameters)) {
         let found = match (self.references[parameter]) {
@@ -330,7 +418,12 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
 
         let held_type = self.declarations[found].declared_type
 
-        if (not self.is_simple(held_type)) {
+        let is_plain = match (self.tree.nodes[parameter]) {
+            parameter(shape) => shape.qualifiers == 0 and not shape.is_named,
+            else => false
+        }
+
+        if (not is_plain or not self.is_simple(held_type)) {
             is_handled = false
         }
 
@@ -372,8 +465,13 @@ const lower (var self: lowerer) = (id: node_id): operand {
 const lower_node (var self: lowerer) = (id: node_id): operand {
     match (self.tree.nodes[id]) {
         integer_literal(literal) => self.lower_integer(id, literal),
+        float_literal(literal) => operand.decimal(self.tree.token_text(literal)),
+        rune_literal(literal) => self.lower_rune(literal),
         boolean_literal(written) => operand.truth(written),
         name(literal) => self.lower_name(id),
+        node.self_value => self.lower_self(id),
+        field(parts) => self.lower_field(id, parts.target, parts.name),
+        data_literal(parts) => self.lower_literal(id, parts.items),
         unary(parts) => self.lower_unary(id, parts.operator, parts.operand),
         binary(parts) => self.lower_binary(id, parts.operator, parts.left, parts.right),
         call(parts) => self.lower_call(id, parts.callee, parts.arguments, parts.trailing),
@@ -401,7 +499,18 @@ const lower_integer (var self: lowerer) = (id: node_id, literal: token_id): oper
     }
 }
 
-/** A name, which is the temporary its parameter or local is held in. */
+/** A character that was written, which is the number of its code point. */
+const lower_rune (var self: lowerer) = (literal: token_id): operand {
+    let text = self.tree.token_text(literal)
+    let magnitude = check.code_point_of(tree.unescape(text[1..text.len() - 1], false))
+
+    operand.whole({magnitude, is_negative = false})
+}
+
+/**
+ * A name: the temporary its parameter or local is held in, or the value of the
+ * constant it names.
+ */
 const lower_name (var self: lowerer) = (id: node_id): operand {
     let found = match (self.references[id]) {
         some(declared) => declared,
@@ -410,8 +519,278 @@ const lower_name (var self: lowerer) = (id: node_id): operand {
 
     match (self.temporary_of[found]) {
         some(holder) => operand.held(holder),
-        none => self.not_handled(id)
+        none => self.lower_constant(id, self.aliased(found))
     }
+}
+
+/**
+ * The value of a constant at the top of a file, used at `id`. A constant holds only
+ * what needs no working out, so its value is lowered again wherever it is used.
+ */
+const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id): operand {
+    let declared = self.declarations[found]
+
+    if (not declared.is_file_level or declared.whole != none) return self.not_handled(id)
+    if (self.function_of[found] != none) return self.not_handled(id)
+
+    let value = match (self.files[declared.file].tree.nodes[declared.node]) {
+        declaration(written) => written.value,
+        else => return self.not_handled(id)
+    }
+
+    // The value is written in the constant's own file, whose tables describe it.
+    let asking = self.file
+    let errors_before = self.errors.len()
+
+    self.enter(declared.file)
+
+    let given = self.lower(value)
+
+    self.enter(asking)
+
+    // What could not be lowered is reported where the constant is used.
+    if (self.errors.len() > errors_before) {
+        while (self.errors.len() > errors_before) self.errors.pop()
+
+        return self.not_handled(id)
+    }
+
+    given
+}
+
+/** `self`: the value a method was called on. */
+const lower_self (var self: lowerer) = (id: node_id): operand {
+    let holder = match (self.self_holder) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    if (not self.is_address(holder)) return operand.held(holder)
+
+    let target = self.new_temporary(self.found_types[id])
+
+    self.add(instruction.load({target, source = operand.held(holder)}))
+
+    operand.held(target)
+}
+
+/** Whether a temporary holds the address of a value, as that of a `var self` does. */
+const is_address (self: lowerer) = (holder: temporary): bool {
+    match (self.store.kind_of(self.temporaries[holder])) {
+        pointer(target) => true,
+        else => false
+    }
+}
+
+/** The place of a field among the fields of a record, by the name it is written with. */
+const field_place (var self: lowerer) = (owner: type_id, name: token_id): ?u32 {
+    let wanted = self.store.names.intern(self.tree.token_text(name))
+    let fields = self.store.fields_of(owner)
+
+    for (place in 0..fields.len()) {
+        if (fields[place].name == wanted) return some(@cast(place))
+    }
+
+    none
+}
+
+/**
+ * Whether a place is reached through an address: `self` in a method that changes
+ * it, or a field of such a place.
+ */
+const is_through_address (self: lowerer) = (id: node_id): bool {
+    match (self.tree.nodes[id]) {
+        node.self_value => self.self_is_address,
+        field(parts) => self.is_through_address(parts.target),
+        else => false
+    }
+}
+
+/**
+ * The address of a place: of a local or a parameter, of `self`, or of a field of
+ * one of those.
+ */
+const lower_address (var self: lowerer) = (id: node_id): operand {
+    match (self.tree.nodes[id]) {
+        name(literal) => {
+            let source = match (self.lower_name(id)) {
+                held(found) => found,
+                else => return self.not_handled(id)
+            }
+
+            let pointer_type = self.store.add(type_kind.pointer(self.temporaries[source]))
+            let target = self.new_temporary(pointer_type)
+
+            self.add(instruction.address_of({target, source}))
+
+            operand.held(target)
+        },
+        node.self_value => {
+            let holder = match (self.self_holder) {
+                some(found) => found,
+                none => return self.not_handled(id)
+            }
+
+            if (self.is_address(holder)) return operand.held(holder)
+
+            let pointer_type = self.store.add(type_kind.pointer(self.temporaries[holder]))
+            let target = self.new_temporary(pointer_type)
+
+            self.add(instruction.address_of({target, source = holder}))
+
+            operand.held(target)
+        },
+        field(parts) => {
+            let owner = self.node_types[parts.target]
+
+            let place = match (self.field_place(owner, parts.name)) {
+                some(found) => found,
+                none => return self.not_handled(id)
+            }
+
+            let source = self.lower_address(parts.target)
+            let field_type = self.store.fields_of(owner)[place].field_type
+            let target = self.new_temporary(self.store.add(type_kind.pointer(field_type)))
+
+            self.add(instruction.field_address({target, source, owner, place}))
+
+            operand.held(target)
+        },
+        else => self.not_handled(id)
+    }
+}
+
+/** Lowers `target.name` where it reads a field of a record. */
+const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: token_id): operand {
+    let owner = self.node_types[target]
+
+    let is_record = match (self.store.kind_of(owner)) {
+        record_of(place) => true,
+        // A constant of another file, reached through the file.
+        module(home) => match (self.references[id]) {
+            some(found) => return self.lower_constant(id, self.aliased(found)),
+            none => return self.not_handled(id)
+        },
+        else => false
+    }
+
+    if (not is_record) return self.not_handled(id)
+
+    let place = match (self.field_place(owner, name)) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    let made = self.new_temporary(self.found_types[id])
+
+    // Through an address, only the field is read, not the whole record it is in.
+    if (self.is_through_address(target)) {
+        let address = self.lower_address(id)
+
+        self.add(instruction.load({target = made, source = address}))
+
+        return operand.held(made)
+    }
+
+    let source = self.lower(target)
+
+    self.add(instruction.field({target = made, source, owner, place}))
+
+    operand.held(made)
+}
+
+/** Lowers a record written in braces: a new temporary, and each field put in it. */
+const lower_literal (var self: lowerer) = (id: node_id, items: node_range): operand {
+    let owner = self.found_types[id]
+
+    let is_record = match (self.store.kind_of(owner)) {
+        record_of(place) => true,
+        else => false
+    }
+
+    if (not is_record) return self.not_handled(id)
+
+    let given = self.tree.children(items)
+
+    // A field left to its default is not handled yet.
+    if (given.len() != self.store.fields_of(owner).len()) return self.not_handled(id)
+
+    let target = self.new_temporary(owner)
+
+    for (one in given) {
+        let parts = match (self.tree.nodes[one]) {
+            item(found) => found,
+            else => return self.not_handled(one)
+        }
+
+        // `\{x\}` is short for `\{x = x\}`.
+        let name = match (parts.name) {
+            some(written) => written,
+            none => match (self.tree.nodes[parts.value]) {
+                name(literal) => literal,
+                else => return self.not_handled(one)
+            }
+        }
+
+        let place = match (self.field_place(owner, name)) {
+            some(found) => found,
+            none => return self.not_handled(one)
+        }
+
+        let value = self.lower(parts.value)
+
+        self.add(instruction.set_field({target, owner, place, value}))
+    }
+
+    operand.held(target)
+}
+
+/** Lowers `@cast`, which changes a number or a rune into one of another type. */
+const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): operand {
+    let given = self.tree.children(arguments)
+
+    if (given.len() == 0) return self.not_handled(id)
+
+    let last = given[given.len() - 1]
+
+    let value = match (self.tree.nodes[last]) {
+        argument(parts) => parts.value,
+        else => last
+    }
+
+    let from = self.node_types[value]
+    let to = self.found_types[id]
+
+    if (not self.is_scalar(from) or not self.is_scalar(to)) return self.not_handled(id)
+    if (from == types.bool_type or to == types.bool_type) return self.not_handled(id)
+
+    let source = self.lower(value)
+
+    if (from == to) return source
+
+    let from_bits = self.bits_of(from)
+    let to_bits = self.bits_of(to)
+
+    // An integer of the same size or wider holds every value only when the sign
+    // allows it; anything else may not fit, and is checked.
+    let keeps_every_value =
+        if (self.is_signed(from) == self.is_signed(to)) to_bits >= from_bits
+        else not self.is_signed(from) and to_bits > from_bits
+
+    let operation =
+        if (self.is_float(from) and self.is_float(to)) {
+            if (to_bits > from_bits) linear.conversion.widen else linear.conversion.narrow
+        } else if (self.is_float(to)) linear.conversion.to_float
+        else if (self.is_float(from)) linear.conversion.to_integer
+        else if (to == types.rune_type) linear.conversion.narrow
+        else if (keeps_every_value) linear.conversion.widen
+        else linear.conversion.narrow
+
+    let target = self.new_temporary(to)
+
+    self.add(instruction.convert({target, operation, source}))
+
+    operand.held(target)
 }
 
 /** Lowers `-value` or `not value`. */
@@ -510,6 +889,11 @@ const lower_binary (var self: lowerer) = (
     let left_type = self.node_types[left]
     let right_type = self.node_types[right]
 
+    // Text and records are compared and joined by the runtime, which is not handled yet.
+    let are_scalar = self.is_scalar(left_type) and self.is_scalar(right_type)
+
+    if (not are_scalar) return self.not_handled(id)
+
     // A comparison gives a `bool`, so the type its sides meet at is worked out here.
     // The amount of a shift keeps its own type.
     let is_shift = kind == token_kind.shift_left or kind == token_kind.shift_right
@@ -580,15 +964,24 @@ const lower_call (var self: lowerer) = (
 ): operand {
     if (trailing != none) return self.not_handled(id)
 
-    let is_named = match (self.tree.nodes[callee]) {
-        name(literal) => true,
-        else => false
+    // The value a method is called on, when the callee is written `value.name`.
+    var receiver: ?node_id = none
+
+    match (self.tree.nodes[callee]) {
+        prelude_name(literal) => {
+            if (self.tree.token_text(literal) == "@cast") return self.lower_cast(id, arguments)
+
+            return self.not_handled(id)
+        },
+        name(literal) => {},
+        field(parts) => {
+            receiver = some(parts.target)
+        },
+        else => return self.not_handled(callee)
     }
 
-    if (not is_named) return self.not_handled(callee)
-
     let declared = match (self.references[callee]) {
-        some(found) => found,
+        some(found) => self.aliased(found),
         none => return self.not_handled(callee)
     }
 
@@ -598,6 +991,21 @@ const lower_call (var self: lowerer) = (
     }
 
     var given: [..]operand = {}
+
+    // A function reached through a file or a type takes nothing in front; a method
+    // takes the value it is called on, or its address when the method changes it.
+    if (some(place) = self.member_of[declared]) {
+        let own = self.members[place]
+
+        if (own.takes_self) {
+            let target = match (receiver) {
+                some(found) => found,
+                none => return self.not_handled(callee)
+            }
+
+            given.push(if (own.changes_self) self.lower_address(target) else self.lower(target))
+        }
+    }
 
     for (one in self.tree.children(arguments)) {
         let value = match (self.tree.nodes[one]) {
@@ -625,6 +1033,38 @@ const lower_call (var self: lowerer) = (
     self.add(instruction.call({target = some(target), callee = target_function, arguments = given}))
 
     operand.held(target)
+}
+
+/**
+ * The declaration a name stands for. A name taken out of an import, as `half` is in
+ * `const \{half\} = @import("math.ruka")`, stands for the one the file declares.
+ */
+const aliased (self: lowerer) = (id: declaration_id): declaration_id {
+    let declared = self.declarations[id]
+
+    let whole = match (declared.whole) {
+        some(found) => found,
+        none => return id
+    }
+
+    let home = match (self.store.kind_of(self.declarations[whole].declared_type)) {
+        module(place) => place,
+        else => return id
+    }
+
+    for (place in 0..self.declarations.len()) {
+        let candidate = self.declarations[place]
+
+        let is_it =
+            candidate.file == home and
+            candidate.is_file_level and
+            candidate.name == declared.name and
+            self.member_of[place] == none
+
+        if (is_it) return @cast(place)
+    }
+
+    id
 }
 
 /** Lowers the statements of a block. Its value is that of its last statement. */
@@ -668,25 +1108,69 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
     operand.nothing
 }
 
-/** Lowers an assignment to a local or a parameter. */
+/** Lowers an assignment to a local, or to a field reached through one or through `self`. */
 const lower_assignment (var self: lowerer) = (
     id: node_id,
     target: node_id,
     value: node_id
 ): operand {
-    let holder = match (self.tree.nodes[target]) {
-        name(literal) => match (self.lower_name(target)) {
-            held(found) => found,
-            else => return operand.nothing
-        },
-        else => return self.not_handled(id)
+    let given = self.lower(value)
+
+    // Through an address, the value is written where the field is.
+    if (self.is_through_address(target)) {
+        let address = self.lower_address(target)
+
+        self.add(instruction.store({address, value = given}))
+
+        return operand.nothing
     }
 
-    self.assign(holder, self.lower(value))
+    self.put(target, given)
 
     operand.nothing
 }
 
+/**
+ * Puts a value in a place that a temporary holds: a local, or a field of one. A
+ * field of a field is changed in a copy of the record it is in, which is then put
+ * back in its own place.
+ */
+const put (var self: lowerer) = (target: node_id, value: operand) {
+    match (self.tree.nodes[target]) {
+        name(literal) => match (self.lower_name(target)) {
+            held(holder) => self.assign(holder, value),
+            else => {}
+        },
+        field(parts) => {
+            let owner = self.node_types[parts.target]
+
+            let place = match (self.field_place(owner, parts.name)) {
+                some(found) => found,
+                none => {
+                    self.not_handled(target)
+
+                    return
+                }
+            }
+
+            let holder = match (self.lower(parts.target)) {
+                held(found) => found,
+                else => return
+            }
+
+            self.add(instruction.set_field({target = holder, owner, place, value}))
+
+            // A local is changed where it is; anything else is put back.
+            match (self.tree.nodes[parts.target]) {
+                name(literal) => {},
+                else => self.put(parts.target, operand.held(holder))
+            }
+        },
+        else => {
+            self.not_handled(target)
+        }
+    }
+}
 /** Lowers the condition of an `if` or a `while`, which is a `bool`. */
 const lower_condition (var self: lowerer) = (head: node_id): operand {
     match (self.tree.nodes[head]) {
@@ -836,6 +1320,18 @@ const lower_jump (var self: lowerer) = (id: node_id, is_break: bool, has_more: b
 private lowered = (source: string): string {
     let made = program({check.file(parse.file(source))})
     var printed = made.program.print()
+
+    for (problem in made.errors) {
+        printed = printed + "\nerror: {problem.found.message}"
+    }
+
+    printed
+}
+
+/** The linear form of the last function of a file, with what could not be lowered. */
+private last_lowered = (source: string): string {
+    let made = program({check.file(parse.file(source))})
+    var printed = made.program.print_function(@cast(made.program.functions.len() - 1))
 
     for (problem in made.errors) {
         printed = printed + "\nerror: {problem.found.message}"
@@ -1019,12 +1515,191 @@ test "functions call each other, and a return ends a block" {
 
 test "what lowering does not handle yet is reported" {
     std.check.equal(
-        lowered("const f = (text: string) \{\n    text\n\}\nconst g = (n: int) \{\n    let half = 0.5\n\}"),
+        lowered("const f = (text: string) \{\n    text\n\}\nconst g = (n: int) \{\n    let half = \"a\"\n\}"),
         "function f(t0: string): string\n\n" +
             "function g(t0: int): void\n" +
             "block0:\n" +
             "    return\n" +
             "error: lowering does not handle this yet\n" +
             "error: lowering does not handle this yet"
+    )?
+}
+
+/** A record with methods and a constant, used by the tests below. */
+private point_source =
+    |"
+    | const point = record \{x: int, y: int\}
+    | const line = record \{from: point, to: point\}
+    | const limit = 100
+    | const origin = point \{x = 0, y = 0\}
+    |
+    | const new (point) = (x: int, y: int): point \{
+    |     \{x, y\}
+    | \}
+    |
+    | const sum (self: point) = (): int \{
+    |     self.x + self.y
+    | \}
+    |
+    | const shift (var self: point) = (by: int) \{
+    |     self.x = self.x + by
+    | \}
+    |
+    |"
+
+test "a record is a temporary whose fields are read and set" {
+    let source = point_source +
+        |"
+        | const f = (start: point): int \{
+        |     var made = point \{x = start.y, y = limit\}
+        |     made.x = origin.x
+        |
+        |     var path = line \{from = made, to = start\}
+        |     path.to.y = 1
+        |
+        |     path.to.y
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(t0: point): int\n" +
+            "block0:\n" +
+            "    t2 = field t0, y\n" +
+            "    set_field t1, x, t2\n" +
+            "    set_field t1, y, 100\n" +
+            "    t3 = copy t1\n" +
+            "    set_field t5, x, 0\n" +
+            "    set_field t5, y, 0\n" +
+            "    t4 = field t5, x\n" +
+            "    set_field t3, x, t4\n" +
+            "    set_field t6, from, t3\n" +
+            "    set_field t6, to, t0\n" +
+            "    t7 = copy t6\n" +
+            "    t8 = field t7, to\n" +
+            "    set_field t8, y, 1\n" +
+            "    set_field t7, to, t8\n" +
+            "    t10 = field t7, to\n" +
+            "    t9 = field t10, y\n" +
+            "    return t9"
+    )?
+}
+
+test "a method takes the value it is called on, or its address when it changes it" {
+    let source = point_source +
+        |"
+        | const f = (): int \{
+        |     var made = point.new(1, 2)
+        |     made.shift(3)
+        |
+        |     made.sum()
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function point.new(t0: int, t1: int): point\n" +
+            "block0:\n" +
+            "    set_field t2, x, t0\n" +
+            "    set_field t2, y, t1\n" +
+            "    return t2\n" +
+            "\n" +
+            "function point.sum(t0: point): int\n" +
+            "block0:\n" +
+            "    t1 = field t0, x\n" +
+            "    t2 = field t0, y\n" +
+            "    t3 = add checked t1, t2\n" +
+            "    return t3\n" +
+            "\n" +
+            "function point.shift(t0: raw.ptr(point), t1: int): void\n" +
+            "block0:\n" +
+            "    t3 = field_address t0, x\n" +
+            "    t2 = load t3\n" +
+            "    t4 = add checked t2, t1\n" +
+            "    t5 = field_address t0, x\n" +
+            "    store t5, t4\n" +
+            "    return\n" +
+            "\n" +
+            "function f(): int\n" +
+            "block0:\n" +
+            "    t0 = call point.new(1, 2)\n" +
+            "    t1 = copy t0\n" +
+            "    t2 = address_of t1\n" +
+            "    call point.shift(t2, 3)\n" +
+            "    t3 = call point.sum(t1)\n" +
+            "    return t3"
+    )?
+}
+
+test "a cast becomes the conversion its two types need" {
+    let source =
+        |"
+        | const f = (small: u8, big: int, part: f32, letter: rune) \{
+        |     let a: int = @cast(small)
+        |     let b: u8 = @cast(big)
+        |     let c: f64 = @cast(big)
+        |     let d: int = @cast(part)
+        |     let e = @cast(f64, part)
+        |     let g = @cast(u32, letter)
+        |     let h = @cast(rune, big)
+        |     let i = part + 0.5
+        |     let j = letter == 'a'
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function f(t0: u8, t1: int, t2: f32, t3: rune): void\n" +
+            "block0:\n" +
+            "    t4 = widen t0\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = narrow t1\n" +
+            "    t7 = copy t6\n" +
+            "    t8 = to_float t1\n" +
+            "    t9 = copy t8\n" +
+            "    t10 = to_integer t2\n" +
+            "    t11 = copy t10\n" +
+            "    t12 = widen t2\n" +
+            "    t13 = copy t12\n" +
+            "    t14 = widen t3\n" +
+            "    t15 = copy t14\n" +
+            "    t16 = narrow t1\n" +
+            "    t17 = copy t16\n" +
+            "    t18 = add checked t2, 0.5\n" +
+            "    t19 = copy t18\n" +
+            "    t20 = equal t3, 97\n" +
+            "    t21 = copy t20\n" +
+            "    return"
+    )?
+}
+
+test "a function of another file is called through the file or by its own name" {
+    let main =
+        |"
+        | const math = @import("math.ruka")
+        | const \{half\} = @import("math.ruka")
+        |
+        | const f = (n: int): int \{
+        |     math.double(half(n)) + math.limit
+        | \}
+        |"
+
+    let library = "const limit = 10\n\nconst double = (n: int): int \{\n    n * 2\n\}\n\n" +
+        "const half = (n: int): int \{\n    n / 2\n\}"
+
+    let made = program(check.program({
+        {path = "main.ruka", tree = parse.file(main)},
+        {path = "math.ruka", tree = parse.file(library)}
+    }))
+
+    std.check.equal(made.errors.len(), 0)?
+    std.check.equal(
+        made.program.print_function(0),
+        "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = call half(t0)\n" +
+            "    t2 = call double(t1)\n" +
+            "    t3 = add checked t2, 10\n" +
+            "    return t3"
     )?
 }
