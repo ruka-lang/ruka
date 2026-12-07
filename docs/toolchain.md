@@ -244,7 +244,7 @@ A temporary is numbered within its function and has a type, which may be any typ
 | Leaving a block | `jump`, `branch`, `switch`, `return`, `panic` |
 
 - **One instruction, many types.** `add` adds two integers or two floats; the type of its temporaries says which, and how wide.
-- **Overflow is a mode.** Each arithmetic instruction carries one of three modes: checked, wrapping or saturating, for `+`, `+%` and `+|`. A checked instruction panics on overflow; Emit writes the test.
+- **Overflow is a mode.** Each arithmetic instruction carries one of three modes: checked, wrapping or saturating, for `+`, `+%` and the `saturating_` methods. A checked instruction panics on overflow; Emit writes the test.
 - **Checks are separate.** An index is checked by `check_index` before `item_address`, so a later pass can remove a check that is proven without touching the access.
 - **Calls come in three kinds:** `call` to a known Ruka function, `call_value` through a function value, and `call_outside` to a symbol in `libSystem`.
 - **Allocation is a call** to the runtime's `allocate`, not an instruction, so the linear form knows nothing of the heap.

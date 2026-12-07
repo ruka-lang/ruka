@@ -49,17 +49,19 @@ The compiler's source keeps to these rules so that running without inference giv
 
 Each step ends with its tests passing and nothing from an earlier step broken. A step is done when the *Done when* line holds.
 
-### 1. Setup
+### 1. Setup (done)
 
 `package.json`, the TypeScript and Prettier settings, an empty `main.ts`, and one passing test.
 
 **Done when:** `bun test` runs in this folder and `bun main.ts` prints its usage.
 
-### 2. Scanner
+### 2. Scanner (done)
 
 Text to tokens: names, keywords, numbers in every base with `_` separators, runes, strings with escapes and `{…}` interpolation, multiline strings, operators and punctuation, line comments, and block comments that nest. Each token records whether it is the first on its line. Errors are collected, not thrown.
 
 **Done when:** every `ruka` example in `docs/reference.md` scans without an error, and each kind of token and each scan error has a test.
+
+Not handled: the markup and CSS of the Bloom extension, which are outside the subset.
 
 ### 3. Parser: expressions
 
