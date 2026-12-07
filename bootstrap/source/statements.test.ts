@@ -102,6 +102,43 @@ describe("defer", () => {
 		expect(body("defer file.close()")).toBe("(defer (call (. file close)))");
 	});
 
+	test("defer and errdefer take a block too", () => {
+		expect(body("defer {\n    flush()\n    close()\n}")).toBe(
+			"(defer (block (call flush) (call close)))"
+		);
+		expect(body("errdefer (problem) {\n    log(problem)\n}")).toBe(
+			"(errdefer as problem (block (call log problem)))"
+		);
+	});
+
+	test("an assignment is a statement of a block, and never a body on its own", () => {
+		expect(body("defer { total = 0 }")).toBe("(defer (block (= total 0)))");
+		expect(tree("(n) { total = n }")).toBe("(fn (n) (= total n))");
+
+		for (const source of [
+			"defer total = 0",
+			"errdefer (problem) total = 0",
+			"if (found) total = total + 1",
+			"if (found) { 1 } else total = 0",
+			"for (n in numbers) total = total + n",
+			"while (running) count = count + 1",
+			"let n = parse(text) catch failures = 1",
+			"match (key) {\n    up => y = y - 1,\n    else => 0\n}"
+		]) {
+			expect(bodyErrors(source)).toEqual(["an assignment needs a block"]);
+		}
+	});
+
+	test("an assignment is not an expression", () => {
+		expect(bodyErrors("f(xs[0] = 1)")).toEqual(["expected )"]);
+		expect(bodyErrors("let a = b = 0")).toEqual(["expected a new line before this"]);
+	});
+
+	test("a name and = in a call or a literal still names an argument or a field", () => {
+		expect(tree("f(limit = 1)")).toBe("(call f limit=1)");
+		expect(tree("point {x = 1}")).toBe("(literal<point> x=1)");
+	});
+
 	test("errdefer may name the error", () => {
 		expect(body("errdefer cleanup()")).toBe("(errdefer (call cleanup))");
 		expect(body("errdefer (problem) log(problem)")).toBe(
@@ -144,8 +181,10 @@ describe("if", () => {
 		expect(tree("if (a) b else c + 1")).toBe("(if a b (+ c 1))");
 	});
 
-	test("a branch may be an assignment", () => {
-		expect(body("if (found) total = total + 1")).toBe("(if found (= total (+ total 1)))");
+	test("a branch that assigns is a block", () => {
+		expect(body("if (found) { total = total + 1 }")).toBe(
+			"(if found (block (= total (+ total 1))))"
+		);
 	});
 
 	test("the head ends at its parenthesis", () => {
@@ -344,10 +383,10 @@ describe("match", () => {
 		);
 	});
 
-	test("an arm may be an assignment", () => {
-		expect(tree("match (key) { up => y = y - 1, else => x = 0 }")).toBe(
-			"(match key (up => (= y (- y 1))) (else => (= x 0)))"
-		);
+	test("an arm that assigns is a block", () => {
+		expect(
+			tree("match (key) {\n    up => { y = y - 1 },\n    else => { x = 0 }\n}")
+		).toBe("(match key (up => (block (= y (- y 1)))) (else => (block (= x 0))))");
 	});
 
 	test("patterns in parentheses", () => {

@@ -283,9 +283,56 @@ function errorNode(parser: Parser, message: string, help?: string): Node {
 	return { kind: "error", start: token.start, end: token.start };
 }
 
-/** Parses an expression, from the loosest operator down. */
+/** Parses an expression. */
 function parseExpressionNode(parser: Parser): Node {
 	return parsePipe(parser);
+}
+
+/**
+ * Parses a statement that starts with an expression: the expression, or an assignment
+ * when `=` follows it. An assignment is only ever a statement of a block.
+ */
+function parseExpressionOrAssignment(parser: Parser): Node {
+	const target = parseExpressionNode(parser);
+	if (!at(parser, "=")) return target;
+
+	const isPlace =
+		target.kind === "name" || target.kind === "field" || target.kind === "index";
+
+	// An expression that failed to parse has been reported already.
+	if (!isPlace && target.kind !== "error") {
+		addError(
+			parser,
+			"this cannot be assigned to",
+			"only a variable, a field or an item of an array can be assigned to"
+		);
+	}
+
+	parser.index++;
+
+	const value = parseExpressionNode(parser);
+
+	return { kind: "assignment", target, value, start: target.start, end: value.end };
+}
+
+/**
+ * Parses a body that is one expression. An assignment is not one, so an `=` after it
+ * is reported, and the assignment is read all the same so that parsing can go on.
+ */
+function parseSingleExpression(parser: Parser): Node {
+	const startIndex = parser.index;
+	const expression = parseExpressionNode(parser);
+	if (!at(parser, "=")) return expression;
+
+	addError(
+		parser,
+		"an assignment needs a block",
+		"put braces around it: { name = value }"
+	);
+
+	parser.index = startIndex;
+
+	return parseExpressionOrAssignment(parser);
 }
 
 /**
@@ -1300,7 +1347,7 @@ function parseStatement(parser: Parser): Node {
 		case "defer": {
 			parser.index++;
 
-			const body = parseExpressionOrAssignment(parser);
+			const body = parseBranch(parser);
 
 			return { kind: "defer", body, start: token.start, end: body.end };
 		}
@@ -1309,7 +1356,7 @@ function parseStatement(parser: Parser): Node {
 			parser.index++;
 
 			const binding = acceptBinding(parser);
-			const body = parseExpressionOrAssignment(parser);
+			const body = parseBranch(parser);
 
 			return { kind: "errdefer", binding, body, start: token.start, end: body.end };
 		}
@@ -1319,34 +1366,12 @@ function parseStatement(parser: Parser): Node {
 	}
 }
 
-/** Parses an expression, or an assignment when `=` follows it. */
-function parseExpressionOrAssignment(parser: Parser): Node {
-	const target = parseExpressionNode(parser);
-	if (!at(parser, "=")) return target;
-
-	const isPlace =
-		target.kind === "name" || target.kind === "field" || target.kind === "index";
-	if (!isPlace) {
-		addError(
-			parser,
-			"this cannot be assigned to",
-			"only a variable, a field or an item of an array can be assigned to"
-		);
-	}
-
-	parser.index++;
-
-	const value = parseExpressionNode(parser);
-
-	return { kind: "assignment", target, value, start: target.start, end: value.end };
-}
-
 /**
- * Parses the body of an `if`, a loop or a `catch`: a block when it starts with a
- * brace, and otherwise one expression or assignment.
+ * Parses the body of an `if`, a loop, a `catch` or a `defer`: a block when it starts with a
+ * brace, and otherwise one expression.
  */
 function parseBranch(parser: Parser): Node {
-	return at(parser, "{") ? parseBlock(parser) : parseExpressionOrAssignment(parser);
+	return at(parser, "{") ? parseBlock(parser) : parseSingleExpression(parser);
 }
 
 /** Parses `let`, `var` or `const` in a block, with `local` in front of it if given. */
@@ -1715,7 +1740,7 @@ function parseArm(parser: Parser): Arm | undefined {
  * their top level, and a block otherwise.
  */
 function parseArmBody(parser: Parser): Node {
-	if (!at(parser, "{")) return parseExpressionOrAssignment(parser);
+	if (!at(parser, "{")) return parseSingleExpression(parser);
 
 	return bracesHoldComma(parser) ? parseLiteral(parser, undefined) : parseBlock(parser);
 }

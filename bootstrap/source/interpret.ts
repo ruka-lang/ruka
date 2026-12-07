@@ -41,6 +41,7 @@ import {
 	typeOf,
 	unknownName
 } from "./data.ts";
+import { standardLibrary } from "./library.ts";
 import { matchPattern } from "./patterns.ts";
 import {
 	describe,
@@ -70,6 +71,8 @@ const depthLimit = 1000;
 export type Options = {
 	/** How many nodes may be evaluated before the program is stopped. */
 	stepLimit?: number | undefined;
+	/** How many milliseconds the program may run before it is stopped. */
+	timeLimit?: number | undefined;
 };
 
 /** What running a program gave: what it printed, and what went wrong. */
@@ -100,15 +103,32 @@ class ContinueSignal {
 type Interpreter = {
 	stepsLeft: number;
 	stepLimit: number;
+	/** The time, as `performance.now()` gives it, after which the program is stopped. */
+	deadline: number;
+	timeLimit: number | undefined;
 	depth: number;
 	output: string;
+	/** The `return` or `?` that a function last returned through, for test reports. */
+	returnedAt: Node | undefined;
 };
+
+/** How many steps pass between looks at the clock, which is slow to read. */
+const stepsBetweenClockChecks = 4096;
 
 /** Starts a run with nothing printed and all of its steps left. */
 function createInterpreter(options: Options | undefined): Interpreter {
 	const stepLimit = options?.stepLimit ?? defaultStepLimit;
+	const timeLimit = options?.timeLimit;
 
-	return { stepsLeft: stepLimit, stepLimit, depth: 0, output: "" };
+	return {
+		stepsLeft: stepLimit,
+		stepLimit,
+		deadline: timeLimit === undefined ? Infinity : performance.now() + timeLimit,
+		timeLimit,
+		depth: 0,
+		output: "",
+		returnedAt: undefined
+	};
 }
 
 /** A new scope inside `parent`. */
@@ -149,6 +169,102 @@ export function runFile(source: string, options?: Options): Run {
 	}
 
 	return { output: interpreter.output, errors: [] };
+}
+
+/** A test found in a file, ready to be run. */
+export type LoadedTest = {
+	name: string;
+	/** Where the test is written. */
+	start: number;
+	run: () => TestOutcome;
+};
+
+/** How a test went. A failure says why, and where in the file. */
+export type TestOutcome = {
+	output: string;
+	failure: { message: string; start: number } | undefined;
+};
+
+/**
+ * Reads the file in `source` and gives its tests. The file's declarations are worked
+ * out once, here; each test then runs as a function that gives `!void`, with limits
+ * of its own, and passes when it gives `ok`.
+ */
+export function loadTests(
+	source: string,
+	options?: Options
+): { errors: SourceError[]; tests: LoadedTest[] } {
+	const parsed = parseFile(source);
+	if (parsed.errors.length > 0) return { errors: parsed.errors, tests: [] };
+
+	const interpreter = createInterpreter(options);
+	const scope = createScope(undefined);
+
+	try {
+		evaluate(interpreter, parsed.node, scope);
+	} catch (error) {
+		if (!(error instanceof RuntimeError)) throw error;
+
+		const { message, start, length, trace } = error;
+
+		return { errors: [{ message, start, length, trace }], tests: [] };
+	}
+
+	const declarations = parsed.node.kind === "file" ? parsed.node.declarations : [];
+	const tests: LoadedTest[] = [];
+
+	for (const declaration of declarations) {
+		if (declaration.kind !== "test") continue;
+
+		const body: FunctionValue = {
+			kind: "function",
+			name: declaration.name,
+			parameters: [],
+			returnType: {
+				kind: "result",
+				value: { kind: "named", path: ["void"] },
+				error: undefined
+			},
+			body: declaration.body,
+			scope
+		};
+
+		tests.push({
+			name: declaration.name,
+			start: declaration.start,
+			run: () => runTest(body, declaration, options)
+		});
+	}
+
+	return { errors: [], tests };
+}
+
+/** Runs one test with limits of its own, and says how it went. */
+function runTest(
+	body: FunctionValue,
+	declaration: Node,
+	options: Options | undefined
+): TestOutcome {
+	const interpreter = createInterpreter(options);
+
+	try {
+		const result = callFunction(interpreter, body, [], declaration, true);
+		const failed = result.kind === "result" && !result.isOk ? result.value : undefined;
+
+		if (failed === undefined) return { output: interpreter.output, failure: undefined };
+
+		// The check that failed is the one whose `?` or `return` passed the error on.
+		const start = interpreter.returnedAt?.start ?? declaration.start;
+
+		return { output: interpreter.output, failure: { message: show(failed), start } };
+	} catch (error) {
+		if (!(error instanceof RuntimeError)) throw error;
+
+		return {
+			output: interpreter.output,
+			failure: { message: error.message, start: error.start }
+		};
+	}
 }
 
 /**
@@ -234,6 +350,17 @@ function prelude(interpreter: Interpreter, name: string, node: Node): Value {
 					}
 
 					return { kind: "fill", value };
+				}
+			};
+
+		case "import":
+			return {
+				kind: "builtin",
+				name,
+				call: ([path], call) => {
+					if (path?.kind === "string" && path.value === "std") return standardLibrary;
+
+					throw notBuilt("importing anything but std", call);
 				}
 			};
 
@@ -688,6 +815,15 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 		);
 	}
 
+	const isTimeToLook = interpreter.stepsLeft % stepsBetweenClockChecks === 0;
+
+	if (isTimeToLook && performance.now() > interpreter.deadline) {
+		throw new RuntimeError(
+			`the program was stopped after ${interpreter.timeLimit} milliseconds`,
+			node
+		);
+	}
+
 	switch (node.kind) {
 		case "integer":
 			return { ...int(BigInt(node.text.replaceAll("_", ""))), isLiteral: true };
@@ -801,7 +937,11 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 			const held = heldValue(operand, node);
 
 			// With nothing to give, the function gives back the `none` or `err` itself.
-			if (held === undefined) throw new ReturnSignal(operand);
+			if (held === undefined) {
+				interpreter.returnedAt = node;
+
+				throw new ReturnSignal(operand);
+			}
 
 			return held;
 		}
@@ -828,6 +968,8 @@ function evaluate(interpreter: Interpreter, node: Node, scope: Scope): Value {
 		case "return": {
 			const value =
 				node.value === undefined ? voidValue : evaluate(interpreter, node.value, scope);
+
+			interpreter.returnedAt = node;
 
 			throw new ReturnSignal(value);
 		}
@@ -1413,7 +1555,7 @@ function evaluateCallee(
 				: evaluateKnown(interpreter, argument.value, scope)
 		);
 
-		if (callee.kind === "builtin") return callee.call(values);
+		if (callee.kind === "builtin") return callee.call(values, node);
 
 		if (callee.isCalled || values.length !== 1) throw unknownName(callee);
 

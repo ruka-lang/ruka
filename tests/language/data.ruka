@@ -1,0 +1,199 @@
+/*!
+ * Language tests for records, arrays, strings and `ref`, and for which values copy
+ * and which share.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+
+const point = record {
+    x: float,
+    y: float
+}
+
+const segment = record {
+    start: point,
+    end: point
+}
+
+const settings = record {
+    width: u32 = 800,
+    title: string
+}
+
+/// Moves `target` one unit along x, in place.
+const nudge = (var target: point) {
+    target.x = target.x + 1
+}
+
+/// The sum of `values`, whatever kind of array they come from.
+const sum = (values: []int): int {
+    var total = 0
+
+    for (value in values) {
+        total = total + value
+    }
+
+    total
+}
+
+test "a record literal takes its type from a prefix or an annotation" {
+    let first = point {x = 1.0, y = 2.0}
+    let second: point = {y = 2.0, x = 1.0}
+
+    std.testing.expect_eq(first, second)?
+    std.testing.expect_eq(first.y, 2.0)?
+}
+
+test "shorthand takes fields from names in scope" {
+    let x = 3.0
+    let y = 4.0
+    let made: point = {x, y}
+
+    std.testing.expect_eq(made, point {x = 3.0, y = 4.0})?
+}
+
+test "a field with a default may be left out" {
+    let chosen = settings {title = "app"}
+
+    std.testing.expect_eq(chosen.width, 800)?
+}
+
+test "assigning a record copies it, all the way down" {
+    var original = segment {start = {x = 0, y = 0}, end = {x = 3, y = 4}}
+    var changed = original
+
+    changed.end.x = 9
+
+    std.testing.expect_eq(original.end.x, 3.0)?
+    std.testing.expect_eq(changed.end.x, 9.0)?
+}
+
+test "a var parameter changes the caller's variable" {
+    var place = point {x = 0.0, y = 0.0}
+    var line = segment {start = {x = 0, y = 0}, end = {x = 3, y = 4}}
+
+    nudge(var place)
+    nudge(var line.end)
+
+    std.testing.expect_eq(place.x, 1.0)?
+    std.testing.expect_eq(line.end.x, 4.0)?
+}
+
+test "a dynamic array grows, and pop gives an option" {
+    var numbers = {1, 2}
+
+    numbers.push(3)
+
+    std.testing.expect_eq(numbers, {1, 2, 3})?
+    std.testing.expect_eq(numbers.pop(), some(3))?
+    std.testing.expect_eq(numbers.len(), 2)?
+
+    numbers.clear()
+
+    std.testing.expect_eq(numbers.pop(), none)?
+    std.testing.expect_eq(numbers.is_empty(), true)?
+}
+
+test "assigning a dynamic array shares it, and clone copies it" {
+    var numbers = {1, 2}
+    var shared = numbers
+    var separate = numbers.clone()
+
+    shared.push(3)
+    separate.push(4)
+
+    std.testing.expect_eq(numbers, {1, 2, 3})?
+    std.testing.expect_eq(separate, {1, 2, 4})?
+}
+
+test "assigning a fixed array copies it" {
+    var original: [3]int = {1, 2, 3}
+    var changed = original
+
+    changed[0] = 9
+
+    std.testing.expect_eq(original[0], 1)?
+    std.testing.expect_eq(changed[0], 9)?
+}
+
+test "fixed arrays nest" {
+    var grid: [2][2]int = {{1, 2}, {3, 4}}
+
+    grid[1][0] = 9
+
+    std.testing.expect_eq(grid[1], {9, 4})?
+}
+
+test "a prefix gives the type of the items" {
+    var bytes = [..]u8 {250}
+
+    bytes.push(5)
+
+    std.testing.expect_eq(bytes[0] +% bytes[1] +% 1, 0)?
+}
+
+test "@fill gives every item one value, each its own" {
+    var points: [2]point = @fill(point {x = 0.0, y = 0.0})
+    var grid: [2][3]int = @fill(@fill(7))
+
+    points[0].x = 5
+
+    std.testing.expect_eq(points[1].x, 0.0)?
+    std.testing.expect_eq(grid[1][2], 7)?
+}
+
+test "a slice is a view that shares the memory it was cut from" {
+    var numbers = {1, 2, 3, 4}
+    var middle = numbers[1..3]
+
+    middle[0] = 9
+
+    std.testing.expect_eq(numbers, {1, 9, 3, 4})?
+    std.testing.expect_eq(numbers[2..], {3, 4})?
+    std.testing.expect_eq(numbers[..=1], {1, 9})?
+}
+
+test "any array becomes a view when a view is asked for" {
+    let dynamic = {1, 2, 3}
+    let fixed: [3]int = {10, 20, 30}
+
+    std.testing.expect_eq(sum(dynamic), 6)?
+    std.testing.expect_eq(sum(fixed), 60)?
+    std.testing.expect_eq(sum(dynamic[1..]), 5)?
+}
+
+test "get gives an option where an index would panic" {
+    let numbers = {10, 20}
+
+    std.testing.expect_eq(numbers.get(1), some(20))?
+    std.testing.expect_eq(numbers.get(2), none)?
+}
+
+test "a string is indexed by byte" {
+    let text = "héllo"
+
+    std.testing.expect_eq(text.len(), 6)?
+    std.testing.expect_eq(text.rune_count(), 5)?
+    std.testing.expect_eq(text[0], 'h')?
+    std.testing.expect_eq(text[3..], "llo")?
+    std.testing.expect_eq("  padded ".trim(), "padded")?
+}
+
+test "a byte compares with a character literal" {
+    let text = "Ruka"
+    let first = text[0]
+
+    std.testing.expect_eq(first >= 'A' and first <= 'Z', true)?
+}
+
+test "a ref is shared by every name for it" {
+    var shared = ref(point {x = 0.0, y = 0.0})
+    var alias = shared
+
+    alias.x = 5.0
+
+    std.testing.expect_eq(shared.x, 5.0)?
+}

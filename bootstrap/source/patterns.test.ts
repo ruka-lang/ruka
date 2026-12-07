@@ -244,12 +244,12 @@ describe("match", () => {
 	test("an arm may be a block or an assignment", () => {
 		expect(
 			result(
-				"var total = 0\nmatch (3) {\n    3 => {\n        let double = 6\n\n        total = double\n    },\n    else => total = 1\n}\ntotal"
+				"var total = 0\nmatch (3) {\n    3 => {\n        let double = 6\n\n        total = double\n    },\n    else => { total = 1 }\n}\ntotal"
 			)
 		).toBe("6");
 		expect(
 			result(
-				"var total = 0\nmatch (4) {\n    3 => total = 3,\n    else => total = 1\n}\ntotal"
+				"var total = 0\nmatch (4) {\n    3 => { total = 3 },\n    else => { total = 1 }\n}\ntotal"
 			)
 		).toBe("1");
 	});
@@ -400,7 +400,7 @@ describe("pattern conditions", () => {
 	test("while goes on until the pattern stops fitting", () => {
 		expect(
 			result(
-				"var stack = {1, 2, 3}\nvar total = 0\nwhile (some(n) = stack.pop()) total = total + n\ntotal"
+				"var stack = {1, 2, 3}\nvar total = 0\nwhile (some(n) = stack.pop()) { total = total + n }\ntotal"
 			)
 		).toBe("6");
 	});
@@ -408,7 +408,7 @@ describe("pattern conditions", () => {
 	test("for skips the items the pattern does not fit", () => {
 		expect(
 			result(
-				"let found: [..]?int = {some(1), none, some(3)}\nvar total = 0\nfor (some(n) in found) total = total + n\ntotal"
+				"let found: [..]?int = {some(1), none, some(3)}\nvar total = 0\nfor (some(n) in found) { total = total + n }\ntotal"
 			)
 		).toBe("4");
 	});
@@ -416,7 +416,7 @@ describe("pattern conditions", () => {
 	test("for takes items apart", () => {
 		expect(
 			result(
-				`${point}let points = [..]point {{x = 1, y = 2}, {x = 3, y = 4}}\nvar total = 0.0\nfor ({x, y} in points) total = total + x * y\ntotal`
+				`${point}let points = [..]point {{x = 1, y = 2}, {x = 3, y = 4}}\nvar total = 0.0\nfor ({x, y} in points) { total = total + x * y }\ntotal`
 			)
 		).toBe("14.0");
 	});

@@ -196,7 +196,7 @@ describe("patterns on results", () => {
 		expect(result(`${half}if (ok(n) = half(10)) n else 0`)).toBe("5");
 		expect(
 			result(
-				`${half}let tries = {half(2), half(3), half(4)}\nvar total = 0\nfor (ok(n) in tries) total = total + n\ntotal`
+				`${half}let tries = {half(2), half(3), half(4)}\nvar total = 0\nfor (ok(n) in tries) { total = total + n }\ntotal`
 			)
 		).toBe("3");
 	});
@@ -224,7 +224,7 @@ describe("defer", () => {
 	test("runs when its block ends", () => {
 		expect(
 			result(
-				`${log}let work = () {\n    defer log = log + "closed "\n    log = log + "working "\n}\nwork()\nlog`
+				`${log}let work = () {\n    defer { log = log + "closed " }\n    log = log + "working "\n}\nwork()\nlog`
 			)
 		).toBe("working closed ");
 	});
@@ -232,7 +232,7 @@ describe("defer", () => {
 	test("several run last one first", () => {
 		expect(
 			result(
-				`${log}let work = () {\n    defer log = log + "1"\n    defer log = log + "2"\n    defer log = log + "3"\n}\nwork()\nlog`
+				`${log}let work = () {\n    defer { log = log + "1" }\n    defer { log = log + "2" }\n    defer { log = log + "3" }\n}\nwork()\nlog`
 			)
 		).toBe("321");
 	});
@@ -240,12 +240,12 @@ describe("defer", () => {
 	test("runs on return, break and continue", () => {
 		expect(
 			result(
-				`${log}let work = (): int {\n    defer log = log + "closed"\n\n    return 5\n}\nwork()\nlog`
+				`${log}let work = (): int {\n    defer { log = log + "closed" }\n\n    return 5\n}\nwork()\nlog`
 			)
 		).toBe("closed");
 		expect(
 			result(
-				`${log}for (n in 0..3) {\n    defer log = log + "{n}"\n\n    if (n == 1) continue\n    if (n == 2) break\n\n    log = log + "-"\n}\nlog`
+				`${log}for (n in 0..3) {\n    defer { log = log + "{n}" }\n\n    if (n == 1) continue\n    if (n == 2) break\n\n    log = log + "-"\n}\nlog`
 			)
 		).toBe("-012");
 	});
@@ -253,7 +253,7 @@ describe("defer", () => {
 	test("runs when ? passes an error on", () => {
 		expect(
 			result(
-				`${half}${log}let work = (): int!string {\n    defer log = log + "closed"\n    let n = half(7)?\n\n    ok(n)\n}\nwork()\nlog`
+				`${half}${log}let work = (): int!string {\n    defer { log = log + "closed" }\n    let n = half(7)?\n\n    ok(n)\n}\nwork()\nlog`
 			)
 		).toBe("closed");
 	});
@@ -261,7 +261,7 @@ describe("defer", () => {
 	test("belongs to the block it is in, not the function", () => {
 		expect(
 			result(
-				`${log}let work = () {\n    if (true) {\n        defer log = log + "inner "\n    }\n\n    log = log + "after "\n}\nwork()\nlog`
+				`${log}let work = () {\n    if (true) {\n        defer { log = log + "inner " }\n    }\n\n    log = log + "after "\n}\nwork()\nlog`
 			)
 		).toBe("inner after ");
 	});
@@ -269,16 +269,34 @@ describe("defer", () => {
 	test("sees variables as they are when the block ends", () => {
 		expect(
 			result(
-				`${log}let work = () {\n    var n = 1\n    defer log = "{n}"\n    n = 2\n}\nwork()\nlog`
+				`${log}let work = () {\n    var n = 1\n    defer { log = "{n}" }\n    n = 2\n}\nwork()\nlog`
 			)
 		).toBe("2");
+	});
+});
+
+describe("deferred blocks", () => {
+	test("a deferred block runs all of its statements", () => {
+		expect(
+			result(
+				`var log = ""\nlet work = () {\n    defer {\n        log = log + "a"\n        log = log + "b"\n    }\n\n    log = log + "-"\n}\nwork()\nlog`
+			)
+		).toBe("-ab");
+	});
+
+	test("an errdefer block can name the error", () => {
+		expect(
+			result(
+				`var log = ""\nlet fail = (): int!string {\n    errdefer (e) {\n        log = log + "undo "\n        log = log + e\n    }\n\n    err("no")\n}\nfail()\nlog`
+			)
+		).toBe("undo no");
 	});
 });
 
 describe("errdefer", () => {
 	const save =
 		`${half}var log = ""\n` +
-		'let save = (n: int): int!string {\n    defer log = log + "close "\n    errdefer log = log + "undo "\n' +
+		'let save = (n: int): int!string {\n    defer { log = log + "close " }\n    errdefer { log = log + "undo " }\n' +
 		"    let value = half(n)?\n\n    ok(value)\n}\n";
 
 	test("runs only when the function is returning an error", () => {
@@ -289,7 +307,7 @@ describe("errdefer", () => {
 	test("runs when the function ends with an error as its value", () => {
 		expect(
 			result(
-				`var log = ""\nlet fail = (): int!string {\n    errdefer log = "undone"\n\n    err("no")\n}\nfail()\nlog`
+				`var log = ""\nlet fail = (): int!string {\n    errdefer { log = "undone" }\n\n    err("no")\n}\nfail()\nlog`
 			)
 		).toBe("undone");
 	});
@@ -297,7 +315,7 @@ describe("errdefer", () => {
 	test("can name the error", () => {
 		expect(
 			result(
-				`var log = ""\nlet fail = (): int!string {\n    errdefer (e) log = "failed: {e}"\n\n    return err("no")\n}\nfail()\nlog`
+				`var log = ""\nlet fail = (): int!string {\n    errdefer (e) { log = "failed: {e}" }\n\n    return err("no")\n}\nfail()\nlog`
 			)
 		).toBe("failed: no");
 	});
@@ -305,7 +323,7 @@ describe("errdefer", () => {
 	test("does not run for a plain return of none", () => {
 		expect(
 			result(
-				`var log = "kept"\nlet find = (): ?int {\n    errdefer log = "undone"\n\n    return none\n}\nfind()\nlog`
+				`var log = "kept"\nlet find = (): ?int {\n    errdefer { log = "undone" }\n\n    return none\n}\nfind()\nlog`
 			)
 		).toBe("kept");
 	});
@@ -313,9 +331,9 @@ describe("errdefer", () => {
 	test("the plan's test: a function that fails halfway", () => {
 		const source =
 			`${half}var log = ""\n` +
-			'let steps = (): int!string {\n    defer log = log + "1 "\n    errdefer log = log + "2 "\n' +
-			'    let first = half(8)?\n    defer log = log + "3 "\n    let second = half(first + 1)?\n' +
-			'    defer log = log + "4 "\n\n    ok(second)\n}\n';
+			'let steps = (): int!string {\n    defer { log = log + "1 " }\n    errdefer { log = log + "2 " }\n' +
+			'    let first = half(8)?\n    defer { log = log + "3 " }\n    let second = half(first + 1)?\n' +
+			'    defer { log = log + "4 " }\n\n    ok(second)\n}\n';
 
 		expect(result(`${source}let outcome = steps()\n"{log}| {outcome}"`)).toBe(
 			`3 2 1 | err("5 is odd")`

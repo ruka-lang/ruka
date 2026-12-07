@@ -206,13 +206,14 @@ local-decl    ::=  "local"? decl-keyword pattern type-annot? "=" expr
 decl-keyword  ::=  "const" | "let" | "var"
 
 assignment    ::=  place "=" expr
-                   -- a statement with no value
+                   -- a statement with no value; only ever a statement of a
+                   -- block, never a branch or an arm body on its own
 place         ::=  identifier
                |   postfix-expr "." identifier
                |   postfix-expr "[" expr "]"
 
-defer-stmt    ::=  "defer" expr
-errdefer-stmt ::=  "errdefer" binding? expr
+defer-stmt    ::=  "defer" branch
+errdefer-stmt ::=  "errdefer" binding? branch
 
 binding       ::=  "(" identifier ")"
                    -- names the error in "errdefer" and "catch"
@@ -227,8 +228,6 @@ A function body is always a block. `if`, `while`, `for`, and `catch` take a `bra
 ```ebnf
 branch        ::=  block
                |   expr
-               |   assignment
-                   -- an assignment branch has type void
 ```
 
 Braces are a block or a data literal, decided by where they appear:
@@ -507,7 +506,7 @@ match-expr    ::=  "match" "(" expr ")" "{" arm ( "," arm )* ","? "}"
 arm           ::=  pattern ( "if" expr )? "=>" arm-body
                |   "else" "=>" arm-body
 
-arm-body      ::=  expr | assignment | block
+arm-body      ::=  expr | block
                    -- braces here are a literal when they contain a top-level
                    -- comma
 ```

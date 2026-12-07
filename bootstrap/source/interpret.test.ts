@@ -245,20 +245,28 @@ describe("loops", () => {
 	});
 
 	test("for goes through a range, which leaves out its end", () => {
-		expect(result("var total = 0\nfor (i in 0..5) total = total + i\ntotal")).toBe("10");
+		expect(result("var total = 0\nfor (i in 0..5) { total = total + i }\ntotal")).toBe(
+			"10"
+		);
 	});
 
 	test("a range with ..= takes in its end", () => {
-		expect(result("var total = 0\nfor (i in 1..=5) total = total + i\ntotal")).toBe("15");
+		expect(result("var total = 0\nfor (i in 1..=5) { total = total + i }\ntotal")).toBe(
+			"15"
+		);
 	});
 
 	test("a range that is empty runs nothing", () => {
-		expect(result("var count = 0\nfor (i in 5..5) count = count + 1\ncount")).toBe("0");
-		expect(result("var count = 0\nfor (i in 5..0) count = count + 1\ncount")).toBe("0");
+		expect(result("var count = 0\nfor (i in 5..5) { count = count + 1 }\ncount")).toBe(
+			"0"
+		);
+		expect(result("var count = 0\nfor (i in 5..0) { count = count + 1 }\ncount")).toBe(
+			"0"
+		);
 	});
 
 	test("for without a name only repeats", () => {
-		expect(result("var count = 0\nfor (0..3) count = count + 1\ncount")).toBe("3");
+		expect(result("var count = 0\nfor (0..3) { count = count + 1 }\ncount")).toBe("3");
 	});
 
 	test("break leaves the loop", () => {
@@ -420,7 +428,7 @@ describe("limits", () => {
 	});
 
 	test("a program within the limit is not stopped", () => {
-		expect(result("var i = 0\nwhile (i < 100) i = i + 1\ni")).toBe("100");
+		expect(result("var i = 0\nwhile (i < 100) { i = i + 1 }\ni")).toBe("100");
 	});
 });
 

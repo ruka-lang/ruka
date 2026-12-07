@@ -242,7 +242,8 @@ export type Value =
 			 * the function then passes on to the place that gives it one.
 			 */
 			takesTags?: boolean;
-			call: (callArguments: Value[]) => Value;
+			/** `node` is the call, for the place of an error. */
+			call: (callArguments: Value[], node: Node) => Value;
 	  }
 	| { kind: "type"; type: RuntimeType }
 	| {

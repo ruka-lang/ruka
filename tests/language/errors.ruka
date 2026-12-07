@@ -1,0 +1,165 @@
+/*!
+ * Language tests for options and results, `?`, `!`, `or`, `catch`, `defer` and
+ * `errdefer`.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+
+/// Half of `number`, or an error when it is odd.
+const half = (number: int): int!string {
+    if (number % 2 != 0) return err("{number} is odd")
+
+    ok(number / 2)
+}
+
+/// A quarter of `number`, or the error of the halving that failed.
+const quarter = (number: int): int!string {
+    let once = half(number)?
+    let twice = half(once)?
+
+    ok(twice)
+}
+
+/// Twice the last of `numbers`, or `none` when there are none.
+const last_doubled = (var numbers: [..]int): ?int {
+    let last = numbers.pop()?
+
+    some(last * 2)
+}
+
+test "a result is ok with a value or err with an error" {
+    std.testing.expect_eq(half(10), ok(5))?
+    std.testing.expect_eq(half(7), err("7 is odd"))?
+}
+
+test "? gives the value, or returns the error from the function" {
+    std.testing.expect_eq(quarter(20), ok(5))?
+    std.testing.expect_eq(quarter(10), err("5 is odd"))?
+}
+
+test "? returns none from a function that gives an option" {
+    var numbers = {4}
+
+    std.testing.expect_eq(last_doubled(var numbers), some(8))?
+    std.testing.expect_eq(last_doubled(var numbers), none)?
+}
+
+test "! gives what an option or a result holds" {
+    var numbers = {7}
+
+    std.testing.expect_eq(half(10)!, 5)?
+    std.testing.expect_eq(numbers.pop()!, 7)?
+}
+
+test "or gives a fallback for none, worked out only when needed" {
+    var numbers = {7}
+
+    std.testing.expect_eq(numbers.pop() or 1 / 0, 7)?
+    std.testing.expect_eq(numbers.pop() or 0, 0)?
+}
+
+test "catch gives a fallback for err, and can name the error" {
+    let length = half(7) catch (problem) problem.len()
+
+    std.testing.expect_eq(half(10) catch 0, 5)?
+    std.testing.expect_eq(half(7) catch 0, 0)?
+    std.testing.expect_eq(length, 8)?
+}
+
+test "continue and break work as fallbacks" {
+    var total = 0
+    var stack = {1, 2, 3}
+
+    for (number in 1..=6) {
+        let value = half(number) catch continue
+
+        total = total + value
+    }
+
+    while (true) {
+        let top = stack.pop() or break
+
+        total = total + top
+    }
+
+    std.testing.expect_eq(total, 12)?
+}
+
+test "results and options are matched like variants" {
+    let text = match (half(7)) {
+        ok(value) => "fine",
+        err(problem) => problem
+    }
+
+    std.testing.expect_eq(text, "7 is odd")?
+    std.testing.expect_eq(if (ok(value) = half(10)) value else 0, 5)?
+}
+
+test "a !void function that reaches its end gives ok" {
+    var count = 0
+
+    let bump = (): !void {
+        count = count + 1
+    }
+
+    std.testing.expect_eq(bump(), ok(void))?
+    std.testing.expect_eq(count, 1)?
+}
+
+test "defers run last one first when their block ends" {
+    var log = ""
+
+    let work = () {
+        defer { log = log + "1" }
+        defer { log = log + "2" }
+
+        log = log + "-"
+    }
+
+    work()
+
+    std.testing.expect_eq(log, "-21")?
+}
+
+test "a defer belongs to its block, and runs on return and break" {
+    var log = ""
+
+    let work = (): int {
+        defer { log = log + "end" }
+
+        for (number in 0..3) {
+            defer { log = log + "{number} " }
+
+            if (number == 1) break
+        }
+
+        return 5
+    }
+
+    std.testing.expect_eq(work(), 5)?
+    std.testing.expect_eq(log, "0 1 end")?
+}
+
+test "errdefer runs only when the function is giving back an error" {
+    var log = ""
+
+    let save = (number: int): int!string {
+        defer { log = log + "close " }
+        errdefer (problem) { log = log + "undo: {problem}, " }
+
+        let value = half(number)?
+
+        ok(value)
+    }
+
+    std.testing.expect_eq(save(10), ok(5))?
+    std.testing.expect_eq(log, "close ")?
+
+    log = ""
+
+    std.testing.expect_eq(save(7), err("7 is odd"))?
+    std.testing.expect_eq(log, "undo: 7 is odd, close ")?
+}

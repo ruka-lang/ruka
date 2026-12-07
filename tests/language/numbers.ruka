@@ -1,0 +1,138 @@
+/*!
+ * Language tests for the number types: widths, overflow, wrapping and saturating
+ * arithmetic, shifts, bit operators, floats and casts.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+
+const step = 2 * 3
+
+test "a literal takes the type of the value beside it" {
+    let byte: u8 = 200
+    let sum: u8 = byte + 5
+
+    std.testing.expect_eq(sum, 205)?
+}
+
+test "a constant made of literals adapts as a literal does" {
+    let byte: u8 = 1
+    let half = 9.0 / step
+
+    std.testing.expect_eq(byte + step, 7)?
+    std.testing.expect_eq(half, 1.5)?
+}
+
+test "a value widens when nothing can be lost" {
+    let small: u8 = 200
+    let wide: u16 = 1000
+    let signed: i16 = small
+
+    std.testing.expect_eq(small + wide, 1200)?
+    std.testing.expect_eq(signed, 200)?
+}
+
+test "wrapping operators go round at the width of the type" {
+    let most: u8 = 255
+    let least: i8 = -128
+
+    std.testing.expect_eq(most +% 1, 0)?
+    std.testing.expect_eq(least -% 1, 127)?
+    std.testing.expect_eq(most *% 2, 254)?
+}
+
+test "saturating methods stop at the edge of the type" {
+    let high: u8 = 250
+    let low: i8 = -100
+
+    std.testing.expect_eq(high.saturating_add(10), 255)?
+    std.testing.expect_eq(low.saturating_sub(100), -128)?
+    std.testing.expect_eq(low.saturating_mul(2), -128)?
+}
+
+test "checked methods give none when the answer does not fit" {
+    let high: u8 = 250
+
+    std.testing.expect_eq(high.checked_add(5), some(255))?
+    std.testing.expect_eq(high.checked_add(6), none)?
+}
+
+test "mod takes the sign of the number divided by" {
+    let negative = -7
+
+    std.testing.expect_eq(negative.mod(3), 2)?
+    std.testing.expect_eq(negative % 3, -1)?
+    std.testing.expect_eq(negative.abs(), 7)?
+}
+
+test "shifts move bits, and a right shift keeps the sign" {
+    let byte: u8 = 0b1100_0000
+    let negative: i8 = -128
+
+    std.testing.expect_eq(1 << 4, 16)?
+    std.testing.expect_eq(byte << 1, 128)?
+    std.testing.expect_eq(negative >> 7, -1)?
+}
+
+test "bit operators" {
+    let low: u8 = 0b0000_1111
+
+    std.testing.expect_eq(0b1100 & 0b1010, 0b1000)?
+    std.testing.expect_eq(0b1100 | 0b1010, 0b1110)?
+    std.testing.expect_eq(0b1100 ^ 0b1010, 0b0110)?
+    std.testing.expect_eq(not low, 0b1111_0000)?
+}
+
+test "numbers in every base" {
+    std.testing.expect_eq(0xFF, 255)?
+    std.testing.expect_eq(0o17, 15)?
+    std.testing.expect_eq(0b1010, 10)?
+    std.testing.expect_eq(1_000_000, 1000000)?
+}
+
+test "a width may be worked out" {
+    let bits = 4
+    let nibbles: @uint(bits * 2) = 255
+
+    std.testing.expect_eq(nibbles +% 1, 0)?
+}
+
+test "an f32 keeps only what fits in it" {
+    let single: f32 = 16_777_216.0
+    let double: f64 = 16_777_216.0
+
+    std.testing.expect_eq(single + 1.0, 16_777_216.0)?
+    std.testing.expect_eq(double + 1.0, 16_777_217.0)?
+}
+
+test "a whole-number literal beside a float is a float" {
+    let total = 9.0
+
+    std.testing.expect_eq(total / 2, 4.5)?
+}
+
+test "a cast changes the type and keeps the value" {
+    let wide = 200
+    let byte: u8 = @cast(wide)
+    let ratio = @cast(float, wide) / 8
+
+    std.testing.expect_eq(byte, 200)?
+    std.testing.expect_eq(ratio, 25.0)?
+    std.testing.expect_eq(@cast(int, 3.99), 3)?
+    std.testing.expect_eq(@cast(int, -3.99), -3)?
+}
+
+test "truncate keeps the low bits" {
+    let big = 300
+    let negative = -1
+
+    std.testing.expect_eq(big.truncate(u8), 44)?
+    std.testing.expect_eq(negative.truncate(u16), 65535)?
+}
+
+test "runes and integers cast to each other" {
+    std.testing.expect_eq(@cast(u32, 'a'), 97)?
+    std.testing.expect_eq(@cast(rune, 97), 'a')?
+}

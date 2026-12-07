@@ -420,7 +420,7 @@ describe("views", () => {
 	test("a fixed or dynamic array becomes a view when a view is asked for", () => {
 		const sum =
 			"let sum = (values: []int): int {\n    var total = 0\n\n" +
-			"    for (value in values) total = total + value\n\n    total\n}\n";
+			"    for (value in values) { total = total + value }\n\n    total\n}\n";
 
 		expect(result(`${sum}let xs = {1, 2, 3}\nsum(xs)`)).toBe("6");
 		expect(result(`${sum}let rgb: [3]int = {255, 128, 0}\nsum(rgb)`)).toBe("383");
@@ -442,23 +442,25 @@ describe("views", () => {
 describe("going through arrays", () => {
 	test("for visits each item in order", () => {
 		expect(
-			result(`var text = ""\nfor (word in {"a", "b", "c"}) text = text + word\ntext`)
+			result(`var text = ""\nfor (word in {"a", "b", "c"}) { text = text + word }\ntext`)
 		).toBe("abc");
 		expect(
 			result(
-				"let a: [3]int = {1, 2, 3}\nvar total = 0\nfor (n in a) total = total + n\ntotal"
+				"let a: [3]int = {1, 2, 3}\nvar total = 0\nfor (n in a) { total = total + n }\ntotal"
 			)
 		).toBe("6");
 		expect(
 			result(
-				"let xs = {1, 2, 3, 4}\nvar total = 0\nfor (n in xs[1..3]) total = total + n\ntotal"
+				"let xs = {1, 2, 3, 4}\nvar total = 0\nfor (n in xs[1..3]) { total = total + n }\ntotal"
 			)
 		).toBe("5");
 	});
 
 	test("a range kept in a name can be gone through", () => {
 		expect(
-			result("let span = 1..=3\nvar total = 0\nfor (n in span) total = total + n\ntotal")
+			result(
+				"let span = 1..=3\nvar total = 0\nfor (n in span) { total = total + n }\ntotal"
+			)
 		).toBe("6");
 		expect(result("1..=3")).toBe("1..=3");
 	});
@@ -528,7 +530,9 @@ describe("strings", () => {
 	test("runes gives the characters", () => {
 		expect(result(`"hé!".runes()`)).toBe("{'h', 'é', '!'}");
 		expect(
-			result(`var count = 0\nfor (letter in "héllo".runes()) count = count + 1\ncount`)
+			result(
+				`var count = 0\nfor (letter in "héllo".runes()) { count = count + 1 }\ncount`
+			)
 		).toBe("5");
 	});
 

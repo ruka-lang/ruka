@@ -9,13 +9,14 @@
 import { readFileSync } from "node:fs";
 import { renderError } from "./source/diagnostic.ts";
 import { runFile } from "./source/interpret.ts";
+import { runTests } from "./source/report.ts";
 
 export const usage = `\
 usage: bun main.ts <command>
 
 commands:
     run <file> [-- <arguments>]    run a Ruka program
-    test [section]                 run the tests under a folder
+    test [section[/file]]          run the tests of a section, or all of them
     help                           print this message`;
 
 /**
@@ -39,11 +40,7 @@ export function run(commandArguments: string[], write: (line: string) => void): 
 
 	if (command === "run") return runProgram(commandArguments[1], write);
 
-	if (command === "test") {
-		write("test is not built yet");
-
-		return 1;
-	}
+	if (command === "test") return runProjectTests(commandArguments.slice(1), write);
 
 	write(`unknown command: ${command}\n\n${usage}`);
 
@@ -77,6 +74,30 @@ function runProgram(path: string | undefined, write: (line: string) => void): nu
 	for (const error of result.errors) write(renderError(path, source, error));
 
 	return result.errors.length === 0 ? 0 : 1;
+}
+
+/**
+ * Runs the tests of the project this interpreter belongs to, or of the one named
+ * after `--project`, and gives 1 if any failed or none were found.
+ */
+function runProjectTests(testArguments: string[], write: (line: string) => void): number {
+	const projectFlag = testArguments.indexOf("--project");
+	const project =
+		projectFlag === -1
+			? new URL("..", import.meta.url).pathname
+			: testArguments[projectFlag + 1];
+
+	if (project === undefined) {
+		write("--project needs the folder of the project");
+
+		return 1;
+	}
+
+	const flagIndexes = projectFlag === -1 ? [] : [projectFlag, projectFlag + 1];
+	const filter = testArguments.find((argument, index) => !flagIndexes.includes(index));
+	const summary = runTests({ project, filter, write, now: () => performance.now() });
+
+	return summary.failed === 0 && summary.passed > 0 ? 0 : 1;
 }
 
 if (import.meta.main) {

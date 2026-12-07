@@ -126,7 +126,7 @@ Options and results, `?`, `!`, `or`, `catch` with and without a binding, `defer`
 
 **Done when:** a function that fails halfway runs its `defer`s in the right order and its caller receives the error.
 
-### 11. Test runner
+### 11. Test runner (done)
 
 `bun main.ts test [section]` finds the `test` blocks under a folder, runs each as a function returning `!void`, and prints the report from `docs/toolchain.md`: sections by folder, each test with its result and time, the error of each failure, and totals. `std.testing` arrives here.
 

@@ -67,3 +67,30 @@ test("run needs a file", () => {
 	expect(result.output).toContain("run needs the file to run");
 	expect(result.exitCode).toBe(1);
 });
+
+test("runs the tests of a section and fails when one of them does", () => {
+	const project = new URL("./fixtures/project", import.meta.url).pathname;
+	const passing = capture(["test", "language/arithmetic", "--project", project]);
+	const failing = capture(["test", "language", "--project", project]);
+
+	expect(passing.output).toContain("2 passed, 0 failed");
+	expect(passing.exitCode).toBe(0);
+	expect(failing.output).toContain("FAIL  compares two numbers");
+	expect(failing.exitCode).toBe(1);
+});
+
+test("fails when there are no tests where it was told to look", () => {
+	const project = new URL("./fixtures/project", import.meta.url).pathname;
+	const result = capture(["test", "nowhere", "--project", project]);
+
+	expect(result.output).toBe("there are no tests under nowhere");
+	expect(result.exitCode).toBe(1);
+});
+
+test("without --project, runs the chosen section of this project", () => {
+	const result = capture(["test", "language/basics"]);
+
+	expect(result.output).toStartWith("language\n    basics");
+	expect(result.output).not.toContain("numbers");
+	expect(result.exitCode).toBe(0);
+});

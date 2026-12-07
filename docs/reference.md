@@ -517,7 +517,17 @@ Integer overflow panics in every build mode. Wrapping arithmetic is explicit wit
 
 ### Assignment
 
-Assignment is a statement, not an expression: `x = value` has no value, so `a = b = 0` and assignments inside conditions are errors. The target must be mutable: a `var`, or a field or element reached through one. There is no compound assignment; write `x = x + 1`.
+Assignment is a statement, not an expression: `x = value` has no value, so `a = b = 0` is an error. It is always a statement of a block, never a body on its own, so an `if` branch, a loop body, a match arm, a `catch` fallback or a `defer` that assigns is written with braces:
+
+```ruka
+for (n in numbers) {
+    total = total + n
+}
+```
+
+Without the braces, `for (n in numbers) total = total + n` is an error that asks for a block.
+
+This keeps assignment apart from the other uses of `=`: naming an argument or a field (`f(limit = 1)`, `point {x = 1}`) and a [pattern condition](#pattern-conditions) in the head of `if` or `while`. The target must be mutable: a `var`, or a field or element reached through one. There is no compound assignment; write `x = x + 1`.
 
 ## Casting
 
@@ -547,10 +557,11 @@ let low = big.truncate(u8)
 
 - A function body is always a block.
 - A branch of `if`, `while`, or `for`, and the body of `catch`, is a block or a single expression. These constructs delimit their head with parentheses, so a branch needs no marker (see [Control flow](#control-flow)).
-- A `match` arm's body follows `=>` and is a block, a single expression, or a single assignment.
+- A `match` arm's body follows `=>` and is a block or a single expression.
+- What `defer` and `errdefer` run is a block or a single expression.
 - A `test` body is a block.
 
-A single assignment used as a branch or arm body has the value `void`.
+A single expression is never an [assignment](#assignment), which needs a block.
 
 ### Statements and lines
 
@@ -598,7 +609,7 @@ const describe = (n: int) {
 
 Braces write both blocks and [data literals](#data-literals). Where a `{` appears decides which it starts:
 
-- After a function signature, after the head of `if`, `while`, or `for`, after `else`, and after `catch`, a `{` starts a block.
+- After a function signature, after the head of `if`, `while`, or `for`, after `else`, after `catch`, and after `defer` or `errdefer`, a `{` starts a block.
 - After the `=>` of a match arm, braces that contain a top-level comma are a literal; otherwise they are a block. A one-item literal there takes a trailing comma (`=> {x,}`) or a type prefix (`=> point {x}`).
 - Everywhere else, including at the start of a statement, a `{` starts a literal.
 
@@ -707,7 +718,14 @@ If the name after `break` is an enclosing loop's label, it is the label; otherwi
 
 ### Defer and errdefer
 
-`defer expr` runs `expr` when the enclosing block exits, whether by reaching its end, `return`, `break`, or `?`. Multiple defers run in reverse order. `errdefer expr` runs only when the function is returning an error; `errdefer (e) expr` binds the error.
+`defer expr` runs `expr` when the enclosing block exits, whether by reaching its end, `return`, `break`, or `?`. Multiple defers run in reverse order. `errdefer expr` runs only when the function is returning an error; `errdefer (e) expr` binds the error. Either takes a block in place of the expression when there are several statements to run:
+
+```ruka
+defer {
+    cache.flush()
+    cache.close()
+}
+```
 
 ```ruka
 const save = (path: string, data: string): !void {
@@ -778,7 +796,7 @@ Names bound by a pattern are immutable unless written `var`. `var {a, b} = pair`
 
 ## Match
 
-`match (value) { … }` dispatches on a value. Each arm is a pattern, an optional guard, `=>`, and a body: a single expression, a single assignment, or a block. Arms are separated by commas; a trailing comma is allowed. `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
+`match (value) { … }` dispatches on a value. Each arm is a pattern, an optional guard, `=>`, and a body: a single expression or a block. Arms are separated by commas; a trailing comma is allowed. `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
 
 ```ruka
 let label = match (c) {
