@@ -180,6 +180,9 @@ const emitter = record {
     failing: string,
     /** Where each failed check goes, once some check has needed it. */
     stops: [..]stop,
+    /** Whether each function is called by one that was emitted, and those still to emit. */
+    is_reached: [..]bool,
+    waiting: [..]linear.function_id,
     /** Why the function cannot be emitted, once something in it could not be. */
     problem: ?string
 }
@@ -228,8 +231,8 @@ const symbols_of = (lowered: linear.program): [..]string {
     symbols
 }
 
-/** Emits every function of a program. */
-const program = (lowered: linear.program): t {
+/** An emitter for a program, with none of its functions emitted yet. */
+const new_emitter = (lowered: linear.program): emitter {
     var state: emitter = {
         program = lowered,
         symbols = symbols_of(lowered),
@@ -252,6 +255,8 @@ const program = (lowered: linear.program): t {
         known_at = {},
         failing = overflow_message,
         stops = {},
+        is_reached = {},
+        waiting = {},
         problem = none
     }
 
@@ -261,8 +266,16 @@ const program = (lowered: linear.program): t {
         if (name == state.known_at.len()) {
             state.known_at.push(@cast(place))
         }
+
+        state.is_reached.push(false)
     }
 
+    state
+}
+
+/** Emits every function of a program. */
+const program = (lowered: linear.program): t {
+    var state = new_emitter(lowered)
     var routines: [..]routine = {}
     var errors: [..]failure = {}
 
@@ -281,6 +294,63 @@ const program = (lowered: linear.program): t {
     }
 
     {routines, texts = state.texts.texts, errors}
+}
+
+/**
+ * Emits the function named `entry` and every function it reaches, through however
+ * many calls. This is what a built program holds: a function nothing calls, such as
+ * the part of a library the program does not use, is left out, and so is whatever
+ * in it could not be emitted. A test is never the entry.
+ */
+const reached_from = (lowered: linear.program, entry: string): t {
+    var state = new_emitter(lowered)
+    var routines: [..]routine = {}
+    var errors: [..]failure = {}
+
+    for (place in 0..lowered.functions.len()) {
+        let found = lowered.functions[place]
+
+        if (found.name == entry and not found.is_test) {
+            state.reach(@cast(place))
+
+            break
+        }
+    }
+
+    var next = 0
+
+    while (next < state.waiting.len()) {
+        let place = state.waiting[next]
+        let found = lowered.functions[place]
+
+        next = next + 1
+
+        if (found.blocks.len() == 0) continue
+
+        state.emit_function(found)
+
+        match (state.problem) {
+            some(message) => errors.push({function = found.name, message}),
+            none => routines.push({symbol = state.symbols[place], lines = state.lines})
+        }
+    }
+
+    {routines, texts = state.texts.texts, errors}
+}
+
+/** Notes that a function is called, so that it is emitted too. */
+const reach (var self: emitter) = (callee: linear.function_id) {
+    if (self.is_reached[callee]) return
+
+    self.is_reached[callee] = true
+    self.waiting.push(callee)
+}
+
+/** The symbol a function is called by, which is noted as called. */
+const symbol_of (var self: emitter) = (callee: linear.function_id): string {
+    self.reach(callee)
+
+    self.symbols[callee]
 }
 
 /** Notes why the function cannot be emitted. The first reason is the one kept. */
@@ -346,7 +416,7 @@ const emit_stops (var self: emitter) = () {
             self.add(code.text_page({target = 0, text}))
             self.add(code.text_in_page({target = 0, text}))
             self.load_number(size, 1)
-            self.add(code.call(self.symbols[callee]))
+            self.add(code.call(self.symbol_of(callee)))
         }
 
         self.add(code.trap)
@@ -360,6 +430,8 @@ const is_scalar (self: emitter) = (found: type_id): bool {
         type_kind.boolean => true,
         type_kind.character => true,
         pointer(target) => true,
+        // A value of any type is the address of the box it is in.
+        type_kind.anything => true,
         else => false
     }
 }
@@ -375,6 +447,7 @@ const is_handled (var self: emitter) = (found: type_id): bool {
         type_kind.character => true,
         type_kind.nothing => true,
         pointer(target) => true,
+        type_kind.anything => true,
         type_kind.text => true,
         // What a view shows is elsewhere, and is only ever reached an item at a time.
         view(element) => true,
@@ -1131,22 +1204,168 @@ const emit_in_place (var self: emitter) = (
 }
 
 /**
+ * What the first word of a box says of a value of a type, as the runtime reads it,
+ * or `none` for a type that cannot be put in a box yet.
+ */
+const box_kind (self: emitter) = (found: type_id): ?u64 {
+    match (self.program.types.kind_of(found)) {
+        type_kind.text => some(0),
+        integer(parts) => if (parts.is_signed) some(1) else some(2),
+        type_kind.boolean => some(3),
+        type_kind.character => some(4),
+        else => none
+    }
+}
+
+/** Calls a function of the runtime with what is in the registers already. */
+const call_runtime_directly (var self: emitter) = (name: string): bool {
+    match (self.runtime_function(name)) {
+        some(callee) => {
+            self.add(code.call(self.symbol_of(callee)))
+
+            true
+        },
+        none => {
+            self.fail("it needs runtime.{name}, which the program's runtime does not have")
+
+            false
+        }
+    }
+}
+
+/**
+ * Puts a value in a new box, and leaves the address of the box in `x0`. A box is a
+ * word that says what kind of value it holds, then the value: a string as its two
+ * words, and anything else made up to one word.
+ */
+const box (var self: emitter) = (value: operand) {
+    let held_as = match (value) {
+        held(found) => self.current.temporaries[found],
+        truth(written) => types.bool_type,
+        else => types.int_type
+    }
+
+    // A value that is in a box already is passed on as it is.
+    match (self.program.types.kind_of(held_as)) {
+        type_kind.anything => {
+            self.read(value, 0)
+
+            return
+        },
+        else => {}
+    }
+
+    let kind = match (self.box_kind(held_as)) {
+        some(found) => found,
+        none => {
+            let printed = self.program.types.print(held_as)
+
+            self.fail("it prints a value of type {printed}, which cannot be turned into text yet")
+
+            return
+        }
+    }
+
+    let room = if (self.is_scalar(held_as)) layout.word else self.slot_size(held_as)
+
+    self.load_number(layout.word + room, 0)
+
+    if (not self.call_runtime_directly("allocate")) return
+
+    // The working registers do not last through a call, so the block stays in `x0`.
+    self.load_number(kind, first)
+    self.store_word(first, {base = 0, offset = 0})
+
+    if (self.is_scalar(held_as)) {
+        self.read(value, first)
+        self.store_word(first, {base = 0, offset = layout.word})
+    } else {
+        self.put_value(value, {base = 0, offset = layout.word}, held_as)
+    }
+}
+
+/**
+ * Emits what Lower left to the runtime and that takes a value of any type: the
+ * value goes in a box, and the runtime is given the box. Gives whether the name was
+ * one of those.
+ */
+const emit_with_boxes (var self: emitter) = (
+    target: ?temporary,
+    name: string,
+    arguments: [..]operand
+): bool {
+    if (name == "box" and arguments.len() == 1) {
+        self.box(arguments[0])
+
+        if (some(kept) = target) self.store(0, kept)
+
+        return true
+    }
+
+    if (name == "text_of" and arguments.len() == 1) {
+        self.box(arguments[0])
+
+        if (not self.call_runtime_directly("text_of")) return true
+
+        if (some(kept) = target) self.store_pair(0, 1, kept)
+
+        return true
+    }
+
+    if (name != "print" and name != "println") return false
+
+    // The values are printed in turn, with a space between two of them.
+    for (place in 0..arguments.len()) {
+        if (place > 0) {
+            if (not self.call_runtime_directly("space")) return true
+        }
+
+        self.box(arguments[place])
+
+        if (not self.call_runtime_directly("print")) return true
+    }
+
+    if (name == "println") self.call_runtime_directly("end_line")
+
+    true
+}
+
+/** The name the runtime declares a function with: a dot is written as an underscore. */
+const declared_name = (name: string): string {
+    var made = ""
+    var start = 0
+
+    for (place in 0..name.len()) {
+        if (name[place] == '.') {
+            made = made + name[start..place] + "_"
+            start = place + 1
+        }
+    }
+
+    made + name[start..name.len()]
+}
+
+/**
  * Emits what Lower left to the runtime: in place where that can be done, and
  * otherwise as a call of the function the runtime declares with that name.
  */
 const emit_runtime_call (var self: emitter) = (
     target: ?temporary,
-    name: string,
+    written: string,
     arguments: [..]operand
 ) {
+    let name = declared_name(written)
+
     if (some(kept) = target) {
         if (self.emit_in_place(kept, name, arguments)) return
     }
 
+    if (self.emit_with_boxes(target, name, arguments)) return
+
     if (some(callee) = self.runtime_function(name)) {
         self.emit_call(
             target,
-            self.symbols[callee],
+            self.symbol_of(callee),
             false,
             self.program.functions[callee].result,
             arguments
@@ -1338,7 +1557,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         call_runtime(parts) => self.emit_runtime_call(parts.target, parts.name, parts.arguments),
         call(parts) => self.emit_call(
             parts.target,
-            self.symbols[parts.callee],
+            self.symbol_of(parts.callee),
             false,
             self.program.functions[parts.callee].result,
             parts.arguments
@@ -1355,7 +1574,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         // The runtime prints the message and does not come back.
         panic(message) => match (self.runtime_function("panic")) {
             some(callee) => {
-                self.emit_call(none, self.symbols[callee], false, types.void_type, {message})
+                self.emit_call(none, self.symbol_of(callee), false, types.void_type, {message})
                 self.add(code.trap)
             },
             none => self.add(code.jump(self.panic_target()))
@@ -1877,6 +2096,20 @@ const print_image (self: image) = (): string {
     printed
 }
 
+/** One function as assembly: its symbol, then its labels and instructions. */
+const print_routine = (found: routine): string {
+    var printed = found.symbol + ":"
+
+    for (one in found.lines) {
+        printed = printed + match (one) {
+            label(target) => "\n" + arm.print_label(target) + ":",
+            code(made) => "\n    " + arm.print(made)
+        }
+    }
+
+    printed
+}
+
 /** The instructions of every function as assembly, with what could not be emitted. */
 const print (self: t) = (): string {
     var printed = ""
@@ -1886,14 +2119,7 @@ const print (self: t) = (): string {
             printed = printed + "\n\n"
         }
 
-        printed = printed + found.symbol + ":"
-
-        for (one in found.lines) {
-            printed = printed + match (one) {
-                label(target) => "\n" + arm.print_label(target) + ":",
-                code(made) => "\n    " + arm.print(made)
-            }
-        }
+        printed = printed + print_routine(found)
     }
 
     for (place in 0..self.texts.len()) {
@@ -3204,5 +3430,106 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "\n" +
             "text2:\n" +
             "    .ascii \"a number is too large or too small for its type\""
+    )?
+}
+
+test "a program is emitted from its entry: what nothing reaches is left out" {
+    let source =
+        |"
+        | const unused = (items: [..]int): int \{
+        |     items.len()
+        | \}
+        |
+        | const used = (): int \{
+        |     7
+        | \}
+        |
+        | const main = (): int \{
+        |     used()
+        | \}
+        |
+        | test "main" \{
+        |     used()
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let found = reached_from(made.program, "main")
+
+    std.check.equal(found.errors.len(), 0)?
+    std.check.equal(found.routines.len(), 2)?
+    std.check.equal(found.routines[0].symbol, "_main")?
+    std.check.equal(found.routines[1].symbol, "_used")?
+}
+
+test "a value that is printed goes to the runtime in a box that says what it is" {
+    let runtime =
+        |"
+        | const raw = @import("raw")
+        |
+        | const allocate = (size: uint): raw.ptr(u8) \{
+        |     raw.from_address(size)
+        | \}
+        |
+        | const text_of = (box: raw.ptr(uint)): string \{
+        |     ""
+        | \}
+        |
+        | const print = (box: raw.ptr(uint)) \{\}
+        |
+        | const end_line = () \{\}
+        |"
+
+    let main =
+        |"
+        | const main = (count: u8, name: string): string \{
+        |     @println(name)
+        |
+        |     "\{count\}"
+        | \}
+        |"
+
+    let made = lower.program(check.program({
+        {path = "main.ruka", tree = parse.file(main)},
+        {path = "runtime:root.ruka", tree = parse.file(runtime)}
+    }))
+
+    let found = reached_from(made.program, "main")
+
+    std.check.equal(found.routines.len(), 5)?
+    std.check.equal(
+        print_routine(found.routines[0]),
+        "_main:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    strb w0, [sp, #32]\n" +
+            "    str x1, [sp]\n" +
+            "    str x2, [sp, #8]\n" +
+            "L0:\n" +
+            "    movz x0, #24\n" +
+            "    bl _runtime.allocate\n" +
+            "    movz x9, #0\n" +
+            "    str x9, [x0]\n" +
+            "    ldr x12, [sp]\n" +
+            "    str x12, [x0, #8]\n" +
+            "    ldr x12, [sp, #8]\n" +
+            "    str x12, [x0, #16]\n" +
+            "    bl _runtime.print\n" +
+            "    bl _runtime.end_line\n" +
+            "    movz x0, #16\n" +
+            "    bl _runtime.allocate\n" +
+            "    movz x9, #2\n" +
+            "    str x9, [x0]\n" +
+            "    ldrb w9, [sp, #32]\n" +
+            "    str x9, [x0, #8]\n" +
+            "    bl _runtime.text_of\n" +
+            "    str x0, [sp, #16]\n" +
+            "    str x1, [sp, #24]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    ldr x1, [sp, #24]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
     )?
 }

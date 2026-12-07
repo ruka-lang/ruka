@@ -562,7 +562,7 @@ const fit (var self: lowerer) = (
 
     // A value given where one of any type is taken goes in a box.
     if (wanted == self.store.add(type_kind.anything)) {
-        return self.call_runtime("box", {value}, wanted)
+        return self.call_runtime("box", {self.typed(value, own)}, wanted)
     }
 
     // A number written in place has no width of its own to widen.
@@ -918,7 +918,11 @@ const lower_string (var self: lowerer) = (parts: node_range): operand {
                 let value = self.lower(part)
 
                 if (self.node_types[part] == types.string_type) value
-                else self.call_runtime("text_of", {value}, types.string_type)
+                else {
+                    let shown = self.typed(value, self.node_types[part])
+
+                    self.call_runtime("text_of", {shown}, types.string_type)
+                }
             }
         }
 
@@ -2439,7 +2443,14 @@ const lower_call (var self: lowerer) = (
             if (text == "@print" or text == "@println") {
                 var given: [..]operand = {}
 
-                self.lower_arguments(arguments, var given)
+                for (one in self.tree.children(arguments)) {
+                    let value = match (self.tree.nodes[one]) {
+                        argument(parts) => parts.value,
+                        else => one
+                    }
+
+                    given.push(self.typed(self.lower(value), self.node_types[value]))
+                }
 
                 return self.call_runtime(text[1..text.len()], given, types.void_type)
             }
@@ -2552,6 +2563,19 @@ const lower_call (var self: lowerer) = (
     self.add(instruction.call({target = some(target), callee = target_function, arguments = given}))
 
     operand.held(target)
+}
+
+/**
+ * A value that says its own type: one that is written out, as `'a'` and `7` are, is
+ * put in a temporary of its type. The runtime is given values of any type, and a
+ * number that is written out does not say whether it is a rune.
+ */
+const typed (var self: lowerer) = (value: operand, held_as: type_id): operand {
+    match (value) {
+        held(found) => value,
+        operand.nothing => value,
+        else => self.copied(value, held_as)
+    }
 }
 
 /** A value in a temporary of its own, of the type given. */

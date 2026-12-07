@@ -3,9 +3,14 @@
  * work without it.
  *
  * The compiler writes calls to these functions by name where a program joins two
- * strings, compares them, panics, or fails a check. They are built into the
- * program with its own functions, from this source, and reach the system through
- * `libSystem`.
+ * strings, compares them, prints, panics, or fails a check. They are built into
+ * the program with its own functions, from this source, and reach the system
+ * through `libSystem`.
+ *
+ * A value that is printed, or put in a string's braces, may be of any type, which
+ * nothing here can name. The compiler puts such a value in a box: a block whose
+ * first word says what kind of value follows it. That is all a function here is
+ * given, and the kinds below are all the compiler makes so far.
  *
  * Nothing here is ever given back to the system: until there is a collector, a
  * program only allocates.
@@ -22,22 +27,34 @@ const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memcmp")
 
-/** The handle the system gives every program for what it has to say when it fails. */
+/** The handles the system gives every program for what it prints, and for when it fails. */
+const standard_output: i32 = 1
 const standard_error: i32 = 2
+
+/**
+ * What the first word of a box says the box holds: a string, which is two words; a
+ * whole number with a sign, or without one; a `bool`, as 0 or 1; or a rune, as its
+ * number. Each but the string is one word, whatever size its own type is.
+ */
+const holds_text: uint = 0
+const holds_signed: uint = 1
+const holds_unsigned: uint = 2
+const holds_truth: uint = 3
+const holds_rune: uint = 4
 
 /** The exit code of a program that panicked. */
 const panic_code: i32 = 1
 
-/** Writes a text to standard error. Nothing can be done if that fails, so nothing is. */
-const complain = (text: string) {
-    let _ = system_write(standard_error, raw.bytes(text), @cast(text.len()))
+/** Writes a text to a handle. Nothing can be done if that fails, so nothing is. */
+const write_to = (handle: i32, text: string) {
+    let _ = system_write(handle, raw.bytes(text), @cast(text.len()))
 }
 
 /** Says why the program cannot go on, and ends it. Nothing deferred runs. */
 const panic = (message: string): never {
-    complain("panic: ")
-    complain(message)
-    complain("\n")
+    write_to(standard_error, "panic: ")
+    write_to(standard_error, message)
+    write_to(standard_error, "\n")
 
     system_exit(panic_code)
 }
@@ -63,4 +80,99 @@ const string_equal = (left: string, right: string): bool {
     if (left.len() != right.len()) return false
 
     system_compare(raw.bytes(left), raw.bytes(right), @cast(left.len())) == 0
+}
+
+/** A whole number without a sign as the digits it is written with. */
+const text_of_unsigned = (value: uint): string {
+    // The largest number has twenty digits, and they are found last digit first.
+    let block = allocate(20)
+    var place = 20
+    var left = value
+
+    while (true) {
+        place = place - 1
+        block.offset(place).value = @cast(48 + left % 10)
+        left = left / 10
+
+        if (left == 0) break
+    }
+
+    raw.text(block.offset(place), 20 - place)
+}
+
+/** A whole number as it is written, with `-` in front when it is below zero. */
+const text_of_signed = (value: int): string {
+    if (value >= 0) return text_of_unsigned(@cast(value))
+
+    // The lowest number has no positive twin, so it is brought one nearer zero
+    // before its sign is turned.
+    let nearer: uint = @cast(-(value + 1))
+
+    join("-", text_of_unsigned(nearer + 1))
+}
+
+/** A rune as the one to four bytes that UTF-8 writes it with. */
+const text_of_rune = (code: u32): string {
+    let block = allocate(4)
+
+    if (code < 0x80) {
+        block.value = @cast(code)
+
+        return raw.text(block, 1)
+    }
+
+    if (code < 0x800) {
+        block.value = @cast(0xC0 | (code >> 6))
+        block.offset(1).value = @cast(0x80 | (code & 0x3F))
+
+        return raw.text(block, 2)
+    }
+
+    if (code < 0x10000) {
+        block.value = @cast(0xE0 | (code >> 12))
+        block.offset(1).value = @cast(0x80 | ((code >> 6) & 0x3F))
+        block.offset(2).value = @cast(0x80 | (code & 0x3F))
+
+        return raw.text(block, 3)
+    }
+
+    block.value = @cast(0xF0 | (code >> 18))
+    block.offset(1).value = @cast(0x80 | ((code >> 12) & 0x3F))
+    block.offset(2).value = @cast(0x80 | ((code >> 6) & 0x3F))
+    block.offset(3).value = @cast(0x80 | (code & 0x3F))
+
+    raw.text(block, 4)
+}
+
+/** What a box holds, as the text that printing it shows. */
+const text_of = (box: raw.ptr(uint)): string {
+    let kind = box.value
+    let held = box.offset(1)
+
+    if (kind == holds_text) return held.cast(raw.ptr(string)).value
+    if (kind == holds_signed) return text_of_signed(held.cast(raw.ptr(int)).value)
+    if (kind == holds_unsigned) return text_of_unsigned(held.value)
+    if (kind == holds_truth) return if (held.value != 0) "true" else "false"
+
+    text_of_rune(@cast(held.value))
+}
+
+/** Prints what a box holds to standard output, as `@print` does. */
+const print = (box: raw.ptr(uint)) {
+    write_to(standard_output, text_of(box))
+}
+
+/** Prints the space that `@print` puts between two values. */
+const space = () {
+    write_to(standard_output, " ")
+}
+
+/** Ends the line that `@println` printed. */
+const end_line = () {
+    write_to(standard_output, "\n")
+}
+
+/** Prints what a box holds to a handle of the system: `host.write`. */
+const host_write = (handle: int, box: raw.ptr(uint)) {
+    write_to(@cast(handle), text_of(box))
 }

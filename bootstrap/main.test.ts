@@ -6,6 +6,7 @@
  */
 
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -210,6 +211,15 @@ test("the tool builds a file into a program in .ruka/build", () => {
 		// A Mach-O file for arm64, which its owner may run.
 		expect(bytes.readUInt32LE(0)).toBe(0xfeedfacf);
 		expect(statSync(program).mode & 0o100).toBe(0o100);
+
+		// Where the program can run, it is run once: it prints through the runtime
+		// it carries, and ends with what its `main` gave.
+		if (process.platform === "darwin" && process.arch === "arm64") {
+			const ran = spawnSync(program, [], { encoding: "utf8", timeout: 10_000 });
+
+			expect(ran.stdout).toBe("the answer is 42\n");
+			expect(ran.status).toBe(42);
+		}
 	} finally {
 		process.chdir(startedIn);
 		rmSync(folder, { recursive: true });
