@@ -21,6 +21,9 @@ const register = u8
 /** The register that is always zero, where an instruction reads a value. */
 const zero: register = 31
 
+/** The stack pointer, where an instruction takes the register an address starts from. */
+const stack: register = 31
+
 /** What a conditional instruction tests, of the flags the last comparison left. */
 const condition = variant {
     equal,
@@ -126,15 +129,23 @@ const code = variant {
         condition: condition
     },
     /**
-     * Reads 1, 2, 4 or 8 bytes from the stack frame, `offset` bytes above the stack
-     * pointer. The rest of the register is filled with the value's sign when
-     * `is_signed` is set, and with zeroes when it is not.
+     * Reads 1, 2, 4 or 8 bytes from memory, `offset` bytes above the address in
+     * `base`, which is the stack pointer for a slot of the frame. The rest of the
+     * register is filled with the value's sign when `is_signed` is set, and with
+     * zeroes when it is not.
      */
     load: record {
         target: register,
+        base: register,
         offset: u64,
         size: u64,
         is_signed: bool
+    },
+    /** The address `offset` bytes above the one in `base`. */
+    address: record {
+        target: register,
+        base: register,
+        offset: u64
     },
     /** Shifts a register by a fixed number of bits, under 64. */
     shift_by: record {
@@ -143,9 +154,10 @@ const code = variant {
         source: register,
         amount: u8
     },
-    /** Writes the lowest 1, 2, 4 or 8 bytes of a register to the stack frame. */
+    /** Writes the lowest 1, 2, 4 or 8 bytes of a register to memory. */
     store: record {
         source: register,
+        base: register,
         offset: u64,
         size: u64
     },
@@ -211,9 +223,14 @@ const print_operation = (found: operation): string {
     }
 }
 
-/** A place in the stack frame as it is written. */
-const print_slot = (offset: u64): string {
-    if (offset == 0) "[sp]" else "[sp, #{offset}]"
+/** A register as it is written where an address starts from it. */
+const print_base = (found: register): string {
+    if (found == stack) "sp" else "x{found}"
+}
+
+/** A place in memory as it is written. */
+const print_place = (base: register, offset: u64): string {
+    if (offset == 0) "[{print_base(base)}]" else "[{print_base(base)}, #{offset}]"
 }
 
 /** A label as it is written. */
@@ -253,7 +270,7 @@ const print = (found: code): string {
         },
         set(parts) => "cset x{parts.target}, {print_condition(parts.condition)}",
         load(parts) => {
-            let slot = print_slot(parts.offset)
+            let slot = print_place(parts.base, parts.offset)
 
             if (parts.size == 8) return "ldr x{parts.target}, {slot}"
 
@@ -264,10 +281,11 @@ const print = (found: code): string {
 
             "ldr{letter} w{parts.target}, {slot}"
         },
+        address(parts) => "add x{parts.target}, {print_base(parts.base)}, #{parts.offset}",
         shift_by(parts) =>
             "{print_operation(parts.operation)} x{parts.target}, x{parts.source}, #{parts.amount}",
         store(parts) => {
-            let slot = print_slot(parts.offset)
+            let slot = print_place(parts.base, parts.offset)
 
             if (parts.size == 8) return "str x{parts.source}, {slot}"
             if (parts.size == 4) return "str w{parts.source}, {slot}"
@@ -422,16 +440,25 @@ const encode = (found: code, distance: int): u32 {
             let target: u32 = parts.target
             let offset: u32 = @cast(parts.offset / parts.size)
 
+            let from: u32 = parts.base
+
             let base: u32 =
-                if (parts.size == 8) 0xF94003E0
-                else if (parts.size == 4) 0xB94003E0
-                else if (parts.size == 2) 0x794003E0
-                else 0x394003E0
+                if (parts.size == 8) 0xF9400000
+                else if (parts.size == 4) 0xB9400000
+                else if (parts.size == 2) 0x79400000
+                else 0x39400000
 
             // A load that keeps the sign differs from its plain form in one bit.
             let sign: u32 = if (parts.is_signed and parts.size < 8) 0x00800000 else 0x00400000
 
-            (base ^ 0x00400000) | sign | (offset << 10) | target
+            (base ^ 0x00400000) | sign | (offset << 10) | (from << 5) | target
+        },
+        address(parts) => {
+            let target: u32 = parts.target
+            let from: u32 = parts.base
+            let offset: u32 = @cast(parts.offset)
+
+            0x91000000 | (offset << 10) | (from << 5) | target
         },
         // A shift by a fixed amount is the machine's instruction for moving a run
         // of bits: all of them for a shift right, and those that stay for one left.
@@ -453,13 +480,15 @@ const encode = (found: code, distance: int): u32 {
             let source: u32 = parts.source
             let offset: u32 = @cast(parts.offset / parts.size)
 
-            let base: u32 =
-                if (parts.size == 8) 0xF90003E0
-                else if (parts.size == 4) 0xB90003E0
-                else if (parts.size == 2) 0x790003E0
-                else 0x390003E0
+            let to: u32 = parts.base
 
-            base | (offset << 10) | source
+            let base: u32 =
+                if (parts.size == 8) 0xF9000000
+                else if (parts.size == 4) 0xB9000000
+                else if (parts.size == 2) 0x79000000
+                else 0x39000000
+
+            base | (offset << 10) | (to << 5) | source
         },
         jump(target) => 0x14000000 | distance_bits(distance, 26),
         jump_if(parts) =>
@@ -495,7 +524,7 @@ test "an instruction is printed as it is written in assembly" {
     std.check.equal(print(negate), "subs x9, xzr, x9")?
 
     std.check.equal(print(of_load(9, 0, 8, false)), "ldr x9, [sp]")?
-    std.check.equal(print(code.store({source = 9, offset = 24, size = 1})), "strb w9, [sp, #24]")?
+    std.check.equal(print(of_store(9, 24, 1)), "strb w9, [sp, #24]")?
 
     std.check.equal(
         print(code.jump_if({condition = condition.overflowed, target = 3})),
@@ -590,8 +619,8 @@ test "loads and stores are encoded with their slot's offset" {
     std.check.equal(encode(of_load(9, 0, 8, false), 0), 0xF94003E9)?
     std.check.equal(encode(of_load(10, 8, 8, false), 0), 0xF94007EA)?
     std.check.equal(encode(of_load(9, 25, 1, false), 0), 0x394067E9)?
-    std.check.equal(encode(code.store({source = 0, offset = 16, size = 8}), 0), 0xF9000BE0)?
-    std.check.equal(encode(code.store({source = 9, offset = 24, size = 1}), 0), 0x390063E9)?
+    std.check.equal(encode(of_store(0, 16, 8), 0), 0xF9000BE0)?
+    std.check.equal(encode(of_store(9, 24, 1), 0), 0x390063E9)?
 }
 
 test "a branch is encoded with the distance to its target, ahead or behind" {
@@ -654,7 +683,12 @@ test "each condition of a branch has its own bits" {
 
 /** A load from the stack frame, for the tests below. */
 private of_load = (target: register, offset: u64, size: u64, is_signed: bool): code {
-    code.load({target, offset, size, is_signed})
+    code.load({target, base = stack, offset, size, is_signed})
+}
+
+/** A store to the stack frame, for the tests. */
+private of_store = (source: register, offset: u64, size: u64): code {
+    code.store({source, base = stack, offset, size})
 }
 
 /** A shift by a fixed amount, for the tests below. */
@@ -670,17 +704,17 @@ test "a narrow value is loaded by its size and its sign, and stored by its size"
     std.check.equal(encode(of_load(10, 26, 2, true), 0), 0x798037EA)?
     std.check.equal(encode(of_load(9, 28, 4, true), 0), 0xB9801FE9)?
 
-    std.check.equal(encode(code.store({source = 9, offset = 25, size = 1}), 0), 0x390067E9)?
-    std.check.equal(encode(code.store({source = 9, offset = 26, size = 2}), 0), 0x790037E9)?
-    std.check.equal(encode(code.store({source = 0, offset = 28, size = 4}), 0), 0xB9001FE0)?
-    std.check.equal(encode(code.store({source = 9, offset = 32, size = 8}), 0), 0xF90013E9)?
+    std.check.equal(encode(of_store(9, 25, 1), 0), 0x390067E9)?
+    std.check.equal(encode(of_store(9, 26, 2), 0), 0x790037E9)?
+    std.check.equal(encode(of_store(0, 28, 4), 0), 0xB9001FE0)?
+    std.check.equal(encode(of_store(9, 32, 8), 0), 0xF90013E9)?
 
     std.check.equal(print(of_load(9, 26, 2, false)), "ldrh w9, [sp, #26]")?
     std.check.equal(print(of_load(9, 28, 4, false)), "ldr w9, [sp, #28]")?
     std.check.equal(print(of_load(9, 25, 1, true)), "ldrsb x9, [sp, #25]")?
     std.check.equal(print(of_load(9, 28, 4, true)), "ldrsw x9, [sp, #28]")?
-    std.check.equal(print(code.store({source = 9, offset = 26, size = 2})), "strh w9, [sp, #26]")?
-    std.check.equal(print(code.store({source = 0, offset = 28, size = 4})), "str w0, [sp, #28]")?
+    std.check.equal(print(of_store(9, 26, 2)), "strh w9, [sp, #26]")?
+    std.check.equal(print(of_store(0, 28, 4)), "str w0, [sp, #28]")?
 }
 
 test "a shift by a fixed amount is encoded" {
@@ -691,4 +725,38 @@ test "a shift by a fixed amount is encoded" {
     std.check.equal(encode(of_shift(operation.shift_right, 9, 10, 63), 0), 0xD37FFD49)?
 
     std.check.equal(print(of_shift(operation.shift_right_signed, 12, 9, 47)), "asr x12, x9, #47")?
+}
+
+test "a load or a store may start from the address in a register" {
+    let read = code.load({target = 9, base = 10, offset = 8, size = 8, is_signed = false})
+    let read_byte = code.load({target = 12, base = 10, offset = 0, size = 1, is_signed = false})
+    let read_signed = code.load({target = 12, base = 9, offset = 6, size = 2, is_signed = true})
+
+    std.check.equal(encode(read, 0), 0xF9400549)?
+    std.check.equal(encode(read_byte, 0), 0x3940014C)?
+    std.check.equal(encode(read_signed, 0), 0x79800D2C)?
+
+    let write = code.store({source = 12, base = 10, offset = 16, size = 8})
+    let write_byte = code.store({source = 9, base = 11, offset = 3, size = 1})
+    let write_half = code.store({source = 12, base = 8, offset = 4, size = 4})
+
+    std.check.equal(encode(write, 0), 0xF900094C)?
+    std.check.equal(encode(write_byte, 0), 0x39000D69)?
+    std.check.equal(encode(write_half, 0), 0xB900050C)?
+
+    std.check.equal(print(read), "ldr x9, [x10, #8]")?
+    std.check.equal(print(read_byte), "ldrb w12, [x10]")?
+    std.check.equal(print(write_byte), "strb w9, [x11, #3]")?
+}
+
+test "an address is a register and an offset from it" {
+    let of_slot = code.address({target = 9, base = stack, offset = 16})
+    let of_field = code.address({target = 9, base = 10, offset = 8})
+
+    std.check.equal(encode(of_slot, 0), 0x910043E9)?
+    std.check.equal(encode(of_field, 0), 0x91002149)?
+    std.check.equal(encode(code.address({target = 0, base = stack, offset = 0}), 0), 0x910003E0)?
+
+    std.check.equal(print(of_slot), "add x9, sp, #16")?
+    std.check.equal(print(of_field), "add x9, x10, #8")?
 }

@@ -7,8 +7,11 @@
  * simple, and the code is slow; a register allocator replaces it later, inside
  * this stage alone.
  *
- * A function is called as C code is on the platform: its first eight arguments
- * come in `x0` to `x7`, and its result goes back in `x0`.
+ * A function is called as C code is on the platform. Its arguments come in `x0` to
+ * `x7` and its result goes back in `x0`. A record, a variant, an option or a result
+ * of 16 bytes or fewer takes one or two of those registers; a larger one is passed
+ * as the address of the caller's own, and given back by writing it at the address
+ * the caller passes in `x8`.
  *
  * A register always holds a whole 64-bit value. A narrower integer is made up to 64
  * bits when it is loaded, by its sign or with zeroes, and an instruction that could
@@ -16,8 +19,9 @@
  * cutting the value back to its width when the arithmetic wraps.
  *
  * Emitting is not whole yet. It handles functions over integers of up to 64 bits,
- * booleans and runes: arithmetic with its overflow tests, comparisons, casts
- * between integers, branches and calls.
+ * booleans and runes, and over records, variants, options and results made of
+ * those: arithmetic with its overflow tests, comparisons, casts between integers,
+ * fields, tags and what they hold, addresses, branches and calls.
  * A function that uses anything else is reported and left out. A panic stops the
  * program where it is, until there is a runtime to print its message.
  *
@@ -106,6 +110,11 @@ const emitter = record {
     slots: [..]u64,
     /** How many bytes the frame takes for the temporaries. */
     frame: u64,
+    /**
+     * Where the address the result is written at is kept, in bytes above the stack
+     * pointer. Only a function whose result is too large for registers has one.
+     */
+    result_slot: u64,
     /** The next label that is free. The labels before it are the function's blocks. */
     next_label: arm.label,
     /** Where a failed check goes, once some check has needed it. */
@@ -122,6 +131,18 @@ const fourth: register = 12
 
 /** How many arguments are passed in registers. */
 const register_arguments = 8
+
+/** The register a caller passes the address of a large result in. */
+const result_address: register = 8
+
+/** How many bytes a value may be and still be passed in registers. */
+const largest_in_registers: u64 = 16
+
+/** A place in memory: so many bytes above the address a register holds. */
+const location = record {
+    base: register,
+    offset: u64
+}
 
 /**
  * The symbol each function is called by: its name after an underscore, as C's are.
@@ -163,6 +184,7 @@ const program = (lowered: linear.program): t {
         lines = {},
         slots = {},
         frame = 0,
+        result_slot = 0,
         next_label = 0,
         panic_label = none,
         problem = none
@@ -220,14 +242,66 @@ const panic_target (var self: emitter) = (): arm.label {
     made
 }
 
-/** Whether a type is one emitting handles so far: these. */
+/** Whether a value of a type is held in one register: a number, a truth or an address. */
+const is_scalar (self: emitter) = (found: type_id): bool {
+    match (self.program.types.kind_of(found)) {
+        integer(parts) => true,
+        type_kind.boolean => true,
+        type_kind.character => true,
+        pointer(target) => true,
+        else => false
+    }
+}
+
+/**
+ * Whether a type is one emitting handles so far: a number, a truth, an address, or
+ * a record, variant, option or result whose parts are all handled.
+ */
 const is_handled (var self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
         integer(parts) => parts.bits <= 64,
         type_kind.boolean => true,
         type_kind.character => true,
+        type_kind.nothing => true,
+        pointer(target) => true,
+        record_of(number) => {
+            let fields = self.program.types.fields_of(found)
+
+            for (place in 0..fields.len()) {
+                let at: u32 = @cast(place)
+
+                // A field that holds its own record is kept on the heap.
+                if (self.layouts.field_at(found, at).is_boxed) return false
+
+                if (not self.is_handled(fields[place].field_type)) return false
+            }
+
+            true
+        },
+        variant_of(number) => self.holds_handled(found),
+        option(inner) => self.holds_handled(found),
+        result(parts) => self.holds_handled(found),
         else => false
     }
+}
+
+/** Whether everything a variant, an option or a result may hold is handled. */
+const holds_handled (var self: emitter) = (owner: type_id): bool {
+    // An option with no flag holds an array or a pointer, which wait on the runtime.
+    if (self.layouts.has_no_flag(owner)) return false
+
+    for (one in self.layouts.payloads_of(owner)) {
+        if (self.layouts.part_of(owner, one).is_boxed) return false
+
+        if (not self.is_handled(one)) return false
+    }
+
+    true
+}
+
+/** Whether a value of a type is too large for registers, and is passed by its address. */
+const is_by_address (var self: emitter) = (found: type_id): bool {
+    not self.is_scalar(found) and self.layouts.of(found).size > largest_in_registers
 }
 
 /**
@@ -250,33 +324,52 @@ const is_signed (self: emitter) = (found: type_id): bool {
     }
 }
 
+/**
+ * How many bytes of the frame a value of a type takes. A value that is not held in
+ * one register takes whole words, so that it may be moved a word at a time.
+ */
+const slot_size (var self: emitter) = (found: type_id): u64 {
+    let size = self.layouts.of(found).size
+
+    if (self.is_scalar(found)) size else layout.rounded(size, layout.word)
+}
+
 /** Gives each temporary a slot: the widest first, so that none needs padding. */
 const place_slots (var self: emitter) = () {
     self.slots = {}
 
     for (found in self.current.temporaries) {
         self.slots.push(0)
+
+        if (not self.is_handled(found)) {
+            let printed = self.program.types.print(found)
+
+            self.fail("it uses a value of type {printed}, which is not handled yet")
+        }
     }
 
+    if (self.problem != none) return
+
     var offset: u64 = 0
-    var size: u64 = 8
+
+    if (self.is_by_address(self.current.result)) {
+        self.result_slot = offset
+        offset = offset + layout.word
+    }
+
+    var size: u64 = layout.word
 
     while (size > 0) {
         for (place in 0..self.current.temporaries.len()) {
-            let held = self.current.temporaries[place]
+            let wanted = self.slot_size(self.current.temporaries[place])
 
-            if (not self.is_handled(held)) {
-                let printed = self.program.types.print(held)
+            // Whatever takes whole words is placed with the words.
+            let group = if (wanted > layout.word or wanted == 0) layout.word else wanted
 
-                self.fail("it uses a value of type {printed}, which is not handled yet")
-
-                continue
-            }
-
-            if (self.layouts.of(held).size != size) continue
+            if (group != size) continue
 
             self.slots[place] = offset
-            offset = offset + size
+            offset = offset + wanted
         }
 
         size = size / 2
@@ -301,6 +394,7 @@ const size_of (var self: emitter) = (held: temporary): u64 {
 const load (var self: emitter) = (held: temporary, target: register) {
     self.add(code.load({
         target,
+        base = arm.stack,
         offset = self.slots[held],
         size = self.size_of(held),
         is_signed = self.is_signed(self.current.temporaries[held])
@@ -340,7 +434,128 @@ const check_fits (var self: emitter) = (worked_on: type_id) {
 
 /** Stores a register in the slot of a temporary. */
 const store (var self: emitter) = (source: register, held: temporary) {
-    self.add(code.store({source, offset = self.slots[held], size = self.size_of(held)}))
+    self.add(code.store({
+        source,
+        base = arm.stack,
+        offset = self.slots[held],
+        size = self.size_of(held)
+    }))
+}
+
+/** Where a temporary's slot is. */
+const slot_of (self: emitter) = (held: temporary): location {
+    {base = arm.stack, offset = self.slots[held]}
+}
+
+/** A place so many bytes above another. */
+const further = (from: location, amount: u64): location {
+    {base = from.base, offset = from.offset + amount}
+}
+
+/** Where what an instruction reads is, which is a slot unless it is written out. */
+const source_of (var self: emitter) = (value: operand): location {
+    match (value) {
+        held(found) => self.slot_of(found),
+        else => {
+            self.fail("it reads a value that emitting does not handle yet")
+
+            {base = arm.stack, offset = 0}
+        }
+    }
+}
+
+/** Reads a word from memory into a register. */
+const load_word (var self: emitter) = (from: location, target: register) {
+    self.add(code.load({
+        target,
+        base = from.base,
+        offset = from.offset,
+        size = layout.word,
+        is_signed = false
+    }))
+}
+
+/** Writes a register to memory as a word. */
+const store_word (var self: emitter) = (source: register, to: location) {
+    self.add(code.store({source, base = to.base, offset = to.offset, size = layout.word}))
+}
+
+/**
+ * Copies bytes from one place in memory to another, through `fourth`: eight at a
+ * time while that many are left, then four, two and one. An instruction's offset is
+ * a multiple of how many bytes it moves, so a piece is no larger than both offsets
+ * allow.
+ */
+const copy_bytes (var self: emitter) = (from: location, to: location, size: u64) {
+    var done: u64 = 0
+
+    while (done < size) {
+        let reads_at = from.offset + done
+        let writes_at = to.offset + done
+        var piece: u64 = layout.word
+
+        while (piece > size - done or reads_at % piece != 0 or writes_at % piece != 0) {
+            piece = piece / 2
+        }
+
+        self.add(code.load({
+            target = fourth,
+            base = from.base,
+            offset = reads_at,
+            size = piece,
+            is_signed = false
+        }))
+
+        self.add(code.store({source = fourth, base = to.base, offset = writes_at, size = piece}))
+
+        done = done + piece
+    }
+}
+
+/**
+ * Writes what an instruction reads to a place in memory, as a value of a type. The
+ * place may not start from `first` or `fourth`, which this works in.
+ */
+const put_value (var self: emitter) = (value: operand, to: location, held_as: type_id) {
+    let size = self.layouts.of(held_as).size
+
+    if (size == 0) return
+
+    if (self.is_scalar(held_as)) {
+        self.read(value, first)
+        self.add(code.store({source = first, base = to.base, offset = to.offset, size}))
+
+        return
+    }
+
+    self.copy_bytes(self.source_of(value), to, size)
+}
+
+/**
+ * Reads the value at a place in memory into a temporary. The place may not start
+ * from `first` or `fourth`, which this works in.
+ */
+const take_value (var self: emitter) = (from: location, target: temporary) {
+    let held_as = self.current.temporaries[target]
+    let size = self.layouts.of(held_as).size
+
+    if (size == 0) return
+
+    if (self.is_scalar(held_as)) {
+        self.add(code.load({
+            target = first,
+            base = from.base,
+            offset = from.offset,
+            size,
+            is_signed = self.is_signed(held_as)
+        }))
+
+        self.store(first, target)
+
+        return
+    }
+
+    self.copy_bytes(from, self.slot_of(target), size)
 }
 
 /** Puts a number in a register, 16 bits at a time. Parts that are zero are left out. */
@@ -401,7 +616,6 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.next_label = @cast(found.blocks.len())
 
     let gives_handled = match (self.program.types.kind_of(found.result)) {
-        type_kind.nothing => true,
         type_kind.no_return => true,
         else => self.is_handled(found.result)
     }
@@ -410,10 +624,6 @@ const emit_function (var self: emitter) = (found: linear.function) {
         let printed = self.program.types.print(found.result)
 
         self.fail("it gives a value of type {printed}, which is not handled yet")
-    }
-
-    if (found.parameter_count > register_arguments) {
-        self.fail("it takes more than eight arguments, which is not handled yet")
     }
 
     self.place_slots()
@@ -427,10 +637,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
         self.add(code.adjust_stack({amount = self.frame, makes_room = true}))
     }
 
-    // The arguments arrive in registers, and each goes to its parameter's slot.
-    for (place in 0..found.parameter_count) {
-        self.store(@cast(place), place)
-    }
+    self.take_arguments()
 
     for (place in 0..found.blocks.len()) {
         let instructions = found.blocks[place].instructions
@@ -450,17 +657,199 @@ const emit_function (var self: emitter) = (found: linear.function) {
     }
 }
 
+/**
+ * How many registers a value of a type is passed in: none when it has no bytes, two
+ * when it is more than a word and still small enough for registers, and one
+ * otherwise, which for a large value holds its address.
+ */
+const registers_for (var self: emitter) = (found: type_id): register {
+    let size = self.layouts.of(found).size
+
+    if (size == 0) return 0
+
+    if (self.is_scalar(found) or size <= layout.word or size > largest_in_registers) return 1
+
+    2
+}
+
+/**
+ * Stores the arguments in their parameters' slots. They arrive in registers, and
+ * the callee keeps its own copy of one that was passed by its address, so that
+ * changing it does not change the caller's.
+ */
+const take_arguments (var self: emitter) = () {
+    var next: register = 0
+
+    if (self.is_by_address(self.current.result)) {
+        self.store_word(result_address, {base = arm.stack, offset = self.result_slot})
+    }
+
+    for (place in 0..self.current.parameter_count) {
+        let held_as = self.current.temporaries[place]
+        let needed = self.registers_for(held_as)
+
+        if (needed == 0) continue
+
+        if (next + needed > register_arguments) {
+            self.fail("it takes more arguments than registers hold, which is not handled yet")
+
+            return
+        }
+
+        let to = self.slot_of(place)
+
+        if (self.is_scalar(held_as)) {
+            self.store(next, place)
+        } else if (self.is_by_address(held_as)) {
+            self.copy_bytes({base = next, offset = 0}, to, self.layouts.of(held_as).size)
+        } else {
+            self.store_word(next, to)
+
+            if (needed == 2) {
+                self.store_word(next + 1, further(to, layout.word))
+            }
+        }
+
+        next = next + needed
+    }
+}
+
+/** Emits a call of a function of the program. */
+const emit_call (var self: emitter) = (
+    target: ?temporary,
+    callee: linear.function_id,
+    arguments: [..]operand
+) {
+    var next: register = 0
+
+    for (one in arguments) {
+        let held_as = match (one) {
+            held(found) => self.current.temporaries[found],
+            operand.nothing => continue,
+            // A value that is written out is a number or a truth.
+            else => types.int_type
+        }
+
+        let needed = self.registers_for(held_as)
+
+        if (needed == 0) continue
+
+        if (next + needed > register_arguments) {
+            self.fail("it passes more arguments than registers hold, which is not handled yet")
+
+            return
+        }
+
+        if (self.is_scalar(held_as)) {
+            self.read(one, next)
+        } else if (self.is_by_address(held_as)) {
+            let from = self.source_of(one)
+
+            self.add(code.address({target = next, base = from.base, offset = from.offset}))
+        } else {
+            let from = self.source_of(one)
+
+            self.load_word(from, next)
+
+            if (needed == 2) {
+                self.load_word(further(from, layout.word), next + 1)
+            }
+        }
+
+        next = next + needed
+    }
+
+    let given = self.program.functions[callee].result
+
+    if (self.is_by_address(given)) {
+        let found = match (target) {
+            some(kept) => kept,
+            none => {
+                self.fail("it calls for a large value and drops it, which is not handled yet")
+
+                return
+            }
+        }
+
+        let to = self.slot_of(found)
+
+        self.add(code.address({target = result_address, base = to.base, offset = to.offset}))
+    }
+
+    self.add(code.call(self.symbols[callee]))
+
+    let kept = match (target) {
+        some(found) => found,
+        none => return
+    }
+
+    if (self.is_scalar(given)) {
+        self.store(0, kept)
+
+        return
+    }
+
+    let needed = self.registers_for(given)
+
+    if (needed == 0 or self.is_by_address(given)) return
+
+    self.store_word(0, self.slot_of(kept))
+
+    if (needed == 2) {
+        self.store_word(1, further(self.slot_of(kept), layout.word))
+    }
+}
+
+/** Puts the value a function gives where its caller looks for it. */
+const give_back (var self: emitter) = (value: operand) {
+    let given = self.current.result
+    let needed = self.registers_for(given)
+
+    if (needed == 0) return
+
+    if (self.is_scalar(given)) {
+        self.read(value, 0)
+
+        return
+    }
+
+    let from = self.source_of(value)
+
+    if (self.is_by_address(given)) {
+        self.load_word({base = arm.stack, offset = self.result_slot}, second)
+        self.copy_bytes(from, {base = second, offset = 0}, self.layouts.of(given).size)
+
+        return
+    }
+
+    self.load_word(from, 0)
+
+    if (needed == 2) {
+        self.load_word(further(from, layout.word), 1)
+    }
+}
+
+/** The type a pointer is the address of, or the type itself when it is not one. */
+const pointed_at (self: emitter) = (found: type_id): type_id {
+    match (self.program.types.kind_of(found)) {
+        pointer(target) => target,
+        else => found
+    }
+}
+
 /** Emits one instruction of the linear form. */
 const emit_instruction (var self: emitter) = (found: linear.instruction) {
     match (found) {
-        constant(parts) => {
-            self.read(parts.value, first)
-            self.store(first, parts.target)
-        },
-        copy(parts) => {
-            self.read(parts.source, first)
-            self.store(first, parts.target)
-        },
+        constant(parts) => self.put_value(
+            parts.value,
+            self.slot_of(parts.target),
+            self.current.temporaries[parts.target]
+        ),
+        copy(parts) => self.put_value(
+            parts.source,
+            self.slot_of(parts.target),
+            self.current.temporaries[parts.target]
+        ),
         binary(parts) => self.emit_binary(
             parts.target,
             parts.operation,
@@ -470,23 +859,92 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         ),
         unary(parts) => self.emit_unary(parts.target, parts.operation, parts.mode, parts.source),
         convert(parts) => self.emit_convert(parts.target, parts.operation, parts.source),
-        call(parts) => {
-            if (parts.arguments.len() > register_arguments) {
-                self.fail("it passes more than eight arguments, which is not handled yet")
+        field(parts) => {
+            let part = self.layouts.field_at(parts.owner, parts.place)
+
+            self.take_value(further(self.source_of(parts.source), part.offset), parts.target)
+        },
+        set_field(parts) => {
+            let part = self.layouts.field_at(parts.owner, parts.place)
+            let held_as = self.program.types.fields_of(parts.owner)[parts.place].field_type
+
+            self.put_value(parts.value, further(self.slot_of(parts.target), part.offset), held_as)
+        },
+        make_variant(parts) => {
+            let shape = self.layouts.tagged_layout(parts.owner)
+            let to = self.slot_of(parts.target)
+            let held_as = self.layouts.payloads_of(parts.owner)[parts.place]
+
+            self.load_number(parts.place, first)
+            self.add(code.store({
+                source = first,
+                base = to.base,
+                offset = to.offset,
+                size = shape.tag_size
+            }))
+
+            self.put_value(parts.payload, further(to, shape.payload_offset), held_as)
+        },
+        tag(parts) => {
+            let from = self.source_of(parts.source)
+
+            let owner = match (parts.source) {
+                held(found) => self.current.temporaries[found],
+                else => types.void_type
+            }
+
+            self.add(code.load({
+                target = first,
+                base = from.base,
+                offset = from.offset,
+                size = self.layouts.tagged_layout(owner).tag_size,
+                is_signed = false
+            }))
+
+            self.store(first, parts.target)
+        },
+        payload(parts) => {
+            let part = self.layouts.payload_at(parts.owner, parts.place)
+
+            self.take_value(further(self.source_of(parts.source), part.offset), parts.target)
+        },
+        address_of(parts) => {
+            let from = self.slot_of(parts.source)
+
+            self.add(code.address({target = first, base = from.base, offset = from.offset}))
+            self.store(first, parts.target)
+        },
+        field_address(parts) => {
+            let part = self.layouts.field_at(parts.owner, parts.place)
+
+            if (part.is_boxed) {
+                self.fail("it reaches a field kept on the heap, which is not handled yet")
 
                 return
             }
 
-            for (place in 0..parts.arguments.len()) {
-                self.read(parts.arguments[place], @cast(place))
+            self.read(parts.source, first)
+
+            if (part.offset > 0) {
+                self.add(code.address({target = first, base = first, offset = part.offset}))
             }
 
-            self.add(code.call(self.symbols[parts.callee]))
-
-            if (some(target) = parts.target) {
-                self.store(0, target)
-            }
+            self.store(first, parts.target)
         },
+        load(parts) => {
+            self.read(parts.source, second)
+            self.take_value({base = second, offset = 0}, parts.target)
+        },
+        store(parts) => {
+            let held_as = match (parts.address) {
+                held(found) => self.pointed_at(self.current.temporaries[found]),
+                else => types.void_type
+            }
+
+            self.read(parts.address, second)
+            self.put_value(parts.value, {base = second, offset = 0}, held_as)
+        },
+        call(parts) => self.emit_call(parts.target, parts.callee, parts.arguments),
         jump(target) => self.add(code.jump(target)),
         branch(parts) => {
             self.read(parts.condition, first)
@@ -498,10 +956,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.add(code.jump(parts.then))
         },
         give(value) => {
-            match (value) {
-                operand.nothing => {},
-                else => self.read(value, 0)
-            }
+            self.give_back(value)
 
             if (self.frame > 0) {
                 self.add(code.adjust_stack({amount = self.frame, makes_room = false}))
@@ -1499,5 +1954,297 @@ test "a cast that may lose the value stops the program when it would" {
             "    ret\n" +
             "L1:\n" +
             "    brk #1"
+    )?
+}
+
+test "a record's fields are at their offsets, and a small record travels in registers" {
+    std.check.equal(
+        emitted(
+            "const pair = record \{\n" +
+                "    low: u8,\n" +
+                "    high: int\n" +
+                "\}\n" +
+                "\n" +
+                "const make = (low: u8, high: int): pair \{\n" +
+                "    \{low, high\}\n" +
+                "\}\n" +
+                "\n" +
+                "const high_of = (found: pair): int \{\n" +
+                "    found.high\n" +
+                "\}"
+        ),
+        "_make:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    strb w0, [sp, #24]\n" +
+            "    str x1, [sp]\n" +
+            "L0:\n" +
+            "    ldrb w9, [sp, #24]\n" +
+            "    strb w9, [sp, #16]\n" +
+            "    ldr x9, [sp]\n" +
+            "    str x9, [sp, #8]\n" +
+            "    ldr x0, [sp, #8]\n" +
+            "    ldr x1, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "_high_of:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "a record too large for registers is passed and given back by its address" {
+    std.check.equal(
+        emitted(
+            "const triple = record \{\n" +
+                "    a: int,\n" +
+                "    b: int,\n" +
+                "    c: int\n" +
+                "\}\n" +
+                "\n" +
+                "const pass = (found: triple): triple \{\n" +
+                "    found\n" +
+                "\}\n" +
+                "\n" +
+                "const use = (found: triple): int \{\n" +
+                "    let made = pass(found)\n" +
+                "\n" +
+                "    made.c\n" +
+                "\}"
+        ),
+        "_pass:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x8, [sp]\n" +
+            "    ldr x12, [x0]\n" +
+            "    str x12, [sp, #8]\n" +
+            "    ldr x12, [x0, #8]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x12, [x0, #16]\n" +
+            "    str x12, [sp, #24]\n" +
+            "L0:\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x12, [sp, #8]\n" +
+            "    str x12, [x10]\n" +
+            "    ldr x12, [sp, #16]\n" +
+            "    str x12, [x10, #8]\n" +
+            "    ldr x12, [sp, #24]\n" +
+            "    str x12, [x10, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "_use:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #80\n" +
+            "    ldr x12, [x0]\n" +
+            "    str x12, [sp]\n" +
+            "    ldr x12, [x0, #8]\n" +
+            "    str x12, [sp, #8]\n" +
+            "    ldr x12, [x0, #16]\n" +
+            "    str x12, [sp, #16]\n" +
+            "L0:\n" +
+            "    add x0, sp, #0\n" +
+            "    add x8, sp, #24\n" +
+            "    bl _pass\n" +
+            "    ldr x12, [sp, #24]\n" +
+            "    str x12, [sp, #48]\n" +
+            "    ldr x12, [sp, #32]\n" +
+            "    str x12, [sp, #56]\n" +
+            "    ldr x12, [sp, #40]\n" +
+            "    str x12, [sp, #64]\n" +
+            "    ldr x9, [sp, #64]\n" +
+            "    str x9, [sp, #72]\n" +
+            "    ldr x0, [sp, #72]\n" +
+            "    add sp, sp, #80\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "an option is a tag and what it holds" {
+    std.check.equal(
+        emitted(
+            "const half = (n: int): ?int \{\n" +
+                "    if (n == 0) return none\n" +
+                "\n" +
+                "    some(n)\n" +
+                "\}\n" +
+                "\n" +
+                "const size = (found: ?int): int \{\n" +
+                "    match (found) \{\n" +
+                "        some(n) => n,\n" +
+                "        none => 0\n" +
+                "    \}\n" +
+                "\}"
+        ),
+        "_half:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    movz x10, #0\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, eq\n" +
+            "    strb w9, [sp, #40]\n" +
+            "    ldrb w9, [sp, #40]\n" +
+            "    cbz x9, L2\n" +
+            "    b L1\n" +
+            "L1:\n" +
+            "    movz x9, #0\n" +
+            "    strb w9, [sp, #8]\n" +
+            "    ldr x0, [sp, #8]\n" +
+            "    ldr x1, [sp, #16]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L2:\n" +
+            "    movz x9, #1\n" +
+            "    strb w9, [sp, #24]\n" +
+            "    ldr x9, [sp]\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x0, [sp, #24]\n" +
+            "    ldr x1, [sp, #32]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "_size:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldrb w9, [sp]\n" +
+            "    strb w9, [sp, #40]\n" +
+            "    ldrb w9, [sp, #40]\n" +
+            "    movz x10, #1\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, eq\n" +
+            "    strb w9, [sp, #41]\n" +
+            "    ldrb w9, [sp, #41]\n" +
+            "    cbz x9, L2\n" +
+            "    b L3\n" +
+            "L1:\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L2:\n" +
+            "    movz x9, #0\n" +
+            "    str x9, [sp, #16]\n" +
+            "    b L1\n" +
+            "L3:\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x9, [sp, #24]\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    b L1"
+    )?
+}
+
+test "a method that changes self writes through its address" {
+    std.check.equal(
+        emitted(
+            "const pair = record \{\n" +
+                "    low: u8,\n" +
+                "    high: int\n" +
+                "\}\n" +
+                "\n" +
+                "const raise (var self: pair) = (by: u8) \{\n" +
+                "    self.low = by\n" +
+                "\}\n" +
+                "\n" +
+                "const use = (): u8 \{\n" +
+                "    var made: pair = \{low = 1, high = 2\}\n" +
+                "\n" +
+                "    made.raise(7)\n" +
+                "\n" +
+                "    made.low\n" +
+                "\}"
+        ),
+        "_pair.raise:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    strb w1, [sp, #16]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    add x9, x9, #8\n" +
+            "    str x9, [sp, #8]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    ldrb w9, [sp, #16]\n" +
+            "    strb w9, [x10]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "\n" +
+            "_use:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "L0:\n" +
+            "    movz x9, #1\n" +
+            "    strb w9, [sp, #8]\n" +
+            "    movz x9, #2\n" +
+            "    str x9, [sp]\n" +
+            "    ldr x12, [sp]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x12, [sp, #8]\n" +
+            "    str x12, [sp, #24]\n" +
+            "    add x9, sp, #16\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x0, [sp, #32]\n" +
+            "    movz x1, #7\n" +
+            "    bl _pair.raise\n" +
+            "    ldrb w9, [sp, #24]\n" +
+            "    strb w9, [sp, #40]\n" +
+            "    ldrb w0, [sp, #40]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "a field kept on the heap and more arguments than registers are reported" {
+    std.check.equal(
+        emitted(
+            "const node = record \{\n" +
+                "    value: int,\n" +
+                "    next: ?node\n" +
+                "\}\n" +
+                "\n" +
+                "const f = (found: node): int \{\n" +
+                "    found.value\n" +
+                "\}\n" +
+                "\n" +
+                "const g = (a: int, b: int, c: int, d: int, e: ?int, f: ?int, h: ?int): int \{\n" +
+                "    a\n" +
+                "\}"
+        ),
+        "error: f is not emitted: it uses a value of type node, which is not handled yet\n" +
+            "error: g is not emitted: it takes more arguments than registers hold, " +
+            "which is not handled yet"
     )?
 }
