@@ -1681,6 +1681,7 @@ The parts of `std` that reach outside the program:
 | `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
 | `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `@print` and `@println` do |
 | `std.process.arguments()` | `[]string` | what follows the program's name on the command line |
+| `std.process.path()` | `string` | the full path of the file the running program was started from |
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
 
 `std.files.error` says why a file operation failed:

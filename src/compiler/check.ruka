@@ -10,9 +10,12 @@
  * that is wanted where its value goes. When a declaration has been walked, the
  * variables left over take their defaults, and one that nothing decided is an error.
  *
- * The checker is not whole yet. It handles one file on its own, without arrays,
- * `for`, methods, imports or most of the prelude. What it does not handle yet it
- * reports, so that nothing passes unchecked.
+ * The files of a program are checked together, since each may use what the others
+ * declare. Types and declarations are shared by all of them; the tables beside a
+ * tree belong to its file.
+ *
+ * The checker is not whole yet. What it does not handle yet it reports, so that
+ * nothing passes unchecked.
  *
  * Author: dwclake
  * Created: 2026-12-07
@@ -20,6 +23,7 @@
 
 const std = @import("std")
 const error = @import("error.ruka")
+const load = @import("load.ruka")
 const names = @import("names.ruka")
 const parse = @import("parse.ruka")
 const token = @import("token.ruka")
@@ -38,6 +42,9 @@ const type_kind = types.kind
 /** The place of a declaration in a checker's `declarations`. */
 const declaration_id = u32
 
+/** The place of a file among the files that are checked together. */
+const file_id = u32
+
 /** How far the checking of a declaration at the top of a file has come. */
 const progress = variant {
     waiting,
@@ -55,7 +62,14 @@ const declaration = record {
     declared_type: type_id,
     is_mutable: bool,
     is_file_level: bool,
-    state: progress
+    state: progress,
+    /// The file it is declared in.
+    file: file_id,
+    /// Whether it is declared with `private`, and so is used only in its own file.
+    is_private: bool,
+    /// For a name taken out of a value by a pattern at the top of a file, as `half`
+    /// is in `const \{half\} = @import("math.ruka")`: the declaration of that value.
+    whole: ?declaration_id
 }
 
 /**
@@ -99,20 +113,49 @@ const pending_literal = record {
 
 /** What checking a file gives. Every table is filled even when there are errors. */
 const t = record {
+    file: file_id,
+    path: string,
     tree: tree.t,
-    /// The types of the file, with the names of its declarations, fields and tags.
+    /// The types of every file checked with this one, with the names of their
+    /// declarations, fields and tags.
     types: types.t,
     /// The type of each node, at the node's own place.
     node_types: [..]type_id,
     /// The declaration each name refers to, at the place of the name's node. A node
     /// that declares a name refers to its own declaration.
     references: [..]?declaration_id,
+    /// The declarations of every file checked with this one.
     declarations: [..]declaration,
     errors: [..]error.t
 }
 
-/** Everything the checker changes as it goes. */
+/** What the checker keeps for each file. */
+const unit = record {
+    path: string,
+    tree: tree.t,
+    node_types: [..]type_id,
+    references: [..]?declaration_id,
+    file_level: [..]declaration_id,
+    tests: [..]node_id,
+    unattached: [..]declaration_id,
+    errors: [..]error.t
+}
+
+/** The file a named record or variant is declared in. */
+const type_home = record {
+    made: type_id,
+    file: file_id
+}
+
+/**
+ * Everything the checker changes as it goes. The tables of the file being checked
+ * are held here as well as in `units`; they are the same arrays.
+ */
 const checker = record {
+    units: [..]unit,
+    /// The file being checked.
+    current: file_id,
+    homes: [..]type_home,
     tree: tree.t,
     store: types.t,
     node_types: [..]type_id,
@@ -147,80 +190,146 @@ const checker = record {
     errors: [..]error.t
 }
 
-/** Checks the one file `parsed` is the tree of. */
+/** Checks the one file `parsed` is the tree of, on its own. */
 const file = (parsed: tree.t): t {
-    var state = new_checker(parsed)
+    program({{path = "main.ruka", tree = parsed}})[0]
+}
 
-    state.declare_file()
-    state.attach_members()
+/**
+ * Checks the files of a program together, and gives what was found for each, in the
+ * order they were given.
+ */
+const program = (files: []load.source_file): [..]t {
+    if (files.len() == 0) return {}
 
-    for (place in 0..state.file_level.len()) {
-        state.require(state.file_level[place])
+    var state = new_checker(files)
+
+    for (place in 0..files.len()) {
+        state.enter(@cast(place))
+        state.declare_file()
     }
 
-    for (place in 0..state.unattached.len()) {
-        state.require(state.unattached[place])
+    for (place in 0..files.len()) {
+        state.enter(@cast(place))
+        state.attach_members()
     }
 
-    for (place in 0..state.tests.len()) {
-        state.check_test(state.tests[place])
+    for (place in 0..files.len()) {
+        state.enter(@cast(place))
+
+        for (index in 0..state.file_level.len()) {
+            state.require(state.file_level[index])
+        }
+
+        for (index in 0..state.unattached.len()) {
+            state.require(state.unattached[index])
+        }
+
+        for (index in 0..state.tests.len()) {
+            state.check_test(state.tests[index])
+        }
     }
 
     state.finish()
 }
 
-/** A checker at the start of a file. */
-const new_checker = (parsed: tree.t): checker {
-    var node_types: [..]type_id = {}
-    var references: [..]?declaration_id = {}
+/** Makes `id` the file being checked. */
+const enter (var self: checker) = (id: file_id) {
+    let found = self.units[id]
 
-    for (0..parsed.nodes.len()) {
-        node_types.push(types.unknown_type)
-        references.push(none)
+    self.current = id
+    self.tree = found.tree
+    self.node_types = found.node_types
+    self.references = found.references
+    self.file_level = found.file_level
+    self.tests = found.tests
+    self.unattached = found.unattached
+    self.errors = found.errors
+}
+
+/** A checker at the start of the first of `files`. */
+const new_checker = (files: []load.source_file): checker {
+    var units: [..]unit = {}
+
+    for (found in files) {
+        var node_types: [..]type_id = {}
+        var references: [..]?declaration_id = {}
+
+        for (0..found.tree.nodes.len()) {
+            node_types.push(types.unknown_type)
+            references.push(none)
+        }
+
+        units.push({
+            path = found.path,
+            tree = found.tree,
+            node_types,
+            references,
+            file_level = {},
+            tests = {},
+            unattached = {},
+            errors = {}
+        })
     }
 
+    let first = units[0]
+
     {
-        tree = parsed,
+        units,
+        current = 0,
+        homes = {},
+        tree = first.tree,
         store = types.t.new(),
-        node_types,
-        references,
+        node_types = first.node_types,
+        references = first.references,
         declarations = {},
-        file_level = {},
+        file_level = first.file_level,
         visible = {},
         bindings = {},
         origins = {},
         literals = {},
         covered = {},
-        tests = {},
+        tests = first.tests,
         members = {},
-        unattached = {},
+        unattached = first.unattached,
         self_type = none,
         self_is_mutable = false,
         loop_depth = 0,
         return_type = types.void_type,
         is_in_function = false,
-        errors = {}
+        errors = first.errors
     }
 }
 
 /** The tables the checker has filled, with every type that was decided in place. */
-const finish (var self: checker) = (): t {
-    for (id in 0..self.node_types.len()) {
-        self.node_types[id] = self.settled(self.node_types[id])
-    }
-
+const finish (var self: checker) = (): [..]t {
     for (id in 0..self.declarations.len()) {
         self.declarations[id].declared_type = self.settled(self.declarations[id].declared_type)
     }
 
-    {
-        tree = self.tree,
-        types = self.store,
-        node_types = self.node_types,
-        references = self.references,
-        declarations = self.declarations,
-        errors = self.errors
+    var checked: [..]t = {}
+
+    for (place in 0..self.units.len()) {
+        let found = self.units[place]
+        var node_types = found.node_types
+
+        for (id in 0..node_types.len()) {
+            node_types[id] = self.settled(node_types[id])
+        }
+
+        checked.push({
+            file = @cast(place),
+            path = found.path,
+            tree = found.tree,
+            types = self.store,
+            node_types,
+            references = found.references,
+            declarations = self.declarations,
+            errors = found.errors
+        })
     }
+
+    checked
 }
 
 /**
@@ -232,6 +341,11 @@ const print (self: t) = (): string {
 
     // An insertion sort by where each name is written.
     for (id in 0..self.declarations.len()) {
+        let candidate = self.declarations[id]
+
+        // A value that names are taken out of has no name of its own.
+        if (candidate.file != self.file or self.types.names.text(candidate.name) == "") continue
+
         var place = order.len()
         order.push(@cast(id))
 
@@ -677,7 +791,10 @@ const declare (var self: checker) = (
         declared_type,
         is_mutable,
         is_file_level,
-        state = if (is_file_level) progress.waiting else progress.done
+        state = if (is_file_level) progress.waiting else progress.done,
+        file = self.current,
+        is_private = false,
+        whole = none
     })
 
     let id: declaration_id = @cast(self.declarations.len() - 1)
@@ -709,67 +826,158 @@ const declare_file (var self: checker) = () {
             }
         }
 
-        let name = match (self.tree.nodes[parts.pattern]) {
-            bind_pattern(found) => found.name,
+        let is_private = self.text_of(parts.keyword) == "private"
+
+        match (self.tree.nodes[parts.pattern]) {
+            bind_pattern(found) => {
+                // A declaration with a receiver belongs to its type, not to the file.
+                if (parts.receiver != none) {
+                    let member_type = self.fresh(binding.free, some(parts.pattern))
+                    let made = self.declare(id, parts.pattern, found.name, member_type, false, true)
+
+                    self.declarations[made].is_private = is_private
+                    self.unattached.push(made)
+
+                    continue
+                }
+
+                match (self.declare_at_top(id, parts.pattern, found.name)) {
+                    some(made) => {
+                        self.declarations[made].is_private = is_private
+                    },
+                    none => {}
+                }
+            },
+            collection_pattern(found) => {
+                if (parts.receiver != none) {
+                    self.not_handled(id)
+
+                    continue
+                }
+
+                self.declare_parts(id, parts.pattern, found.items, is_private)
+            },
             else => {
                 self.not_handled(parts.pattern)
+            }
+        }
+    }
+}
+
+/**
+ * Adds one name declared at the top of the file, by the declaration at `source`.
+ * A name the file already declares is an error, and is not added again.
+ */
+const declare_at_top (var self: checker) = (
+    source: node_id,
+    name_node: node_id,
+    name: token_id
+): ?declaration_id {
+    let text = self.text_of(name)
+
+    if (self.lookup(self.store.names.intern(text)) != none) {
+        self.fail_with_help(
+            name_node,
+            "{text} is declared twice in this file",
+            "give one of the two another name"
+        )
+
+        return none
+    }
+
+    let declared_type = self.fresh(binding.free, some(name_node))
+    let made = self.declare(source, name_node, name, declared_type, false, true)
+
+    self.file_level.push(made)
+
+    some(made)
+}
+
+/**
+ * Adds the names a pattern takes out of a value at the top of the file, as in
+ * `const \{clamp, lerp\} = @import("math.ruka")`. The value is a declaration with
+ * no name, so that it is checked once however many names are taken out of it.
+ */
+const declare_parts (var self: checker) = (
+    source: node_id,
+    pattern: node_id,
+    items: node_range,
+    is_private: bool
+) {
+    self.declarations.push({
+        name = self.store.names.intern(""),
+        node = source,
+        name_node = pattern,
+        declared_type = self.fresh(binding.free, none),
+        is_mutable = false,
+        is_file_level = true,
+        state = progress.waiting,
+        file = self.current,
+        is_private = true,
+        whole = none
+    })
+
+    let whole: declaration_id = @cast(self.declarations.len() - 1)
+
+    self.file_level.push(whole)
+
+    for (one in self.tree.children(items)) {
+        let name = match (self.tree.nodes[one]) {
+            bind_pattern(found) => found.name,
+            else => {
+                self.not_handled(one)
 
                 continue
             }
         }
 
-        // A declaration with a receiver belongs to its type, not to the file.
-        if (parts.receiver != none) {
-            let member_type = self.fresh(binding.free, some(parts.pattern))
-
-            self.unattached.push(self.declare(id, parts.pattern, name, member_type, false, true))
-
-            continue
+        match (self.declare_at_top(source, one, name)) {
+            some(made) => {
+                self.declarations[made].is_private = is_private
+                self.declarations[made].whole = some(whole)
+            },
+            none => {}
         }
+    }
+}
 
-        let text = self.text_of(name)
+/** The node that the value of a declaration is written as, in its own file. */
+const value_of (self: checker) = (id: declaration_id): ?node {
+    let found = self.declarations[id]
+    let home = self.units[found.file].tree
 
-        if (self.lookup(self.store.names.intern(text)) != none) {
-            self.fail_with_help(
-                parts.pattern,
-                "{text} is declared twice in this file",
-                "give one of the two another name"
-            )
-
-            continue
-        }
-
-        let declared_type = self.fresh(binding.free, some(parts.pattern))
-        let made = self.declare(id, parts.pattern, name, declared_type, false, true)
-
-        self.file_level.push(made)
+    match (home.nodes[found.node]) {
+        declaration(parts) => some(home.nodes[parts.value]),
+        else => none
     }
 }
 
 /** Whether a declaration's value is a function. */
 const is_function (self: checker) = (id: declaration_id): bool {
-    let parts = match (self.tree.nodes[self.declarations[id].node]) {
-        declaration(found) => found,
-        else => return false
+    let value = match (self.value_of(id)) {
+        some(found) => found,
+        none => return false
     }
 
-    match (self.tree.nodes[parts.value]) {
+    match (value) {
         function_literal(found) => true,
         else => false
     }
 }
 
 /**
- * Whether a declaration may be used while it is being checked: a function, whose
- * body may call it, and a record or variant, whose fields may hold it.
+ * Whether a declaration may be used while it is being checked: a function may call
+ * itself, and a record or variant may hold itself.
  */
 const may_refer_to_itself (self: checker) = (id: declaration_id): bool {
-    let parts = match (self.tree.nodes[self.declarations[id].node]) {
-        declaration(found) => found,
-        else => return false
+    if (self.declarations[id].whole != none) return false
+
+    let value = match (self.value_of(id)) {
+        some(found) => found,
+        none => return false
     }
 
-    match (self.tree.nodes[parts.value]) {
+    match (value) {
         function_literal(found) => true,
         record_type(found) => true,
         variant_type(found) => true,
@@ -778,12 +986,61 @@ const may_refer_to_itself (self: checker) = (id: declaration_id): bool {
 }
 
 /**
- * Checks a declaration at the top of the file, if that has not been done. A
+ * Checks a declaration at the top of a file, if that has not been done. A
  * declaration is checked the first time something needs its type, so the order they
- * are written in does not matter.
+ * are written in does not matter, and nor does the file they are in.
  */
 const require (var self: checker) = (id: declaration_id) {
     if (self.declarations[id].state != progress.waiting) return
+
+    // A declaration is checked in its own file, whichever file asked for it.
+    let home = self.declarations[id].file
+    let asking = self.current
+
+    if (home != asking) {
+        self.enter(home)
+    }
+
+    match (self.declarations[id].whole) {
+        some(whole) => self.take_part(id, whole),
+        none => self.check_declaration(id)
+    }
+
+    if (home != asking) {
+        self.enter(asking)
+    }
+}
+
+/** Gives a name taken out of a value by a pattern the type of that part of it. */
+const take_part (var self: checker) = (id: declaration_id, whole: declaration_id) {
+    self.declarations[id].state = progress.checking
+
+    let name_node = self.declarations[id].name_node
+    let name = self.declarations[id].name
+    let text = self.store.names.text(name)
+    let whole_type = self.resolve(self.type_of_declaration(name_node, whole))
+
+    let found = match (self.store.kind_of(whole_type)) {
+        module(place) => self.module_member(name_node, place, text),
+        type_kind.unknown => types.unknown_type,
+        else => match (self.store.find_field(whole_type, name)) {
+            some(taken) => taken.field_type,
+            none => {
+                self.fail(name_node, "{self.describe(whole_type)} has no field named {text}")
+
+                types.unknown_type
+            }
+        }
+    }
+
+    // The name refers to its own declaration, not to the one it was taken from.
+    self.references[name_node] = some(id)
+    self.unify(self.declarations[id].declared_type, found)
+    self.declarations[id].state = progress.done
+}
+
+/** Checks a declaration at the top of the file being checked. */
+const check_declaration (var self: checker) = (id: declaration_id) {
 
     let parts = match (self.tree.nodes[self.declarations[id].node]) {
         declaration(found) => found,
@@ -850,6 +1107,8 @@ const require (var self: checker) = (id: declaration_id) {
         }
 
         let made_type = self.store.add(type_kind.meta(made))
+
+        self.homes.push({made, file = self.current})
 
         self.unify(declared, made_type)
         self.define(parts.value, made)
@@ -1796,6 +2055,7 @@ const check_prelude_call (var self: checker) = (
 
     if (name == "@cast") return self.check_cast(id, given, wanted)
     if (name == "@fill") return self.check_fill(id, given, wanted)
+    if (name == "@import") return self.check_import(id, arguments)
 
     if (name == "@panic") {
         let message_wanted = expectation.exactly(types.string_type)
@@ -2235,34 +2495,55 @@ const type_from (var self: checker) = (id: node_id): type_id {
     }
 }
 
-/** The type a name stands for where a type is written. */
+/**
+ * The type a name stands for where a type is written. A name with dots in it goes
+ * through files and types, as `tree.node` and `vector.t` do.
+ */
 const named_type (var self: checker) = (id: node_id, first: token_id, count: u32): type_id {
     if (count == 0) return types.unknown_type
-    if (count > 1) return self.not_handled(id)
 
     let text = self.text_of(first)
+    var found_type = types.unknown_type
 
     if (some(found) = self.lookup(self.store.names.intern(text))) {
         self.references[id] = some(found)
+        found_type = self.resolve(self.type_of_declaration(id, found))
+    } else if (some(found) = self.store.prelude(text)) {
+        if (count == 1) return found
 
-        let found_type = self.resolve(self.type_of_declaration(id, found))
+        found_type = self.store.add(type_kind.meta(found))
+    } else {
+        self.fail(id, "there is no type named {text}")
 
-        match (self.store.kind_of(found_type)) {
-            meta(inner) => return inner,
+        return types.unknown_type
+    }
+
+    var last = text
+
+    for (place in 1..count) {
+        last = self.text_of(first + place * 2)
+
+        found_type = match (self.store.kind_of(found_type)) {
+            module(home) => self.resolve(self.module_member(id, home, last)),
+            meta(inner) => self.resolve(self.check_type_member(id, self.resolve(inner), last)),
             type_kind.unknown => return types.unknown_type,
             else => {
-                self.fail(id, "{text} is not a type: it is {self.describe(found_type)}")
+                self.fail(id, "{self.describe(found_type)} has nothing named {last}")
 
                 return types.unknown_type
             }
         }
     }
 
-    if (some(found) = self.store.prelude(text)) return found
+    match (self.store.kind_of(found_type)) {
+        meta(inner) => inner,
+        type_kind.unknown => types.unknown_type,
+        else => {
+            self.fail(id, "{last} is not a type: it is {self.describe(found_type)}")
 
-    self.fail(id, "there is no type named {text}")
-
-    types.unknown_type
+            types.unknown_type
+        }
+    }
 }
 
 /** An array type: `[..]T` is dynamic, `[n]T` has a length, and `[]T` is a view. */
@@ -2824,15 +3105,9 @@ const check_tag_pattern (var self: checker) = (
     is_mutable: bool,
     is_top: bool
 ): bool {
-    if (count > 2) {
-        self.not_handled(id)
-
-        return false
-    }
-
     // `shape.circle` names the variant the tag belongs to, which must be the value's.
-    if (count == 2) {
-        let named = self.named_type(id, first, 1)
+    if (count > 1) {
+        let named = self.named_type(id, first, count - 1)
 
         if (not self.unify(named, target)) {
             self.fail(
@@ -3217,6 +3492,7 @@ const check_field (var self: checker) = (id: node_id, target: node_id, name: tok
 
     match (self.store.kind_of(target_type)) {
         meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
+        module(home) => return self.module_member(id, home, text),
         variable(number) => {
             self.fail_with_help(
                 target,
@@ -3230,7 +3506,13 @@ const check_field (var self: checker) = (id: node_id, target: node_id, name: tok
         else => {}
     }
 
-    if (some(found) = self.store.find_field(target_type, field_name)) return found.field_type
+    if (some(found) = self.store.find_field(target_type, field_name)) {
+        if (self.is_hidden_field(target_type, found.is_private)) {
+            self.refuse_private_field(id, target_type, text)
+        }
+
+        return found.field_type
+    }
 
     if (some(found) = self.find_member(target_type, field_name)) {
         return self.check_method(id, target, found)
@@ -3267,6 +3549,8 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
         return types.unknown_type
     }
 
+    if (self.refuse_private_member(id, found)) return types.unknown_type
+
     // A method that changes what it is called on needs something that can be changed.
     if (found.changes_self) {
         self.require_mutable(target)
@@ -3294,6 +3578,7 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
     if (some(found) = self.find_member(owner, name)) {
         // A method named through its type takes the value as its first argument.
         if (found.takes_self) return self.not_handled(id)
+        if (self.refuse_private_member(id, found)) return types.unknown_type
 
         self.references[id] = some(found.declaration)
 
@@ -3575,6 +3860,10 @@ const check_record_literal (var self: checker) = (
             some(found) => {
                 let field_wanted = expectation.exactly(found.field_type)
 
+                if (self.is_hidden_field(target, found.is_private)) {
+                    self.refuse_private_field(one, target, text)
+                }
+
                 self.node_types[one] = self.check(parts.value, field_wanted)
             },
             none => {
@@ -3592,6 +3881,7 @@ const check_record_literal (var self: checker) = (
     }
 
     var missing: [..]string = {}
+    var hides_one = false
 
     for (expected in self.store.fields_of(target)) {
         var is_given = expected.initial != none
@@ -3602,7 +3892,26 @@ const check_record_literal (var self: checker) = (
             }
         }
 
-        if (not is_given) missing.push(self.store.names.text(expected.name))
+        if (is_given) continue
+
+        missing.push(self.store.names.text(expected.name))
+
+        if (self.is_hidden_field(target, expected.is_private)) {
+            hides_one = true
+        }
+    }
+
+    // A field that cannot be named here cannot be given here either.
+    if (hides_one) {
+        let printed = self.store.print(target)
+
+        self.fail_with_help(
+            id,
+            "{self.describe(target)} has private fields, so it cannot be built here",
+            "use a function of {printed} that builds one"
+        )
+
+        return target
     }
 
     if (missing.len() > 0) {
@@ -3800,6 +4109,106 @@ const check_fill (var self: checker) = (
     }
 
     expected
+}
+
+/** Checks `@import(path)`, which is the file at that path. */
+const check_import (var self: checker) = (id: node_id, arguments: node_range): type_id {
+    let written = match (load.import_path(self.tree, arguments)) {
+        some(found) => found,
+        none => {
+            self.fail(id, "@import takes the path of a file, as a string")
+
+            return types.unknown_type
+        }
+    }
+
+    // `host` is the layer under std, which the checker does not know yet.
+    if (written == "host") return self.not_handled(id)
+
+    let target = load.resolve(self.units[self.current].path, written)
+
+    for (place in 0..self.units.len()) {
+        if (self.units[place].path == target) {
+            return self.store.add(type_kind.module(@cast(place)))
+        }
+    }
+
+    self.fail(id, "there is no file at {target}")
+
+    types.unknown_type
+}
+
+/**
+ * Something a file declares, named through the file at `id`, as `math.clamp` is.
+ * What a file declares with `private` is named only in that file.
+ */
+const module_member (var self: checker) = (id: node_id, home: file_id, text: string): type_id {
+    let name = self.store.names.intern(text)
+    let path = self.units[home].path
+
+    for (found in self.units[home].file_level) {
+        if (self.declarations[found].name != name) continue
+
+        if (self.declarations[found].is_private and home != self.current) {
+            self.fail(id, "{text} is private to {path}")
+
+            return types.unknown_type
+        }
+
+        self.references[id] = some(found)
+
+        return self.type_of_declaration(id, found)
+    }
+
+    self.fail(id, "{path} declares nothing named {text}")
+
+    types.unknown_type
+}
+
+/** The file a named record or variant is declared in. */
+const home_of (self: checker) = (owner: type_id): ?file_id {
+    for (found in self.homes) {
+        if (found.made == owner) return some(found.file)
+    }
+
+    none
+}
+
+/** Whether a field of `owner` cannot be used here: a private one of another file. */
+const is_hidden_field (self: checker) = (owner: type_id, is_private: bool): bool {
+    if (not is_private) return false
+
+    match (self.home_of(owner)) {
+        some(home) => home != self.current,
+        none => false
+    }
+}
+
+/** Reports the use of a private field outside the file of its record. */
+const refuse_private_field (var self: checker) = (id: node_id, owner: type_id, text: string) {
+    let path = match (self.home_of(owner)) {
+        some(home) => self.units[home].path,
+        none => "its own file"
+    }
+
+    self.fail_with_help(
+        id,
+        "{text} is a private field of {self.store.print(owner)}",
+        "it can be used only in {path}"
+    )
+}
+
+/** Reports the use of a private member outside its file, and says whether it did. */
+const refuse_private_member (var self: checker) = (id: node_id, found: member): bool {
+    let declared = self.declarations[found.declaration]
+
+    if (not declared.is_private or declared.file == self.current) return false
+
+    let name = self.store.names.text(found.name)
+
+    self.fail(id, "{name} is private to {self.units[declared.file].path}")
+
+    true
 }
 
 /** The declarations of a file with their types, one to a line. */
@@ -4876,4 +5285,229 @@ test "a method may be declared on a variant and call the others" {
 
     std.check.equal(checked(source), "shape: type\nis_empty: () -> bool\narea: () -> f64")?
     std.check.equal(messages(source), "")?
+}
+
+/** Checks files together. `listed` holds a path and then its source, for each file. */
+private check_sources = (listed: []string): [..]t {
+    var files: [..]load.source_file = {}
+    var place = 0
+
+    while (place + 1 < listed.len()) {
+        files.push({path = listed[place], tree = parse.file(listed[place + 1])})
+        place = place + 2
+    }
+
+    program(files)
+}
+
+/** The messages of the errors of one checked file, one to a line. */
+private messages_of = (checked: t): string {
+    var listed = ""
+
+    for (found in checked.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    listed
+}
+
+/** A file of declarations that the tests below import. */
+private math_source =
+    |"
+    | const point = record \{x: int\}
+    | const limit = 10
+    |
+    | const double = (n: int) \{
+    |     n * 2
+    | \}
+    |
+    | const half = (n: int): int \{
+    |     n / 2
+    | \}
+    |
+    | private secret = 1
+    |"
+
+/** A file whose types have private parts, which the tests below import. */
+private counter_source =
+    |"
+    | const t = record \{step: int, private count: int = 0\}
+    | const locked = record \{private key: int\}
+    | const kind = variant \{idle, busy: int\}
+    |
+    | const new (t) = (): t \{
+    |     \{step = 1, count = 5\}
+    | \}
+    |
+    | const next (self: t) = (): int \{
+    |     self.count + self.step
+    | \}
+    |
+    | private reset (var self: t) = () \{
+    |     self.count = 0
+    | \}
+    |
+    | const clear = (var counter: t) \{
+    |     counter.reset()
+    | \}
+    |"
+
+test "a file is imported whole, or for some of its names" {
+    let main =
+        |"
+        | const math = @import("lib/math.ruka")
+        | const \{half\} = @import("lib/math.ruka")
+        |
+        | const four = math.double(2)
+        | const p: math.point = \{x = 1\}
+        | const two = half(4)
+        | const most = math.limit
+        |"
+
+    let checked = check_sources({"main.ruka", main, "lib/math.ruka", math_source})
+
+    std.check.equal(
+        checked[0].print(),
+        "math: file\nhalf: (int) -> int\nfour: int\np: point\ntwo: int\nmost: int"
+    )?
+    std.check.equal(messages_of(checked[0]), "")?
+    std.check.equal(
+        checked[1].print(),
+        "point: type\nlimit: int\ndouble: (int) -> int\nn: int\nhalf: (int) -> int\nn: int\nsecret: int"
+    )?
+    std.check.equal(messages_of(checked[1]), "")?
+}
+
+test "files may import each other" {
+    let first = "const b = @import(\"b.ruka\")\nconst one = 1\nconst three = b.two + one"
+    let second = "const a = @import(\"a.ruka\")\nconst two = a.one + 1"
+
+    let checked = check_sources({"a.ruka", first, "b.ruka", second})
+
+    std.check.equal(checked[0].print(), "b: file\none: int\nthree: int")?
+    std.check.equal(checked[1].print(), "a: file\ntwo: int")?
+    std.check.equal(messages_of(checked[0]) + messages_of(checked[1]), "")?
+}
+
+test "the mistakes of imports" {
+    let main =
+        |"
+        | const math = @import("math.ruka")
+        | const gone = @import("gone.ruka")
+        | const \{nope\} = @import("math.ruka")
+        | const number = @import(1)
+        | const a = math.nothing
+        | const b = math.secret
+        | const c: math.limit = 1
+        | const d: math.absent = 1
+        |"
+
+    let checked = check_sources({"main.ruka", main, "math.ruka", math_source})
+
+    std.check.equal(
+        messages_of(checked[0]),
+        "there is no file at gone.ruka\n" +
+            "math.ruka declares nothing named nope\n" +
+            "@import takes the path of a file, as a string\n" +
+            "math.ruka declares nothing named nothing\n" +
+            "secret is private to math.ruka\n" +
+            "limit is not a type: it is an int\n" +
+            "math.ruka declares nothing named absent\n"
+    )?
+    std.check.equal(messages_of(checked[1]), "")?
+}
+
+test "an error is reported in the file it is in" {
+    let main = "const lib = @import(\"lib.ruka\")\nconst a = lib.wrong"
+    let checked = check_sources({"main.ruka", main, "lib.ruka", "const wrong: int = \"text\""})
+
+    let expected: [..]error.t = {
+        {
+            message = "expected an int, found a string",
+            start = 19,
+            length = 6,
+            help = none
+        }
+    }
+
+    std.check.equal(messages_of(checked[0]), "")?
+    std.check.equal(checked[1].errors, expected)?
+}
+
+test "what is private is used only in its own file" {
+    let head = "const counter = @import(\"counter.ruka\")\n"
+
+    let allowed = head +
+        |"
+        | const main = () \{
+        |     var made = counter.t.new()
+        |     let other: counter.t = \{step = 2\}
+        |     let sum = made.next() + other.step
+        |     made.step = sum
+        | \}
+        |"
+
+    let checked = check_sources({"main.ruka", allowed, "counter.ruka", counter_source})
+
+    std.check.equal(messages_of(checked[0]) + messages_of(checked[1]), "")?
+
+    let expected: [..]error.t = {
+        {
+            message = "count is a private field of t",
+            start = 71,
+            length = 7,
+            help = some("it can be used only in counter.ruka")
+        }
+    }
+
+    std.check.equal(
+        check_sources({
+            "main.ruka",
+            head + "const f = (c: counter.t) \{\n    c.count\n\}",
+            "counter.ruka",
+            counter_source
+        })[0].errors,
+        expected
+    )?
+
+    let refused = head +
+        |"
+        | const a = counter.t \{step = 1, count = 2\}
+        | const b: counter.locked = \{\}
+        |
+        | const f = (var c: counter.t) \{
+        |     c.reset()
+        | \}
+        |"
+
+    std.check.equal(
+        messages_of(check_sources({"main.ruka", refused, "counter.ruka", counter_source})[0]),
+        "count is a private field of t\n" +
+            "a locked has private fields, so it cannot be built here\n" +
+            "reset is private to counter.ruka\n"
+    )?
+}
+
+test "a type of another file is named through the file" {
+    let main =
+        |"
+        | const counter = @import("counter.ruka")
+        |
+        | const busy = counter.kind.busy(2)
+        |
+        | const load = (state: counter.kind) \{
+        |     match (state) \{
+        |         counter.kind.idle => 0,
+        |         counter.kind.busy(amount) => amount
+        |     \}
+        | \}
+        |"
+
+    let checked = check_sources({"main.ruka", main, "counter.ruka", counter_source})
+
+    std.check.equal(
+        checked[0].print(),
+        "counter: file\nbusy: kind\nload: (kind) -> int\nstate: kind\namount: int"
+    )?
+    std.check.equal(messages_of(checked[0]), "")?
 }

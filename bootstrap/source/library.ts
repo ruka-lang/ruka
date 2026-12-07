@@ -10,6 +10,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { binaryOperation, makeArray } from "./data.ts";
 import { integerType } from "./numbers.ts";
 import type { Node } from "./syntax.ts";
@@ -44,6 +45,13 @@ export type Host = {
 
 /** The folder that holds `std`, which ships with the interpreter. */
 export const standardRoot = new URL("../../std/", import.meta.url).pathname;
+
+/**
+ * Where a program run by the interpreter is told its own binary is. The `ruka` tool
+ * finds `std` in the folder beside the folder its binary is in, so a binary that is
+ * not there is given a place that makes the same search find `std` here.
+ */
+export const toolPath = posix.join(standardRoot, "../bin/ruka");
 
 const standardSources = new Map<string, string | undefined>();
 
@@ -211,6 +219,8 @@ export function hostLibrary(host: Host): Value {
 		arguments: hostFunction("arguments", [], () =>
 			makeArray("dynamic", host.arguments.map(text), { kind: "string" })
 		),
+
+		path: hostFunction("path", [], () => text(toolPath)),
 
 		exit: hostFunction("exit", ["int"], ([code]) =>
 			host.exit(code?.kind === "int" ? Number(code.value) : 1)

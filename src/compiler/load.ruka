@@ -1,0 +1,228 @@
+/*!
+ * The files of a program: finds every file a program is made of by following its
+ * imports, and says which file an import names.
+ *
+ * A file is known by its path. The standard library is known by paths that begin
+ * with `std:`, wherever it is kept, so `@import("std")` names the same file from
+ * every program.
+ *
+ * Author: dwclake
+ * Created: 2026-12-07
+ */
+
+const std = @import("std")
+const parse = @import("parse.ruka")
+const tree = @import("tree.ruka")
+
+const node_range = tree.node_range
+
+/** One file of a program: its path and the tree its source was parsed into. */
+const source_file = record {
+    path: string,
+    tree: tree.t
+}
+
+/** The path the standard library's first file is known by. */
+const standard_root = "std:root.ruka"
+
+/** The part of a path that names the folder a file is in, with its last `/`. */
+const folder_of = (path: string): string {
+    var end = path.len()
+
+    while (end > 0) {
+        if (path[end - 1] == '/' or path[end - 1] == ':') return path[0..end]
+
+        end = end - 1
+    }
+
+    ""
+}
+
+/** A path with every `.` and every `name/..` taken out of it. */
+const normalize = (path: string): string {
+    var parts: [..]string = {}
+    var start = 0
+
+    for (place in 0..=path.len()) {
+        if (place < path.len() and path[place] != '/') continue
+
+        let part = path[start..place]
+        start = place + 1
+
+        // An empty part is kept only at the front, where it marks a path from the root.
+        if (part == "." or (part == "" and parts.len() > 0)) continue
+
+        let closes_a_folder =
+            part == ".." and
+            parts.len() > 0 and
+            parts[parts.len() - 1] != ".." and
+            parts[parts.len() - 1] != ""
+
+        if (closes_a_folder) {
+            parts.pop()
+        } else {
+            parts.push(part)
+        }
+    }
+
+    var joined = ""
+
+    for (place in 0..parts.len()) {
+        if (place > 0) {
+            joined = joined + "/"
+        }
+
+        joined = joined + parts[place]
+    }
+
+    joined
+}
+
+/**
+ * The path of the file that `written` names in an import in the file at `importer`.
+ * `std` is the standard library; anything else is a path from the importer's folder.
+ */
+const resolve = (importer: string, written: string): string {
+    if (written == "std") return standard_root
+
+    normalize(folder_of(importer) + written)
+}
+
+/** The path written in the arguments of an `@import`, if it is one plain string. */
+const import_path = (parsed: tree.t, arguments: node_range): ?string {
+    let given = parsed.children(arguments)
+
+    if (given.len() != 1) return none
+
+    let value = match (parsed.nodes[given[0]]) {
+        argument(parts) => parts.value,
+        else => given[0]
+    }
+
+    let pieces = match (parsed.nodes[value]) {
+        string_literal(found) => parsed.children(found),
+        else => return none
+    }
+
+    if (pieces.len() != 1) return none
+
+    match (parsed.nodes[pieces[0]]) {
+        string_text(literal) => some(tree.unescape(parsed.token_text(literal), true)),
+        else => none
+    }
+}
+
+/** Every path a file imports, as it is written, in the order they are written. */
+const imports_of = (parsed: tree.t): [..]string {
+    var found: [..]string = {}
+
+    for (one in parsed.nodes) {
+        let parts = match (one) {
+            call(written) => written,
+            else => continue
+        }
+
+        let is_import = match (parsed.nodes[parts.callee]) {
+            prelude_name(literal) => parsed.token_text(literal) == "@import",
+            else => false
+        }
+
+        if (not is_import) continue
+
+        if (some(path) = import_path(parsed, parts.arguments)) {
+            found.push(path)
+        }
+    }
+
+    found
+}
+
+/**
+ * The files of the program that starts in the file at `entry`, that file first.
+ * `read` gives the source at a path, or `none` if there is no file there; a file
+ * that cannot be read is left out, and the checker reports the import that names it.
+ */
+const program = (entry: string, read: (string) -> ?string): [..]source_file {
+    var files: [..]source_file = {}
+    var paths: [..]string = {entry}
+    var next = 0
+
+    while (next < paths.len()) {
+        let path = paths[next]
+        next = next + 1
+
+        let source = match (read(path)) {
+            some(found) => found,
+            none => continue
+        }
+
+        let parsed = parse.file(source)
+
+        files.push({path, tree = parsed})
+
+        for (written in imports_of(parsed)) {
+            let target = resolve(path, written)
+            var is_known = false
+
+            for (known in paths) {
+                if (known == target) {
+                    is_known = true
+                }
+            }
+
+            if (not is_known) paths.push(target)
+        }
+    }
+
+    files
+}
+
+test "an import names a file from the folder of the file it is written in" {
+    std.check.equal(resolve("main.ruka", "math.ruka"), "math.ruka")?
+    std.check.equal(resolve("src/main.ruka", "compiler/scan.ruka"), "src/compiler/scan.ruka")?
+    std.check.equal(resolve("src/compiler/scan.ruka", "../main.ruka"), "src/main.ruka")?
+    std.check.equal(resolve("src/main.ruka", "./a/../b.ruka"), "src/b.ruka")?
+    std.check.equal(resolve("main.ruka", "../other/main.ruka"), "../other/main.ruka")?
+    std.check.equal(resolve("/work/main.ruka", "lib/a.ruka"), "/work/lib/a.ruka")?
+}
+
+test "std is the same file from everywhere, and its files import each other" {
+    std.check.equal(resolve("src/deep/main.ruka", "std"), "std:root.ruka")?
+    std.check.equal(resolve("std:root.ruka", "files.ruka"), "std:files.ruka")?
+    std.check.equal(resolve("std:files.ruka", "std"), "std:root.ruka")?
+}
+
+test "the imports of a file are the plain strings given to @import" {
+    let parsed = parse.file(
+        "const a = @import(\"a.ruka\")\nconst \{b\} = @import(\"lib/b.ruka\")\n" +
+            "const c = @import(name)\nconst d = @println(\"d.ruka\")"
+    )
+
+    let expected: [..]string = {"a.ruka", "lib/b.ruka"}
+
+    std.check.equal(imports_of(parsed), expected)?
+}
+
+test "a program is every file its imports reach, each once" {
+    let read = (path: string): ?string {
+        if (path == "src/main.ruka") {
+            return some("const a = @import(\"lib/a.ruka\")\nconst m = @import(\"missing.ruka\")")
+        }
+
+        if (path == "src/lib/a.ruka") {
+            return some("const main = @import(\"../main.ruka\")\nconst std = @import(\"std\")")
+        }
+
+        if (path == "std:root.ruka") return some("const one = 1")
+
+        none
+    }
+
+    var paths: [..]string = {}
+
+    for (found in program("src/main.ruka", read)) paths.push(found.path)
+
+    let expected: [..]string = {"src/main.ruka", "src/lib/a.ruka", "std:root.ruka"}
+
+    std.check.equal(paths, expected)?
+}

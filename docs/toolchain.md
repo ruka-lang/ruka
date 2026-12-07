@@ -43,6 +43,24 @@ The language server is part of the same binary, so it is always the same version
 - **Everything the tool makes goes in a hidden `.ruka/` folder,** beside the manifest, or in the current folder for a lone file. `ruka build` in the package `shapes` writes `.ruka/build/shapes`; `ruka build notes.ruka` writes `.ruka/build/notes`. Deleting `.ruka/` loses nothing that cannot be made again.
 - **The exit code** is 0 when the command did what it was asked, 1 when the code has errors or a test failed, and 2 when the command itself was wrong. `ruka run` gives the program's own exit code.
 
+## The installed toolchain
+
+The tool is installed as a folder, a *toolchain*, which holds the binary and the standard library as source:
+
+```
+bin/
+    ruka
+std/
+    root.ruka
+    ...
+```
+
+- **The tool finds `std` from its own place:** the `std` folder beside the `bin` folder its binary is in. `@import("std")` is `std/root.ruka` there. Nothing is searched for and nothing is configured.
+- **`std` is a library, and is not in the binary.** It is ordinary Ruka source that a program imports, that a reader can open, and that the language server can jump into.
+- **What the language needs in order to work is in the compiler.** The prelude and the runtime are part of the binary, and no program has to import anything to get them. A program that imports nothing still compiles and runs.
+- **A toolchain is one version of both.** The binary and the `std` beside it are released together and are never mixed with those of another version. `std` stays in the same repository as the tool for the same reason.
+- **A separate tool manages toolchains,** as rustup does for Rust: it fetches a toolchain, keeps several versions side by side, picks the one in use, and updates them. It is not designed yet. A release holds only the toolchain folder, so installing one never fetches the repository.
+
 ## Packages
 
 A package is a folder with a manifest, `package.ruka`, at its top.
@@ -119,8 +137,8 @@ src/            the tool, in Ruka
     package/
     test/
     lsp/
-std/            the standard library, in Ruka
-runtime/        what every compiled program includes, in Ruka
+std/            the standard library, in Ruka; installed beside the tool
+runtime/        what every compiled program includes, in Ruka; built into the tool
 tests/
     language/   tests of the language itself, run by the interpreter and the compiler
 docs/           the language spec and these documents
@@ -241,6 +259,7 @@ Those functions are the package `host`, which only the files of `std` may import
 | `host.write_text(path, text)`, `host.write_bytes(path, bytes)` | `ok(void)`, or an `err` holding the reason |
 | `host.write(handle, text)` | prints to standard output (1) or standard error (2) |
 | `host.arguments()` | the program's arguments |
+| `host.path()` | the full path of the program's own binary; under the interpreter, `bin/ruka` in the repository, so that the tool finds `std` beside it as it will when installed |
 | `host.exit(code)` | ends the program |
 | `host.check_equal(actual, expected)` | the check behind `std.check.equal` |
 
@@ -334,9 +353,10 @@ Every declaration is checked, whether or not anything uses it.
 - **One walk, top down.** The checker walks each declaration once. It hands every expression what is wanted where its value goes: a type, any value, or no value at all. That is how a literal takes the type of its result location.
 - **A type not known yet is a variable.** Later code in the same declaration may decide it, which is how a later use types a local and a body types a parameter. When a declaration has been walked, a number that nothing decided takes its default, and a name whose type nothing decided is an error that asks for an annotation.
 - **Declarations at the top of a file are checked on demand,** the first time something needs their type, so their order does not matter. A function's type is known from its first line before its body is checked, so it may call itself; any other value that needs itself is an error.
+- **The files of a program are checked together.** `load.ruka` follows the imports from the first file and parses every file they reach; a file is known by its path, and the standard library by paths that begin with `std:`, which are read from the `std` folder of the [toolchain](#the-installed-toolchain). Types and declarations are shared by all the files, so a declaration is checked in its own file whichever file first needs it, and files may import each other. The tables beside a tree, and the errors, belong to its file.
 - **Nothing passes unchecked.** While the checker is being built, whatever it does not handle yet is reported as an error.
 
-Built so far, for one file on its own: numbers, booleans, text, operators, declarations, functions and calls, `if`, `while`, `for`, `break`, `continue`, `return`, written types, `@cast` between numbers, `@fill`, `@panic`, records, variants and their tags, options and results with `?`, `!`, `or` and `catch`, `match`, patterns, tests, arrays of the three kinds with indexing, slicing and `len`, `get`, `push` and `pop`, ranges, and methods and associated functions and constants declared with a receiver. Still to come: a loop that breaks with a value, methods named through their type, the remaining methods of prelude types, named and `var` arguments, closures passed after a call, the rule that picks a type from the fields used, imports and more than one file, and visibility.
+Built so far: numbers, booleans, text, operators, declarations, functions and calls, `if`, `while`, `for`, `break`, `continue`, `return`, written types, `@cast` between numbers, `@fill`, `@panic`, records, variants and their tags, options and results with `?`, `!`, `or` and `catch`, `match`, patterns, tests, arrays of the three kinds with indexing, slicing and `len`, `get`, `push` and `pop`, ranges, methods and associated functions and constants declared with a receiver, `@import` of a file or of `std`, whole or for some of its names, and `private` on declarations, fields and methods. Still to come: named and `var` arguments, closures passed after a call, a loop that breaks with a value, methods named through their type, the remaining methods of prelude types, the rule that picks a type from the fields used, the `host` layer under `std`, generic functions such as `std.check.equal`, and the warning for a private declaration nothing uses.
 
 Before self-hosting, a `const` holds only what needs no evaluation: a literal, a function, a type definition, or an import. Compile-time evaluation is added afterwards, and runs the linear form.
 
@@ -456,7 +476,7 @@ A panic prints its message and a stack trace to standard error and ends the proc
 
 ## Runtime
 
-Every compiled program includes a runtime: allocation, the garbage collector, the task scheduler, and calls into the system. The runtime is written in Ruka. It lives in `runtime/`. The compiler knows a small, fixed set of its functions by name and writes calls to them: `start`, which runs before `main`; `allocate`; and `panic`.
+Every compiled program includes a runtime: allocation, the garbage collector, the task scheduler, and calls into the system. The runtime is written in Ruka. It lives in `runtime/`, and its source is built into the tool, because the language does not work without it. The compiler knows a small, fixed set of its functions by name and writes calls to them: `start`, which runs before `main`; `allocate`; and `panic`.
 
 That needs two things the language does not have yet: raw memory access, and declarations of functions that live outside the program. They come from the low-level layer above.
 

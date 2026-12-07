@@ -175,8 +175,30 @@ test("the tool says how it is used when it is given no file", () => {
 	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
 	const result = capture(["run", tool]);
 
-	expect(result.errors).toBe("usage: ruka tokens <file>\n       ruka tree <file>");
+	expect(result.errors).toBe(
+		"usage: ruka tokens <file>\n       ruka tree <file>\n       ruka check <file>"
+	);
 	expect(result.exitCode).toBe(2);
+});
+
+test("the tool checks a file and the files it imports", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const checked = new URL("fixtures/check/main.ruka", import.meta.url).pathname;
+	const result = capture(["run", tool, "--", "check", checked]);
+
+	expect(result.errors).toBe(`${checked}: expected a string, found an int, at byte 85`);
+	expect(result.exitCode).toBe(1);
+});
+
+test("the tool finds std in the folder beside its own", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const checked = new URL("fixtures/check/library.ruka", import.meta.url).pathname;
+	const result = capture(["run", tool, "--", "check", checked]);
+
+	expect(result.errors).toContain(
+		`${checked}: std:root.ruka declares nothing named missing, at byte 41`
+	);
+	expect(result.exitCode).toBe(1);
 });
 
 test("the tool's own parser makes the tree this interpreter's parser makes", () => {

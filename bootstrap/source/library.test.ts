@@ -8,7 +8,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { runFile } from "./interpret.ts";
-import type { FileSystem } from "./library.ts";
+import { standardRoot, type FileSystem } from "./library.ts";
+import { posix } from "node:path";
 
 /** A file system held in memory. A path that ends in `/` is a folder. */
 function memoryFiles(
@@ -168,6 +169,12 @@ describe("std.console", () => {
 });
 
 describe("std.process", () => {
+	test("path gives where the tool is, which has std beside its folder", () => {
+		const run = program("    @println(std.process.path())");
+
+		expect(run.output).toBe(`${posix.join(standardRoot, "../bin/ruka")}\n`);
+	});
+
 	test("arguments gives what the program was started with", () => {
 		const run = program(
 			"    let given = std.process.arguments()\n\n    @println(given.len())\n\n    for (each in given) {\n        @println(each)\n    }",

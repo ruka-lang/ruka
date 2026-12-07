@@ -3,14 +3,17 @@
  *
  * The commands in docs/toolchain.md are not built yet. Until the first of them is,
  * this shows what the stages of the compiler make of a file: `ruka tokens <file>`
- * prints its tokens, and `ruka tree <file>` prints its syntax tree.
+ * prints its tokens, `ruka tree <file>` prints its syntax tree, and
+ * `ruka check <file>` prints the errors in it and in every file it imports.
  *
  * Author: dwclake
  * Created: 2026-12-07
  */
 
 const std = @import("std")
+const check = @import("compiler/check.ruka")
 const error = @import("compiler/error.ruka")
+const load = @import("compiler/load.ruka")
 const parse = @import("compiler/parse.ruka")
 const scan = @import("compiler/scan.ruka")
 
@@ -22,6 +25,13 @@ const main = (): !void {
     }
 
     let path = arguments[1]
+
+    if (arguments[0] == "check") {
+        check_program(path)
+
+        return
+    }
+
     let source = std.files.read(path)?
 
     if (arguments[0] == "tokens") {
@@ -43,10 +53,64 @@ const main = (): !void {
     }
 }
 
+/**
+ * The source of a file of a program, or `none` if it cannot be read. The standard
+ * library is read from the `std` folder beside the `bin` folder this tool is in.
+ */
+const read_source = (path: string): ?string {
+    var real = path
+
+    if (path.len() > 4 and path[0..4] == "std:") {
+        let bin = load.folder_of(std.process.path())
+        let toolchain = load.folder_of(bin[0..bin.len() - 1])
+
+        real = toolchain + "std/" + path[4..path.len()]
+    }
+
+    match (std.files.read(real)) {
+        ok(source) => some(source),
+        err(problem) => none
+    }
+}
+
+/**
+ * Prints every error in the program that starts in the file at `path`, and ends the
+ * program if there were any.
+ */
+const check_program = (path: string) {
+    let files = load.program(path, read_source)
+
+    if (files.len() == 0) {
+        std.console.error.println("there is no file at {path}")
+        std.process.exit(1)
+    }
+
+    var count = 0
+
+    for (parsed in files) {
+        for (found in parsed.tree.errors) {
+            std.console.error.println("{parsed.path}: {found.message}, at byte {found.start}")
+            count = count + 1
+        }
+    }
+
+    for (checked in check.program(files)) {
+        for (found in checked.errors) {
+            std.console.error.println("{checked.path}: {found.message}, at byte {found.start}")
+            count = count + 1
+        }
+    }
+
+    if (count > 0) {
+        std.process.exit(1)
+    }
+}
+
 /** Says how the tool is used, and ends the program as a wrong command does. */
 const print_usage = () {
     std.console.error.println("usage: ruka tokens <file>")
     std.console.error.println("       ruka tree <file>")
+    std.console.error.println("       ruka check <file>")
     std.process.exit(2)
 }
 
