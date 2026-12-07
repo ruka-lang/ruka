@@ -10,8 +10,14 @@
  * A function is called as C code is on the platform: its first eight arguments
  * come in `x0` to `x7`, and its result goes back in `x0`.
  *
- * Emitting is not whole yet. It handles functions over 64-bit integers and
- * booleans: arithmetic with its overflow tests, comparisons, branches and calls.
+ * A register always holds a whole 64-bit value. A narrower integer is made up to 64
+ * bits when it is loaded, by its sign or with zeroes, and an instruction that could
+ * leave more bits than the type has is followed by a test that it did not, or by
+ * cutting the value back to its width when the arithmetic wraps.
+ *
+ * Emitting is not whole yet. It handles functions over integers of up to 64 bits,
+ * booleans and runes: arithmetic with its overflow tests, comparisons, casts
+ * between integers, branches and calls.
  * A function that uses anything else is reported and left out. A panic stops the
  * program where it is, until there is a runtime to print its message.
  *
@@ -214,12 +220,25 @@ const panic_target (var self: emitter) = (): arm.label {
     made
 }
 
-/** Whether a type is one emitting handles so far: a 64-bit integer or a `bool`. */
+/** Whether a type is one emitting handles so far: these. */
 const is_handled (var self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
-        integer(parts) => self.layouts.of(found).size == 8,
+        integer(parts) => parts.bits <= 64,
         type_kind.boolean => true,
+        type_kind.character => true,
         else => false
+    }
+}
+
+/**
+ * How many bits of a register a value of a type uses. A `bool` is only ever 0 or 1,
+ * so nothing is ever cut from it, and it counts as using them all.
+ */
+const bits_of (self: emitter) = (found: type_id): u8 {
+    match (self.program.types.kind_of(found)) {
+        integer(parts) => @cast(parts.bits),
+        type_kind.character => 32,
+        else => 64
     }
 }
 
@@ -278,9 +297,45 @@ const size_of (var self: emitter) = (held: temporary): u64 {
     self.layouts.of(self.current.temporaries[held]).size
 }
 
-/** Loads the value of a temporary into a register. */
+/** Loads the value of a temporary into a register, made up to 64 bits by its type. */
 const load (var self: emitter) = (held: temporary, target: register) {
-    self.add(code.load({target, offset = self.slots[held], size = self.size_of(held)}))
+    self.add(code.load({
+        target,
+        offset = self.slots[held],
+        size = self.size_of(held),
+        is_signed = self.is_signed(self.current.temporaries[held])
+    }))
+}
+
+/**
+ * Cuts the value in a register back to the bits its type has, and makes it up to 64
+ * bits again by its sign or with zeroes. This is what wrapping arithmetic keeps.
+ */
+const wrap (var self: emitter) = (held: register, worked_on: type_id) {
+    let bits = self.bits_of(worked_on)
+
+    if (bits >= 64) return
+
+    let back =
+        if (self.is_signed(worked_on)) operation.shift_right_signed
+        else operation.shift_right
+
+    let amount = 64 - bits
+
+    let up = operation.shift_left
+
+    self.add(code.shift_by({operation = up, target = held, source = held, amount}))
+    self.add(code.shift_by({operation = back, target = held, source = held, amount}))
+}
+
+/** Stops the program unless the value in `first` fits the bits its type has. */
+const check_fits (var self: emitter) = (worked_on: type_id) {
+    if (self.bits_of(worked_on) >= 64) return
+
+    self.three(operation.bit_or, fourth, arm.zero, first)
+    self.wrap(fourth, worked_on)
+    self.add(code.compare({left = first, right = fourth}))
+    self.panic_if(condition.not_equal)
 }
 
 /** Stores a register in the slot of a temporary. */
@@ -414,6 +469,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             parts.right
         ),
         unary(parts) => self.emit_unary(parts.target, parts.operation, parts.mode, parts.source),
+        convert(parts) => self.emit_convert(parts.target, parts.operation, parts.source),
         call(parts) => {
             if (parts.arguments.len() > register_arguments) {
                 self.fail("it passes more than eight arguments, which is not handled yet")
@@ -473,9 +529,26 @@ const panic_if (var self: emitter) = (found: condition) {
     self.add(code.jump_if({condition = found, target = self.panic_target()}))
 }
 
+/** Whether an operation gives a `bool` that says how its two values compare. */
+const is_comparison = (what: linear.binary_operation): bool {
+    match (what) {
+        linear.binary_operation.equal => true,
+        linear.binary_operation.not_equal => true,
+        linear.binary_operation.less => true,
+        linear.binary_operation.less_equal => true,
+        linear.binary_operation.greater => true,
+        linear.binary_operation.greater_equal => true,
+        else => false
+    }
+}
+
 /**
  * Emits an instruction of two values. The values are in `first` and `second`, and
  * the result is left in `first`.
+ *
+ * Two values of 32 bits or fewer cannot overflow a register, so their result is
+ * only tested against the type's own width. Wider ones are tested by the flags as
+ * well, since the register itself may overflow.
  */
 const emit_binary (var self: emitter) = (
     target: temporary,
@@ -484,9 +557,14 @@ const emit_binary (var self: emitter) = (
     left: operand,
     right: operand
 ) {
-    let worked_on = self.type_between(left, right, self.current.temporaries[target])
+    // A comparison gives a `bool`, so the type it works on is that of its values.
+    let worked_on =
+        if (is_comparison(what)) self.type_between(left, right, types.int_type)
+        else self.current.temporaries[target]
+
     let is_signed = self.is_signed(worked_on)
     let is_checked = mode == linear.overflow.checked
+    let is_whole_register = self.bits_of(worked_on) > 32
 
     if (mode == linear.overflow.saturating) {
         self.fail("it uses saturating arithmetic, which emitting does not handle yet")
@@ -499,8 +577,9 @@ const emit_binary (var self: emitter) = (
 
     match (what) {
         linear.binary_operation.add => {
-            if (is_checked) {
+            if (is_checked and is_whole_register) {
                 self.three(operation.add_flags, first, first, second)
+
                 // An unsigned sum that does not fit carries out of the top.
                 self.panic_if(
                     if (is_signed) condition.overflowed
@@ -509,25 +588,29 @@ const emit_binary (var self: emitter) = (
             } else {
                 self.three(operation.add, first, first, second)
             }
+
+            self.finish(worked_on, is_checked)
         },
         linear.binary_operation.subtract => {
-            if (is_checked) {
+            if (is_checked and is_whole_register) {
                 self.three(operation.subtract_flags, first, first, second)
                 self.panic_if(if (is_signed) condition.overflowed else condition.unsigned_less)
             } else {
                 self.three(operation.subtract, first, first, second)
             }
+
+            self.finish(worked_on, is_checked)
         },
         linear.binary_operation.multiply => {
             self.three(operation.multiply, third, first, second)
 
-            // The product fits when its upper half is only the sign of its lower
-            // half, or for an unsigned product only zeroes.
-            if (is_checked and is_signed) {
+            // The product fits a register when its upper half is only the sign of
+            // its lower half, or for an unsigned product only zeroes.
+            if (is_checked and is_whole_register and is_signed) {
                 self.three(operation.signed_high, fourth, first, second)
                 self.add(code.compare_sign({high = fourth, low = third}))
                 self.panic_if(condition.not_equal)
-            } else if (is_checked) {
+            } else if (is_checked and is_whole_register) {
                 self.three(operation.unsigned_high, fourth, first, second)
                 self.add(code.jump_on_zero({
                     source = fourth,
@@ -537,13 +620,17 @@ const emit_binary (var self: emitter) = (
             }
 
             self.three(operation.bit_or, first, arm.zero, third)
+            self.finish(worked_on, is_checked)
         },
         linear.binary_operation.divide => {
-            self.check_divisor(is_signed and is_checked)
+            // In a narrower type the one quotient that does not fit is found by
+            // the test of its width, like any other.
+            self.check_divisor(is_signed and is_checked and self.bits_of(worked_on) == 64)
 
             let divide = if (is_signed) operation.signed_divide else operation.unsigned_divide
 
             self.three(divide, first, first, second)
+            self.finish(worked_on, is_checked)
         },
         linear.binary_operation.remainder => {
             self.check_divisor(false)
@@ -556,12 +643,14 @@ const emit_binary (var self: emitter) = (
         linear.binary_operation.bit_and => self.three(operation.bit_and, first, first, second),
         linear.binary_operation.bit_or => self.three(operation.bit_or, first, first, second),
         linear.binary_operation.bit_xor => self.three(operation.bit_xor, first, first, second),
+        // A shift left drops the bits it pushes past the type's width.
         linear.binary_operation.shift_left => {
-            self.check_shift(is_checked)
+            self.check_shift(is_checked, worked_on)
             self.three(operation.shift_left, first, first, second)
+            self.wrap(first, worked_on)
         },
         linear.binary_operation.shift_right => {
-            self.check_shift(is_checked)
+            self.check_shift(is_checked, worked_on)
 
             let shift = if (is_signed) operation.shift_right_signed else operation.shift_right
 
@@ -584,6 +673,19 @@ const emit_binary (var self: emitter) = (
     }
 
     self.store(first, target)
+}
+
+/**
+ * Ends arithmetic whose result, in `first`, may have more bits than its type:
+ * stops the program if it does when the arithmetic is checked, and cuts it back
+ * when the arithmetic wraps.
+ */
+const finish (var self: emitter) = (worked_on: type_id, is_checked: bool) {
+    if (is_checked) {
+        self.check_fits(worked_on)
+    } else {
+        self.wrap(first, worked_on)
+    }
 }
 
 /** Compares `first` with `second`, and leaves in `first` whether the condition holds. */
@@ -613,11 +715,16 @@ const check_divisor (var self: emitter) = (checks_overflow: bool) {
     self.lines.push(line.label(is_fine))
 }
 
-/** Stops the program when the amount of a checked shift, in `second`, is 64 or more. */
-const check_shift (var self: emitter) = (is_checked: bool) {
+/**
+ * Stops the program when the amount of a checked shift, in `second`, is the width
+ * of the type that is shifted or more.
+ */
+const check_shift (var self: emitter) = (is_checked: bool, worked_on: type_id) {
     if (not is_checked) return
 
-    self.add(code.compare_immediate({left = second, amount = 64, is_negated = false}))
+    let amount: u16 = self.bits_of(worked_on)
+
+    self.add(code.compare_immediate({left = second, amount, is_negated = false}))
     self.panic_if(condition.unsigned_greater_equal)
 }
 
@@ -629,6 +736,7 @@ const emit_unary (var self: emitter) = (
     source: operand
 ) {
     let worked_on = self.current.temporaries[target]
+    let is_checked = mode == linear.overflow.checked
 
     self.read(source, first)
 
@@ -640,11 +748,12 @@ const emit_unary (var self: emitter) = (
                 return
             }
 
-            if (mode == linear.overflow.checked) {
+            if (is_checked and self.bits_of(worked_on) == 64) {
                 self.three(operation.subtract_flags, first, arm.zero, first)
                 self.panic_if(condition.overflowed)
             } else {
                 self.three(operation.subtract, first, arm.zero, first)
+                self.finish(worked_on, is_checked)
             }
         },
         linear.unary_operation.invert => {
@@ -654,7 +763,67 @@ const emit_unary (var self: emitter) = (
                 self.add(code.set({target = first, condition = condition.equal}))
             } else {
                 self.add(code.invert({target = first, source = first}))
+                self.wrap(first, worked_on)
             }
+        }
+    }
+
+    self.store(first, target)
+}
+
+/**
+ * Emits a conversion from one integer type to another. A wider type holds every
+ * value, so the value only moves to a larger slot. A narrower one, or one of the
+ * other sign, may not: the program stops unless the value is one the new type has.
+ */
+const emit_convert (var self: emitter) = (
+    target: temporary,
+    what: linear.conversion,
+    source: operand
+) {
+    let to = self.current.temporaries[target]
+
+    let from = match (source) {
+        held(found) => self.current.temporaries[found],
+        else => to
+    }
+
+    self.read(source, first)
+
+    match (what) {
+        linear.conversion.widen => {},
+        linear.conversion.narrow => {
+            let bits = self.bits_of(to)
+            let changes_sign = self.is_signed(from) != self.is_signed(to)
+
+            if (changes_sign and bits == 64) {
+                // The top bit means a negative number on one side, and a number
+                // too large for the other on the other side.
+                self.add(code.compare_immediate({left = first, amount = 0, is_negated = false}))
+                self.panic_if(condition.signed_less)
+            } else if (changes_sign and self.is_signed(to)) {
+                // A number without a sign fits when it has no bit at or above
+                // the new type's sign.
+                self.add(code.shift_by({
+                    operation = operation.shift_right,
+                    target = fourth,
+                    source = first,
+                    amount = bits - 1
+                }))
+
+                self.add(code.jump_on_zero({
+                    source = fourth,
+                    target = self.panic_target(),
+                    when_zero = false
+                }))
+            } else {
+                self.check_fits(to)
+            }
+        },
+        else => {
+            self.fail("it converts to or from a float, which emitting does not handle yet")
+
+            return
         }
     }
 
@@ -1125,10 +1294,10 @@ test "a function that uses what emitting does not handle is reported" {
     std.check.equal(
         emitted(
             "const f = (text: string): int \{\n    text.len()\n\}\n\n" +
-                "const g = (n: u8): u8 \{\n    n\n\}"
+                "const g = (n: f64): f64 \{\n    n\n\}"
         ),
         "error: f is not emitted: it uses a value of type string, which is not handled yet\n" +
-            "error: g is not emitted: it gives a value of type u8, which is not handled yet"
+            "error: g is not emitted: it gives a value of type f64, which is not handled yet"
     )?
 }
 
@@ -1192,5 +1361,143 @@ test "a function is encoded, with its branches finished and its calls left to fi
             "    a8c17bfd\n" +
             "    d65f03c0\n" +
             "call at 29: _add"
+    )?
+}
+
+test "a narrow integer is loaded by its size and sign, and tested at its width" {
+    let source =
+        |"
+        | const f = (a: u8, b: i16): i16 \{
+        |     let sum = a + a
+        |
+        |     b * b -% b
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "    strb w0, [sp, #6]\n" +
+            "    strh w1, [sp]\n" +
+            "L0:\n" +
+            "    ldrb w9, [sp, #6]\n" +
+            "    ldrb w10, [sp, #6]\n" +
+            "    add x9, x9, x10\n" +
+            "    orr x12, xzr, x9\n" +
+            "    lsl x12, x12, #56\n" +
+            "    lsr x12, x12, #56\n" +
+            "    cmp x9, x12\n" +
+            "    b.ne L1\n" +
+            "    strb w9, [sp, #7]\n" +
+            "    ldrb w9, [sp, #7]\n" +
+            "    strb w9, [sp, #8]\n" +
+            "    ldrsh x9, [sp]\n" +
+            "    ldrsh x10, [sp]\n" +
+            "    mul x11, x9, x10\n" +
+            "    orr x9, xzr, x11\n" +
+            "    orr x12, xzr, x9\n" +
+            "    lsl x12, x12, #48\n" +
+            "    asr x12, x12, #48\n" +
+            "    cmp x9, x12\n" +
+            "    b.ne L1\n" +
+            "    strh w9, [sp, #2]\n" +
+            "    ldrsh x9, [sp, #2]\n" +
+            "    ldrsh x10, [sp]\n" +
+            "    sub x9, x9, x10\n" +
+            "    lsl x9, x9, #48\n" +
+            "    asr x9, x9, #48\n" +
+            "    strh w9, [sp, #4]\n" +
+            "    ldrsh x0, [sp, #4]\n" +
+            "    add sp, sp, #16\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
+}
+
+test "arithmetic between 32 and 64 bits is tested by the flags and at its width" {
+    std.check.equal(
+        emitted("const f = (a: i48, b: i48): i48 \{\n    a + b\n\}"),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L1\n" +
+            "    orr x12, xzr, x9\n" +
+            "    lsl x12, x12, #16\n" +
+            "    asr x12, x12, #16\n" +
+            "    cmp x9, x12\n" +
+            "    b.ne L1\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
+}
+
+test "a cast that may lose the value stops the program when it would" {
+    let source =
+        |"
+        | const f = (wide: int, small: u8, plain: uint): u8 \{
+        |     let up: int = @cast(small)
+        |     let across: uint = @cast(wide)
+        |     let signed: i16 = @cast(plain)
+        |
+        |     @cast(wide)
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #64\n" +
+            "    str x0, [sp]\n" +
+            "    strb w1, [sp, #52]\n" +
+            "    str x2, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldrb w9, [sp, #52]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x9, [sp]\n" +
+            "    cmp x9, #0\n" +
+            "    b.lt L1\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    lsr x12, x9, #15\n" +
+            "    cbnz x12, L1\n" +
+            "    strh w9, [sp, #48]\n" +
+            "    ldrsh x9, [sp, #48]\n" +
+            "    strh w9, [sp, #50]\n" +
+            "    ldr x9, [sp]\n" +
+            "    orr x12, xzr, x9\n" +
+            "    lsl x12, x12, #56\n" +
+            "    lsr x12, x12, #56\n" +
+            "    cmp x9, x12\n" +
+            "    b.ne L1\n" +
+            "    strb w9, [sp, #53]\n" +
+            "    ldrb w0, [sp, #53]\n" +
+            "    add sp, sp, #64\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
     )?
 }
