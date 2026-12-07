@@ -135,6 +135,25 @@ const instruction = variant {
         place: u32,
         value: operand
     },
+    /** A value of a variant, an option or a result: one of its tags, and what it holds. */
+    make_variant: record {
+        target: temporary,
+        owner: type_id,
+        place: u32,
+        payload: operand
+    },
+    /** The number of the tag a value of a variant, an option or a result has. */
+    tag: record {
+        target: temporary,
+        source: operand
+    },
+    /** What a value holds under the tag at `place`, which it is known to have. */
+    payload: record {
+        target: temporary,
+        source: operand,
+        owner: type_id,
+        place: u32
+    },
     /** The address of what a temporary holds. */
     address_of: record {
         target: temporary,
@@ -169,7 +188,9 @@ const instruction = variant {
         then: block_id,
         otherwise: block_id
     },
-    give: operand
+    give: operand,
+    /** Ends the program with a message. */
+    panic: string
 }
 
 /** A basic block: instructions that run in order, the last of which leaves it. */
@@ -249,6 +270,18 @@ const field_name (self: program) = (owner: type_id, place: u32): string {
     self.types.names.text(self.types.fields_of(owner)[place].name)
 }
 
+/**
+ * The name of the tag at `place`. An option is `none` then `some`, and a result is
+ * `ok` then `err`.
+ */
+const tag_name (self: program) = (owner: type_id, place: u32): string {
+    match (self.types.kind_of(owner)) {
+        option(inner) => if (place == 0) "none" else "some",
+        result(parts) => if (place == 0) "ok" else "err",
+        else => self.types.names.text(self.types.tags_of(owner)[place].name)
+    }
+}
+
 /** One instruction as text, without its indentation. */
 const print_instruction (self: program) = (one: instruction): string {
     match (one) {
@@ -281,6 +314,18 @@ const print_instruction (self: program) = (one: instruction): string {
         set_field(parts) =>
             "set_field t{parts.target}, {self.field_name(parts.owner, parts.place)}, " +
                 print_operand(parts.value),
+        make_variant(parts) => {
+            let held = match (parts.payload) {
+                operand.nothing => "",
+                else => ", " + print_operand(parts.payload)
+            }
+
+            "t{parts.target} = make_variant {self.tag_name(parts.owner, parts.place)}{held}"
+        },
+        tag(parts) => "t{parts.target} = tag {print_operand(parts.source)}",
+        payload(parts) =>
+            "t{parts.target} = payload {print_operand(parts.source)}, " +
+                self.tag_name(parts.owner, parts.place),
         address_of(parts) => "t{parts.target} = address_of t{parts.source}",
         field_address(parts) =>
             "t{parts.target} = field_address {print_operand(parts.source)}, " +
@@ -311,7 +356,8 @@ const print_instruction (self: program) = (one: instruction): string {
         give(value) => match (value) {
             operand.nothing => "return",
             else => "return {print_operand(value)}"
-        }
+        },
+        panic(message) => "panic \"{message}\""
     }
 }
 

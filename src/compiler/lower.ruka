@@ -6,8 +6,9 @@
  * becomes a branch between blocks, a loop becomes a block that is jumped back to,
  * and `and` and `or` become branches that skip their right side.
  *
- * Lowering is not whole yet. It handles numbers, booleans, runes and records, with
- * methods, constants and calls from one file to another. What it does not handle
+ * Lowering is not whole yet. It handles numbers, booleans, runes, records, variants,
+ * options and results, with `match`, patterns, methods, constants and calls from one
+ * file to another. What it does not handle
  * yet it reports, so that nothing is lowered wrongly.
  *
  * Author: dwclake
@@ -86,6 +87,8 @@ const lowerer = record {
      */
     self_holder: ?temporary,
     self_is_address: bool,
+    /** The type the function being built gives, which `?` gives early. */
+    result_type: type_id,
     /** The block instructions are being added to. */
     current: block_id,
     /**
@@ -165,6 +168,7 @@ const new_lowerer = (checked: []check.t): lowerer {
         blocks = {},
         self_holder = none,
         self_is_address = false,
+        result_type = types.void_type,
         current = 0,
         is_reachable = false,
         loops = {}
@@ -278,6 +282,9 @@ const is_simple (self: lowerer) = (found: type_id): bool {
         type_kind.nothing => true,
         type_kind.no_return => true,
         record_of(place) => true,
+        variant_of(place) => true,
+        option(inner) => true,
+        result(parts) => true,
         else => false
     }
 }
@@ -344,6 +351,19 @@ const fit (var self: lowerer) = (
 ): operand {
     if (own == wanted or own == types.unknown_type or own == types.never_type) return value
 
+    // A body that gives `!void` and ends without a result gives `ok(void)`.
+    match (self.store.kind_of(wanted)) {
+        result(parts) => {
+            let ends_without_result = match (self.store.kind_of(own)) {
+                result(found) => false,
+                else => parts.value == types.void_type
+            }
+
+            if (ends_without_result) return self.make(wanted, 0, operand.nothing)
+        },
+        else => {}
+    }
+
     // A number written in place has no width of its own to widen.
     match (value) {
         whole(written) => return value,
@@ -389,6 +409,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     self.loops = {}
     self.self_holder = none
     self.self_is_address = false
+    self.result_type = result
     self.start(self.new_block())
 
     var parameter_count: u32 = 0
@@ -472,6 +493,10 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         node.self_value => self.lower_self(id),
         field(parts) => self.lower_field(id, parts.target, parts.name),
         data_literal(parts) => self.lower_literal(id, parts.items),
+        match_expression(parts) => self.lower_match(id, parts.subject, parts.arms),
+        propagate(inner) => self.lower_propagate(inner, true),
+        unwrap(inner) => self.lower_propagate(inner, false),
+        catch_expression(parts) => self.lower_catch(id, parts.operand, parts.body),
         unary(parts) => self.lower_unary(id, parts.operator, parts.operand),
         binary(parts) => self.lower_binary(id, parts.operator, parts.left, parts.right),
         call(parts) => self.lower_call(id, parts.callee, parts.arguments, parts.trailing),
@@ -514,13 +539,579 @@ const lower_rune (var self: lowerer) = (literal: token_id): operand {
 const lower_name (var self: lowerer) = (id: node_id): operand {
     let found = match (self.references[id]) {
         some(declared) => declared,
-        none => return self.not_handled(id)
+        none => return self.lower_bare_tag(id)
     }
 
     match (self.temporary_of[found]) {
         some(holder) => operand.held(holder),
         none => self.lower_constant(id, self.aliased(found))
     }
+}
+
+/** A name that nothing declares: `none`, or a tag of the variant that is wanted. */
+const lower_bare_tag (var self: lowerer) = (id: node_id): operand {
+    let owner = self.found_types[id]
+
+    let text = match (self.tree.nodes[id]) {
+        name(literal) => self.tree.token_text(literal),
+        field(parts) => self.tree.token_text(parts.name),
+        else => return self.not_handled(id)
+    }
+
+    match (self.tag_place(owner, text)) {
+        some(place) => self.make(owner, place, operand.nothing),
+        none => self.not_handled(id)
+    }
+}
+
+/**
+ * The place of a tag among the tags of a variant, by its name. An option is `none`
+ * then `some`, and a result is `ok` then `err`.
+ */
+const tag_place (var self: lowerer) = (owner: type_id, text: string): ?u32 {
+    match (self.store.kind_of(owner)) {
+        option(inner) => {
+            if (text == "none") return some(0)
+            if (text == "some") return some(1)
+
+            return none
+        },
+        result(parts) => {
+            if (text == "ok") return some(0)
+            if (text == "err") return some(1)
+
+            return none
+        },
+        variant_of(place) => {},
+        else => return none
+    }
+
+    let wanted = self.store.names.intern(text)
+    let tags = self.store.tags_of(owner)
+
+    for (place in 0..tags.len()) {
+        if (tags[place].name == wanted) return some(@cast(place))
+    }
+
+    none
+}
+
+/** The type of what a value holds under the tag at `place`. */
+const payload_type (self: lowerer) = (owner: type_id, place: u32): type_id {
+    match (self.store.kind_of(owner)) {
+        option(inner) => if (place == 0) types.void_type else inner,
+        result(parts) => if (place == 0) parts.value else parts.error,
+        variant_of(found) => self.store.tags_of(owner)[place].payload,
+        else => types.unknown_type
+    }
+}
+
+/** A value of a variant, an option or a result, made from a tag and what it holds. */
+const make (var self: lowerer) = (owner: type_id, place: u32, payload: operand): operand {
+    let target = self.new_temporary(owner)
+
+    self.add(instruction.make_variant({target, owner, place, payload}))
+
+    operand.held(target)
+}
+
+/** Whether a value has the tag at `place`, as a `bool`. */
+const has_tag (var self: lowerer) = (subject: operand, place: u32, is_wanted: bool): operand {
+    let number = self.new_temporary(self.store.integer(8, false))
+    let answer = self.new_temporary(types.bool_type)
+
+    self.add(instruction.tag({target = number, source = subject}))
+
+    self.add(instruction.binary({
+        target = answer,
+        operation = if (is_wanted) binary_operation.equal else binary_operation.not_equal,
+        mode = overflow.checked,
+        left = operand.held(number),
+        right = operand.whole({magnitude = @cast(place), is_negative = false})
+    }))
+
+    operand.held(answer)
+}
+
+/** What a value holds under the tag at `place`, or nothing when the tag holds nothing. */
+const take_payload (var self: lowerer) = (subject: operand, owner: type_id, place: u32): operand {
+    let held_type = self.payload_type(owner, place)
+
+    if (not self.gives_value(held_type)) return operand.nothing
+
+    let target = self.new_temporary(held_type)
+
+    self.add(instruction.payload({target, source = subject, owner, place}))
+
+    operand.held(target)
+}
+
+/**
+ * The place of the tag a node names, when the node is a tag written with nothing in
+ * it: `none`, a bare tag, or one written through its type.
+ */
+const written_tag (var self: lowerer) = (id: node_id, owner: type_id): ?u32 {
+    if (self.references[id] != none) return none
+
+    let text = match (self.tree.nodes[id]) {
+        name(literal) => self.tree.token_text(literal),
+        field(parts) => match (self.store.kind_of(self.node_types[parts.target])) {
+            meta(inner) => self.tree.token_text(parts.name),
+            else => return none
+        },
+        else => return none
+    }
+
+    self.tag_place(owner, text)
+}
+
+/** In a block that continues only when `passes` holds; otherwise control goes to `on_fail`. */
+const continue_if (var self: lowerer) = (passes: operand, on_fail: block_id) {
+    let next = self.new_block()
+
+    self.leave(instruction.branch({condition = passes, then = next, otherwise = on_fail}))
+    self.start(next)
+}
+
+/**
+ * Matches a value against a pattern: tests what the pattern requires, and gives
+ * each name it binds a temporary. A test that fails goes to `on_fail`. With no
+ * `on_fail` the pattern is known to match, so nothing is tested and names are bound.
+ */
+const lower_pattern (var self: lowerer) = (
+    id: node_id,
+    subject: operand,
+    owner: type_id,
+    on_fail: ?block_id
+) {
+    match (self.tree.nodes[id]) {
+        node.wildcard_pattern => {},
+        bind_pattern(parts) => match (self.references[id]) {
+            some(declared) => {
+                let target = self.new_temporary(self.declarations[declared].declared_type)
+
+                self.temporary_of[declared] = some(target)
+                self.assign(target, subject)
+            },
+            // A bare name that binds nothing is a tag of the value's variant.
+            none => {
+                let text = self.tree.token_text(parts.name)
+
+                self.lower_tag_pattern(id, text, none, subject, owner, on_fail)
+            }
+        },
+        value_pattern(value) => {
+            let fail = match (on_fail) {
+                some(found) => found,
+                none => return
+            }
+
+            if (not self.is_scalar(owner)) {
+                self.not_handled(id)
+
+                return
+            }
+
+            let answer = self.new_temporary(types.bool_type)
+
+            self.add(instruction.binary({
+                target = answer,
+                operation = binary_operation.equal,
+                mode = overflow.checked,
+                left = subject,
+                right = self.lower(value)
+            }))
+
+            self.continue_if(operand.held(answer), fail)
+        },
+        range_pattern(parts) => {
+            let fail = match (on_fail) {
+                some(found) => found,
+                none => return
+            }
+
+            if (not self.is_scalar(owner)) {
+                self.not_handled(id)
+
+                return
+            }
+
+            if (some(from) = parts.from) {
+                let answer = self.new_temporary(types.bool_type)
+
+                self.add(instruction.binary({
+                    target = answer,
+                    operation = binary_operation.greater_equal,
+                    mode = overflow.checked,
+                    left = subject,
+                    right = self.lower(from)
+                }))
+
+                self.continue_if(operand.held(answer), fail)
+            }
+
+            if (some(to) = parts.to) {
+                let answer = self.new_temporary(types.bool_type)
+
+                let operation =
+                    if (parts.is_inclusive) binary_operation.less_equal
+                    else binary_operation.less
+
+                self.add(instruction.binary({
+                    target = answer,
+                    operation,
+                    mode = overflow.checked,
+                    left = subject,
+                    right = self.lower(to)
+                }))
+
+                self.continue_if(operand.held(answer), fail)
+            }
+        },
+        tag_pattern(parts) => {
+            let last = parts.path.first + (parts.path.names - 1) * 2
+
+            let text = self.tree.token_text(last)
+
+            self.lower_tag_pattern(id, text, parts.payload, subject, owner, on_fail)
+        },
+        collection_pattern(parts) => self.lower_record_pattern(
+            id,
+            parts.items,
+            subject,
+            owner,
+            on_fail
+        ),
+        as_pattern(parts) => {
+            self.lower_pattern(parts.left, subject, owner, on_fail)
+            self.lower_pattern(parts.right, subject, owner, on_fail)
+        },
+        alternatives_pattern(choices) => {
+            // Alternatives bind no names, so a match that is known needs nothing.
+            let fail = match (on_fail) {
+                some(found) => found,
+                none => return
+            }
+
+            let given = self.tree.children(choices)
+            let matched = self.new_block()
+
+            for (place in 0..given.len()) {
+                if (place == given.len() - 1) {
+                    self.lower_pattern(given[place], subject, owner, some(fail))
+                } else {
+                    let next = self.new_block()
+
+                    self.lower_pattern(given[place], subject, owner, some(next))
+                    self.leave(instruction.jump(matched))
+                    self.start(next)
+                }
+            }
+
+            self.leave(instruction.jump(matched))
+            self.start(matched)
+        },
+        else => {
+            self.not_handled(id)
+        }
+    }
+}
+
+/** Matches a value against a tag, and what it holds against the pattern in the tag. */
+const lower_tag_pattern (var self: lowerer) = (
+    id: node_id,
+    text: string,
+    inner: ?node_id,
+    subject: operand,
+    owner: type_id,
+    on_fail: ?block_id
+) {
+    let place = match (self.tag_place(owner, text)) {
+        some(found) => found,
+        none => {
+            self.not_handled(id)
+
+            return
+        }
+    }
+
+    if (some(fail) = on_fail) {
+        self.continue_if(self.has_tag(subject, place, true), fail)
+    }
+
+    if (some(pattern) = inner) {
+        let held = self.take_payload(subject, owner, place)
+
+        self.lower_pattern(pattern, held, self.payload_type(owner, place), on_fail)
+    }
+}
+
+/** Matches a record against a pattern that takes its fields by name. */
+const lower_record_pattern (var self: lowerer) = (
+    id: node_id,
+    items: node_range,
+    subject: operand,
+    owner: type_id,
+    on_fail: ?block_id
+) {
+    for (one in self.tree.children(items)) {
+        // `name` binds the field of that name; `name as pattern` matches the field
+        // against the pattern.
+        var name: ?token_id = none
+        var inner = one
+
+        match (self.tree.nodes[one]) {
+            bind_pattern(parts) => {
+                name = some(parts.name)
+            },
+            as_pattern(parts) => {
+                match (self.tree.nodes[parts.left]) {
+                    bind_pattern(left) => {
+                        name = some(left.name)
+                        inner = parts.right
+                    },
+                    else => {}
+                }
+            },
+            else => {}
+        }
+
+        let place = match (name) {
+            some(written) => match (self.field_place(owner, written)) {
+                some(found) => found,
+                none => {
+                    self.not_handled(one)
+
+                    continue
+                }
+            },
+            none => {
+                self.not_handled(one)
+
+                continue
+            }
+        }
+
+        let field_type = self.store.fields_of(owner)[place].field_type
+        let target = self.new_temporary(field_type)
+
+        self.add(instruction.field({target, source = subject, owner, place}))
+
+        if (inner == one) {
+            // The name is the field's own, so it is bound to what was just read.
+            match (self.references[one]) {
+                some(declared) => {
+                    self.temporary_of[declared] = some(target)
+                },
+                none => {
+                    self.not_handled(one)
+                }
+            }
+        } else {
+            self.lower_pattern(inner, operand.held(target), field_type, on_fail)
+        }
+    }
+}
+
+/**
+ * Lowers a `match`: each arm is tried in turn, and the first whose pattern matches
+ * and whose guard holds runs. The checker has shown that some arm always runs, so
+ * the last arm's pattern is not tested.
+ */
+const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: node_range): operand {
+    let own = self.found_types[id]
+    let owner = self.node_types[subject]
+    let value = self.lower(subject)
+
+    var result: ?temporary = none
+
+    if (self.gives_value(own)) {
+        result = some(self.new_temporary(own))
+    }
+
+    let end = self.new_block()
+    let given = self.tree.children(arms)
+    var reaches_end = false
+
+    for (place in 0..given.len()) {
+        let parts = match (self.tree.nodes[given[place]]) {
+            arm(found) => found,
+            else => continue
+        }
+
+        let is_last = place == given.len() - 1
+        var on_fail: ?block_id = none
+
+        if (not is_last or parts.guard != none) {
+            on_fail = some(self.new_block())
+        }
+
+        if (some(pattern) = parts.pattern) {
+            self.lower_pattern(pattern, value, owner, on_fail)
+        }
+
+        if (some(guard) = parts.guard) {
+            if (some(fail) = on_fail) {
+                self.continue_if(self.lower(guard), fail)
+            }
+        }
+
+        if (self.lower_side(parts.body, result, own, end)) {
+            reaches_end = true
+        }
+
+        if (some(fail) = on_fail) {
+            self.start(fail)
+
+            if (is_last) {
+                self.leave(instruction.panic("no arm of this match was taken"))
+            }
+        }
+    }
+
+    self.current = end
+    self.is_reachable = reaches_end
+
+    match (result) {
+        some(holder) => operand.held(holder),
+        none => operand.nothing
+    }
+}
+
+/**
+ * Lowers `value?` or `value!`: what an option or a result holds when it has a value.
+ * When it has none, `?` gives the function's own `none` or error early, and `!`
+ * ends the program.
+ */
+const lower_propagate (var self: lowerer) = (inner: node_id, passes_on: bool): operand {
+    let owner = self.node_types[inner]
+    let subject = self.lower(inner)
+
+    let is_option = match (self.store.kind_of(owner)) {
+        option(held) => true,
+        else => false
+    }
+
+    let good: u32 = if (is_option) 1 else 0
+    let fail = self.new_block()
+
+    self.continue_if(self.has_tag(subject, good, true), fail)
+
+    let after = self.current
+
+    self.start(fail)
+
+    if (not passes_on) {
+        let what = if (is_option) "an option that is none" else "a result that is an error"
+
+        self.leave(instruction.panic("! was used on {what}"))
+    } else if (is_option) {
+        self.leave(instruction.give(self.make(self.result_type, 0, operand.nothing)))
+    } else {
+        let problem = self.take_payload(subject, owner, 1)
+
+        self.leave(instruction.give(self.make(self.result_type, 1, problem)))
+    }
+
+    self.start(after)
+
+    self.take_payload(subject, owner, good)
+}
+
+/**
+ * Lowers `value catch body`: what a result holds when it is `ok`, and otherwise the
+ * value of the body, which may name the error.
+ */
+const lower_catch (var self: lowerer) = (id: node_id, inner: node_id, body: node_id): operand {
+    let owner = self.node_types[inner]
+    let own = self.found_types[id]
+    let subject = self.lower(inner)
+
+    var result: ?temporary = none
+
+    if (self.gives_value(own)) {
+        result = some(self.new_temporary(own))
+    }
+
+    let failed = self.new_block()
+    let end = self.new_block()
+
+    self.continue_if(self.has_tag(subject, 0, true), failed)
+
+    if (some(holder) = result) {
+        self.assign(holder, self.take_payload(subject, owner, 0))
+    }
+
+    self.leave(instruction.jump(end))
+    self.start(failed)
+
+    // The checker declares the name the error is bound to at the `catch` itself.
+    if (some(declared) = self.references[id]) {
+        match (self.take_payload(subject, owner, 1)) {
+            held(problem) => {
+                self.temporary_of[declared] = some(problem)
+            },
+            else => {}
+        }
+    }
+
+    self.lower_side(body, result, own, end)
+
+    // The `ok` side always reaches the end, whatever the body does.
+    self.start(end)
+
+    match (result) {
+        some(holder) => operand.held(holder),
+        none => operand.nothing
+    }
+}
+
+/** Lowers `option or fallback`: what the option holds, or the fallback when it is `none`. */
+const lower_fallback (var self: lowerer) = (id: node_id, left: node_id, right: node_id): operand {
+    let owner = self.node_types[left]
+    let own = self.found_types[id]
+    let subject = self.lower(left)
+    let result = self.new_temporary(own)
+    let missing = self.new_block()
+    let end = self.new_block()
+
+    self.continue_if(self.has_tag(subject, 1, true), missing)
+    self.assign(result, self.take_payload(subject, owner, 1))
+    self.leave(instruction.jump(end))
+    self.start(missing)
+    self.lower_side(right, some(result), own, end)
+    self.start(end)
+
+    operand.held(result)
+}
+
+/**
+ * Ends the current block on the head of an `if` or a `while`: a condition that
+ * holds, or a pattern that matches, goes to `on_true`, and anything else to
+ * `on_false`.
+ */
+const lower_test (var self: lowerer) = (head: node_id, on_true: block_id, on_false: block_id) {
+    var value = head
+
+    match (self.tree.nodes[head]) {
+        condition(parts) => {
+            if (some(pattern) = parts.pattern) {
+                let subject = self.lower(parts.value)
+
+                self.lower_pattern(pattern, subject, self.node_types[parts.value], some(on_false))
+                self.leave(instruction.jump(on_true))
+
+                return
+            }
+
+            value = parts.value
+        },
+        else => {}
+    }
+
+    let passes = self.lower(value)
+
+    self.leave(instruction.branch({condition = passes, then = on_true, otherwise = on_false}))
 }
 
 /**
@@ -670,6 +1261,11 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
         module(home) => match (self.references[id]) {
             some(found) => return self.lower_constant(id, self.aliased(found)),
             none => return self.not_handled(id)
+        },
+        // A constant that belongs to a type, or a tag written through its type.
+        meta(inner) => match (self.references[id]) {
+            some(found) => return self.lower_constant(id, found),
+            none => return self.lower_bare_tag(id)
         },
         else => false
     }
@@ -889,6 +1485,19 @@ const lower_binary (var self: lowerer) = (
     let left_type = self.node_types[left]
     let right_type = self.node_types[right]
 
+    // A value compared with a tag that holds nothing is a test of its tag.
+    if (kind == token_kind.equal_equal or kind == token_kind.bang_equal) {
+        let is_equal = kind == token_kind.equal_equal
+
+        if (some(place) = self.written_tag(right, left_type)) {
+            return self.has_tag(self.lower(left), place, is_equal)
+        }
+
+        if (some(place) = self.written_tag(left, right_type)) {
+            return self.has_tag(self.lower(right), place, is_equal)
+        }
+    }
+
     // Text and records are compared and joined by the runtime, which is not handled yet.
     let are_scalar = self.is_scalar(left_type) and self.is_scalar(right_type)
 
@@ -930,8 +1539,8 @@ const lower_short_circuit (var self: lowerer) = (
     right: node_id,
     is_and: bool
 ): operand {
-    // With an option on the left, `or` gives a fallback, which is not handled yet.
-    if (self.node_types[left] != types.bool_type) return self.not_handled(id)
+    // With an option on the left, `or` gives a fallback for `none`.
+    if (self.node_types[left] != types.bool_type) return self.lower_fallback(id, left, right)
 
     let target = self.new_temporary(types.bool_type)
 
@@ -973,8 +1582,16 @@ const lower_call (var self: lowerer) = (
 
             return self.not_handled(id)
         },
-        name(literal) => {},
+        name(literal) => {
+            if (self.references[callee] == none) {
+                return self.lower_tag_call(id, self.tree.token_text(literal), arguments)
+            }
+        },
         field(parts) => {
+            if (self.references[callee] == none) {
+                return self.lower_tag_call(id, self.tree.token_text(parts.name), arguments)
+            }
+
             receiver = some(parts.target)
         },
         else => return self.not_handled(callee)
@@ -1036,6 +1653,39 @@ const lower_call (var self: lowerer) = (
 }
 
 /**
+ * Lowers a tag written with a value, which is how a variant, `some`, `ok` and `err`
+ * are built: `circle(2.0)`, `shape.circle(2.0)`, `some(found)`.
+ */
+const lower_tag_call (var self: lowerer) = (
+    id: node_id,
+    text: string,
+    arguments: node_range
+): operand {
+    let owner = self.found_types[id]
+
+    let place = match (self.tag_place(owner, text)) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    let given = self.tree.children(arguments)
+
+    if (given.len() != 1) return self.not_handled(id)
+
+    // `ok(void)` holds nothing, and `void` is not a value to lower.
+    if (not self.gives_value(self.payload_type(owner, place))) {
+        return self.make(owner, place, operand.nothing)
+    }
+
+    let value = match (self.tree.nodes[given[0]]) {
+        argument(parts) => parts.value,
+        else => given[0]
+    }
+
+    self.make(owner, place, self.lower(value))
+}
+
+/**
  * The declaration a name stands for. A name taken out of an import, as `half` is in
  * `const \{half\} = @import("math.ruka")`, stands for the one the file declares.
  */
@@ -1088,7 +1738,14 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
         else => false
     }
 
-    if (not is_plain_name) return self.not_handled(pattern)
+    // A pattern in a declaration always matches, so it only takes the value apart.
+    if (not is_plain_name) {
+        let whole = self.lower(value)
+
+        self.lower_pattern(pattern, whole, self.node_types[value], none)
+
+        return operand.nothing
+    }
 
     let declared = match (self.references[pattern]) {
         some(found) => found,
@@ -1171,18 +1828,6 @@ const put (var self: lowerer) = (target: node_id, value: operand) {
         }
     }
 }
-/** Lowers the condition of an `if` or a `while`, which is a `bool`. */
-const lower_condition (var self: lowerer) = (head: node_id): operand {
-    match (self.tree.nodes[head]) {
-        condition(parts) => {
-            if (parts.pattern != none) return self.not_handled(head)
-
-            self.lower(parts.value)
-        },
-        else => self.lower(head)
-    }
-}
-
 /**
  * Lowers an `if`: a branch to a block for each side, which meet again afterwards.
  * When its value is used, each side puts its value in one temporary.
@@ -1194,7 +1839,6 @@ const lower_if (var self: lowerer) = (
     otherwise: ?node_id
 ): operand {
     let own = self.found_types[id]
-    let passes = self.lower_condition(head)
 
     var result: ?temporary = none
 
@@ -1214,14 +1858,10 @@ const lower_if (var self: lowerer) = (
 
     // With no `else`, a condition that fails goes straight on.
     if (otherwise == none) {
-        self.leave(instruction.branch({condition = passes, then = then_block, otherwise = end}))
+        self.lower_test(head, then_block, end)
         reaches_end = true
     } else {
-        self.leave(instruction.branch({
-            condition = passes,
-            then = then_block,
-            otherwise = else_block
-        }))
+        self.lower_test(head, then_block, else_block)
     }
 
     self.start(then_block)
@@ -1279,9 +1919,7 @@ const lower_while (var self: lowerer) = (head: node_id, body: node_id): operand 
     self.leave(instruction.jump(head_block))
     self.start(head_block)
 
-    let passes = self.lower_condition(head)
-
-    self.leave(instruction.branch({condition = passes, then = body_block, otherwise = end}))
+    self.lower_test(head, body_block, end)
     self.start(body_block)
     self.loops.push({continue_to = head_block, break_to = end})
     self.lower(body)
@@ -1374,18 +2012,18 @@ test "a narrower integer is widened where a wider one is wanted" {
             "    t3 = widen t0\n" +
             "    t4 = add checked t3, t1\n" +
             "    t5 = copy t4\n" +
-            "    t6 = widen t0\n" +
-            "    t7 = less t6, t1\n" +
-            "    branch t7, block1, block2\n" +
+            "    t7 = widen t0\n" +
+            "    t8 = less t7, t1\n" +
+            "    branch t8, block1, block2\n" +
             "block1:\n" +
             "    t9 = widen t5\n" +
-            "    t8 = copy t9\n" +
+            "    t6 = copy t9\n" +
             "    jump block3\n" +
             "block2:\n" +
-            "    t8 = copy t2\n" +
+            "    t6 = copy t2\n" +
             "    jump block3\n" +
             "block3:\n" +
-            "    return t8"
+            "    return t6"
     )?
 }
 
@@ -1701,5 +2339,283 @@ test "a function of another file is called through the file or by its own name" 
             "    t2 = call double(t1)\n" +
             "    t3 = add checked t2, 10\n" +
             "    return t3"
+    )?
+}
+
+test "a variant is made from a tag, and a match tests the tag and takes what it holds" {
+    let source =
+        |"
+        | const shape = variant \{circle: int, square: int, empty\}
+        |
+        | const size = (given: shape): int \{
+        |     match (given) \{
+        |         circle(radius) => radius * 3,
+        |         square(side) => side,
+        |         empty => 0
+        |     \}
+        | \}
+        |
+        | const f = (n: int): int \{
+        |     let made: shape = if (n == 0) empty else shape.circle(n)
+        |
+        |     size(made)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function size(t0: shape): int\n" +
+            "block0:\n" +
+            "    t2 = tag t0\n" +
+            "    t3 = equal t2, 0\n" +
+            "    branch t3, block3, block2\n" +
+            "block1:\n" +
+            "    return t1\n" +
+            "block2:\n" +
+            "    t7 = tag t0\n" +
+            "    t8 = equal t7, 1\n" +
+            "    branch t8, block5, block4\n" +
+            "block3:\n" +
+            "    t4 = payload t0, circle\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = multiply checked t5, 3\n" +
+            "    t1 = copy t6\n" +
+            "    jump block1\n" +
+            "block4:\n" +
+            "    t1 = constant 0\n" +
+            "    jump block1\n" +
+            "block5:\n" +
+            "    t9 = payload t0, square\n" +
+            "    t10 = copy t9\n" +
+            "    t1 = copy t10\n" +
+            "    jump block1\n" +
+            "\n" +
+            "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t2 = equal t0, 0\n" +
+            "    branch t2, block1, block2\n" +
+            "block1:\n" +
+            "    t3 = make_variant empty\n" +
+            "    t1 = copy t3\n" +
+            "    jump block3\n" +
+            "block2:\n" +
+            "    t4 = make_variant circle, t0\n" +
+            "    t1 = copy t4\n" +
+            "    jump block3\n" +
+            "block3:\n" +
+            "    t5 = copy t1\n" +
+            "    t6 = call size(t5)\n" +
+            "    return t6"
+    )?
+}
+
+test "an option is tested for its value, and or gives a fallback" {
+    let source =
+        |"
+        | const find = (n: int): ?int \{
+        |     if (n == 0) return none
+        |
+        |     some(n)
+        | \}
+        |
+        | const f = (n: int): int \{
+        |     let found = find(n)
+        |
+        |     if (found == none) return 1
+        |
+        |     if (some(value) = found) return value
+        |
+        |     find(n) or 2
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function find(t0: int): ?int\n" +
+            "block0:\n" +
+            "    t1 = equal t0, 0\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    t2 = make_variant none\n" +
+            "    return t2\n" +
+            "block2:\n" +
+            "    t3 = make_variant some, t0\n" +
+            "    return t3\n" +
+            "\n" +
+            "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = call find(t0)\n" +
+            "    t2 = copy t1\n" +
+            "    t3 = tag t2\n" +
+            "    t4 = equal t3, 0\n" +
+            "    branch t4, block1, block2\n" +
+            "block1:\n" +
+            "    return 1\n" +
+            "block2:\n" +
+            "    t5 = tag t2\n" +
+            "    t6 = equal t5, 1\n" +
+            "    branch t6, block5, block4\n" +
+            "block3:\n" +
+            "    return t8\n" +
+            "block4:\n" +
+            "    t9 = call find(t0)\n" +
+            "    t11 = tag t9\n" +
+            "    t12 = equal t11, 1\n" +
+            "    branch t12, block8, block6\n" +
+            "block5:\n" +
+            "    t7 = payload t2, some\n" +
+            "    t8 = copy t7\n" +
+            "    jump block3\n" +
+            "block6:\n" +
+            "    t10 = constant 2\n" +
+            "    jump block7\n" +
+            "block7:\n" +
+            "    return t10\n" +
+            "block8:\n" +
+            "    t13 = payload t9, some\n" +
+            "    t10 = copy t13\n" +
+            "    jump block7"
+    )?
+}
+
+test "a result is passed on by ?, unwrapped by ! and caught by catch" {
+    let source =
+        |"
+        | const problem = variant \{bad, worse: int\}
+        |
+        | const read = (n: int): int!problem \{
+        |     if (n == 0) return err(bad)
+        |
+        |     ok(n)
+        | \}
+        |
+        | const twice = (n: int): int!problem \{
+        |     let value = read(n)?
+        |
+        |     ok(value * 2)
+        | \}
+        |
+        | const f = (n: int): int \{
+        |     let sure = read(n)!
+        |
+        |     sure + (twice(n) catch 0)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function read(t0: int): int!problem\n" +
+            "block0:\n" +
+            "    t1 = equal t0, 0\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    t2 = make_variant bad\n" +
+            "    t3 = make_variant err, t2\n" +
+            "    return t3\n" +
+            "block2:\n" +
+            "    t4 = make_variant ok, t0\n" +
+            "    return t4\n" +
+            "\n" +
+            "function twice(t0: int): int!problem\n" +
+            "block0:\n" +
+            "    t1 = call read(t0)\n" +
+            "    t2 = tag t1\n" +
+            "    t3 = equal t2, 0\n" +
+            "    branch t3, block2, block1\n" +
+            "block1:\n" +
+            "    t4 = payload t1, err\n" +
+            "    t5 = make_variant err, t4\n" +
+            "    return t5\n" +
+            "block2:\n" +
+            "    t6 = payload t1, ok\n" +
+            "    t7 = copy t6\n" +
+            "    t8 = multiply checked t7, 2\n" +
+            "    t9 = make_variant ok, t8\n" +
+            "    return t9\n" +
+            "\n" +
+            "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = call read(t0)\n" +
+            "    t2 = tag t1\n" +
+            "    t3 = equal t2, 0\n" +
+            "    branch t3, block2, block1\n" +
+            "block1:\n" +
+            "    panic \"! was used on a result that is an error\"\n" +
+            "block2:\n" +
+            "    t4 = payload t1, ok\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = call twice(t0)\n" +
+            "    t8 = tag t6\n" +
+            "    t9 = equal t8, 0\n" +
+            "    branch t9, block5, block3\n" +
+            "block3:\n" +
+            "    t7 = constant 0\n" +
+            "    jump block4\n" +
+            "block4:\n" +
+            "    t11 = add checked t5, t7\n" +
+            "    return t11\n" +
+            "block5:\n" +
+            "    t10 = payload t6, ok\n" +
+            "    t7 = copy t10\n" +
+            "    jump block4"
+    )?
+}
+
+test "patterns test values and ranges, take records apart and try alternatives" {
+    let source =
+        |"
+        | const point = record \{x: int, y: int\}
+        |
+        | const f = (n: int, at: point): int \{
+        |     let \{x, y\} = at
+        |
+        |     match (n) \{
+        |         0 or 1 => x,
+        |         2..10 => y,
+        |         other if other > x => other,
+        |         else => 0
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function f(t0: int, t1: point): int\n" +
+            "block0:\n" +
+            "    t2 = field t1, x\n" +
+            "    t3 = field t1, y\n" +
+            "    t5 = equal t0, 0\n" +
+            "    branch t5, block5, block4\n" +
+            "block1:\n" +
+            "    return t4\n" +
+            "block2:\n" +
+            "    t7 = greater_equal t0, 2\n" +
+            "    branch t7, block8, block7\n" +
+            "block3:\n" +
+            "    t4 = copy t2\n" +
+            "    jump block1\n" +
+            "block4:\n" +
+            "    t6 = equal t0, 1\n" +
+            "    branch t6, block6, block2\n" +
+            "block5:\n" +
+            "    jump block3\n" +
+            "block6:\n" +
+            "    jump block3\n" +
+            "block7:\n" +
+            "    t9 = copy t0\n" +
+            "    t10 = greater t9, t2\n" +
+            "    branch t10, block11, block10\n" +
+            "block8:\n" +
+            "    t8 = less t0, 10\n" +
+            "    branch t8, block9, block7\n" +
+            "block9:\n" +
+            "    t4 = copy t3\n" +
+            "    jump block1\n" +
+            "block10:\n" +
+            "    t4 = constant 0\n" +
+            "    jump block1\n" +
+            "block11:\n" +
+            "    t4 = copy t9\n" +
+            "    jump block1"
     )?
 }
