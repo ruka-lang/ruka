@@ -667,9 +667,16 @@ const fit (var self: lowerer) = (
         return self.call_runtime("box", {self.typed(value, own)}, wanted)
     }
 
-    // A number written in place has no width of its own to widen.
+    // A number written in place has no width of its own to widen. Where one with
+    // a fraction is wanted, it is written as one.
     match (value) {
-        whole(written) => return value,
+        whole(written) => {
+            if (not self.is_float(wanted)) return value
+
+            let sign = if (written.is_negative) "-" else ""
+
+            return self.copied(operand.decimal("{sign}{written.magnitude}"), wanted)
+        },
         else => {}
     }
 
@@ -968,7 +975,7 @@ const lower (var self: lowerer) = (id: node_id): operand {
 const lower_node (var self: lowerer) = (id: node_id): operand {
     match (self.tree.nodes[id]) {
         integer_literal(literal) => self.lower_integer(id, literal),
-        float_literal(literal) => operand.decimal(self.tree.token_text(literal)),
+        float_literal(literal) => self.lower_float(id, literal),
         rune_literal(literal) => self.lower_rune(literal),
         boolean_literal(written) => operand.truth(written),
         name(literal) => self.lower_name(id),
@@ -1011,10 +1018,25 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
 
 /** A whole number that was written. */
 const lower_integer (var self: lowerer) = (id: node_id, literal: token_id): operand {
+    // A whole number written where one with a fraction goes is one with a fraction.
+    if (self.is_float(self.found_types[id])) return self.lower_float(id, literal)
+
     match (check.literal_value(self.tree.token_text(literal))) {
         some(magnitude) => operand.whole({magnitude, is_negative = false}),
         none => self.not_handled(id)
     }
+}
+
+/**
+ * Lowers a number with a fraction, which is put in a temporary of its own. Its
+ * text alone does not say whether it is an `f32` or an `f64`, and the temporary does.
+ */
+const lower_float (var self: lowerer) = (id: node_id, literal: token_id): operand {
+    let own = self.found_types[id]
+
+    if (not self.is_float(own)) return self.not_handled(id)
+
+    self.copied(operand.decimal(self.tree.token_text(literal)), own)
 }
 
 /**
@@ -3728,10 +3750,11 @@ test "a cast becomes the conversion its two types need" {
             "    t15 = copy t14\n" +
             "    t16 = narrow t1\n" +
             "    t17 = copy t16\n" +
-            "    t18 = add checked t2, 0.5\n" +
-            "    t19 = copy t18\n" +
-            "    t20 = equal t3, 97\n" +
-            "    t21 = copy t20\n" +
+            "    t18 = constant 0.5\n" +
+            "    t19 = add checked t2, t18\n" +
+            "    t20 = copy t19\n" +
+            "    t21 = equal t3, 97\n" +
+            "    t22 = copy t21\n" +
             "    return"
     )?
 }

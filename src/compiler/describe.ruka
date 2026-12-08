@@ -15,6 +15,7 @@
  *
  *     t                        a string
  *     i8  u2                   a whole number with a sign or without, of that many bytes
+ *     d8  d4                   a number with a fraction, of that many bytes
  *     b  c  v                  a bool, a rune, void
  *     rpoint 2 x 8 1 y 0 2     a record, its field count, then each field's name,
  *                              offset and entry
@@ -95,6 +96,7 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
         type_kind.character => "c",
         type_kind.nothing => "v",
         pointer(target) => "p",
+        floating(bits) => if (bits == 64) "d8" else "d4",
         integer(parts) => {
             let size = layout.integer_size(parts.bits)
 
@@ -180,8 +182,8 @@ const cannot (var self: describer) = (found: type_id): string {
 
 /**
  * The description of a type, or the type in it that cannot be described yet: a
- * number with a fraction, a function, a whole number of more than 64 bits, or a
- * part that is kept on the heap because it holds its owner.
+ * function, a whole number of more than 64 bits, or a part that is kept on the heap
+ * because it holds its owner.
  */
 const of = (var layouts: layout.t, root: type_id): string!type_id {
     var state: describer = {entries = {}, described = {}, problem = none}
@@ -233,6 +235,8 @@ test "a simple type is one entry" {
         | const c: u64 = 0
         | const d = true
         | const e = 'x'
+        | const g = 1.5
+        | const h: f32 = 1.5
         |"
 
     std.check.equal(described(source, "a"), "000007\nt\n")?
@@ -240,6 +244,8 @@ test "a simple type is one entry" {
     std.check.equal(described(source, "c"), "000007\nu8\n")?
     std.check.equal(described(source, "d"), "000007\nb\n")?
     std.check.equal(described(source, "e"), "000007\nc\n")?
+    std.check.equal(described(source, "g"), "000007\nd8\n")?
+    std.check.equal(described(source, "h"), "000007\nd4\n")?
 }
 
 test "a record names its fields, with where each is and what it is" {
@@ -324,9 +330,9 @@ test "a type that cannot be described yet is named" {
         |"
         | const measure = record \{
         |     name: string,
-        |     amount: f64
+        |     amount: u128
         | \}
         |"
 
-    std.check.equal(described(source, "measure"), "cannot describe f64")?
+    std.check.equal(described(source, "measure"), "cannot describe u128")?
 }

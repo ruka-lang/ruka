@@ -35,6 +35,7 @@ const std = @import("std")
 const arm = @import("arm.ruka")
 const check = @import("check.ruka")
 const describe = @import("describe.ruka")
+const float_bits = @import("float_bits.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
 const names = @import("names.ruka")
@@ -197,6 +198,10 @@ const first: register = 9
 const second: register = 10
 const third: register = 11
 const fourth: register = 12
+
+/** The registers numbers with a fraction are worked on in, which are numbered apart. */
+const float_first: register = 0
+const float_second: register = 1
 
 /**
  * The registers a long copy counts in: where it reads, where it writes, and where
@@ -556,6 +561,7 @@ const emit_stops (var self: emitter) = () {
 const is_scalar (self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
         integer(parts) => true,
+        floating(bits) => true,
         type_kind.boolean => true,
         type_kind.character => true,
         pointer(target) => true,
@@ -574,6 +580,7 @@ const is_scalar (self: emitter) = (found: type_id): bool {
 const is_handled (var self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
         integer(parts) => parts.bits <= 64,
+        floating(bits) => true,
         type_kind.boolean => true,
         type_kind.character => true,
         type_kind.nothing => true,
@@ -638,6 +645,183 @@ const bits_of (self: emitter) = (found: type_id): u8 {
         type_kind.character => 32,
         else => 64
     }
+}
+
+/** Whether a type is a number with a fraction. */
+const is_float (self: emitter) = (found: type_id): bool {
+    match (self.program.types.kind_of(found)) {
+        floating(bits) => true,
+        else => false
+    }
+}
+
+/** Whether a number with a fraction is an `f64`, which fills a register, and not an `f32`. */
+const is_double (self: emitter) = (found: type_id): bool {
+    match (self.program.types.kind_of(found)) {
+        floating(bits) => bits == 64,
+        else => true
+    }
+}
+
+/** Copies the bits in a general register to a register for numbers with a fraction. */
+const to_float (var self: emitter) = (target: register, source: register, held_as: type_id) {
+    self.add(code.float_move({
+        target,
+        source,
+        to_float = true,
+        is_double = self.is_double(held_as)
+    }))
+}
+
+/** Copies the bits of a number with a fraction to a general register. */
+const from_float (var self: emitter) = (target: register, source: register, held_as: type_id) {
+    self.add(code.float_move({
+        target,
+        source,
+        to_float = false,
+        is_double = self.is_double(held_as)
+    }))
+}
+
+/**
+ * Puts a number that is written out in `first`, as the bits of the type it is held
+ * as. An `f32` is made from the `f64` nearest to what was written, when the program
+ * runs.
+ */
+const read_written (var self: emitter) = (written: string, held_as: type_id) {
+    let is_negative = written.len() > 0 and written[0] == '-'
+    let size = float_bits.of(if (is_negative) written[1..written.len()] else written)
+    let sign: u64 = 0x8000000000000000
+
+    self.load_number(if (is_negative) size | sign else size, first)
+
+    if (self.is_double(held_as)) return
+
+    self.to_float(float_first, first, types.float_type)
+    self.add(code.float_resize({target = float_first, source = float_first, to_double = false}))
+    self.from_float(first, float_first, held_as)
+}
+
+/**
+ * Emits arithmetic on two numbers with a fraction, or a comparison of them. Such a
+ * number never stops the program: one too large is infinity, and one divided by
+ * zero is infinity or not a number.
+ */
+const emit_float_binary (var self: emitter) = (
+    target: temporary,
+    what: linear.binary_operation,
+    left: operand,
+    right: operand,
+    worked_on: type_id
+) {
+    let is_double = self.is_double(worked_on)
+
+    self.read(left, first)
+    self.read(right, second)
+    self.to_float(float_first, first, worked_on)
+    self.to_float(float_second, second, worked_on)
+
+    let worked = match (what) {
+        linear.binary_operation.add => some(arm.float_operation.add),
+        linear.binary_operation.subtract => some(arm.float_operation.subtract),
+        linear.binary_operation.multiply => some(arm.float_operation.multiply),
+        linear.binary_operation.divide => some(arm.float_operation.divide),
+        else => none
+    }
+
+    if (some(found) = worked) {
+        self.add(code.float_three({
+            operation = found,
+            target = float_first,
+            left = float_first,
+            right = float_second,
+            is_double
+        }))
+
+        self.from_float(first, float_first, worked_on)
+        self.store(first, target)
+
+        return
+    }
+
+    // A number that is not a number is neither less than, greater than, nor equal
+    // to any other, and these are the conditions that say so.
+    let found = match (what) {
+        linear.binary_operation.equal => condition.equal,
+        linear.binary_operation.not_equal => condition.not_equal,
+        linear.binary_operation.less => condition.negative,
+        linear.binary_operation.less_equal => condition.unsigned_less_equal,
+        linear.binary_operation.greater => condition.signed_greater,
+        linear.binary_operation.greater_equal => condition.signed_greater_equal,
+        else => {
+            self.fail("it works on numbers with a fraction in a way that is not handled yet")
+
+            return
+        }
+    }
+
+    self.add(code.float_compare({left = float_first, right = float_second, is_double}))
+    self.add(code.set({target = first, condition = found}))
+    self.store(first, target)
+}
+
+/**
+ * Emits a change of a number to or from one with a fraction, with the number in
+ * `first`. Any whole number has a nearest number with a fraction, and an `f32` is
+ * an `f64`. A number with a fraction becomes a whole one by dropping its fraction,
+ * and the program stops if what is left does not fit, or if it is not a number.
+ */
+const emit_float_convert (var self: emitter) = (from: type_id, to: type_id) {
+    if (not self.is_float(from)) {
+        self.add(code.float_from_whole({
+            target = float_first,
+            source = first,
+            is_signed = self.is_signed(from),
+            is_double = self.is_double(to)
+        }))
+
+        self.from_float(first, float_first, to)
+
+        return
+    }
+
+    self.to_float(float_first, first, from)
+
+    if (self.is_float(to)) {
+        self.add(code.float_resize({
+            target = float_first,
+            source = float_first,
+            to_double = self.is_double(to)
+        }))
+
+        self.from_float(first, float_first, to)
+
+        return
+    }
+
+    // The processor notes a number that does not fit the register, and that note
+    // is cleared first, so that it is of this change and no other.
+    self.add(code.float_status({held = arm.zero, is_read = false}))
+
+    self.add(code.whole_from_float({
+        target = first,
+        source = float_first,
+        is_signed = self.is_signed(to),
+        is_double = self.is_double(from)
+    }))
+
+    self.add(code.float_status({held = fourth, is_read = true}))
+
+    // The note is the lowest bit, which is moved to the top to be alone.
+    self.add(code.shift_by({
+        operation = operation.shift_left,
+        target = fourth,
+        source = fourth,
+        amount = 63
+    }))
+
+    self.add(code.jump_on_zero({source = fourth, target = self.panic_target(), when_zero = false}))
+    self.check_fits(to)
 }
 
 /** Whether an integer type has a sign. */
@@ -874,7 +1058,11 @@ const put_value (var self: emitter) = (value: operand, to: location, held_as: ty
     if (size == 0) return
 
     if (self.is_scalar(held_as)) {
-        self.read(value, first)
+        match (value) {
+            decimal(written) => self.read_written(written, held_as),
+            else => self.read(value, first)
+        }
+
         self.add(code.store({source = first, base = to.base, offset = to.offset, size}))
 
         return
@@ -1175,6 +1363,7 @@ const emit_call (var self: emitter) = (
     arguments: [..]operand
 ) {
     var next: register = 0
+    var next_float: register = 0
     var passed: u64 = 0
 
     for (one in arguments) {
@@ -1188,6 +1377,17 @@ const emit_call (var self: emitter) = (
         let needed = self.registers_for(held_as)
 
         if (needed == 0) continue
+
+        // A function from outside takes a number with a fraction in the registers
+        // for those, which are counted apart. The program's own take the bits of
+        // one in a general register, like any other number.
+        if (how == reached.outside and self.is_float(held_as)) {
+            self.read(one, first)
+            self.to_float(next_float, first, held_as)
+            next_float = next_float + 1
+
+            continue
+        }
 
         // An argument that no register is left for goes through the working
         // registers to the bottom of the frame, where the callee looks for it.
@@ -1264,6 +1464,12 @@ const emit_call (var self: emitter) = (
     }
 
     if (self.is_scalar(given)) {
+        // A function from outside gives a number with a fraction in the first of
+        // the registers for those.
+        if (how == reached.outside and self.is_float(given)) {
+            self.from_float(0, 0, given)
+        }
+
         self.store(0, kept)
 
         return
@@ -2093,6 +2299,12 @@ const emit_binary (var self: emitter) = (
         if (is_comparison(what)) self.type_between(left, right, types.int_type)
         else self.current.temporaries[target]
 
+    if (self.is_float(worked_on)) {
+        self.emit_float_binary(target, what, left, right, worked_on)
+
+        return
+    }
+
     let is_signed = self.is_signed(worked_on)
     let is_checked = mode == linear.overflow.checked
     let is_whole_register = self.bits_of(worked_on) > 32
@@ -2278,6 +2490,17 @@ const emit_unary (var self: emitter) = (
 
     match (what) {
         linear.unary_operation.negate => {
+            if (self.is_float(worked_on)) {
+                let is_double = self.is_double(worked_on)
+
+                self.to_float(float_first, first, worked_on)
+                self.add(code.float_negate({target = float_first, source = float_first, is_double}))
+                self.from_float(first, float_first, worked_on)
+                self.store(first, target)
+
+                return
+            }
+
             if (not self.is_signed(worked_on)) {
                 self.fail("it negates a number that has no sign, which is not handled yet")
 
@@ -2319,12 +2542,20 @@ const emit_convert (var self: emitter) = (
 ) {
     let to = self.current.temporaries[target]
 
+    // A number that is written out is a whole one.
     let from = match (source) {
         held(found) => self.current.temporaries[found],
-        else => to
+        else => if (self.is_float(to)) types.int_type else to
     }
 
     self.read(source, first)
+
+    if (self.is_float(from) or self.is_float(to)) {
+        self.emit_float_convert(from, to)
+        self.store(first, target)
+
+        return
+    }
 
     match (what) {
         linear.conversion.widen => {},
@@ -2918,11 +3149,11 @@ test "a call passes its arguments in registers" {
 test "a function that uses what emitting does not handle is reported" {
     std.check.equal(
         emitted(
-            "const f = (half: f32): int \{\n    1\n\}\n\n" +
-                "const g = (n: f64): f64 \{\n    n\n\}"
+            "const f = (long: i128): int \{\n    1\n\}\n\n" +
+                "const g = (n: u128): u128 \{\n    n\n\}"
         ),
-        "error: f is not emitted: it uses a value of type f32, which is not handled yet\n" +
-            "error: g is not emitted: it gives a value of type f64, which is not handled yet"
+        "error: f is not emitted: it uses a value of type i128, which is not handled yet\n" +
+            "error: g is not emitted: it gives a value of type u128, which is not handled yet"
     )?
 }
 
@@ -4376,7 +4607,7 @@ test "a function as a value is the address of its code, and is called through it
 test "a survey says which functions cannot be built, and what each calls" {
     let source =
         |"
-        | const half = (n: f64): f64 \{
+        | const half = (n: u128): u128 \{
         |     n
         | \}
         |
@@ -4394,11 +4625,174 @@ test "a survey says which functions cannot be built, and what each calls" {
 
     std.check.equal(
         found.problems[0],
-        some("it gives a value of type f64, which is not handled yet")
+        some("it gives a value of type u128, which is not handled yet")
     )?
 
     std.check.equal(found.problems[1], none)?
     std.check.equal(found.calls[1].len(), 0)?
     std.check.equal(found.problems[2], none)?
     std.check.equal(found.calls[2], {1, 1})?
+}
+
+test "numbers with a fraction are worked on in their own registers, from the bits in a slot" {
+    let source =
+        |"
+        | const f = (a: f64, b: f32): bool \{
+        |     let sum = a * 1.5 - a / 3
+        |     let half: f32 = -b + 0.5
+        |
+        |     sum < a
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #80\n" +
+            "    str x0, [sp]\n" +
+            "    str w1, [sp, #56]\n" +
+            "L0:\n" +
+            "    movz x9, #16376, lsl #48\n" +
+            "    str x9, [sp, #8]\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    fmov d0, x9\n" +
+            "    fmov d1, x10\n" +
+            "    fmul d0, d0, d1\n" +
+            "    fmov x9, d0\n" +
+            "    str x9, [sp, #16]\n" +
+            "    movz x9, #16392, lsl #48\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    fmov d0, x9\n" +
+            "    fmov d1, x10\n" +
+            "    fdiv d0, d0, d1\n" +
+            "    fmov x9, d0\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    ldr x10, [sp, #32]\n" +
+            "    fmov d0, x9\n" +
+            "    fmov d1, x10\n" +
+            "    fsub d0, d0, d1\n" +
+            "    fmov x9, d0\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x9, [sp, #40]\n" +
+            "    str x9, [sp, #48]\n" +
+            "    ldr w9, [sp, #56]\n" +
+            "    fmov s0, w9\n" +
+            "    fneg s0, s0\n" +
+            "    fmov w9, s0\n" +
+            "    str w9, [sp, #60]\n" +
+            "    movz x9, #16352, lsl #48\n" +
+            "    fmov d0, x9\n" +
+            "    fcvt s0, d0\n" +
+            "    fmov w9, s0\n" +
+            "    str w9, [sp, #64]\n" +
+            "    ldr w9, [sp, #60]\n" +
+            "    ldr w10, [sp, #64]\n" +
+            "    fmov s0, w9\n" +
+            "    fmov s1, w10\n" +
+            "    fadd s0, s0, s1\n" +
+            "    fmov w9, s0\n" +
+            "    str w9, [sp, #68]\n" +
+            "    ldr w9, [sp, #68]\n" +
+            "    str w9, [sp, #72]\n" +
+            "    ldr x9, [sp, #48]\n" +
+            "    ldr x10, [sp]\n" +
+            "    fmov d0, x9\n" +
+            "    fmov d1, x10\n" +
+            "    fcmp d0, d1\n" +
+            "    cset x9, mi\n" +
+            "    strb w9, [sp, #76]\n" +
+            "    ldrb w0, [sp, #76]\n" +
+            "    add sp, sp, #80\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "a number changes between whole and with a fraction, and stops the program if it cannot" {
+    let source =
+        |"
+        | const f = (n: int, small: u8, x: f64, y: f32): u8 \{
+        |     let a: f64 = @cast(n)
+        |     let b: f32 = @cast(small)
+        |     let c: f64 = y
+        |     let d: f32 = @cast(x)
+        |     let e: int = @cast(y)
+        |
+        |     @cast(x)
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #96\n" +
+            "    str x0, [sp]\n" +
+            "    strb w1, [sp, #84]\n" +
+            "    str x2, [sp, #8]\n" +
+            "    str w3, [sp, #64]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp]\n" +
+            "    scvtf d0, x9\n" +
+            "    fmov x9, d0\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldrb w9, [sp, #84]\n" +
+            "    ucvtf s0, x9\n" +
+            "    fmov w9, s0\n" +
+            "    str w9, [sp, #68]\n" +
+            "    ldr w9, [sp, #68]\n" +
+            "    str w9, [sp, #72]\n" +
+            "    ldr w9, [sp, #64]\n" +
+            "    fmov s0, w9\n" +
+            "    fcvt d0, s0\n" +
+            "    fmov x9, d0\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    fmov d0, x9\n" +
+            "    fcvt s0, d0\n" +
+            "    fmov w9, s0\n" +
+            "    str w9, [sp, #76]\n" +
+            "    ldr w9, [sp, #76]\n" +
+            "    str w9, [sp, #80]\n" +
+            "    ldr w9, [sp, #64]\n" +
+            "    fmov s0, w9\n" +
+            "    msr fpsr, xzr\n" +
+            "    fcvtzs x9, s0\n" +
+            "    mrs x12, fpsr\n" +
+            "    lsl x12, x12, #63\n" +
+            "    cbnz x12, L1\n" +
+            "    str x9, [sp, #48]\n" +
+            "    ldr x9, [sp, #48]\n" +
+            "    str x9, [sp, #56]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    fmov d0, x9\n" +
+            "    msr fpsr, xzr\n" +
+            "    fcvtzu x9, d0\n" +
+            "    mrs x12, fpsr\n" +
+            "    lsl x12, x12, #63\n" +
+            "    cbnz x12, L1\n" +
+            "    orr x12, xzr, x9\n" +
+            "    lsl x12, x12, #56\n" +
+            "    lsr x12, x12, #56\n" +
+            "    cmp x9, x12\n" +
+            "    b.ne L1\n" +
+            "    strb w9, [sp, #85]\n" +
+            "    ldrb w0, [sp, #85]\n" +
+            "    add sp, sp, #96\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1"
+    )?
 }

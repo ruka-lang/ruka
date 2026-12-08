@@ -40,7 +40,9 @@ const condition = variant {
     unsigned_greater,
     unsigned_greater_equal,
     /** A signed result did not fit. */
-    overflowed
+    overflowed,
+    /** The result was below zero, which is how a lesser number with a fraction compares. */
+    negative
 }
 
 /** What an instruction of three registers does with the two it reads. */
@@ -65,6 +67,14 @@ const operation = variant {
     signed_high,
     /** The upper 64 bits of an unsigned product. */
     unsigned_high
+}
+
+/** What is worked out from two numbers with a fraction. */
+const float_operation = variant {
+    add,
+    subtract,
+    multiply,
+    divide
 }
 
 /** A place in a function that a branch goes to, numbered within the function. */
@@ -191,6 +201,63 @@ const code = variant {
     },
     /** Calls the function whose address a register holds. */
     call_register: register,
+    /**
+     * Copies the bits of a number with a fraction between a general register and
+     * one of the registers such numbers are worked on in. `is_double` says the
+     * number is an `f64`, in a whole register, and not an `f32`, in half of one.
+     */
+    float_move: record {
+        target: register,
+        source: register,
+        to_float: bool,
+        is_double: bool
+    },
+    float_three: record {
+        operation: float_operation,
+        target: register,
+        left: register,
+        right: register,
+        is_double: bool
+    },
+    float_negate: record {
+        target: register,
+        source: register,
+        is_double: bool
+    },
+    /** Sets the flags from two numbers with a fraction. */
+    float_compare: record {
+        left: register,
+        right: register,
+        is_double: bool
+    },
+    /** Changes an `f32` to the `f64` it is, or an `f64` to the nearest `f32`. */
+    float_resize: record {
+        target: register,
+        source: register,
+        to_double: bool
+    },
+    /** The number with a fraction nearest to the whole number in a general register. */
+    float_from_whole: record {
+        target: register,
+        source: register,
+        is_signed: bool,
+        is_double: bool
+    },
+    /**
+     * A number with its fraction dropped, in a general register. One that does not
+     * fit the register is noted in the status the next instruction reads.
+     */
+    whole_from_float: record {
+        target: register,
+        source: register,
+        is_signed: bool,
+        is_double: bool
+    },
+    /** Reads what went wrong in work on numbers with a fraction, or writes it. */
+    float_status: record {
+        held: register,
+        is_read: bool
+    },
     /** Shifts a register by a fixed number of bits, under 64. */
     shift_by: record {
         operation: operation,
@@ -242,7 +309,8 @@ const print_condition = (found: condition): string {
         condition.unsigned_less_equal => "ls",
         condition.unsigned_greater => "hi",
         condition.unsigned_greater_equal => "hs",
-        condition.overflowed => "vs"
+        condition.overflowed => "vs",
+        condition.negative => "mi"
     }
 }
 
@@ -361,6 +429,54 @@ const print = (found: code): string {
         outside_address(parts) =>
             "ldr x{parts.target}, [x{parts.target}, {parts.name}@GOTPAGEOFF]",
         call_register(target) => "blr x{target}",
+        float_move(parts) => {
+            let fraction_number = if (parts.to_float) parts.target else parts.source
+            let whole_number = if (parts.to_float) parts.source else parts.target
+            let fraction = "{float_letter(parts.is_double)}{fraction_number}"
+            let whole = "{if (parts.is_double) "x" else "w"}{whole_number}"
+
+            if (parts.to_float) "fmov {fraction}, {whole}" else "fmov {whole}, {fraction}"
+        },
+        float_three(parts) => {
+            let letter = float_letter(parts.is_double)
+
+            let word = match (parts.operation) {
+                float_operation.add => "fadd",
+                float_operation.subtract => "fsub",
+                float_operation.multiply => "fmul",
+                float_operation.divide => "fdiv"
+            }
+
+            "{word} {letter}{parts.target}, {letter}{parts.left}, {letter}{parts.right}"
+        },
+        float_negate(parts) => {
+            let letter = float_letter(parts.is_double)
+
+            "fneg {letter}{parts.target}, {letter}{parts.source}"
+        },
+        float_compare(parts) => {
+            let letter = float_letter(parts.is_double)
+
+            "fcmp {letter}{parts.left}, {letter}{parts.right}"
+        },
+        float_resize(parts) => {
+            if (parts.to_double) "fcvt d{parts.target}, s{parts.source}"
+            else "fcvt s{parts.target}, d{parts.source}"
+        },
+        float_from_whole(parts) => {
+            let word = if (parts.is_signed) "scvtf" else "ucvtf"
+
+            "{word} {float_letter(parts.is_double)}{parts.target}, x{parts.source}"
+        },
+        whole_from_float(parts) => {
+            let word = if (parts.is_signed) "fcvtzs" else "fcvtzu"
+
+            "{word} x{parts.target}, {float_letter(parts.is_double)}{parts.source}"
+        },
+        float_status(parts) => {
+            if (parts.is_read) "mrs {print_register(parts.held)}, fpsr"
+            else "msr fpsr, {print_register(parts.held)}"
+        },
         text_page(parts) => "adrp x{parts.target}, text{parts.text}@PAGE",
         text_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, text{parts.text}@PAGEOFF",
@@ -392,6 +508,16 @@ const print = (found: code): string {
     }
 }
 
+/** The letter a register for numbers with a fraction is written with, by its size. */
+const float_letter = (is_double: bool): string {
+    if (is_double) "d" else "s"
+}
+
+/** The bit that says an instruction works on an `f64`, where it goes in the instruction. */
+const double_bit = (is_double: bool): u32 {
+    if (is_double) 0x00400000 else 0
+}
+
 /** The four bits a condition is encoded as. */
 const condition_bits = (found: condition): u32 {
     match (found) {
@@ -399,6 +525,7 @@ const condition_bits = (found: condition): u32 {
         condition.not_equal => 1,
         condition.unsigned_greater_equal => 2,
         condition.unsigned_less => 3,
+        condition.negative => 4,
         condition.overflowed => 6,
         condition.unsigned_greater => 8,
         condition.unsigned_less_equal => 9,
@@ -597,6 +724,67 @@ const encode = (found: code, distance: int): u32 {
 
             0xF9400000 | (within << 10) | (target << 5) | target
         },
+        float_move(parts) => {
+            let base: u32 = if (parts.is_double) 0x9E660000 else 0x1E260000
+            let direction: u32 = if (parts.to_float) 0x00010000 else 0
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            base | direction | (source << 5) | target
+        },
+        float_three(parts) => {
+            let base: u32 = match (parts.operation) {
+                float_operation.add => 0x1E202800,
+                float_operation.subtract => 0x1E203800,
+                float_operation.multiply => 0x1E200800,
+                float_operation.divide => 0x1E201800
+            }
+
+            let target: u32 = parts.target
+            let left: u32 = parts.left
+            let right: u32 = parts.right
+
+            base | double_bit(parts.is_double) | (right << 16) | (left << 5) | target
+        },
+        float_negate(parts) => {
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            0x1E214000 | double_bit(parts.is_double) | (source << 5) | target
+        },
+        float_compare(parts) => {
+            let left: u32 = parts.left
+            let right: u32 = parts.right
+
+            0x1E202000 | double_bit(parts.is_double) | (right << 16) | (left << 5)
+        },
+        float_resize(parts) => {
+            let base: u32 = if (parts.to_double) 0x1E22C000 else 0x1E624000
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            base | (source << 5) | target
+        },
+        float_from_whole(parts) => {
+            let base: u32 = if (parts.is_signed) 0x9E220000 else 0x9E230000
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            base | double_bit(parts.is_double) | (source << 5) | target
+        },
+        whole_from_float(parts) => {
+            let base: u32 = if (parts.is_signed) 0x9E380000 else 0x9E390000
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            base | double_bit(parts.is_double) | (source << 5) | target
+        },
+        float_status(parts) => {
+            let base: u32 = if (parts.is_read) 0xD53B4420 else 0xD51B4420
+            let held: u32 = parts.held
+
+            base | held
+        },
         call_register(target) => {
             let from: u32 = target
 
@@ -655,6 +843,37 @@ test "an instruction is printed as it is written in assembly" {
     )?
 
     std.check.equal(print(code.call("_main")), "bl _main")?
+}
+
+/** An instruction of three registers for numbers with a fraction, for the tests below. */
+private of_float = (
+    what: float_operation,
+    target: register,
+    left: register,
+    right: register,
+    is_double: bool
+): code {
+    code.float_three({operation = what, target, left, right, is_double})
+}
+
+/** A change from a whole number, for the tests below. */
+private of_from_whole = (
+    target: register,
+    source: register,
+    is_signed: bool,
+    is_double: bool
+): code {
+    code.float_from_whole({target, source, is_signed, is_double})
+}
+
+/** A change to a whole number, for the tests below. */
+private of_to_whole = (
+    target: register,
+    source: register,
+    is_signed: bool,
+    is_double: bool
+): code {
+    code.whole_from_float({target, source, is_signed, is_double})
 }
 
 /** An instruction of three registers, for the tests below. */
@@ -933,4 +1152,77 @@ test "the address of a function is counted from the instruction that takes it" {
     std.check.equal(encode(found, 2), 0x10000049)?
     std.check.equal(encode(found, -1), 0x10FFFFE9)?
     std.check.equal(print(found), "adr x9, _double")?
+}
+
+test "numbers with a fraction are worked on in registers of their own" {
+    let to_float = code.float_move({target = 0, source = 9, to_float = true, is_double = true})
+    let to_whole = code.float_move({target = 9, source = 0, to_float = false, is_double = true})
+    let narrow = code.float_move({target = 2, source = 11, to_float = true, is_double = false})
+    let back = code.float_move({target = 12, source = 3, to_float = false, is_double = false})
+
+    std.check.equal(encode(to_float, 0), 0x9E670120)?
+    std.check.equal(encode(to_whole, 0), 0x9E660009)?
+    std.check.equal(encode(narrow, 0), 0x1E270162)?
+    std.check.equal(encode(back, 0), 0x1E26006C)?
+    std.check.equal(print(to_float), "fmov d0, x9")?
+    std.check.equal(print(to_whole), "fmov x9, d0")?
+    std.check.equal(print(narrow), "fmov s2, w11")?
+    std.check.equal(print(back), "fmov w12, s3")?
+
+    std.check.equal(encode(of_float(float_operation.add, 0, 0, 1, true), 0), 0x1E612800)?
+    std.check.equal(encode(of_float(float_operation.subtract, 0, 0, 1, true), 0), 0x1E613800)?
+    std.check.equal(encode(of_float(float_operation.multiply, 2, 0, 1, true), 0), 0x1E610802)?
+    std.check.equal(encode(of_float(float_operation.divide, 0, 3, 1, true), 0), 0x1E611860)?
+    std.check.equal(encode(of_float(float_operation.add, 0, 0, 1, false), 0), 0x1E212800)?
+    std.check.equal(encode(of_float(float_operation.divide, 1, 2, 3, false), 0), 0x1E231841)?
+    std.check.equal(print(of_float(float_operation.multiply, 2, 0, 1, true)), "fmul d2, d0, d1")?
+    std.check.equal(print(of_float(float_operation.divide, 1, 2, 3, false)), "fdiv s1, s2, s3")?
+
+    let negate = code.float_negate({target = 0, source = 1, is_double = true})
+    let narrow_negate = code.float_negate({target = 2, source = 3, is_double = false})
+
+    std.check.equal(encode(negate, 0), 0x1E614020)?
+    std.check.equal(encode(narrow_negate, 0), 0x1E214062)?
+    std.check.equal(print(negate), "fneg d0, d1")?
+
+    let compare = code.float_compare({left = 0, right = 1, is_double = true})
+    let narrow_compare = code.float_compare({left = 2, right = 3, is_double = false})
+
+    std.check.equal(encode(compare, 0), 0x1E612000)?
+    std.check.equal(encode(narrow_compare, 0), 0x1E232040)?
+    std.check.equal(print(narrow_compare), "fcmp s2, s3")?
+
+    // A number that is less sets the flag for a negative answer.
+    std.check.equal(encode(code.set({target = 9, condition = condition.negative}), 0), 0x9A9F57E9)?
+    std.check.equal(print(code.set({target = 9, condition = condition.negative})), "cset x9, mi")?
+}
+
+test "a number is changed between whole and with a fraction, and between the two sizes" {
+    let widen = code.float_resize({target = 0, source = 1, to_double = true})
+    let shorten = code.float_resize({target = 2, source = 3, to_double = false})
+
+    std.check.equal(encode(widen, 0), 0x1E22C020)?
+    std.check.equal(encode(shorten, 0), 0x1E624062)?
+    std.check.equal(print(widen), "fcvt d0, s1")?
+    std.check.equal(print(shorten), "fcvt s2, d3")?
+
+    std.check.equal(encode(of_from_whole(0, 9, true, true), 0), 0x9E620120)?
+    std.check.equal(encode(of_from_whole(1, 10, false, true), 0), 0x9E630141)?
+    std.check.equal(encode(of_from_whole(0, 9, true, false), 0), 0x9E220120)?
+    std.check.equal(encode(of_from_whole(1, 10, false, false), 0), 0x9E230141)?
+    std.check.equal(print(of_from_whole(0, 9, true, true)), "scvtf d0, x9")?
+    std.check.equal(print(of_from_whole(1, 10, false, false)), "ucvtf s1, x10")?
+
+    std.check.equal(encode(of_to_whole(9, 0, true, true), 0), 0x9E780009)?
+    std.check.equal(encode(of_to_whole(10, 1, false, true), 0), 0x9E79002A)?
+    std.check.equal(encode(of_to_whole(9, 0, true, false), 0), 0x9E380009)?
+    std.check.equal(encode(of_to_whole(10, 1, false, false), 0), 0x9E39002A)?
+    std.check.equal(print(of_to_whole(9, 0, true, true)), "fcvtzs x9, d0")?
+    std.check.equal(print(of_to_whole(10, 1, false, false)), "fcvtzu x10, s1")?
+
+    // What went wrong in such a change is kept in a register of the processor's.
+    std.check.equal(encode(code.float_status({held = 9, is_read = true}), 0), 0xD53B4429)?
+    std.check.equal(encode(code.float_status({held = zero, is_read = false}), 0), 0xD51B443F)?
+    std.check.equal(print(code.float_status({held = 9, is_read = true})), "mrs x9, fpsr")?
+    std.check.equal(print(code.float_status({held = zero, is_read = false})), "msr fpsr, xzr")?
 }

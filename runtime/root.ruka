@@ -44,6 +44,16 @@ const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
 const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
 const system_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
+
+/**
+ * The first digits of a number, as text that ends with a zero, with where its point
+ * goes and whether it is below zero. The text is the library's, and is written over
+ * by the next call.
+ */
+const system_digits: (f64, i32, raw.ptr(i32), raw.ptr(i32)) -> raw.ptr(u8) = raw.extern("ecvt")
+
+/** The number a text that ends with a zero is the digits of. */
+const system_number: (raw.ptr(u8), ?raw.ptr(u8)) -> f64 = raw.extern("strtod")
 const system_fork: () -> i32 = raw.extern("fork")
 const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
 const system_duplicate: (i32, i32) -> i32 = raw.extern("dup2")
@@ -401,6 +411,82 @@ const show_items = (
     append(out, "\}")
 }
 
+/** The largest number an `f64` holds. Only infinity is above it. */
+const largest_float = 1.7976931348623157e308
+
+/** How many digits are always enough to tell one `f64` from every other. */
+const most_digits = 17
+
+/** `count` zeros. */
+const zeros = (count: int): string {
+    var made = ""
+
+    for (place in 0..count) {
+        made = made + "0"
+    }
+
+    made
+}
+
+/**
+ * A number with a fraction as text: the fewest digits that are this number and no
+ * other, with a point in them. A whole one ends in `.0`, and one that would need a
+ * long row of zeros is written with an exponent, as `1e+21` and `1.5e-7`.
+ */
+const text_of_float = (value: f64): string {
+    // Only what is not a number differs from itself.
+    if (value != value) return "nan"
+
+    let is_negative = value < 0.0
+    let size = if (is_negative) -value else value
+    let sign = if (is_negative) "-" else ""
+
+    if (size > largest_float) return sign + "inf"
+    if (size == 0.0) return "0.0"
+
+    // The digits are asked for one more at a time, until reading them back gives
+    // the same number.
+    var digits = ""
+    var point: i32 = 0
+    var below: i32 = 0
+
+    for (count in 1..=most_digits) {
+        let asked: i32 = @cast(count)
+        let found = system_digits(size, asked, raw.address_of(var point), raw.address_of(var below))
+        let kept = new_builder()
+
+        append(kept, text_from_c(found))
+        digits = built(kept)
+
+        let written = c_text("0." + digits + "e" + text_of_signed(point))
+
+        if (system_number(written, none) == size) break
+    }
+
+    let count = digits.len()
+    let whole: int = point
+
+    // The digits are `0.digits` times ten to the power of `whole`.
+    if (whole >= count and whole <= 21) {
+        return sign + digits + zeros(whole - count) + ".0"
+    }
+
+    if (whole > 0 and whole <= 21) {
+        return sign + digits[0..whole] + "." + digits[whole..count]
+    }
+
+    if (whole > -6 and whole <= 0) {
+        return sign + "0." + zeros(-whole) + digits
+    }
+
+    let power = whole - 1
+    let rest = if (count > 1) "." + digits[1..count] else ""
+    let direction = if (power < 0) "-" else "+"
+    let amount = if (power < 0) -power else power
+
+    sign + digits[0..1] + rest + "e" + direction + text_of_signed(amount)
+}
+
 /**
  * Adds the value at an address as the text that printing it shows. `entry` is the
  * entry of the description that says what the value is. Inside an array, a record
@@ -437,6 +523,20 @@ const show = (
             append(out, text_of_signed(signed_at(value, size)))
         } else {
             append(out, text_of_unsigned(unsigned_at(value, size)))
+        }
+
+        return
+    }
+
+    if (kind == 'd') {
+        let size: int = description.offset(place).value - 48
+
+        if (size == 8) {
+            append(out, text_of_float(value.cast(raw.ptr(f64)).value))
+        } else {
+            let narrow = value.cast(raw.ptr(f32)).value
+
+            append(out, text_of_float(narrow))
         }
 
         return

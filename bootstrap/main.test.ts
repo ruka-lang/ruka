@@ -226,7 +226,8 @@ test("the tool builds a file into a program in .ruka/build", () => {
 			const ran = spawnSync(program, [], { encoding: "utf8", timeout: 10_000 });
 
 			expect(ran.stdout).toBe(
-				'the answer is 42\nhalves {first = 20, second = some("twenty")}\n'
+				'the answer is 42\nhalves {first = 20, second = some("twenty")}\n' +
+					"0.30000000000000004 0.3333333432674408 5.25 109 1e+21 -1.5e-7\n"
 			);
 			expect(ran.status).toBe(42);
 		}
@@ -254,8 +255,8 @@ test("the tool builds the tests of a folder into a program that reports them", (
 		'    std.check.equal("three", "four")?',
 		"}",
 		"",
-		'test "a half" {',
-		"    let half = 0.5",
+		'test "a long number" {',
+		"    let long: u128 = 1",
 		"}",
 		"",
 		'test "past the end" {',
@@ -289,8 +290,8 @@ test("the tool builds the tests of a folder into a program that reports them", (
 					`    FAIL  ${"a wrong sum".padEnd(40)}  0.0 ms`,
 					'          expected "four", found "three"',
 					"          tests/sums.ruka:8",
-					"    FAIL  a half",
-					"          not built: it uses a value of type f64, which is not handled yet",
+					"    FAIL  a long number",
+					"          not built: it uses a value of type u128, which is not handled yet",
 					"          tests/sums.ruka:11",
 					`    FAIL  ${"past the end".padEnd(40)}  0.0 ms`,
 					"          panic: an index is outside the array or string it is used on",
@@ -314,7 +315,7 @@ test("the tool says what it cannot build yet", () => {
 	const result = capture(["run", tool, "--", "build", built]);
 
 	expect(result.errors).toBe(
-		`${built}: main is not built: it uses a value of type f64, which is not handled yet`
+		`${built}: main is not built: it uses a value of type u128, which is not handled yet`
 	);
 	expect(result.exitCode).toBe(1);
 });
