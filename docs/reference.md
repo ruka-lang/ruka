@@ -1334,6 +1334,19 @@ let line = lines.next() or return
 let value = parse(s) catch continue
 ```
 
+For the same reason a function that gives `never` goes where a function with the same parameters that gives any type is wanted: whoever calls it waits for a value that never comes, so is never given a wrong one. The reverse does not hold, and no other result type is exchanged for another.
+
+```ruka
+const run = (work: () -> void) {
+    work()
+}
+
+// the function given is a () -> never
+run(() {
+    @panic("stop")
+})
+```
+
 ### Unwrapping
 
 Postfix `!` unwraps an option or result and panics on `none` or `err`: `opt!`, `res!`.
@@ -1737,7 +1750,7 @@ The **standard library** is the package `std`. It is imported like any other pac
 const std = @import("std")
 ```
 
-It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
+It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.json`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
 
 ### Files, streams, and the process
 
@@ -1754,6 +1767,9 @@ The parts of `std` that reach outside the program:
 | `std.files.list(path)` | `[..]std.files.entry!std.files.error` | what a folder holds, in the order of the names; an `entry` is a `name` and whether it `is_folder`. What its folders hold is not listed |
 | `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
 | `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `@print` and `@println` do |
+| `std.console.input` | `std.console.source` | standard input |
+| `source.read_line()` | `?string` | the next line, without the `\n` or `\r\n` that ends it; `none` when there is nothing more to read |
+| `source.read_bytes(count)` | `[..]u8` | the next `count` bytes; fewer only when there are no more |
 | `std.process.arguments()` | `[]string` | what follows the program's name on the command line |
 | `std.process.path()` | `string` | the full path of the file the running program was started from |
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
@@ -1788,6 +1804,47 @@ const main = (): !void {
 ```
 
 A program that ends by reaching the end of `main` exits with code 0. Files that are read or written in pieces, through a handle that is opened and closed, are a later addition.
+
+### JSON
+
+`std.json` turns JSON text into a value and a value into JSON text:
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.json.decode(text)` | `std.json.value!std.json.error` | the value a JSON text says; an `error` is a `message` and the `place`, the byte of the text it is at |
+| `std.json.encode(found)` | `string` | a value as JSON text, with no blanks in it |
+| `found.get(name)` | `?std.json.value` | the member of an object with that name; `none` when there is none, or the value is not an object |
+
+```ruka
+const value = variant {
+    null,
+    boolean: bool,
+    number: float,
+    text: string,
+    list: [..]value,
+    object: [..]member
+}
+
+const member = record {
+    name: string,
+    value: value
+}
+```
+
+An object keeps its members in the order they are written. A whole number is written with no fraction, and a number JSON cannot say, an infinity or not a number, is written as `null`.
+
+```ruka
+const name_of = (text: string): ?string {
+    let found = std.json.decode(text) catch (why) {
+        return none
+    }
+
+    match (found.get("name")?) {
+        text(name) => some(name),
+        else => none
+    }
+}
+```
 
 ## Extensions
 
