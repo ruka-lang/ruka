@@ -164,6 +164,10 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
+**Not used until a new seed is published**, because the seed `seed-1` builds the first stage and compiles these wrongly without saying so:
+
+- `==` and `!=` on a value that is not a number, a boolean, a rune, a string or `none`, such as `known != some(true)`. The tool that the seed builds then crashes. The pull request check builds from the seed, so it finds such a use; a build that starts from a newer `bin/ruka` does not.
+
 **Not used until the compiler has them:**
 
 - compile-time functions over types, so no generics written in Ruka and no `std.map`
