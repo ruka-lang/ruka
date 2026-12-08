@@ -208,7 +208,7 @@ const copy_end: register = 15
 const most_copied_singly: u64 = 64
 
 /** How many arguments are passed in registers. */
-const register_arguments = 8
+const register_arguments: register = 8
 
 /** The register a caller passes the address of a large result in. */
 const result_address: register = 8
@@ -627,7 +627,8 @@ const place_slots (var self: emitter) = () {
 
     if (self.problem != none) return
 
-    var offset: u64 = 0
+    // The arguments its calls pass on the stack are at the bottom of the frame.
+    var offset: u64 = self.room_for_passing()
 
     if (self.is_by_address(self.current.result)) {
         self.result_slot = offset
@@ -733,7 +734,9 @@ const source_of (var self: emitter) = (value: operand): location {
     match (value) {
         held(found) => self.slot_of(found),
         else => {
-            self.fail("it reads a value that emitting does not handle yet")
+            let written = linear.print_operand(value)
+
+            self.fail("it reads the value {written} from memory, where it was never put")
 
             {base = arm.stack, offset = 0}
         }
@@ -892,7 +895,11 @@ const read (var self: emitter) = (value: operand, target: register) {
             self.load_number(bits, target)
         },
         truth(written) => self.load_number(if (written) 1 else 0, target),
-        else => self.fail("it reads a value that emitting does not handle yet")
+        else => {
+            let written = linear.print_operand(value)
+
+            self.fail("it reads the value {written}, which emitting does not handle yet")
+        }
     }
 }
 
@@ -972,12 +979,71 @@ const registers_for (var self: emitter) = (found: type_id): register {
 }
 
 /**
+ * How far above where a frame starts the first argument passed on the stack is:
+ * past the caller's frame pointer and the address to return to.
+ */
+const above_frame: u64 = 16
+
+/**
+ * How many bytes of arguments a call passes on the stack: those of each argument
+ * from the first that no register is left for.
+ */
+const passed_on_stack (var self: emitter) = (arguments: [..]operand): u64 {
+    var next: register = 0
+    var passed: u64 = 0
+
+    for (one in arguments) {
+        let held_as = match (one) {
+            held(found) => self.current.temporaries[found],
+            operand.nothing => continue,
+            else => types.int_type
+        }
+
+        let needed = self.registers_for(held_as)
+
+        if (next + needed > register_arguments) {
+            next = register_arguments
+            passed = passed + needed * layout.word
+        } else {
+            next = next + needed
+        }
+    }
+
+    passed
+}
+
+/**
+ * How many bytes at the bottom of the frame are kept for the arguments the
+ * function's calls pass on the stack: as many as the call that passes most.
+ */
+const room_for_passing (var self: emitter) = (): u64 {
+    var most: u64 = 0
+
+    for (found in self.current.blocks) {
+        for (one in found.instructions) {
+            let passed: u64 = match (one) {
+                call(parts) => self.passed_on_stack(parts.arguments),
+                call_value(parts) => self.passed_on_stack(parts.arguments),
+                else => 0
+            }
+
+            if (passed > most) {
+                most = passed
+            }
+        }
+    }
+
+    layout.rounded(most, 16)
+}
+
+/**
  * Stores the arguments in their parameters' slots. They arrive in registers, and
  * the callee keeps its own copy of one that was passed by its address, so that
  * changing it does not change the caller's.
  */
 const take_arguments (var self: emitter) = () {
     var next: register = 0
+    var passed: u64 = 0
 
     if (self.is_by_address(self.current.result)) {
         self.store_word(result_address, {base = arm.stack, offset = self.result_slot})
@@ -989,27 +1055,41 @@ const take_arguments (var self: emitter) = () {
 
         if (needed == 0) continue
 
-        if (next + needed > register_arguments) {
-            self.fail("it takes more arguments than registers hold, which is not handled yet")
+        var low = next
+        var high = next + 1
 
-            return
+        // An argument that no register was left for is above the frame, where the
+        // caller put it, and is brought into the working registers first.
+        if (next + needed > register_arguments) {
+            let from: location = {base = arm.frame, offset = above_frame + passed}
+
+            low = first
+            high = second
+            next = register_arguments
+            passed = passed + needed * layout.word
+
+            self.load_word(from, low)
+
+            if (needed == 2) {
+                self.load_word(further(from, layout.word), high)
+            }
+        } else {
+            next = next + needed
         }
 
         let to = self.slot_of(place)
 
         if (self.is_scalar(held_as)) {
-            self.store(next, place)
+            self.store(low, place)
         } else if (self.is_by_address(held_as)) {
-            self.copy_bytes({base = next, offset = 0}, to, self.layouts.of(held_as).size)
+            self.copy_bytes({base = low, offset = 0}, to, self.layouts.of(held_as).size)
         } else {
-            self.store_word(next, to)
+            self.store_word(low, to)
 
             if (needed == 2) {
-                self.store_word(next + 1, further(to, layout.word))
+                self.store_word(high, further(to, layout.word))
             }
         }
-
-        next = next + needed
     }
 }
 
@@ -1048,6 +1128,7 @@ const emit_call (var self: emitter) = (
     arguments: [..]operand
 ) {
     var next: register = 0
+    var passed: u64 = 0
 
     for (one in arguments) {
         let held_as = match (one) {
@@ -1061,29 +1142,48 @@ const emit_call (var self: emitter) = (
 
         if (needed == 0) continue
 
-        if (next + needed > register_arguments) {
-            self.fail("it passes more arguments than registers hold, which is not handled yet")
+        // An argument that no register is left for goes through the working
+        // registers to the bottom of the frame, where the callee looks for it.
+        let is_passed = next + needed > register_arguments
+        let low = if (is_passed) first else next
+        let high = if (is_passed) second else next + 1
+
+        if (is_passed and how == reached.outside) {
+            self.fail("it passes a function from outside more arguments than registers hold")
 
             return
         }
 
         if (self.is_scalar(held_as)) {
-            self.read(one, next)
+            self.read(one, low)
         } else if (self.is_by_address(held_as)) {
             let from = self.source_of(one)
 
-            self.add(code.address({target = next, base = from.base, offset = from.offset}))
+            self.add(code.address({target = low, base = from.base, offset = from.offset}))
         } else {
             let from = self.source_of(one)
 
-            self.load_word(from, next)
+            self.load_word(from, low)
 
             if (needed == 2) {
-                self.load_word(further(from, layout.word), next + 1)
+                self.load_word(further(from, layout.word), high)
             }
         }
 
-        next = next + needed
+        if (not is_passed) {
+            next = next + needed
+
+            continue
+        }
+
+        self.store_word(low, {base = arm.stack, offset = passed})
+
+        if (needed == 2) {
+            self.store_word(high, {base = arm.stack, offset = passed + layout.word})
+        }
+
+        next = register_arguments
+        passed = passed + needed * layout.word
     }
 
     if (self.is_by_address(given)) {
@@ -1175,7 +1275,11 @@ const start_of (var self: emitter) = (source: operand, target: register) {
     let found = match (source) {
         held(holder) => holder,
         else => {
-            self.fail("it reads a value that emitting does not handle yet")
+            let written = linear.print_operand(source)
+
+            self.fail(
+                "it reads the value {written} as an array or a string, to reach an item of it"
+            )
 
             return
         }
@@ -1206,7 +1310,9 @@ const length_into (var self: emitter) = (source: operand, target: register) {
     let found = match (source) {
         held(holder) => holder,
         else => {
-            self.fail("it reads a value that emitting does not handle yet")
+            let written = linear.print_operand(source)
+
+            self.fail("it reads the value {written} as an array or a string, to take its length")
 
             return
         }
@@ -3244,7 +3350,7 @@ test "a method that changes self writes through its address" {
     )?
 }
 
-test "a field kept on the heap and more arguments than registers are reported" {
+test "a field kept on the heap is reported" {
     std.check.equal(
         emitted(
             "const node = record \{\n" +
@@ -3254,15 +3360,117 @@ test "a field kept on the heap and more arguments than registers are reported" {
                 "\n" +
                 "const f = (found: node): int \{\n" +
                 "    found.value\n" +
-                "\}\n" +
-                "\n" +
-                "const g = (a: int, b: int, c: int, d: int, e: ?int, f: ?int, h: ?int): int \{\n" +
-                "    a\n" +
                 "\}"
         ),
-        "error: f is not emitted: it uses a value of type node, which is not handled yet\n" +
-            "error: g is not emitted: it takes more arguments than registers hold, " +
-            "which is not handled yet"
+        "error: f is not emitted: it uses a value of type node, which is not handled yet"
+    )?
+}
+
+test "an argument that no register is left for is passed on the stack" {
+    let source =
+        |"
+        | const last = (a: int, b: int, c: int, d: int, e: ?int, f: ?int, g: ?int, h: u8): int \{
+        |     let low: int = h
+        |
+        |     (g or 0) + low
+        | \}
+        |
+        | const main = (): int \{
+        |     last(1, 2, 3, 4, none, none, some(40), 2)
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_last:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #128\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "    str x2, [sp, #16]\n" +
+            "    str x3, [sp, #24]\n" +
+            "    str x4, [sp, #32]\n" +
+            "    str x5, [sp, #40]\n" +
+            "    str x6, [sp, #48]\n" +
+            "    str x7, [sp, #56]\n" +
+            "    ldr x9, [x29, #16]\n" +
+            "    ldr x10, [x29, #24]\n" +
+            "    str x9, [sp, #64]\n" +
+            "    str x10, [sp, #72]\n" +
+            "    ldr x9, [x29, #32]\n" +
+            "    strb w9, [sp, #120]\n" +
+            "L0:\n" +
+            "    ldrb w9, [sp, #120]\n" +
+            "    str x9, [sp, #80]\n" +
+            "    ldr x9, [sp, #80]\n" +
+            "    str x9, [sp, #88]\n" +
+            "    ldrb w9, [sp, #64]\n" +
+            "    strb w9, [sp, #121]\n" +
+            "    ldrb w9, [sp, #121]\n" +
+            "    movz x10, #1\n" +
+            "    cmp x9, x10\n" +
+            "    cset x9, eq\n" +
+            "    strb w9, [sp, #122]\n" +
+            "    ldrb w9, [sp, #122]\n" +
+            "    cbz x9, L1\n" +
+            "    b L3\n" +
+            "L1:\n" +
+            "    movz x9, #0\n" +
+            "    str x9, [sp, #96]\n" +
+            "    b L2\n" +
+            "L2:\n" +
+            "    ldr x9, [sp, #96]\n" +
+            "    ldr x10, [sp, #88]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L4\n" +
+            "    str x9, [sp, #112]\n" +
+            "    ldr x0, [sp, #112]\n" +
+            "    add sp, sp, #128\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L3:\n" +
+            "    ldr x9, [sp, #72]\n" +
+            "    str x9, [sp, #104]\n" +
+            "    ldr x9, [sp, #104]\n" +
+            "    str x9, [sp, #96]\n" +
+            "    b L2\n" +
+            "L4:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "_main:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #96\n" +
+            "L0:\n" +
+            "    movz x9, #0\n" +
+            "    strb w9, [sp, #32]\n" +
+            "    movz x9, #0\n" +
+            "    strb w9, [sp, #48]\n" +
+            "    movz x9, #1\n" +
+            "    strb w9, [sp, #64]\n" +
+            "    movz x9, #40\n" +
+            "    str x9, [sp, #72]\n" +
+            "    movz x0, #1\n" +
+            "    movz x1, #2\n" +
+            "    movz x2, #3\n" +
+            "    movz x3, #4\n" +
+            "    ldr x4, [sp, #32]\n" +
+            "    ldr x5, [sp, #40]\n" +
+            "    ldr x6, [sp, #48]\n" +
+            "    ldr x7, [sp, #56]\n" +
+            "    ldr x9, [sp, #64]\n" +
+            "    ldr x10, [sp, #72]\n" +
+            "    str x9, [sp]\n" +
+            "    str x10, [sp, #8]\n" +
+            "    movz x9, #2\n" +
+            "    str x9, [sp, #16]\n" +
+            "    bl _last\n" +
+            "    str x0, [sp, #80]\n" +
+            "    ldr x0, [sp, #80]\n" +
+            "    add sp, sp, #96\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
     )?
 }
 

@@ -3165,9 +3165,15 @@ const lower_while (var self: lowerer) = (head: node_id, body: node_id): operand 
 
 /** Lowers `return`, with the value it gives if it has one. */
 const lower_return (var self: lowerer) = (value: ?node_id): operand {
+    // Where the function gives a result that holds nothing, `return` alone is `ok`.
+    let gives_ok = match (self.store.kind_of(self.result_type)) {
+        result(parts) => parts.value == types.void_type,
+        else => false
+    }
+
     let given = match (value) {
         some(found) => self.lower(found),
-        none => operand.nothing
+        none => if (gives_ok) self.make(self.result_type, 0, operand.nothing) else operand.nothing
     }
 
     self.leave(instruction.give(given))
@@ -4666,5 +4672,31 @@ test "raw.items of a view or of an array that grows is the address of its first 
             "    t4 = item_address t1, 0\n" +
             "    t5 = copy t4\n" +
             "    return"
+    )?
+}
+
+test "a return with no value, where a result of nothing is given, gives ok" {
+    let source =
+        |"
+        | const f = (n: int): void!string \{
+        |     if (n > 5) return
+        |
+        |     err("small")
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(t0: int): void!string\n" +
+            "block0:\n" +
+            "    t1 = greater t0, 5\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    t2 = make_variant ok\n" +
+            "    return t2\n" +
+            "block2:\n" +
+            "    t3 = string \"small\"\n" +
+            "    t4 = make_variant err, t3\n" +
+            "    return t4"
     )?
 }
