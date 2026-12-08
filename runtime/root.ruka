@@ -57,6 +57,9 @@ const system_digits: (f64, i32, raw.ptr(i32), raw.ptr(i32)) -> raw.ptr(u8) = raw
 
 /** The number a text that ends with a zero is the digits of. */
 const system_number: (raw.ptr(u8), ?raw.ptr(u8)) -> f64 = raw.extern("strtod")
+
+/** One number with a fraction to the power of another. */
+const system_power: (f64, f64) -> f64 = raw.extern("pow")
 const system_fork: () -> i32 = raw.extern("fork")
 const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
 const system_duplicate: (i32, i32) -> i32 = raw.extern("dup2")
@@ -993,6 +996,60 @@ const trim = (text: string): string {
     }
 
     text[from..to]
+}
+
+/**
+ * A whole number to a power. Each step squares the number, so a large power of 0,
+ * 1 or -1 takes no longer than a small one, and an answer that 64 bits do not hold
+ * panics as any product does.
+ */
+const power_signed = (base: i64, exponent: i64): i64 {
+    if (exponent < 0) panic("a whole number cannot be raised to a negative power")
+
+    var answer: i64 = 1
+    var factor = base
+    var left = exponent
+
+    while (left > 0) {
+        if (left % 2 == 1) {
+            answer = answer * factor
+        }
+
+        left = left / 2
+
+        // The last square is never used, and may be one that does not fit.
+        if (left > 0) {
+            factor = factor * factor
+        }
+    }
+
+    answer
+}
+
+/** A whole number without a sign to a power, worked out as `power_signed` does. */
+const power_unsigned = (base: u64, exponent: u64): u64 {
+    var answer: u64 = 1
+    var factor = base
+    var left = exponent
+
+    while (left > 0) {
+        if (left % 2 == 1) {
+            answer = answer * factor
+        }
+
+        left = left / 2
+
+        if (left > 0) {
+            factor = factor * factor
+        }
+    }
+
+    answer
+}
+
+/** A number with a fraction to a power. */
+const power_float = (base: f64, exponent: f64): f64 {
+    system_power(base, exponent)
 }
 
 /** A number without its sign. The least number of all has none that fits, and panics. */
