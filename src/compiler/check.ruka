@@ -71,7 +71,12 @@ const declaration = record {
      * For a name taken out of a value by a pattern at the top of a file, as `half`
      * is in `const \{half\} = @import("math.ruka")`: the declaration of that value.
      */
-    whole: ?declaration_id
+    whole: ?declaration_id,
+    /**
+     * The name it has in the value it was taken out of, which is its own unless the
+     * pattern gives it another: `start_limit` for `start` in `\{start_limit as start\}`.
+     */
+    part: name_id
 }
 
 /**
@@ -975,7 +980,8 @@ const declare (var self: checker) = (
         state = if (is_file_level) progress.waiting else progress.done,
         file = self.current,
         is_private = false,
-        whole = none
+        whole = none,
+        part = self.store.names.intern(text)
     })
 
     let id: declaration_id = @cast(self.declarations.len() - 1)
@@ -1101,7 +1107,8 @@ const declare_parts (var self: checker) = (
         state = progress.waiting,
         file = self.current,
         is_private = true,
-        whole = none
+        whole = none,
+        part = self.store.names.intern("")
     })
 
     let whole: declaration_id = @cast(self.declarations.len() - 1)
@@ -1109,7 +1116,22 @@ const declare_parts (var self: checker) = (
     self.file_level.push(whole)
 
     for (one in self.tree.children(items)) {
-        let name = match (self.tree.nodes[one]) {
+        // `part as name` takes the part under another name.
+        var name_node = one
+        var part: ?token_id = none
+
+        match (self.tree.nodes[one]) {
+            as_pattern(found) => match (self.tree.nodes[found.left]) {
+                bind_pattern(left) => {
+                    name_node = found.right
+                    part = some(left.name)
+                },
+                else => {}
+            },
+            else => {}
+        }
+
+        let name = match (self.tree.nodes[name_node]) {
             bind_pattern(found) => found.name,
             else => {
                 self.not_handled(one)
@@ -1118,10 +1140,14 @@ const declare_parts (var self: checker) = (
             }
         }
 
-        match (self.declare_at_top(source, one, name)) {
+        match (self.declare_at_top(source, name_node, name)) {
             some(made) => {
                 self.declarations[made].is_private = is_private
                 self.declarations[made].whole = some(whole)
+
+                if (some(taken) = part) {
+                    self.declarations[made].part = self.store.names.intern(self.text_of(taken))
+                }
             },
             none => {}
         }
@@ -1203,7 +1229,7 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
     self.declarations[id].state = progress.checking
 
     let name_node = self.declarations[id].name_node
-    let name = self.declarations[id].name
+    let name = self.declarations[id].part
     let text = self.store.names.text(name)
     let whole_type = self.resolve(self.type_of_declaration(name_node, whole))
 

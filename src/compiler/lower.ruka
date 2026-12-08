@@ -2513,12 +2513,26 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             operand.held(target)
         },
         index(parts) => {
-            if (not self.is_through_address(id)) return self.not_handled(id)
-
             let element = match (self.element_of(self.node_types[parts.target])) {
                 some(found) => found,
                 none => return self.not_handled(id)
             }
+
+            // A fixed array holds its items itself, so an item is where the array is.
+            match (self.store.kind_of(self.node_types[parts.target])) {
+                fixed_array(shape) => {
+                    let source = self.lower_address(parts.target)
+                    let place = self.lower(parts.index)
+                    let length = operand.whole({magnitude = shape.length, is_negative = false})
+
+                    self.add(instruction.check_index({index = place, length}))
+
+                    return self.item_address(source, place, element)
+                },
+                else => {}
+            }
+
+            if (not self.is_through_address(id)) return self.not_handled(id)
 
             let source = self.lower(parts.target)
             let place = self.lower(parts.index)
@@ -2550,9 +2564,135 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
     }
 }
 
+/** Whether every parameter a function is written with is a plain one, with no qualifier. */
+const has_plain_parameters (self: lowerer) = (declared: declaration_id): bool {
+    let found = self.declarations[declared]
+    let home = self.files[found.file].tree
+
+    let written = match (home.nodes[found.node]) {
+        declaration(parts) => parts,
+        else => return false
+    }
+
+    let parameters = match (home.nodes[written.value]) {
+        function_literal(parts) => parts.parameters,
+        else => return false
+    }
+
+    for (one in home.children(parameters)) {
+        match (home.nodes[one]) {
+            parameter(shape) => {
+                if (shape.qualifiers != 0) return false
+            },
+            else => return false
+        }
+    }
+
+    true
+}
+
+/**
+ * Lowers `value.method` where it is read and not called: a function that takes
+ * what the method takes after `self`, and carries a copy of the value in a cell.
+ * It is a function of its own, written here straight in the linear form: it reads
+ * the value it carries and calls the method with it in front.
+ */
+const lower_method_value (var self: lowerer) = (
+    id: node_id,
+    target: node_id,
+    declared: declaration_id,
+    own: check.member
+): operand {
+    let made_type = self.found_types[id]
+
+    let shape = match (self.store.kind_of(made_type)) {
+        function(found) => found,
+        else => return self.not_handled(id)
+    }
+
+    let callee = match (self.function_of[declared]) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    // A method that changes the value would change the copy, not the value.
+    if (own.changes_self or not self.has_plain_parameters(declared)) return self.not_handled(id)
+
+    let cell_type = self.store.add(type_kind.pointer(own.owner))
+    var temporaries: [..]type_id = {}
+    var arguments: [..]operand = {}
+
+    for (one in self.store.parameters_of(shape.parameters)) {
+        temporaries.push(one)
+    }
+
+    let count: u32 = @cast(temporaries.len())
+    let cell: temporary = count
+    let receiver: temporary = count + 1
+
+    temporaries.push(cell_type)
+    temporaries.push(own.owner)
+    arguments.push(operand.held(receiver))
+
+    for (place in 0..count) {
+        arguments.push(operand.held(place))
+    }
+
+    var steps: [..]instruction = {
+        instruction.environment(cell),
+        instruction.load({target = receiver, source = operand.held(cell)})
+    }
+
+    if (self.gives_value(shape.result)) {
+        let answer: temporary = count + 2
+
+        temporaries.push(shape.result)
+        steps.push(instruction.call({target = some(answer), callee, arguments}))
+        steps.push(instruction.give(operand.held(answer)))
+    } else {
+        steps.push(instruction.call({target = none, callee, arguments}))
+        steps.push(instruction.give(operand.nothing))
+    }
+
+    let made: function_id = @cast(self.functions.len())
+
+    self.homes.push(self.file)
+    self.starts.push(self.tree.spans[id].start)
+
+    self.functions.push({
+        name = "function{made}",
+        is_test = false,
+        parameter_count = count,
+        temporaries,
+        result = shape.result,
+        blocks = {{instructions = steps}}
+    })
+
+    let captured = self.cell_of(self.typed(self.lower(target), own.owner), own.owner)
+    let held = self.new_temporary(made_type)
+
+    self.add(instruction.function_value({target = held, callee = made, captured}))
+
+    operand.held(held)
+}
+
 /** Lowers `target.name` where it reads a field of a record. */
 const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: token_id): operand {
     let owner = self.node_types[target]
+
+    // A method that is read and not called is a function that keeps the value.
+    if (some(found) = self.references[id]) {
+        if (some(place) = self.member_of[found]) {
+            let is_through_type = match (self.store.kind_of(owner)) {
+                meta(inner) => true,
+                else => false
+            }
+
+            if (self.members[place].takes_self and not is_through_type) {
+                return self.lower_method_value(id, target, found, self.members[place])
+            }
+        }
+    }
 
     let is_record = match (self.store.kind_of(owner)) {
         record_of(place) => true,
@@ -2780,6 +2920,8 @@ const lower_binary (var self: lowerer) = (
     if (kind == token_kind.keyword_and) return self.lower_short_circuit(id, left, right, true)
     if (kind == token_kind.keyword_or) return self.lower_short_circuit(id, left, right, false)
 
+    if (kind == token_kind.star_star) return self.lower_power(id, left, right)
+
     var mode = overflow.checked
 
     let operation = match (kind) {
@@ -2910,6 +3052,37 @@ const lower_binary (var self: lowerer) = (
     }))
 
     operand.held(target)
+}
+
+/**
+ * Lowers `left ** right`, which the runtime works out in 64 bits. A whole number
+ * is then narrowed to its own type, which panics when the answer does not fit.
+ */
+const lower_power (var self: lowerer) = (id: node_id, left: node_id, right: node_id): operand {
+    let own = self.found_types[id]
+    let base = self.fit(left, self.lower(left), self.node_types[left], own)
+    let exponent = self.fit(right, self.lower(right), self.node_types[right], own)
+
+    if (own == types.float_type) {
+        let given: [..]operand = {self.typed(base, own), self.typed(exponent, own)}
+
+        return self.call_runtime("power_float", given, own)
+    }
+
+    if (not self.is_integer(own) or self.bits_of(own) > 64) return self.not_handled(id)
+
+    let is_signed = self.is_signed(own)
+    let wide = self.store.integer(64, is_signed)
+
+    let given: [..]operand = {
+        self.resized(self.typed(base, own), linear.conversion.widen, wide),
+        self.resized(self.typed(exponent, own), linear.conversion.widen, wide)
+    }
+
+    let name = if (is_signed) "power_signed" else "power_unsigned"
+    let found = self.call_runtime(name, given, wide)
+
+    self.resized(found, linear.conversion.narrow, own)
 }
 
 /**
@@ -3581,7 +3754,7 @@ const aliased (self: lowerer) = (id: declaration_id): declaration_id {
         let is_it =
             candidate.file == home and
             candidate.is_file_level and
-            candidate.name == declared.name and
+            candidate.name == declared.part and
             self.member_of[place] == none
 
         if (is_it) return @cast(place)
