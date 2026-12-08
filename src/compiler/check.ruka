@@ -217,6 +217,8 @@ const checker = record {
     literals: [..]pending_literal,
     /** The tags and values the arms of the match being checked have handled. */
     covered: [..]name_id,
+    /** The whole numbers the arms of the match being checked have handled. */
+    spans: [..]span,
     /** The tests of the file, which are checked after its declarations. */
     tests: [..]node_id,
     /** The methods and the associated functions and constants of the file's types. */
@@ -358,6 +360,7 @@ const new_checker = (files: []load.source_file): checker {
         origins = {},
         literals = {},
         covered = {},
+        spans = {},
         tests = first.tests,
         members = {},
         unattached = first.unattached,
@@ -2618,6 +2621,16 @@ const check_cast (var self: checker) = (
     // A variant with tag values is stored as its backing type.
     if (self.is_backing_of(from, to) or self.is_backing_of(to, from)) return target
 
+    // A number that is written out is of the backing type when it is cast to the variant.
+    match (self.store.kind_of(to)) {
+        variant_of(place) => {
+            if (some(stored) = self.store.variants[place].backing) {
+                if (self.is_numeric(found) and self.unify(found, stored)) return target
+            }
+        },
+        else => {}
+    }
+
     // The casts between records, and between a type and its copies, are not handled.
     match (self.store.kind_of(from)) {
         record_of(place) => return self.not_handled(id),
@@ -3394,6 +3407,9 @@ const backing_type (var self: checker) = (written: ?node_id): ?type_id {
 const build_tags (var self: checker) = (written: node_range, backing: ?type_id): [..]types.tag {
     var tags: [..]types.tag = {}
 
+    // A tag that is given no value has the one after the tag before it.
+    var next_value: i64 = 0
+
     for (id in self.tree.children(written)) {
         let parts = match (self.tree.nodes[id]) {
             tag_definition(found) => found,
@@ -3429,9 +3445,21 @@ const build_tags (var self: checker) = (written: node_range, backing: ?type_id):
             none => types.void_type
         }
 
+        var tag_value = next_value
+
         if (some(value) = parts.value) {
             if (some(stored) = backing) {
                 self.check(value, expectation.exactly(stored))
+
+                // Only a number that is written out is followed.
+                match (self.written_whole(value)) {
+                    some(found) => {
+                        tag_value = found
+                    },
+                    none => {
+                        self.not_handled(value)
+                    }
+                }
             } else {
                 self.fail_with_help(
                     value,
@@ -3441,7 +3469,22 @@ const build_tags (var self: checker) = (written: node_range, backing: ?type_id):
             }
         }
 
-        tags.push({name, payload})
+        if (backing != none) {
+            for (earlier in tags) {
+                if (earlier.value == tag_value) {
+                    let other = self.store.names.text(earlier.name)
+
+                    self.fail_with_help(
+                        id,
+                        "the tags {other} and {text} have the same value, {tag_value}",
+                        "give each tag a value of its own, so that a cast can tell them apart"
+                    )
+                }
+            }
+        }
+
+        next_value = tag_value + 1
+        tags.push({name, payload, value = tag_value})
     }
 
     tags
@@ -3659,6 +3702,180 @@ const check_errdefer (var self: checker) = (
     types.void_type
 }
 
+/**
+ * The whole numbers one arm of a match handles: those from `from` to `to`, or all
+ * of those below or above when it is open at that end.
+ */
+const span = record {
+    from: i64,
+    to: i64,
+    is_open_below: bool,
+    is_open_above: bool
+}
+
+/**
+ * The whole number written at a node, with a minus sign or without, when it is one
+ * that 64 bits with a sign hold.
+ */
+const written_whole (self: checker) = (id: node_id): ?i64 {
+    let most: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+    match (self.tree.nodes[id]) {
+        integer_literal(literal) => {
+            let value = literal_value(self.text_of(literal))?
+
+            if (value > most) return none
+
+            let found: i64 = @cast(value)
+
+            some(found)
+        },
+        unary(parts) => {
+            if (self.text_of(parts.operator) != "-") return none
+
+            let inner = self.written_whole(parts.operand)?
+
+            some(0 - inner)
+        },
+        else => none
+    }
+}
+
+/**
+ * Notes the whole numbers a pattern at the top of an arm handles, when its ends
+ * are written out. An end that is worked out is one the checker cannot follow, so
+ * the pattern then counts for nothing.
+ */
+const note_span (var self: checker) = (from: ?node_id, to: ?node_id, is_inclusive: bool) {
+    var low: i64 = 0
+    var high: i64 = 0
+
+    if (some(written) = from) {
+        low = match (self.written_whole(written)) {
+            some(found) => found,
+            none => return
+        }
+    }
+
+    if (some(written) = to) {
+        high = match (self.written_whole(written)) {
+            some(found) => found,
+            none => return
+        }
+
+        // A range that stops short of its end handles one number fewer.
+        if (not is_inclusive) {
+            high = high - 1
+        }
+    }
+
+    self.spans.push({
+        from = low,
+        to = high,
+        is_open_below = from == none,
+        is_open_above = to == none
+    })
+}
+
+/** Whether the spans noted since `spans_before` handle every number of an integer type. */
+const spans_cover (self: checker) = (subject_type: type_id, spans_before: int): bool {
+    let parts = match (self.store.kind_of(subject_type)) {
+        integer(found) => found,
+        else => return false
+    }
+
+    if (parts.bits > 64) return false
+
+    // The most a type without a sign holds in 64 bits is past what is counted
+    // here, so only an arm that is open above reaches it.
+    let is_past_count = parts.bits == 64 and not parts.is_signed
+    let one: i64 = 1
+    let top_bit: i64 = if (parts.is_signed) parts.bits - 1 else parts.bits
+    let limit: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+    var least: i64 = 0
+    var most = limit
+
+    if (top_bit < 63) {
+        most = (one << top_bit) - 1
+    }
+
+    if (parts.is_signed) {
+        least = 0 - most - 1
+    }
+
+    // `next` is the least number not yet known to be handled.
+    var next = least
+
+    for (round in spans_before..self.spans.len() + 1) {
+        var moved = false
+
+        for (place in spans_before..self.spans.len()) {
+            let found = self.spans[place]
+            let starts = found.is_open_below or found.from <= next
+            let reaches = found.is_open_above or found.to >= next
+
+            if (not starts or not reaches) continue
+
+            if (found.is_open_above) return true
+            if (found.to >= most) return not is_past_count
+
+            next = found.to + 1
+            moved = true
+        }
+
+        if (not moved) return false
+    }
+
+    false
+}
+
+/**
+ * Checks a pattern in braces against an array, whose items it takes in order. An
+ * item of a fixed array is there for sure, so more patterns than items is a
+ * mistake. An array of any other kind may be shorter than the pattern, so each of
+ * its items is taken as an option, which is `none` past the end.
+ */
+const check_array_pattern (var self: checker) = (
+    id: node_id,
+    qualifier: ?token_id,
+    items: node_range,
+    element: type_id,
+    length: ?u64,
+    is_mutable: bool
+): bool {
+    var makes_var = is_mutable
+
+    if (some(word) = qualifier) {
+        makes_var = makes_var or self.text_of(word) == "var"
+    }
+
+    let written = self.tree.children(items)
+
+    if (some(count) = length) {
+        let asked: u64 = @cast(written.len())
+
+        if (asked > count) {
+            self.fail_with_help(
+                id,
+                "this pattern takes {asked} items, but the array has {count}",
+                "take as many items as the array has, or fewer"
+            )
+        }
+    }
+
+    let item_type = if (length == none) self.store.add(type_kind.option(element)) else element
+    var always_matches = true
+
+    for (one in written) {
+        if (not self.check_pattern(one, item_type, makes_var, false)) {
+            always_matches = false
+        }
+    }
+
+    always_matches
+}
+
 /** Checks a `match`: each arm against the value, and that the arms handle every value. */
 const check_match (var self: checker) = (
     subject: node_id,
@@ -3675,6 +3892,7 @@ const check_match (var self: checker) = (
 
     let branch_wanted = self.branch_expectation(wanted)
     let covered_before = self.covered.len()
+    let spans_before = self.spans.len()
     var handles_everything = false
     var found = types.never_type
 
@@ -3686,6 +3904,7 @@ const check_match (var self: checker) = (
 
         let depth = self.visible.len()
         let covered_at = self.covered.len()
+        let spans_at = self.spans.len()
         var always_matches = true
 
         if (some(pattern) = parts.pattern) {
@@ -3700,6 +3919,7 @@ const check_match (var self: checker) = (
             always_matches = false
 
             while (self.covered.len() > covered_at) self.covered.pop()
+            while (self.spans.len() > spans_at) self.spans.pop()
         }
 
         if (always_matches) {
@@ -3718,11 +3938,12 @@ const check_match (var self: checker) = (
         }
     }
 
-    if (not handles_everything) {
+    if (not handles_everything and not self.spans_cover(subject_type, spans_before)) {
         self.check_exhaustive(subject, subject_type, covered_before)
     }
 
     while (self.covered.len() > covered_before) self.covered.pop()
+    while (self.spans.len() > spans_before) self.spans.pop()
 
     if (wanted == expectation.discarded) return types.void_type
 
@@ -3822,7 +4043,10 @@ const check_pattern (var self: checker) = (
                 boolean_literal(written) => {
                     if (is_top) self.covered.push(self.store.names.intern(if (written) "true" else "false"))
                 },
-                else => {}
+                else => {
+                    // One number is a span that starts and ends at it.
+                    if (is_top) self.note_span(some(value), some(value), true)
+                }
             }
 
             false
@@ -3835,6 +4059,8 @@ const check_pattern (var self: checker) = (
             if (some(to) = parts.to) {
                 self.check(to, expectation.exactly(target))
             }
+
+            if (is_top) self.note_span(parts.from, parts.to, parts.is_inclusive)
 
             false
         },
@@ -4003,6 +4229,17 @@ const check_record_pattern (var self: checker) = (
 ): bool {
     match (self.store.kind_of(target)) {
         record_of(place) => {},
+        fixed_array(parts) => {
+            let length = some(parts.length)
+
+            return self.check_array_pattern(id, qualifier, items, parts.element, length, is_mutable)
+        },
+        dynamic_array(element) => {
+            return self.check_array_pattern(id, qualifier, items, element, none, is_mutable)
+        },
+        view(element) => {
+            return self.check_array_pattern(id, qualifier, items, element, none, is_mutable)
+        },
         else => {
             if (target != types.unknown_type) {
                 self.not_handled(id)
@@ -7754,6 +7991,78 @@ test "a method named through its type takes its value first" {
         messages(source + "\nconst g = (): int \{\n    point.sum(1)\n\}"),
         "this function takes 2 arguments, but 1 was given\n" +
             "expected a point, found a number\n"
+    )?
+}
+
+test "ranges and numbers that leave no whole number out are a whole match" {
+    let source =
+        |"
+        | const sign = (number: int): int \{
+        |     match (number) \{
+        |         ..0 => -1,
+        |         0 => 0,
+        |         1.. => 1
+        |     \}
+        | \}
+        |
+        | const size = (byte: u8): int \{
+        |     match (byte) \{
+        |         128..=255 => 2,
+        |         0..100 => 0,
+        |         100 or 101..128 => 1
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(
+            "const f = (n: int): int \{\n    match (n) \{\n        ..0 => 1,\n" +
+                "        1.. => 2\n    \}\n\}"
+        ),
+        "this match does not handle every int\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (n: u8): int \{\n    match (n) \{\n        0..255 => 1\n    \}\n\}"),
+        "this match does not handle every u8\n"
+    )?
+
+    std.check.equal(
+        messages(
+            "const f = (n: int): int \{\n    match (n) \{\n        ..0 if n > -5 => 1,\n" +
+                "        0.. => 2\n    \}\n\}"
+        ),
+        "this match does not handle every int\n"
+    )?
+}
+
+test "an array is taken apart in order, and a tag has a number of its own" {
+    let source =
+        |"
+        | const level = variant(u8) \{low = 10, middle, high\}
+        |
+        | const f = (colour: [3]u8, numbers: [..]int): ?int \{
+        |     let \{red, green\} = colour
+        |     let \{first, second\} = numbers
+        |     let made: level = @cast(11)
+        |     let stored: u8 = @cast(made)
+        |
+        |     second
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = (colour: [2]u8) \{\n    let \{a, b, c\} = colour\n\}"),
+        "this pattern takes 3 items, but the array has 2\n"
+    )?
+
+    std.check.equal(
+        messages("const level = variant(u8) \{low = 1, middle = 0, high\}"),
+        "the tags low and high have the same value, 1\n"
     )?
 }
 

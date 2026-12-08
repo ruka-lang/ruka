@@ -30,6 +30,20 @@ const expression = variant {
     negate: expression
 }
 
+/** One number of a chain, and the rest of the chain after it. */
+const link = record {
+    value: int,
+    next: ?link
+}
+
+/** The numbers of a chain added up. */
+const chain_total = (first: link): int {
+    match (first.next) {
+        some(rest) => first.value + chain_total(rest),
+        none => first.value
+    }
+}
+
 /** The area of `outline`, with pi taken as three. */
 const area = (outline: shape): f64 {
     match (outline) {
@@ -188,3 +202,59 @@ test "whole values compare field by field and item by item" {
     std.check.equal(point {x = 1.0, y = 2.0} == point {x = 1.0, y = 2.0}, true)?
     std.check.equal({1, 2, 3} == {1, 2}, false)?
 }
+
+test "values that hold other values compare all the way down" {
+    let first: shape = rect({w = 2.0, h = 3.0})
+    let second: shape = rect({w = 2.0, h = 4.0})
+    let found: ?point = some({x = 1.0, y = 2.0})
+    let names = {"ada", "grace"}
+
+    std.check.equal(first == first, true)?
+    std.check.equal(first == second, false)?
+    std.check.equal(first != second, true)?
+    std.check.equal(found == some(point {x = 1.0, y = 2.0}), true)?
+    std.check.equal(found == none, false)?
+    std.check.equal(names == {"ada", "grace"}, true)?
+    std.check.equal(names == {"ada", "Grace"}, false)?
+}
+
+test "a tag that is given no number has the one after the tag before it" {
+    const level = variant(u8) {
+        low = 10,
+        middle,
+        high
+    }
+
+    let number: u8 = @cast(level.high)
+    let decoded: level = @cast(11)
+
+    std.check.equal(number, 12)?
+    std.check.equal(decoded, level.middle)?
+}
+
+test "an array pattern takes fewer items than there are, and patterns inside it" {
+    let pairs: [2]point = {{x = 1.0, y = 2.0}, {x = 3.0, y = 4.0}}
+    let numbers = {5, 6, 7}
+
+    let {{x, y}} = pairs
+    let {first, _, third, fourth} = numbers
+
+    std.check.equal(x + y, 3.0)?
+    std.check.equal(first, some(5))?
+    std.check.equal(third, some(7))?
+    std.check.equal(fourth, none)?
+}
+
+test "a record may hold its own type, and a copy of it keeps what it had" {
+    let last: link = {value = 3, next = none}
+    let middle: link = {value = 2, next = some(last)}
+    let first: link = {value = 1, next = some(middle)}
+
+    var short = first
+
+    short.next = none
+
+    std.check.equal(chain_total(first), 6)?
+    std.check.equal(chain_total(short), 1)?
+}
+
