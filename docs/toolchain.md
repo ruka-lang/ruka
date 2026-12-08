@@ -134,11 +134,12 @@ Formatting is not a feature, since the tool has no formatter.
 - **Places are lines and UTF-16 columns** on the wire, which is what editors send, and bytes everywhere inside.
 - **A doc comment is read from the source text** above the declaration, since the scanner drops comments before the tree is made.
 
-Its parts, each a file of `src/lsp/`:
+JSON is read and written with `std.json`: `decode(text)` gives a `value` or an `error` with a message and the byte it is at, `encode(found)` gives the text, and `found.get(name)` finds a member of an object. A `value` is a variant of `null`, `boolean`, `number` (a `float`), `text`, `list` and `object`; an object is an array of `member {name, value}` in the order written, as there is no `std.map` yet.
+
+Its other parts, each a file of `src/lsp/`:
 
 | File | Holds |
 | --- | --- |
-| `json.ruka` | reading and writing JSON. An object is an array of names and values, as there is no `std.map` yet. |
 | `protocol.ruka` | a message's `Content-Length` header and body, and the few messages the server uses |
 | `position.ruka` | a byte in a file to its line and column, and back |
 | `answer.ruka` | scans, parses and checks, then reads the checker's tables for errors, a definition or a hover |
@@ -146,7 +147,7 @@ Its parts, each a file of `src/lsp/`:
 
 The server is tested by giving it whole messages as text. No test starts a process.
 
-**Built so far:** reading standard input (`std.console.input`) and running code in a copy of the program (`std.host.in_copy`).
+**Built so far:** reading standard input (`std.console.input`) and running code in a copy of the program (`std.host.in_copy`), and `std.json`.
 
 ## Repository layout
 
