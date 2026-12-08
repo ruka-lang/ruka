@@ -1,0 +1,833 @@
+/*!
+ * The language server: what it knows of the files an editor has open, and what it
+ * sends back for each message the editor sends.
+ *
+ * `handle` is the whole of it as far as the protocol goes: a message in, the
+ * messages to send out. It reads no input and writes no output, so the tests give
+ * it messages as text. `run` is the loop around it that `ruka lsp` starts.
+ *
+ * A compiled program frees nothing yet, so `run` handles every message in a copy
+ * of the server, which ends when the message is answered. What must last from one
+ * message to the next, the text of the open files, is kept in files of a folder of
+ * the server's own, and the server itself holds nothing that grows.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const raw = @import("raw")
+const answer = @import("answer.ruka")
+const protocol = @import("protocol.ruka")
+const load = @import("../compiler/load.ruka")
+const position = @import("../compiler/position.ruka")
+
+const json = std.json
+
+/** A file an editor has open, and the text the editor holds for it. */
+const document = record {
+    path: string,
+    text: string
+}
+
+/** What the server knows from one message to the next. */
+const t = record {
+    documents: [..]document,
+    /** Whether the editor has asked the server to shut down, which comes before `exit`. */
+    is_stopping: bool,
+    /** The folder that holds `std/` and `runtime/`, with its last `/`. */
+    toolchain: string,
+    /** The paths of the documents this message gave a new text, and of those it closed. */
+    changed: [..]string,
+    closed: [..]string
+}
+
+/** What handling one message gives: what to send, and the exit code if the server is to end. */
+const outcome = record {
+    sent: [..]string,
+    ending: ?int
+}
+
+/** A server that knows of no open file. */
+const new = (toolchain: string): t {
+    {documents = {}, is_stopping = false, toolchain, changed = {}, closed = {}}
+}
+
+/** What a hex digit counts for, or -1 for a byte that is not one. */
+const hex_value = (byte: u8): int {
+    if (byte >= '0' and byte <= '9') return byte - '0'
+    if (byte >= 'a' and byte <= 'f') return byte - 'a' + 10
+    if (byte >= 'A' and byte <= 'F') return byte - 'A' + 10
+
+    -1
+}
+
+/**
+ * The path a `file://` address names. A byte the address writes as `%` and two hex
+ * digits is that byte. An address of another kind is given back as it is.
+ */
+const path_of = (address: string): string {
+    let prefix = "file://"
+
+    if (address.len() < prefix.len() or address[0..prefix.len()] != prefix) return address
+
+    var bytes: [..]u8 = {}
+    var place = prefix.len()
+
+    while (place < address.len()) {
+        let byte = address[place]
+        let is_escape = byte == '%' and place + 2 < address.len() and
+            hex_value(address[place + 1]) >= 0 and hex_value(address[place + 2]) >= 0
+
+        if (is_escape) {
+            bytes.push(@cast(hex_value(address[place + 1]) * 16 + hex_value(address[place + 2])))
+            place = place + 3
+        } else {
+            bytes.push(byte)
+            place = place + 1
+        }
+    }
+
+    raw.text(raw.items(bytes), bytes.len())
+}
+
+/** The `file://` address of a path, with every byte an address cannot hold written as `%XX`. */
+const address_of = (path: string): string {
+    let digits = "0123456789ABCDEF"
+    var bytes: [..]u8 = {}
+
+    for (place in 0..path.len()) {
+        let byte = path[place]
+
+        let is_plain =
+            (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or
+            (byte >= '0' and byte <= '9') or
+            byte == '/' or byte == '-' or byte == '.' or byte == '_' or byte == '~'
+
+        if (is_plain) {
+            bytes.push(byte)
+        } else {
+            let high: int = byte / 16
+            let low: int = byte % 16
+
+            bytes.push('%')
+            bytes.push(digits[high])
+            bytes.push(digits[low])
+        }
+    }
+
+    "file://" + raw.text(raw.items(bytes), bytes.len())
+}
+
+/**
+ * The file on disk that the compiler's name for a file stands for: a file of `std`
+ * or of the runtime is in the toolchain's folder, and any other is its own path.
+ */
+const real_path = (toolchain: string, path: string): string {
+    if (path.len() > 4 and path[0..4] == "std:") {
+        return toolchain + "std/" + path[4..path.len()]
+    }
+
+    if (path.len() > 8 and path[0..8] == "runtime:") {
+        return toolchain + "runtime/" + path[8..path.len()]
+    }
+
+    path
+}
+
+/** The text of a file as the editor has it, or as it is on disk when it is not open. */
+const text_of (self: t) = (path: string, read_disk: (string) -> ?string): ?string {
+    let real = real_path(self.toolchain, path)
+
+    for (one in self.documents) {
+        if (one.path == real) return some(one.text)
+    }
+
+    read_disk(real)
+}
+
+/** Gives an open file a new text, or opens it. */
+const set_text (var self: t) = (path: string, text: string) {
+    self.changed.push(path)
+
+    for (place in 0..self.documents.len()) {
+        if (self.documents[place].path == path) {
+            self.documents[place].text = text
+
+            return
+        }
+    }
+
+    self.documents.push({path, text})
+}
+
+/** Forgets a file the editor closed. */
+const close (var self: t) = (path: string) {
+    var kept: [..]document = {}
+
+    for (one in self.documents) {
+        if (one.path != path) kept.push(one)
+    }
+
+    self.documents = kept
+    self.closed.push(path)
+}
+
+/** A place in a file as the protocol writes it. */
+const place_value = (found: position.t): json.value {
+    json.value.object({
+        protocol.member("line", protocol.whole(found.line)),
+        protocol.member("character", protocol.whole(found.character))
+    })
+}
+
+/** A stretch of a file as the protocol writes it, from two bytes of the file. */
+const range_value = (lines: position.lines, start: int, end: int): json.value {
+    json.value.object({
+        protocol.member("start", place_value(lines.place_of(start))),
+        protocol.member("end", place_value(lines.place_of(end)))
+    })
+}
+
+/** The severity the protocol gives an error. */
+const severity_error = 1
+
+/** The message that tells the editor the errors of one file, which may be none. */
+const diagnostics_of (self: t) = (found: answer.file_errors): string {
+    let lines = position.of(found.source)
+    var items: [..]json.value = {}
+
+    for (one in found.errors) {
+        let start: int = one.start
+        let length: int = one.length
+
+        let said = match (one.help) {
+            some(help) => one.message + "\nhelp: " + help,
+            none => one.message
+        }
+
+        items.push(json.value.object({
+            protocol.member("range", range_value(lines, start, start + length)),
+            protocol.member("severity", protocol.whole(severity_error)),
+            protocol.member("source", json.value.text("ruka")),
+            protocol.member("message", json.value.text(said))
+        }))
+    }
+
+    protocol.notification("textDocument/publishDiagnostics", json.value.object({
+        protocol.member("uri", json.value.text(address_of(real_path(self.toolchain, found.path)))),
+        protocol.member("diagnostics", json.value.list(items))
+    }))
+}
+
+/** Whether a path is among some paths. */
+const holds = (paths: []string, wanted: string): bool {
+    for (one in paths) {
+        if (one == wanted) return true
+    }
+
+    false
+}
+
+/**
+ * The errors of every open file, and of the files they import, after the file at
+ * `changed` was given a new text. Each open file is checked as the start of a
+ * program, unless a program checked before it held it already. The changed file
+ * goes last, since a file that imports it covers it.
+ */
+const publish (self: t) = (
+    var sent: [..]string,
+    changed: string,
+    read_disk: (string) -> ?string
+) {
+    var roots: [..]string = {}
+
+    for (one in self.documents) {
+        if (one.path != changed) roots.push(one.path)
+    }
+
+    roots.push(changed)
+
+    let documents = self.documents
+    let toolchain = self.toolchain
+
+    let read = (path: string): ?string {
+        let real = real_path(toolchain, path)
+
+        for (one in documents) {
+            if (one.path == real) return some(one.text)
+        }
+
+        read_disk(real)
+    }
+
+    var covered: [..]string = {}
+
+    for (root in roots) {
+        if (holds(covered, root)) continue
+
+        for (found in answer.errors_of(root, read)) {
+            if (holds(covered, found.path)) continue
+
+            covered.push(found.path)
+
+            // A file of the toolchain is spoken of only when something is wrong in it.
+            let is_own = real_path(toolchain, found.path) == found.path
+
+            if (is_own or found.errors.len() > 0) {
+                sent.push(self.diagnostics_of(found))
+            }
+        }
+    }
+}
+
+/** What the server says it can do, in answer to `initialize`. */
+const abilities = (): json.value {
+    // The editor sends the whole text of a file each time it changes.
+    let whole_text = 1
+
+    json.value.object({
+        protocol.member("capabilities", json.value.object({
+            protocol.member("textDocumentSync", protocol.whole(whole_text)),
+            protocol.member("definitionProvider", json.value.boolean(true)),
+            protocol.member("hoverProvider", json.value.boolean(true))
+        })),
+        protocol.member("serverInfo", json.value.object({
+            protocol.member("name", json.value.text("ruka"))
+        }))
+    })
+}
+
+/** A file and a byte in it, as a request about a place names them. */
+const asked_place = record {
+    path: string,
+    byte: int
+}
+
+/** The file and the byte a request is about, or `none` when it does not say. */
+const place_asked (self: t) = (
+    parameters: json.value,
+    read_disk: (string) -> ?string
+): ?asked_place {
+    let path = path_of(protocol.text_in(parameters.get("textDocument")?, "uri")?)
+    let place = parameters.get("position")?
+    let line = protocol.whole_in(place, "line")?
+    let character = protocol.whole_in(place, "character")?
+    let text = self.text_of(path, read_disk)?
+
+    some({path, byte = position.of(text).byte_of({line, character})})
+}
+
+/** The answer to a request about a place: a definition, or what a name is. */
+const answer_place (self: t) = (
+    method: string,
+    parameters: json.value,
+    read_disk: (string) -> ?string
+): json.value {
+    let asked = match (self.place_asked(parameters, read_disk)) {
+        some(found) => found,
+        none => return json.value.null
+    }
+
+    let documents = self.documents
+    let toolchain = self.toolchain
+
+    let read = (path: string): ?string {
+        let real = real_path(toolchain, path)
+
+        for (one in documents) {
+            if (one.path == real) return some(one.text)
+        }
+
+        read_disk(real)
+    }
+
+    if (method == "textDocument/definition") {
+        let found = match (answer.definition(asked.path, read, asked.byte)) {
+            some(held) => held,
+            none => return json.value.null
+        }
+
+        return json.value.object({
+            protocol.member("uri", json.value.text(address_of(real_path(toolchain, found.path)))),
+            protocol.member("range", range_value(position.of(found.source), found.start, found.end))
+        })
+    }
+
+    let found = match (answer.describe(asked.path, read, asked.byte)) {
+        some(held) => held,
+        none => return json.value.null
+    }
+
+    var shown = "```ruka\n" + found.signature + "\n```"
+
+    if (found.documentation.len() > 0) {
+        shown = shown + "\n\n" + found.documentation
+    }
+
+    json.value.object({
+        protocol.member("contents", json.value.object({
+            protocol.member("kind", json.value.text("markdown")),
+            protocol.member("value", json.value.text(shown))
+        }))
+    })
+}
+
+/** The text a change of a file gives it: that of the last change the message lists. */
+const changed_text = (parameters: json.value): ?string {
+    match (parameters.get("contentChanges")?) {
+        list(changes) => {
+            if (changes.len() == 0) return none
+
+            protocol.text_in(changes[changes.len() - 1], "text")
+        },
+        else => none
+    }
+}
+
+/**
+ * Handles one message from the editor, given as its text, and gives the messages
+ * to send back. `read_disk` reads a file that the editor does not have open.
+ */
+const handle (var self: t) = (body: string, read_disk: (string) -> ?string): outcome {
+    var sent: [..]string = {}
+
+    let message = protocol.decode(body) catch (why) {
+        sent.push(protocol.failure(json.value.null, protocol.not_json, why))
+
+        return {sent, ending = none}
+    }
+
+    let parameters = message.parameters
+    let method = message.method
+
+    if (method == "exit") return {sent, ending = some(if (self.is_stopping) 0 else 1)}
+
+    let document = parameters.get("textDocument") or json.value.null
+    let path = path_of(protocol.text_in(document, "uri") or "")
+
+    if (method == "textDocument/didOpen") {
+        if (some(text) = protocol.text_in(document, "text")) {
+            self.set_text(path, text)
+            self.publish(var sent, path, read_disk)
+        }
+
+        return {sent, ending = none}
+    }
+
+    if (method == "textDocument/didChange") {
+        if (some(text) = changed_text(parameters)) {
+            self.set_text(path, text)
+            self.publish(var sent, path, read_disk)
+        }
+
+        return {sent, ending = none}
+    }
+
+    if (method == "textDocument/didClose") {
+        self.close(path)
+
+        // The errors shown for a file are taken away when it is closed.
+        sent.push(self.diagnostics_of({path, source = "", errors = {}}))
+
+        return {sent, ending = none}
+    }
+
+    // What is left is answered only if it is a request, which has an id.
+    let id = match (message.id) {
+        some(found) => found,
+        none => return {sent, ending = none}
+    }
+
+    if (method == "initialize") {
+        sent.push(protocol.answer(id, abilities()))
+    } else if (method == "shutdown") {
+        self.is_stopping = true
+        sent.push(protocol.answer(id, json.value.null))
+    } else if (method == "textDocument/definition" or method == "textDocument/hover") {
+        sent.push(protocol.answer(id, self.answer_place(method, parameters, read_disk)))
+    } else if (method.len() > 0) {
+        sent.push(protocol.failure(
+            id,
+            protocol.no_such_method,
+            "the ruka language server does not do {method}"
+        ))
+    }
+
+    {sent, ending = none}
+}
+
+const system_identity: () -> i32 = raw.extern("getpid")
+const system_remove: (raw.ptr(u8)) -> i32 = raw.extern("remove")
+const system_setting: (i32, raw.ptr(u8), uint) -> uint = raw.extern("confstr")
+
+/** What the system calls its setting for the user's own folder of temporary files. */
+const own_temporary_folder: i32 = 65537
+
+/** The most bytes the path of that folder is asked for. */
+const longest_folder: uint = 1024
+
+/** The exit codes a copy of the server ends with, to say what the server does next. */
+const goes_on: u8 = 0
+const ended_as_asked: u8 = 10
+const ended_unasked: u8 = 11
+const input_ended: u8 = 12
+
+/** How many messages in a row may fail before the server gives up. */
+const most_failures = 5
+
+/**
+ * The folder this server keeps the text of the open files in, with its last `/`:
+ * one of its own, by the number the system knows this program by, in the folder of
+ * temporary files that only the user can read.
+ */
+const state_folder = (): string {
+    var room: [1024]u8 = @fill(0)
+    let length: int = @cast(system_setting(own_temporary_folder, raw.items(room), longest_folder))
+
+    // The length counts the zero byte that ends the path.
+    let temporary =
+        if (length > 1 and length <= room.len()) raw.text(raw.items(room), length - 1) + ""
+        else "/tmp/"
+
+    "{temporary}ruka-lsp-{system_identity()}/"
+}
+
+/** Removes a file, or a folder that holds nothing. Nothing is done if that fails. */
+const remove = (path: string) {
+    let _ = system_remove(raw.bytes(path + "\u{0}"))
+}
+
+/** Where the text of an open file is kept. Only a file with a full path is kept. */
+const kept_at = (folder: string, path: string): ?string {
+    if (path.len() == 0 or path[0] != '/') return none
+
+    some(folder + "open" + path)
+}
+
+/** Reads the open files kept under a folder, each by the path it has below `open`. */
+const read_kept = (var documents: [..]document, folder: string, below: string) {
+    let entries = std.files.list(folder + "open" + below) catch (why) {
+        return
+    }
+
+    for (one in entries) {
+        let path = below + "/" + one.name
+
+        if (one.is_folder) {
+            read_kept(var documents, folder, path)
+
+            continue
+        }
+
+        if (some(text) = read_file(folder + "open" + path)) {
+            documents.push({path, text})
+        }
+    }
+}
+
+/** Removes everything kept under a folder, and the folder. */
+const remove_all = (folder: string) {
+    let entries = std.files.list(folder) catch (why) {
+        return
+    }
+
+    for (one in entries) {
+        if (one.is_folder) {
+            remove_all(folder + one.name + "/")
+        } else {
+            remove(folder + one.name)
+        }
+    }
+
+    remove(folder)
+}
+
+/** The text of a file on disk, or `none` if it cannot be read. */
+const read_file = (path: string): ?string {
+    match (std.files.read(path)) {
+        ok(text) => some(text),
+        err(why) => none
+    }
+}
+
+/** What the server knew when the last message had been handled. */
+const restore = (folder: string, toolchain: string): t {
+    var state = new(toolchain)
+
+    read_kept(var state.documents, folder, "")
+
+    if (some(marked) = read_file(folder + "stopping")) {
+        state.is_stopping = true
+    }
+
+    state
+}
+
+/** Keeps what a message changed, for the messages after it. */
+const keep = (folder: string, state: t) {
+    for (path in state.closed) {
+        if (some(place) = kept_at(folder, path)) remove(place)
+    }
+
+    for (one in state.documents) {
+        if (not holds(state.changed, one.path)) continue
+
+        let place = match (kept_at(folder, one.path)) {
+            some(found) => found,
+            none => continue
+        }
+
+        let made = std.files.make_folder(load.folder_of(place))
+        let written = std.files.write(place, one.text)
+    }
+
+    if (state.is_stopping) {
+        let made = std.files.make_folder(folder)
+        let written = std.files.write(folder + "stopping", "")
+    }
+}
+
+/**
+ * Reads one message from standard input, handles it, and writes what it gives to
+ * standard output. It is run in a copy of the server, and ends the copy with a
+ * code that says whether the server goes on.
+ */
+const serve_one = (folder: string, toolchain: string) {
+    let body = match (protocol.read(std.console.input)) {
+        some(found) => found,
+        none => {
+            std.process.exit(input_ended)
+
+            return
+        }
+    }
+
+    var state = restore(folder, toolchain)
+    let result = state.handle(body, read_file)
+
+    for (one in result.sent) {
+        std.console.out.print(protocol.framed(one))
+    }
+
+    keep(folder, state)
+
+    if (some(code) = result.ending) {
+        std.process.exit(if (code == 0) ended_as_asked else ended_unasked)
+    }
+}
+
+/**
+ * Serves an editor over standard input and output until it says to end, or stops
+ * sending. Gives the exit code of the program: 0 when the editor asked the server
+ * to shut down before it told it to exit, as the protocol has it, and 1 otherwise.
+ */
+const run = (): u8 {
+    let folder = state_folder()
+    let bin = load.folder_of(std.process.path())
+    let toolchain = load.folder_of(bin[0..bin.len() - 1])
+    var failures = 0
+
+    while (failures < most_failures) {
+        let ended = std.host.in_copy(() {
+            serve_one(folder, toolchain)
+        })
+
+        let code = match (ended) {
+            ok(found) => found,
+            err(why) => -1
+        }
+
+        if (code == goes_on) {
+            failures = 0
+
+            continue
+        }
+
+        if (code == ended_as_asked or code == ended_unasked or code == input_ended) {
+            remove_all(folder)
+
+            return if (code == ended_as_asked) 0 else 1
+        }
+
+        // The copy was ended by a mistake in the server. The message it was given
+        // is lost, and the server goes on with the next.
+        failures = failures + 1
+    }
+
+    remove_all(folder)
+
+    1
+}
+
+/** The files on disk in the tests: one that an open file imports. */
+const on_disk = (path: string): ?string {
+    if (path == "/work/shapes.ruka") {
+        return some("/** How far along. */\nconst along = (x: int): int \{\n    x\n\}\n")
+    }
+
+    none
+}
+
+/** A request as an editor writes it. */
+const request = (id: int, method: string, parameters: string): string {
+    "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{parameters}\}"
+}
+
+/** A notification as an editor writes it. */
+const told = (method: string, parameters: string): string {
+    "\{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{parameters}\}"
+}
+
+/** The parameters that open a file with a text. */
+const opening = (address: string, text: string): string {
+    let document = json.value.object({
+        protocol.member("uri", json.value.text(address)),
+        protocol.member("text", json.value.text(text))
+    })
+
+    json.encode(json.value.object({protocol.member("textDocument", document)}))
+}
+
+/** The parameters of a request about a place in a file. */
+const at = (address: string, line: int, character: int): string {
+    "\{\"textDocument\":\{\"uri\":\"{address}\"\}," +
+        "\"position\":\{\"line\":{line},\"character\":{character}\}\}"
+}
+
+/** Everything a message made the server send, one message to a line. */
+const sent_for (var self: t) = (body: string): string {
+    var shown = ""
+
+    for (one in self.handle(body, on_disk).sent) {
+        shown = shown + one + "\n"
+    }
+
+    shown
+}
+
+/** The text of the file the tests open. */
+const main_text =
+    "const shapes = @import(\"shapes.ruka\")\n\nconst f = (): int \{\n    shapes.along(wrong)\n\}\n"
+
+test "an address is a path, with the bytes it cannot hold escaped" {
+    std.check.equal(path_of("file:///work/main.ruka"), "/work/main.ruka")?
+    std.check.equal(path_of("file:///my%20work/caf%C3%A9.ruka"), "/my work/café.ruka")?
+    std.check.equal(path_of("untitled:Untitled-1"), "untitled:Untitled-1")?
+    std.check.equal(address_of("/work/main.ruka"), "file:///work/main.ruka")?
+    std.check.equal(address_of("/my work/café.ruka"), "file:///my%20work/caf%C3%A9.ruka")?
+    std.check.equal(real_path("/tools/", "std:files.ruka"), "/tools/std/files.ruka")?
+    std.check.equal(real_path("/tools/", "runtime:root.ruka"), "/tools/runtime/root.ruka")?
+    std.check.equal(real_path("/tools/", "/work/main.ruka"), "/work/main.ruka")?
+}
+
+test "the server says what it can do, and ends as it is told to" {
+    var server = new("/tools/")
+
+    std.check.equal(
+        server.sent_for(request(1, "initialize", "\{\}")),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"capabilities\":\{\"textDoc" +
+            "umentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true\},\"ser" +
+            "verInfo\":\{\"name\":\"ruka\"\}\}\}\n"
+    )?
+    std.check.equal(server.sent_for(told("initialized", "\{\}")), "")?
+    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, some(1))?
+    std.check.equal(
+        server.sent_for(request(2, "shutdown", "null")),
+        "\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null\}\n"
+    )?
+    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, some(0))?
+}
+
+test "what the server does not do is refused, and what is not JSON is said to be" {
+    var server = new("/tools/")
+
+    std.check.equal(
+        server.sent_for(request(4, "textDocument/rename", "\{\}")),
+        "\{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":\{\"code\":-32601,\"message\":\"" +
+            "the ruka language server does not do textDocument/rename\"\}\}\n"
+    )?
+    std.check.equal(server.sent_for(told("$/setTrace", "\{\}")), "")?
+    std.check.equal(
+        server.sent_for("\{\"id\": "),
+        "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32700,\"message\"" +
+            ":\"the message is not JSON: a value is expected here, at byte 7\"\}\}\n"
+    )?
+}
+
+test "opening and changing a file sends its errors, and closing it takes them away" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening(address, main_text))),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///work/main.ruka\",\"diagnostics\":[\{\"range\"" +
+            ":\{\"start\":\{\"line\":3,\"character\":17\},\"end\":\{\"line\":3,\"char" +
+            "acter\":22\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"nothing " +
+            "here is named wrong\"\}]\}\}\n" +
+            "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///work/shapes.ruka\",\"diagnostics\":[]\}\}\n"
+    )?
+
+    let fixed = json.encode(json.value.object({
+        protocol.member("textDocument", json.value.object({
+            protocol.member("uri", json.value.text(address))
+        })),
+        protocol.member("contentChanges", json.value.list({
+            json.value.object({protocol.member("text", json.value.text("const one: u8 = 300\n"))})
+        }))
+    }))
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didChange", fixed)),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///work/main.ruka\",\"diagnostics\":[\{\"range\"" +
+            ":\{\"start\":\{\"line\":0,\"character\":16\},\"end\":\{\"line\":0,\"char" +
+            "acter\":19\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"300 does" +
+            " not fit in a u8\\nhelp: a u8 holds 0 to 255\"\}]\}\}\n"
+    )?
+    std.check.equal(server.documents.len(), 1)?
+    std.check.equal(server.changed.len(), 2)?
+
+    std.check.equal(
+        server.sent_for(
+            told("textDocument/didClose", "\{\"textDocument\":\{\"uri\":\"{address}\"\}\}")
+        ),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///work/main.ruka\",\"diagnostics\":[]\}\}\n"
+    )?
+    std.check.equal(server.documents.len(), 0)?
+    std.check.equal(server.closed.len(), 1)?
+}
+
+test "a name is found where it is declared, and described, through an open file" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+    let opened = server.handle(told("textDocument/didOpen", opening(address, main_text)), on_disk)
+
+    std.check.equal(
+        server.sent_for(request(5, "textDocument/definition", at(address, 3, 13))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"uri\":\"file:///work/shape" +
+            "s.ruka\",\"range\":\{\"start\":\{\"line\":1,\"character\":6\},\"end\":\{" +
+            "\"line\":1,\"character\":11\}\}\}\}\n"
+    )?
+    std.check.equal(
+        server.sent_for(request(6, "textDocument/hover", at(address, 3, 13))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":\{\"contents\":\{\"kind\":\"ma" +
+            "rkdown\",\"value\":\"```ruka\\nalong: (int) -> int\\n```\\n\\nHow far al" +
+            "ong.\"\}\}\}\n"
+    )?
+    std.check.equal(
+        server.sent_for(request(7, "textDocument/hover", at(address, 1, 0))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null\}\n"
+    )?
+    std.check.equal(
+        server.sent_for(request(8, "textDocument/definition", at(address, 90, 0))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":null\}\n"
+    )?
+    std.check.equal(
+        server.sent_for(request(9, "textDocument/hover", "\{\}")),
+        "\{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null\}\n"
+    )?
+}

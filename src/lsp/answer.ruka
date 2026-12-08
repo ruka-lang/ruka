@@ -1,0 +1,366 @@
+/*!
+ * What the server tells an editor about a program: its errors, where a name is
+ * declared, and what a name is. Each is worked out by checking the program that
+ * starts in one file, and reading what the checker found.
+ *
+ * Nothing here knows of the protocol. A place is a byte of a file, and a file is
+ * the path the compiler knows it by.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const check = @import("../compiler/check.ruka")
+const error = @import("../compiler/error.ruka")
+const load = @import("../compiler/load.ruka")
+const tree = @import("../compiler/tree.ruka")
+
+/** A file of a program, and the errors found in it. */
+const file_errors = record {
+    path: string,
+    source: string,
+    errors: [..]error.t
+}
+
+/** A stretch of a file: where a name is declared. */
+const location = record {
+    path: string,
+    source: string,
+    start: int,
+    end: int
+}
+
+/** What is shown for a name: the name with its type, and its doc comment if it has one. */
+const description = record {
+    signature: string,
+    documentation: string
+}
+
+/** A name in a file that was checked, and the declaration it refers to. */
+const reference = record {
+    node: tree.node_id,
+    declared: check.declaration_id
+}
+
+/**
+ * The errors of every file of the program that starts at `entry`: those of reading
+ * each file, then those of checking it. A file with none is given too, so that an
+ * editor can take away the errors it showed before.
+ */
+const errors_of = (entry: string, read: (string) -> ?string): [..]file_errors {
+    let files = load.program(entry, {}, read)
+    let every = check.program(files)
+    var found: [..]file_errors = {}
+
+    for (place in 0..files.len()) {
+        var errors: [..]error.t = {}
+
+        for (one in files[place].tree.errors) errors.push(one)
+        for (one in every[place].errors) errors.push(one)
+
+        found.push({path = files[place].path, source = files[place].tree.source, errors})
+    }
+
+    found
+}
+
+/**
+ * The name at a byte of a checked file: the smallest stretch of the file that
+ * holds the byte and refers to a declaration. A byte just after a name counts as
+ * in it, since that is where a cursor at the end of a word is.
+ */
+const name_at = (checked: check.t, byte: int): ?reference {
+    var best: ?reference = none
+    var best_length = 0
+
+    for (node in 0..checked.references.len()) {
+        let declared = match (checked.references[node]) {
+            some(found) => found,
+            none => continue
+        }
+
+        let start: int = checked.tree.spans[node].start
+        let end: int = checked.tree.spans[node].end
+
+        if (byte < start or byte > end) continue
+
+        let is_first = match (best) {
+            some(held) => false,
+            none => true
+        }
+
+        if (is_first or end - start < best_length) {
+            best = some({node = @cast(node), declared})
+            best_length = end - start
+        }
+    }
+
+    best
+}
+
+/** Where the name at a byte of the file at `entry` is declared, if it is a name. */
+const definition = (entry: string, read: (string) -> ?string, byte: int): ?location {
+    let every = check.program(load.program(entry, {}, read))
+
+    if (every.len() == 0) return none
+
+    let found = name_at(every[0], byte)?
+    let declared = every[0].declarations[found.declared]
+    let home = every[declared.file]
+    let place = home.tree.spans[declared.name_node]
+
+    some({path = home.path, source = home.tree.source, start = place.start, end = place.end})
+}
+
+/** Whether a byte is a space, a tab or part of a line end. */
+const is_blank = (byte: u8): bool {
+    byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
+}
+
+/** A text without the blanks at its end. */
+const without_trailing_blanks = (text: string): string {
+    var end = text.len()
+
+    while (end > 0 and is_blank(text[end - 1])) {
+        end = end - 1
+    }
+
+    text[0..end]
+}
+
+/** A line of a doc comment without the spaces and the `*` it starts with. */
+const comment_line = (line: string): string {
+    var start = 0
+
+    while (start < line.len() and (line[start] == ' ' or line[start] == '\t')) {
+        start = start + 1
+    }
+
+    if (start < line.len() and line[start] == '*') {
+        start = start + 1
+
+        if (start < line.len() and line[start] == ' ') {
+            start = start + 1
+        }
+    }
+
+    line[start..line.len()]
+}
+
+/**
+ * The doc comment that stands above the line a byte is on, as the text inside it,
+ * or an empty text when there is none. The scanner drops comments, so it is read
+ * from the source: a doc comment whose end has only blanks between it and the line.
+ */
+const comment_above = (source: string, byte: int): string {
+    var line_start = byte
+
+    while (line_start > 0 and source[line_start - 1] != '\n') {
+        line_start = line_start - 1
+    }
+
+    var end = line_start
+
+    while (end > 0 and is_blank(source[end - 1])) {
+        end = end - 1
+    }
+
+    if (end < 5 or source[end - 2..end] != "*/") return ""
+
+    var start = end - 2
+
+    while (start >= 3 and source[start - 3..start] != "/**") {
+        start = start - 1
+    }
+
+    if (start < 3) return ""
+
+    // Each line loses its `*`, and the empty lines at either end are left out.
+    let inside = source[start..end - 2]
+    var lines: [..]string = {}
+    var line_from = 0
+
+    for (place in 0..inside.len() + 1) {
+        if (place < inside.len() and inside[place] != '\n') continue
+
+        let line = comment_line(inside[line_from..place])
+
+        lines.push(without_trailing_blanks(line))
+        line_from = place + 1
+    }
+
+    var first = 0
+    var last = lines.len()
+
+    while (first < last and lines[first].len() == 0) {
+        first = first + 1
+    }
+
+    while (last > first and lines[last - 1].len() == 0) {
+        last = last - 1
+    }
+
+    var text = ""
+
+    for (place in first..last) {
+        if (place > first) {
+            text = text + "\n"
+        }
+
+        text = text + lines[place]
+    }
+
+    text
+}
+
+/** What the name at a byte of the file at `entry` is, if it is a name. */
+const describe = (entry: string, read: (string) -> ?string, byte: int): ?description {
+    let every = check.program(load.program(entry, {}, read))
+
+    if (every.len() == 0) return none
+
+    let found = name_at(every[0], byte)?
+    let declared = every[0].declarations[found.declared]
+    let home = every[declared.file]
+    let name = every[0].types.names.text(declared.name)
+
+    if (name.len() == 0) return none
+
+    let signature = name + ": " + every[0].types.print(declared.declared_type)
+
+    // Only what is declared at the top of a file has a comment of its own above it.
+    let documentation =
+        if (declared.is_file_level) {
+            comment_above(home.tree.source, home.tree.spans[declared.name_node].start)
+        } else ""
+
+    some({signature, documentation})
+}
+
+/** The two files the tests are about: one that imports the other. */
+const shapes =
+    |"
+    | /**
+    |  * A place on a plane.
+    |  *
+    |  * Both parts are whole numbers.
+    |  */
+    | const point = record \{
+    |     x: int,
+    |     y: int
+    | \}
+    |
+    | /** How far along a point is. */
+    | const along = (found: point): int \{
+    |     found.x
+    | \}
+    |
+    | const plain = 3
+    |"
+
+const main =
+    |"
+    | const shapes = @import("shapes.ruka")
+    |
+    | const first = (): int \{
+    |     let start = shapes.point \{x = 1, y = 2\}
+    |
+    |     shapes.along(start) + missing
+    | \}
+    |"
+
+/** Reads the two files of the tests, and nothing else. */
+const read = (path: string): ?string {
+    if (path == "main.ruka") return some(main)
+    if (path == "shapes.ruka") return some(shapes)
+
+    none
+}
+
+/** The byte a text is first found at in another, or -1. */
+const find = (text: string, wanted: string): int {
+    for (place in 0..text.len() - wanted.len() + 1) {
+        if (text[place..place + wanted.len()] == wanted) return place
+    }
+
+    -1
+}
+
+test "the errors of every file of a program are given, with the files that have none" {
+    let found = errors_of("main.ruka", read)
+
+    std.check.equal(found.len(), 2)?
+    std.check.equal(found[0].path, "main.ruka")?
+    std.check.equal(found[0].errors.len(), 1)?
+    std.check.equal(found[0].errors[0].message, "nothing here is named missing")?
+    std.check.equal(found[1].path, "shapes.ruka")?
+    std.check.equal(found[1].errors.len(), 0)?
+}
+
+test "a file that does not parse gives the errors of reading it" {
+    let broken = (path: string): ?string {
+        if (path == "main.ruka") return some("const f = (\n")
+
+        none
+    }
+
+    let found = errors_of("main.ruka", broken)
+
+    std.check.equal(found.len(), 1)?
+    std.check.equal(found[0].errors.len() > 0, true)?
+}
+
+test "a name leads to where it is declared, in its own file or another" {
+    let nearby = definition("main.ruka", read, find(main, "(start)") + 1)!
+    let member = definition("main.ruka", read, find(main, "along") + 2)!
+    let imported = definition("main.ruka", read, find(main, "shapes.along"))!
+
+    std.check.equal(nearby.path, "main.ruka")?
+    std.check.equal(nearby.source[nearby.start..nearby.end], "start")?
+    std.check.equal(nearby.start, find(main, "start"))?
+    std.check.equal(member.path, "shapes.ruka")?
+    std.check.equal(member.source[member.start..member.end], "along")?
+    std.check.equal(member.start, find(shapes, "along ="))?
+    std.check.equal(imported.path, "main.ruka")?
+    std.check.equal(imported.source[imported.start..imported.end], "shapes")?
+}
+
+test "what is not a name leads nowhere" {
+    let nowhere = match (definition("main.ruka", read, find(main, "1, y"))) {
+        some(found) => found.path,
+        none => "none"
+    }
+
+    let unknown = match (definition("main.ruka", read, find(main, "missing") + 1)) {
+        some(found) => found.path,
+        none => "none"
+    }
+
+    std.check.equal(nowhere, "none")?
+    std.check.equal(unknown, "none")?
+}
+
+test "a name is described by its type and the comment above its declaration" {
+    let along = describe("main.ruka", read, find(main, "along") + 1)!
+    let point = describe("main.ruka", read, find(main, "point") + 1)!
+    let start = describe("main.ruka", read, find(main, "start") + 1)!
+    let first = describe("main.ruka", read, find(main, "first"))!
+
+    std.check.equal(along.signature, "along: (point) -> int")?
+    std.check.equal(along.documentation, "How far along a point is.")?
+    std.check.equal(point.signature, "point: type")?
+    std.check.equal(point.documentation, "A place on a plane.\n\nBoth parts are whole numbers.")?
+    std.check.equal(start.signature, "start: point")?
+    std.check.equal(start.documentation, "")?
+    std.check.equal(first.signature, "first: () -> int")?
+    std.check.equal(first.documentation, "")?
+}
+
+test "a comment is read only when it ends just above the declaration" {
+    std.check.equal(comment_above("/** One line. */\nconst a = 1", 20), "One line.")?
+    std.check.equal(comment_above("/** Far. */\nconst a = 1\nconst b = 2", 30), "")?
+    std.check.equal(comment_above("// plain\nconst a = 1", 12), "")?
+    std.check.equal(comment_above("/* plain */\nconst a = 1", 14), "")?
+    std.check.equal(comment_above("const a = 1", 6), "")?
+}
