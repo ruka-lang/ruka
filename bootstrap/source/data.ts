@@ -809,6 +809,21 @@ export function callStringMethod(
 		}
 
 		default:
-			return { kind: "string", value: target.value.trim() };
+			return { kind: "string", value: trimBlanks(target.value) };
 	}
+}
+
+/** The runes Unicode gives the White_Space property, which are what `trim` takes off. */
+const BLANKS =
+	"\\t-\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000";
+
+/** The blank runes at the two ends of a string. */
+const BLANK_ENDS = new RegExp(`^[${BLANKS}]+|[${BLANKS}]+$`, "g");
+
+/**
+ * A string without the blank runes at its two ends. JavaScript's own `trim` takes
+ * a different set: it keeps U+0085 and takes U+FEFF.
+ */
+function trimBlanks(text: string): string {
+	return text.replace(BLANK_ENDS, "");
 }

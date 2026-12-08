@@ -885,40 +885,55 @@ const rune_count = (text: string): int {
     count
 }
 
+/** How many bytes a rune takes, which its first byte says. */
+const rune_size = (lead: u8): int {
+    if (lead >= 0xF0) return 4
+    if (lead >= 0xE0) return 3
+    if (lead >= 0xC0) return 2
+
+    1
+}
+
+/** The number of the rune that is written in `count` bytes from `place`. */
+const rune_code = (text: string, place: int, count: int): u32 {
+    let lead: u32 = text[place]
+
+    // The first byte of a longer rune gives fewer of its bits to the number.
+    var kept: u32 = 0xFF
+
+    if (count == 4) {
+        kept = 0x07
+    } else if (count == 3) {
+        kept = 0x0F
+    } else if (count == 2) {
+        kept = 0x1F
+    }
+
+    var code = lead & kept
+
+    for (step in 1..count) {
+        let next: u32 = text[place + step]
+
+        code = (code << 6) | (next & 0x3F)
+    }
+
+    code
+}
+
 /** The runes of a string, in an array that grows. */
 const runes = (text: string): [..]rune {
     var made: [..]rune = {}
     var place = 0
 
     while (place < text.len()) {
-        let lead: u32 = text[place]
-        var count = 1
-        var code = lead
-
-        // The first byte of a rune says how many bytes it takes.
-        if (lead >= 0xF0) {
-            count = 4
-            code = lead & 0x07
-        } else if (lead >= 0xE0) {
-            count = 3
-            code = lead & 0x0F
-        } else if (lead >= 0xC0) {
-            count = 2
-            code = lead & 0x1F
-        }
+        var count = rune_size(text[place])
 
         // A string that ends part of the way through a rune gives what it has.
         if (place + count > text.len()) {
             count = text.len() - place
         }
 
-        for (step in 1..count) {
-            let next: u32 = text[place + step]
-
-            code = (code << 6) | (next & 0x3F)
-        }
-
-        let found: rune = @cast(code)
+        let found: rune = @cast(rune_code(text, place, count))
 
         made.push(found)
         place = place + count
@@ -927,22 +942,54 @@ const runes = (text: string): [..]rune {
     made
 }
 
-/** Whether a byte is a space, a tab, or the end of a line. */
-const is_blank = (byte: u8): bool {
-    byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
+/** Whether a rune is blank: one of those Unicode gives the White_Space property. */
+const is_blank = (code: u32): bool {
+    if (code >= 0x09 and code <= 0x0D) return true
+    if (code >= 0x2000 and code <= 0x200A) return true
+    if (code == 0x20 or code == 0x85 or code == 0xA0 or code == 0x1680) return true
+    if (code == 0x2028 or code == 0x2029 or code == 0x202F or code == 0x205F) return true
+
+    code == 0x3000
 }
 
-/** A string without the blank bytes at its two ends. */
+/**
+ * How many bytes the blank rune that starts at `place` takes, or 0 when the rune
+ * there is not blank or does not end before `limit`.
+ */
+const blank_size = (text: string, place: int, limit: int): int {
+    let count = rune_size(text[place])
+
+    if (place + count > limit) return 0
+    if (not is_blank(rune_code(text, place, count))) return 0
+
+    count
+}
+
+/** A string without the blank runes at its two ends. */
 const trim = (text: string): string {
     var from = 0
     var to = text.len()
 
-    while (from < to and is_blank(text[from])) {
-        from = from + 1
+    while (from < to) {
+        let count = blank_size(text, from, to)
+
+        if (count == 0) break
+
+        from = from + count
     }
 
-    while (to > from and is_blank(text[to - 1])) {
-        to = to - 1
+    while (to > from) {
+        var start = to - 1
+
+        // The last rune starts at the last byte that is not one of a rune's later bytes.
+        while (start > from and text[start] & 0xC0 == 0x80) {
+            start = start - 1
+        }
+
+        // A stray later byte reads as a short rune of its own, and so is not the last one.
+        if (blank_size(text, start, to) != to - start) break
+
+        to = start
     }
 
     text[from..to]

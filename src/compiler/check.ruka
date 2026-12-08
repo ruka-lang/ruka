@@ -223,6 +223,11 @@ const checker = record {
     self_is_mutable: bool,
     /** How many loops of the function being checked the checker is inside. */
     loop_depth: int,
+    /**
+     * Whether what is being checked is deferred code, outside any function written
+     * in it. The loops counted are then only those of the deferred code.
+     */
+    is_deferred: bool,
     /** The type the function being checked gives. */
     return_type: type_id,
     is_in_function: bool,
@@ -354,6 +359,7 @@ const new_checker = (files: []load.source_file): checker {
         self_type = none,
         self_is_mutable = false,
         loop_depth = 0,
+        is_deferred = false,
         return_type = types.void_type,
         is_in_function = false,
         is_tail = false,
@@ -1318,6 +1324,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     let outer_self = self.self_type
     let outer_self_is_mutable = self.self_is_mutable
     let outer_loop_depth = self.loop_depth
+    let outer_deferred = self.is_deferred
     let variables_before = self.bindings.len()
     let literals_before = self.literals.len()
 
@@ -1326,6 +1333,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     self.self_type = none
     self.self_is_mutable = false
     self.loop_depth = 0
+    self.is_deferred = false
 
     // A method sees the value it was called on as `self`.
     if (some(own) = self.member_for(id)) {
@@ -1396,6 +1404,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     self.self_type = outer_self
     self.self_is_mutable = outer_self_is_mutable
     self.loop_depth = outer_loop_depth
+    self.is_deferred = outer_deferred
 }
 
 /**
@@ -2848,6 +2857,10 @@ const check_if (var self: checker) = (
 
 /** Checks `return` against what the function gives. */
 const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id {
+    if (self.leaves_deferred(id, "return", "let the deferred code run to its end")) {
+        return types.never_type
+    }
+
     if (not self.is_in_function) {
         self.fail(id, "return can only be used inside a function")
 
@@ -2941,15 +2954,17 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     let outer_return = self.return_type
     let outer_in_function = self.is_in_function
     let outer_loop_depth = self.loop_depth
+    let outer_deferred = self.is_deferred
     let outer_tail = self.is_tail
     let depth = self.visible.len()
 
     self.enclosures.push({literal = id, floor = depth})
 
-    // A function cannot break out of a loop around it.
+    // A function cannot break out of a loop around it, and is not itself deferred.
     self.return_type = result
     self.is_in_function = true
     self.loop_depth = 0
+    self.is_deferred = false
 
     let outer_loose = self.tail_is_loose
     let outer_may_end = self.tail_may_end
@@ -2986,6 +3001,7 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     self.return_type = outer_return
     self.is_in_function = outer_in_function
     self.loop_depth = outer_loop_depth
+    self.is_deferred = outer_deferred
     self.is_tail = outer_tail
     self.tail_is_loose = outer_loose
     self.tail_may_end = outer_may_end
@@ -3319,6 +3335,14 @@ const item_name (self: checker) = (name: ?token_id, value: node_id): ?token_id {
 const check_propagate (var self: checker) = (id: node_id, operand: node_id): type_id {
     let operand_type = self.resolve(self.check(operand, expectation.anything))
 
+    if (self.leaves_deferred(id, "?", "handle a failure here with catch or match")) {
+        return match (self.store.kind_of(operand_type)) {
+            option(inner) => inner,
+            result(parts) => parts.value,
+            else => types.unknown_type
+        }
+    }
+
     match (self.store.kind_of(operand_type)) {
         option(inner) => {
             let passed_on = self.store.add(type_kind.option(self.fresh(binding.free, none)))
@@ -3419,12 +3443,38 @@ const check_catch (var self: checker) = (
 /** Checks `defer`: what it puts off is run for what it does, and its value is dropped. */
 const check_defer (var self: checker) = (body: node_id): type_id {
     let is_tail = self.is_tail
+    let outer_loop_depth = self.loop_depth
+    let outer_deferred = self.is_deferred
 
+    // Only a loop of the deferred code is one it may break out of or continue.
     self.is_tail = false
+    self.loop_depth = 0
+    self.is_deferred = true
+
     self.check(body, expectation.anything)
+
     self.is_tail = is_tail
+    self.loop_depth = outer_loop_depth
+    self.is_deferred = outer_deferred
 
     types.void_type
+}
+
+/**
+ * Reports `word`, which leaves a function or a loop, when it is written in deferred
+ * code and would leave that. Deferred code runs while its block is already being
+ * left, so leaving it another way would drop the value or the error on its way out.
+ */
+const leaves_deferred (var self: checker) = (id: node_id, word: string, help: string): bool {
+    if (not self.is_deferred) return false
+
+    self.fail_with_help(
+        id,
+        "{word} cannot leave deferred code, which runs while its block is being left",
+        help
+    )
+
+    true
 }
 
 /**
@@ -4883,6 +4933,10 @@ const check_for (var self: checker) = (
 /** Checks `break` or `continue`, which leave or restart the loop they are in. */
 const check_jump (var self: checker) = (id: node_id, word: string, value: ?node_id): type_id {
     if (self.loop_depth == 0) {
+        let help = "only a loop written in the deferred code can be left from it"
+
+        if (self.leaves_deferred(id, word, help)) return types.never_type
+
         self.fail(id, "{word} can only be used inside a loop")
 
         return types.never_type
@@ -7437,5 +7491,53 @@ test "the mistakes of values that are not wrapped" {
         messages("const f = (): ??int \{\n    12\n\}"),
         "expected ??int, found a number\n"
     )?
+}
+
+test "deferred code cannot leave the block it is in" {
+    std.check.equal(
+        messages("const f = (): int \{\n    defer \{ return 1 \}\n\n    2\n\}"),
+        "return cannot leave deferred code, which runs while its block is being left\n"
+    )?
+
+    std.check.equal(
+        messages(
+            "const f = () \{\n    for (n in 0..3) \{\n        defer \{ break \}\n" +
+                "        errdefer \{ continue \}\n    \}\n\}"
+        ),
+        "break cannot leave deferred code, which runs while its block is being left\n" +
+            "continue cannot leave deferred code, which runs while its block is being left\n"
+    )?
+
+    std.check.equal(
+        messages(
+            fallible_source +
+                "const f = (): int!string \{\n    defer parse(\"1\")?\n\n    ok(1)\n\}"
+        ),
+        "? cannot leave deferred code, which runs while its block is being left\n"
+    )?
+}
+
+test "deferred code may loop, and may hold a function that returns" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     defer \{
+        |         for (n in 0..3) \{
+        |             if (n == 1) continue
+        |             if (n == 2) break
+        |         \}
+        |
+        |         let twice = (n: int): int \{
+        |             return n * 2
+        |         \}
+        |
+        |         twice(2)
+        |     \}
+        |
+        |     1
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
 }
 

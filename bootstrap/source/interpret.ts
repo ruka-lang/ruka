@@ -1599,7 +1599,7 @@ function runDeferred(
 ): void {
 	for (const statement of deferred.toReversed()) {
 		if (statement.kind === "defer") {
-			evaluate(interpreter, statement.body, scope);
+			runDeferredBody(interpreter, statement, scope);
 
 			continue;
 		}
@@ -1616,7 +1616,33 @@ function runDeferred(
 			});
 		}
 
-		evaluate(interpreter, statement.body, errorScope);
+		runDeferredBody(interpreter, statement, errorScope);
+	}
+}
+
+/**
+ * Runs what one `defer` or `errdefer` put off. It runs while its block is already
+ * being left, so it may not leave by `return`, `?`, `break` or `continue` itself.
+ */
+function runDeferredBody(
+	interpreter: Interpreter,
+	statement: Extract<Node, { kind: "defer" | "errdefer" }>,
+	scope: Scope
+): void {
+	try {
+		evaluate(interpreter, statement.body, scope);
+	} catch (signal) {
+		const isLeaving =
+			signal instanceof ReturnSignal ||
+			signal instanceof BreakSignal ||
+			signal instanceof ContinueSignal;
+
+		if (!isLeaving) throw signal;
+
+		throw new RuntimeError(
+			`${statement.kind} runs while its block is being left, so it cannot leave it another way`,
+			statement
+		);
 	}
 }
 

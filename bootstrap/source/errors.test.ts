@@ -277,6 +277,26 @@ describe("defer", () => {
 	});
 });
 
+describe("deferred code that leaves", () => {
+	test("return, break and continue are refused", () => {
+		const message =
+			"defer runs while its block is being left, so it cannot leave it another way";
+
+		expect(
+			failure("let work = (): int {\n    defer { return 1 }\n\n    2\n}\nwork()")
+		).toBe(message);
+		expect(failure("for (n in 0..3) {\n    defer { break }\n}")).toBe(message);
+	});
+
+	test("a loop inside it may be left", () => {
+		expect(
+			result(
+				`var log = ""\nlet work = () {\n    defer {\n        for (n in 0..5) {\n            if (n == 2) break\n\n            log = log + "{n}"\n        }\n    }\n}\nwork()\nlog`
+			)
+		).toBe("01");
+	});
+});
+
 describe("deferred blocks", () => {
 	test("a deferred block runs all of its statements", () => {
 		expect(

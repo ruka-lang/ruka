@@ -357,7 +357,7 @@ var grid: [4][4]f32 = @fill(@fill(0.0))
 
 ### Strings
 
-Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes and is an `int`, `s[i]` is a `u8`, and `s[a..b]` is a substring that panics if it would split a character. `s.runes()` iterates over runes and `s.rune_count()` counts them. `+` concatenates strings; `std` provides a string builder for loops.
+Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes and is an `int`, `s[i]` is a `u8`, and `s[a..b]` is a substring that panics if it would split a character. `s.runes()` iterates over runes and `s.rune_count()` counts them. `+` concatenates strings; `std` provides a string builder for loops. `s.trim()` gives the string without the blank runes at its two ends, where a blank rune is one Unicode gives the `White_Space` property: the ASCII space, tab and line ends, and others such as the no-break space (U+00A0) and the ideographic space (U+3000). The byte-order mark (U+FEFF) and the zero-width space (U+200B) are not blank.
 
 ### Option and result
 
@@ -781,6 +781,16 @@ const save = (path: string, data: string): !void {
 ```
 
 Deferred expressions see variables as they are when the block exits.
+
+Deferred code runs while its block is already being left, so it cannot leave it another way: a `return`, a `?`, or a `break` or `continue` of a loop outside the deferred code is an error. A failure in cleanup is handled where it happens, with `catch` or `match`. A loop written inside the deferred code may be broken out of or continued, and a function written inside it returns as any other does.
+
+```ruka
+defer {
+    file.close() catch (problem) {
+        @println("could not close: {problem}")
+    }
+}
+```
 
 ## Patterns
 
