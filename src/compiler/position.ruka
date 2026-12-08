@@ -1,0 +1,231 @@
+/*!
+ * Where a byte of a file is, as people and editors count it: a line, and how far
+ * along the line. The compiler itself counts in bytes from the start of the file,
+ * and turns a byte into a line only to show an error or to speak to an editor.
+ *
+ * Lines and columns here count from 0. How far along a line is counted in the
+ * units an editor uses, those of UTF-16: one for most characters, and two for a
+ * character past U+FFFF. `columns` counts characters, for showing a line to a person.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+
+/** A place in a file: its line, and how many UTF-16 units along the line it is. */
+const t = record {
+    line: int,
+    character: int
+}
+
+/** The text of a file, and the byte each of its lines starts at. */
+const lines = record {
+    text: string,
+    starts: [..]int
+}
+
+/** The lines of a text. A text always has one line, which may be empty. */
+const of = (text: string): lines {
+    var starts: [..]int = {0}
+
+    for (place in 0..text.len()) {
+        if (text[place] == '\n') starts.push(place + 1)
+    }
+
+    {text, starts}
+}
+
+/** How many lines there are. */
+const count (self: lines) = (): int {
+    self.starts.len()
+}
+
+/** The line a byte is on. A byte past the end is on the last line. */
+const line_of (self: lines) = (byte: int): int {
+    var low = 0
+    var high = self.starts.len() - 1
+
+    // The last line that starts at or before the byte.
+    while (low < high) {
+        let middle = (low + high + 1) / 2
+
+        if (self.starts[middle] <= byte) {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+
+    low
+}
+
+/** The byte a line starts at. */
+const start_of (self: lines) = (line: int): int {
+    self.starts[line]
+}
+
+/** The byte a line ends at: its `\n`, or the `\r` before that, or the end of the text. */
+const end_of (self: lines) = (line: int): int {
+    if (line + 1 >= self.starts.len()) return self.text.len()
+
+    let end = self.starts[line + 1] - 1
+
+    if (end > self.starts[line] and self.text[end - 1] == '\r') return end - 1
+
+    end
+}
+
+/** The text of a line, without what ends it. */
+const text_of (self: lines) = (line: int): string {
+    self.text[self.start_of(line)..self.end_of(line)]
+}
+
+/** How many UTF-16 units the character that starts with a byte takes: none inside one. */
+const units_of = (lead: u8): int {
+    if (lead >= 0x80 and lead < 0xC0) return 0
+    if (lead >= 0xF0) return 2
+
+    1
+}
+
+/** Where a byte is. A byte past the end of the text is at the end of the text. */
+const place_of (self: lines) = (byte: int): t {
+    let limit = if (byte > self.text.len()) self.text.len() else byte
+    let line = self.line_of(limit)
+    var character = 0
+
+    for (place in self.start_of(line)..limit) {
+        character = character + units_of(self.text[place])
+    }
+
+    {line, character}
+}
+
+/**
+ * How many characters come before a byte on its line, for showing the line to a
+ * person. It is the number of the byte's column, counted from 0.
+ */
+const columns (self: lines) = (byte: int): int {
+    let limit = if (byte > self.text.len()) self.text.len() else byte
+    var total = 0
+
+    for (place in self.start_of(self.line_of(limit))..limit) {
+        if (units_of(self.text[place]) > 0) {
+            total = total + 1
+        }
+    }
+
+    total
+}
+
+/**
+ * The byte at a place. An editor may name a place that is not there: a line past
+ * the last is the end of the text, and a place past the end of a line is the end
+ * of that line. A place inside a character is the start of the character.
+ */
+const byte_of (self: lines) = (found: t): int {
+    if (found.line < 0) return 0
+    if (found.line >= self.starts.len()) return self.text.len()
+
+    let end = self.end_of(found.line)
+    var place = self.start_of(found.line)
+    var character = 0
+
+    while (place < end) {
+        let units = units_of(self.text[place])
+
+        if (character + units > found.character) break
+
+        character = character + units
+        place = place + 1
+    }
+
+    // The bytes that follow inside the last character passed belong to it.
+    while (place < end and units_of(self.text[place]) == 0) {
+        place = place + 1
+    }
+
+    place
+}
+
+test "a text is split into lines at each line end" {
+    let found = of("one\ntwo\r\n\nlast")
+
+    std.check.equal(found.count(), 4)?
+    std.check.equal(found.text_of(0), "one")?
+    std.check.equal(found.text_of(1), "two")?
+    std.check.equal(found.text_of(2), "")?
+    std.check.equal(found.text_of(3), "last")?
+    std.check.equal(of("").count(), 1)?
+    std.check.equal(of("").text_of(0), "")?
+    std.check.equal(of("a\n").count(), 2)?
+    std.check.equal(of("a\n").text_of(1), "")?
+}
+
+test "a byte is on the last line that starts at or before it" {
+    let found = of("one\ntwo\n\nlast")
+
+    std.check.equal(found.line_of(0), 0)?
+    std.check.equal(found.line_of(3), 0)?
+    std.check.equal(found.line_of(4), 1)?
+    std.check.equal(found.line_of(7), 1)?
+    std.check.equal(found.line_of(8), 2)?
+    std.check.equal(found.line_of(9), 3)?
+    std.check.equal(found.line_of(13), 3)?
+    std.check.equal(found.line_of(400), 3)?
+}
+
+test "a place counts UTF-16 units, and columns count characters" {
+    // é is two bytes and one unit; 😀 is four bytes and two units.
+    let found = of("ab\né😀x = 1")
+
+    std.check.equal(found.place_of(0), {line = 0, character = 0})?
+    std.check.equal(found.place_of(2), {line = 0, character = 2})?
+    std.check.equal(found.place_of(3), {line = 1, character = 0})?
+    std.check.equal(found.place_of(5), {line = 1, character = 1})?
+    std.check.equal(found.place_of(9), {line = 1, character = 3})?
+    std.check.equal(found.place_of(10), {line = 1, character = 4})?
+    std.check.equal(found.place_of(999), {line = 1, character = 8})?
+    std.check.equal(found.columns(9), 2)?
+    std.check.equal(found.columns(10), 3)?
+    std.check.equal(found.columns(2), 2)?
+}
+
+test "a place is turned back into the byte it names" {
+    let found = of("ab\né😀x = 1\r\nend")
+
+    std.check.equal(found.byte_of({line = 0, character = 0}), 0)?
+    std.check.equal(found.byte_of({line = 0, character = 2}), 2)?
+    std.check.equal(found.byte_of({line = 1, character = 0}), 3)?
+    std.check.equal(found.byte_of({line = 1, character = 1}), 5)?
+    std.check.equal(found.byte_of({line = 1, character = 3}), 9)?
+    std.check.equal(found.byte_of({line = 1, character = 4}), 10)?
+    std.check.equal(found.byte_of({line = 2, character = 1}), 17)?
+}
+
+test "a place that is not there is the nearest one that is" {
+    let found = of("ab\né😀x\r\nend")
+
+    // Past the end of a line, inside a character, past the last line, and before the first.
+    std.check.equal(found.byte_of({line = 0, character = 40}), 2)?
+    std.check.equal(found.byte_of({line = 1, character = 40}), 10)?
+    std.check.equal(found.byte_of({line = 1, character = 2}), 5)?
+    std.check.equal(found.byte_of({line = 9, character = 0}), 15)?
+    std.check.equal(found.byte_of({line = -1, character = 3}), 0)?
+}
+
+test "every byte that starts a character goes to a place and back" {
+    let text = "let é = \"😀\"\n\tx\r\n"
+    let found = of(text)
+
+    for (byte in 0..text.len()) {
+        if (units_of(text[byte]) == 0) continue
+
+        // The two bytes that end a line with `\r\n` are past the end of the line.
+        if (text[byte] == '\r') continue
+        if (byte > 0 and text[byte - 1] == '\r') continue
+
+        std.check.equal(found.byte_of(found.place_of(byte)), byte)?
+    }
+}
