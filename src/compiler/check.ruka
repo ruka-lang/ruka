@@ -875,7 +875,12 @@ const declare_file (var self: checker) = () {
             }
         }
 
-        let is_private = self.text_of(parts.keyword) == "private"
+        // A variable of the file is `var`, with `private` before it or not.
+        let is_variable = self.text_of(parts.keyword) == "var"
+
+        let is_private =
+            if (is_variable) parts.keyword > 0 and self.text_of(parts.keyword - 1) == "private"
+            else self.text_of(parts.keyword) == "private"
 
         match (self.tree.nodes[parts.pattern]) {
             bind_pattern(found) => {
@@ -893,6 +898,7 @@ const declare_file (var self: checker) = () {
                 match (self.declare_at_top(id, parts.pattern, found.name)) {
                     some(made) => {
                         self.declarations[made].is_private = is_private
+                        self.declarations[made].is_mutable = is_variable
                     },
                     none => {}
                 }
@@ -1070,7 +1076,22 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
     let whole_type = self.resolve(self.type_of_declaration(name_node, whole))
 
     let found = match (self.store.kind_of(whole_type)) {
-        module(place) => self.module_member(name_node, place, text),
+        module(place) => {
+            let member = self.module_member(name_node, place, text)
+
+            // A name taken out of a file is a copy, which would not follow a variable.
+            if (some(taken) = self.references[name_node]) {
+                if (self.declarations[taken].is_mutable) {
+                    self.fail_with_help(
+                        name_node,
+                        "{text} is a variable of another file, and cannot be taken out of it",
+                        "import the file under a name, and read the variable through that name"
+                    )
+                }
+            }
+
+            member
+        },
         type_kind.unknown => types.unknown_type,
         else => match (self.store.find_field(whole_type, name)) {
             some(taken) => taken.field_type,
@@ -1086,6 +1107,72 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
     self.references[name_node] = some(id)
     self.unify(self.declarations[id].declared_type, found)
     self.declarations[id].state = progress.done
+}
+
+/**
+ * Whether a value is known when the program is built: one that is written out, or
+ * made of such values and the constants of files, with no function called. A
+ * variable of a file starts as such a value, so that no code of a file runs before
+ * `main` and the order the files are loaded in changes nothing.
+ */
+const is_known (self: checker) = (id: node_id): bool {
+    match (self.tree.nodes[id]) {
+        integer_literal(literal) => true,
+        float_literal(literal) => true,
+        rune_literal(literal) => true,
+        boolean_literal(written) => true,
+        string_text(literal) => true,
+        string_literal(parts) => self.are_known(parts),
+        data_literal(parts) => self.are_known(parts.items),
+        item(parts) => self.is_known(parts.value),
+        argument(parts) => self.is_known(parts.value),
+        unary(parts) => self.is_known(parts.operand),
+        binary(parts) => self.is_known(parts.left) and self.is_known(parts.right),
+        // A name is a constant of a file, or a tag, which has no declaration.
+        name(literal) => match (self.references[id]) {
+            some(found) => self.is_constant(found),
+            none => true
+        },
+        // A constant of another file or of a type, a tag named through its type, or
+        // a field of a value that is known.
+        field(parts) => match (self.references[id]) {
+            some(found) => self.is_constant(found),
+            none => self.is_known(parts.target)
+        },
+        // `some`, `ok`, `err` and a tag that holds something are written as calls,
+        // and so are `@cast` and `@fill`. A call of a function is not known.
+        call(parts) => {
+            let makes_value = match (self.tree.nodes[parts.callee]) {
+                name(literal) => self.references[parts.callee] == none,
+                field(callee) => self.references[parts.callee] == none,
+                prelude_name(literal) => {
+                    let text = self.text_of(literal)
+
+                    text == "@cast" or text == "@fill"
+                },
+                else => false
+            }
+
+            makes_value and parts.trailing == none and self.are_known(parts.arguments)
+        },
+        else => false
+    }
+}
+
+/** Whether every one of a row of values is known when the program is built. */
+const are_known (self: checker) = (values: node_range): bool {
+    for (one in self.tree.children(values)) {
+        if (not self.is_known(one)) return false
+    }
+
+    true
+}
+
+/** Whether a declaration is a constant of a file, and not a variable or a function. */
+const is_constant (self: checker) = (id: declaration_id): bool {
+    let found = self.declarations[id]
+
+    found.is_file_level and not found.is_mutable and not self.is_function(id)
 }
 
 /** Checks a declaration at the top of the file being checked. */
@@ -1167,6 +1254,14 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     }
 
     self.settle(variables_before, literals_before)
+
+    if (self.declarations[id].is_mutable and not self.is_known(parts.value)) {
+        self.fail_with_help(
+            parts.value,
+            "the first value of a variable of a file must be known when the program is built",
+            "give it a value written out here, and change it in a function"
+        )
+    }
 
     self.declarations[id].state = progress.done
     self.visible = outer_visible
@@ -3755,6 +3850,9 @@ const require_mutable (var self: checker) = (target: node_id) {
         else => {}
     }
 
+    // A variable of another file, reached through the file, is only read.
+    if (self.reports_foreign_variable(target)) return
+
     let found = match (self.references[root]) {
         some(declared) => declared,
         none => return
@@ -3775,6 +3873,49 @@ const require_mutable (var self: checker) = (target: node_id) {
     let text = self.tree.source[place.start..place.end]
 
     self.fail_with_help(root, "{text} cannot be changed", help)
+}
+
+/**
+ * Reports a place that is, or is part of, a variable of another file, and says
+ * whether it did. Another file reads such a variable as it reads a `let`: only the
+ * file it is declared in assigns to it, passes it as a `var` argument, or changes
+ * what it holds.
+ */
+const reports_foreign_variable (var self: checker) = (target: node_id): bool {
+    var current = target
+
+    while (true) {
+        let parts = match (self.tree.nodes[current]) {
+            field(found) => found,
+            index(found) => {
+                current = found.target
+
+                continue
+            },
+            else => return false
+        }
+
+        if (some(found) = self.references[current]) {
+            let declared = self.declarations[found]
+
+            if (declared.is_file_level and declared.is_mutable and declared.file != self.current) {
+                let text = self.text_of(parts.name)
+                let path = self.units[declared.file].path
+
+                self.fail_with_help(
+                    current,
+                    "{text} is a variable of {path}, and only that file can change it",
+                    "call a function of {path} that changes it"
+                )
+
+                return true
+            }
+        }
+
+        current = parts.target
+    }
+
+    false
 }
 
 /** Whether a place is reached through what a pointer points at, as `block.value.x` is. */
@@ -6637,4 +6778,105 @@ test "raw.items gives where the items of a view or of an array that grows start"
         |"
 
     std.check.equal(messages(raw_source + source), "")?
+}
+
+test "a variable of a file is declared with var, and its functions change it" {
+    let source =
+        |"
+        | var hits = 0
+        | private var names: [..]string = \{\}
+        | var ratio: f32 = 1 / 2.0
+        |
+        | const hit = (name: string): int \{
+        |     hits = hits + 1
+        |     names.push(name)
+        |
+        |     hits
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "hits: int\n" +
+            "names: [..]string\n" +
+            "ratio: f32\n" +
+            "hit: (string) -> int\n" +
+            "name: string"
+    )?
+}
+
+test "the first value of a variable of a file is known when the program is built" {
+    let source =
+        |"
+        | const limit = 10
+        | const double = (n: int): int \{
+        |     n * 2
+        | \}
+        |
+        | var most = limit * 2
+        | var first: ?int = some(limit)
+        | var made = double(limit)
+        | var copied = most
+        |"
+
+    std.check.equal(
+        messages(source),
+        "the first value of a variable of a file must be known when the program is built\n" +
+            "the first value of a variable of a file must be known when the program is built\n"
+    )?
+}
+
+test "another file reads a variable of a file, and changes nothing through it" {
+    let counter =
+        |"
+        | var hits = 0
+        | private var hidden = 0
+        | var names: [..]string = \{\}
+        |"
+
+    let reads =
+        |"
+        | const counter = @import("counter.ruka")
+        |
+        | const f = (): int \{
+        |     counter.names.len() + counter.hits
+        | \}
+        |"
+
+    std.check.equal(
+        messages_of(check_sources({"main.ruka", reads, "counter.ruka", counter})[0]),
+        ""
+    )?
+
+    let changes =
+        |"
+        | const counter = @import("counter.ruka")
+        | const \{hits\} = @import("counter.ruka")
+        |
+        | const bump = (var n: int) \{
+        |     n = n + 1
+        | \}
+        |
+        | const f = (): int \{
+        |     counter.hits = 5
+        |     bump(var counter.hits)
+        |     counter.names.push("one")
+        |     counter.names[0] = "none"
+        |
+        |     counter.hidden
+        | \}
+        |"
+
+    std.check.equal(
+        messages_of(check_sources({"main.ruka", changes, "counter.ruka", counter})[0]),
+        "hits is a variable of another file, and cannot be taken out of it\n" +
+            "hits is a variable of counter.ruka, and only that file can change it\n" +
+            "hits is a variable of counter.ruka, and only that file can change it\n" +
+            "names is a variable of counter.ruka, and only that file can change it\n" +
+            "names is a variable of counter.ruka, and only that file can change it\n" +
+            "hidden is private to counter.ruka\n" +
+            ""
+    )?
 }

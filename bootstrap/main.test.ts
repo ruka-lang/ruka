@@ -227,7 +227,8 @@ test("the tool builds a file into a program in .ruka/build", () => {
 
 			expect(ran.stdout).toBe(
 				'the answer is 42\nhalves {first = 20, second = some("twenty")}\n' +
-					"0.30000000000000004 0.3333333432674408 5.25 109 1e+21 -1.5e-7\n"
+					"0.30000000000000004 0.3333333432674408 5.25 109 1e+21 -1.5e-7\n" +
+					"doubled 2 times\n"
 			);
 			expect(ran.status).toBe(42);
 		}

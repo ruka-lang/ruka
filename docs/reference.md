@@ -112,7 +112,7 @@ Unused locals and parameters, and `var`s that are never mutated, produce warning
 
 ### File scope
 
-A file's top level contains only compile-time declarations and tests: `const` declarations (or the `private` and `override` modifiers, which stand in for `const`) and `test` blocks. There are no runtime globals and no executable statements at file scope.
+A file's top level contains only declarations and tests: `const` declarations (or the `private` and `override` modifiers, which stand in for `const`), `var` declarations, and `test` blocks. There are no executable statements at file scope.
 
 ```ruka
 const pi_squared = 9.8696
@@ -121,13 +121,34 @@ const pi_squared = 9.8696
 private cache_size = 256
 ```
 
+#### File-scope variables
+
+A `var` at file scope is a variable that belongs to the program, not to a call: there is one of it, it exists before `main` runs, and it lasts until the program ends. Any function of its file may read it and assign to it.
+
+```ruka
+var hits = 0
+private var seen: [..]string = {}
+
+const visit = (name: string) {
+    hits = hits + 1
+    seen.push(name)
+}
+```
+
+- **Its initialiser is compile-time known**, as a `const`'s is, so no code of a file runs before `main` and the order files are loaded in changes nothing. An empty array literal counts: `var seen: [..]string = {}` starts as an array with no items.
+- **It is declared by one name.** A pattern (`var {a, b} = pair`) and a receiver are not allowed. `let` is not allowed at file scope either, since a value that never changes is a `const`.
+- **`private var` hides it from other files.** Here `private` comes before `var` and does not stand in for it, as `var` comes before a parameter's name.
+- **Another file reads it and changes nothing through it.** Through an import a file-scope `var` is a field that is read as a `let` is: assigning to it, passing it as a `var` argument, and changing what it holds, as `push` on a dynamic array does, are errors. A file that lets others change its variable gives them a function that does.
+- **Each test starts with every file-scope variable as its initialiser left it**, so one test cannot change what the next one sees.
+- **A file-scope variable can change across a wait.** Tasks take turns on one thread, so two never change one at the same moment, but another task may have run by the time an `.await` returns.
+
 ### Compile-time values in runtime code
 
 Values that exist only at compile time, such as types and imported files, must be declared with `const` inside runtime code. `let t = i32` in a runtime function is an error. Code that itself runs at compile time (a `const` initialiser or a compile-time function body) uses `let` and `var` normally, and those may hold types. See [Compile-time evaluation](#compile-time-evaluation).
 
 ### Visibility
 
-File-scope declarations and record fields are public by default. `private` makes them visible only within the declaring file. It replaces `const` on declarations and prefixes field names.
+File-scope declarations and record fields are public by default. `private` makes them visible only within the declaring file. It replaces `const` on declarations, comes before `var` on a file-scope variable, and prefixes field names.
 
 ```ruka
 const inventory = record {
@@ -140,7 +161,7 @@ private helper = (x: int) {
 }
 ```
 
-`let` and `var` are never visible outside their function, so `private` does not apply to them.
+A `let` or a `var` in a function is never visible outside it, so `private` does not apply to them.
 
 ## Literals
 
@@ -1599,7 +1620,7 @@ const to_text = (const t: type, value: t): string {
 
 ## Files, imports, and packages
 
-A file is a record of its compile-time declarations. `@import("path")` returns that record, relative to the importing file. Destructuring brings names into scope.
+A file is a record of its public declarations. `@import("path")` returns that record, relative to the importing file. A [file-scope variable](#file-scope-variables) is a field of it that can be read and not assigned to, and a destructured one is not allowed, since the name would be a copy that no longer follows the variable. Destructuring brings names into scope.
 
 ```ruka
 const math = @import("math.ruka")

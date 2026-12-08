@@ -339,3 +339,47 @@ describe("tests in a file that imports", () => {
 		expect(loaded.tests.map((each) => each.run().failure)).toEqual([undefined]);
 	});
 });
+
+describe("variables of a file", () => {
+	const counter = "var hits = 0\n\nconst hit = () {\n    hits = hits + 1\n}\n";
+
+	test("the functions of a file change its variable, which is one for the whole program", () => {
+		const run = program({
+			"main.ruka":
+				'const counter = @import("counter.ruka")\n\n' +
+				"const main = () {\n    counter.hit()\n    counter.hit()\n    @println(counter.hits)\n}",
+			"counter.ruka": counter
+		});
+
+		expect(run.errors).toEqual([]);
+		expect(run.output).toBe("2\n");
+	});
+
+	test("another file reads a variable and cannot assign to it", () => {
+		const run = program({
+			"main.ruka":
+				'const counter = @import("counter.ruka")\n\n' +
+				"const main = () {\n    counter.hits = 5\n}",
+			"counter.ruka": counter
+		});
+
+		expect(run.errors).toEqual([
+			"hits is a variable of counter.ruka, and only that file can change it"
+		]);
+	});
+
+	test("each test starts with a variable as it was written", () => {
+		const source =
+			`${counter}\n` +
+			'test "first" {\n    hit()\n\n    if (hits != 1) return err("first")\n}\n\n' +
+			'test "second" {\n    hit()\n\n    if (hits != 1) return err("second")\n}\n';
+
+		const loaded = loadTests(source);
+
+		expect(loaded.errors).toEqual([]);
+		expect(loaded.tests.map((found) => found.run().failure)).toEqual([
+			undefined,
+			undefined
+		]);
+	});
+});

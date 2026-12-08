@@ -165,11 +165,13 @@ item          ::=  file-decl | test-decl
 
 ### File-scope declarations
 
-`private` and `override` stand in for `const`.
+`private` and `override` stand in for `const`. A file-scope variable is `var`, or `private var`, and one name.
 
 ```ebnf
 file-decl     ::=  decl-head pattern type-annot? "=" expr
                |   decl-head identifier receiver "=" expr
+               |   "private"? "var" identifier type-annot? "=" expr
+                   -- the initialiser is compile-time known
 
 decl-head     ::=  "const" | "private" | "override"
                    -- "override" only on methods and associated functions

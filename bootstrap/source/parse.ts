@@ -1446,11 +1446,35 @@ function parseFileDeclaration(parser: Parser): Node {
 
 	if (token.kind === "test") return parseTest(parser);
 
+	// A variable of the file is `var`, or `private var`, and one name.
+	const isVariable =
+		token.kind === "var" || (token.kind === "private" && peek(parser, 1).kind === "var");
+
+	if (isVariable) {
+		parser.index += token.kind === "private" ? 2 : 1;
+
+		if (!at(parser, "name")) return errorNode(parser, "expected a name");
+
+		const pattern: Pattern = {
+			kind: "bind",
+			name: textOf(parser, advance(parser)),
+			qualifiers: []
+		};
+
+		return finishDeclaration(parser, {
+			keyword: "var",
+			isLocal: false,
+			pattern,
+			receiver: undefined,
+			start
+		});
+	}
+
 	if (token.kind !== "const" && token.kind !== "private" && token.kind !== "override") {
 		return errorNode(
 			parser,
 			"expected a declaration or a test",
-			"the top of a file holds only const declarations and tests; code that runs goes inside a function"
+			"the top of a file holds only declarations and tests; code that runs goes inside a function"
 		);
 	}
 

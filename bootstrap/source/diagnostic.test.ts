@@ -120,7 +120,7 @@ test("the parser's mistakes carry suggestions", () => {
 	const helps = (source: string) => parseFile(source).errors.map((error) => error.help);
 
 	expect(helps("run()")).toEqual([
-		"the top of a file holds only const declarations and tests; code that runs goes inside a function"
+		"the top of a file holds only declarations and tests; code that runs goes inside a function"
 	]);
 	expect(helps("const f = () { a b }")).toEqual(["put each statement on its own line"]);
 	expect(helps("const f = () { a < b < c }")).toEqual([

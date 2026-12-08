@@ -476,6 +476,14 @@ describe("files", () => {
 		expect(file("")).toBe("");
 	});
 
+	test("a variable of a file is var or private var, and one name", () => {
+		expect(file("var hits = 0")).toBe("(var hits 0)");
+		expect(file("private var names: [..]string = {}")).toBe(
+			"(var names: [..]string (literal))"
+		);
+		expect(fileErrors("var {a, b} = pair")).toEqual(["expected a name"]);
+	});
+
 	test("only declarations and tests may be at the top of a file", () => {
 		expect(fileErrors("let x = 1")).toEqual(["expected a declaration or a test"]);
 		expect(fileErrors("run()")).toEqual(["expected a declaration or a test"]);

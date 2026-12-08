@@ -251,7 +251,11 @@ const lay_out = (
         return err("the program calls more functions from outside than one page of slots holds")
     }
 
-    let code_start = if (has_outside) code_offset + segment_size + section_size else code_offset
+    // A program with variables of files has one more again, for the segment they
+    // are in.
+    let has_data = image.data_size > 0
+    let extra_commands = (if (has_outside) 1 else 0) + (if (has_data) 1 else 0)
+    let code_start = code_offset + extra_commands * (segment_size + section_size)
 
     // Every call is finished now that every function has its place.
     var words: [..]u32 = {}
@@ -347,6 +351,30 @@ const lay_out = (
     let slots_size = if (has_outside) page_size else 0
     let link_offset = text_size + slots_size
 
+    // The variables of files are after the slots in memory. They start as zeros,
+    // which the system provides, so they take none of the file: what follows them
+    // is that much further on in memory than it is in the file.
+    let data_bytes: int = @cast(image.data_size)
+    let data_size = rounded(data_bytes, page_size)
+
+    for (found in image.data_fixups) {
+        let place: int = found.place
+        let offset: int = found.offset
+        let wanted = link_offset + offset
+        let from = code_start + place * 4
+        let target: arm.register = @cast(words[place] & 31)
+
+        words[place] =
+            if (found.is_page) {
+                arm.encode(
+                    arm.code.data_page({target, offset = 0}),
+                    wanted / reach_page_size - from / reach_page_size
+                )
+            } else {
+                arm.encode(arm.code.data_in_page({target, offset = 0}), wanted % reach_page_size)
+            }
+    }
+
     let table_size =
         if (has_outside) {
             rounded(fixups_names_offset + image.outside.len() * 4 + names_size, 8)
@@ -368,7 +396,7 @@ const lay_out = (
     put(var bytes, 0x0100000c, 4)
     put(var bytes, 0, 4)
     put(var bytes, 2, 4)
-    put(var bytes, if (has_outside) command_count + 1 else command_count, 4)
+    put(var bytes, command_count + extra_commands, 4)
     put(var bytes, code_start - header_size, 4)
 
     // It has no undefined symbols, is loaded by dyld, and may be loaded anywhere.
@@ -425,11 +453,41 @@ const lay_out = (
         put(var bytes, 0, 4)
     }
 
+    if (has_data) {
+        // Read and write, for as long as the program runs.
+        put_segment(
+            var bytes,
+            "__DATA",
+            base_address + link_offset,
+            data_size,
+            link_offset,
+            0,
+            3,
+            1,
+            0
+        )
+
+        put_text(var bytes, "__bss", 16)
+        put_text(var bytes, "__DATA", 16)
+        put(var bytes, base_address + link_offset, 8)
+        put(var bytes, data_bytes, 8)
+        put(var bytes, 0, 4)
+
+        // Aligned to 8 bytes, and zeros that are not in the file.
+        put(var bytes, 3, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0x1, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+    }
+
     // Read only.
     put_segment(
         var bytes,
         "__LINKEDIT",
-        base_address + link_offset,
+        base_address + link_offset + data_size,
         rounded(link_size, page_size),
         link_offset,
         link_size,
@@ -505,18 +563,22 @@ const lay_out = (
     if (has_outside) {
         put_slots(var bytes, image.outside.len())
         pad_to(var bytes, link_offset)
-        put_fixups(var bytes, image.outside, text_size)
+        put_fixups(var bytes, image.outside, text_size, has_data)
     } else {
-        // The table of fixups: its header, then a list of segments with none to fix.
+        // The table of fixups: its header, then a list of segments with none to
+        // fix. What it says of functions from outside comes after that list.
+        let segment_count = if (has_data) 4 else 3
+        let after_segments = 32 + 4 + segment_count * 4
+
         put(var bytes, 0, 4)
         put(var bytes, 32, 4)
-        put(var bytes, 48, 4)
-        put(var bytes, 48, 4)
+        put(var bytes, after_segments, 4)
+        put(var bytes, after_segments, 4)
         put(var bytes, 0, 4)
         put(var bytes, 1, 4)
         put(var bytes, 0, 4)
         put(var bytes, 0, 4)
-        put(var bytes, 3, 4)
+        put(var bytes, segment_count, 4)
     }
 
     pad_to(var bytes, signature_offset)
@@ -541,9 +603,15 @@ const put_slots = (var bytes: [..]u8, count: int) {
 /**
  * Adds the table of fixups of a program with outside functions: a header, where
  * each segment's slots start, and each function's library and name. The slots are
- * in the third segment, `slots_offset` bytes from the start of the program.
+ * in the third segment, `slots_offset` bytes from the start of the program. A
+ * program with variables of files has a segment more, with nothing to fill.
  */
-const put_fixups = (var bytes: [..]u8, outside: []string, slots_offset: int) {
+const put_fixups = (
+    var bytes: [..]u8,
+    outside: []string,
+    slots_offset: int,
+    has_data: bool
+) {
     let start = bytes.len()
     let names_offset = fixups_names_offset + outside.len() * 4
 
@@ -557,8 +625,8 @@ const put_fixups = (var bytes: [..]u8, outside: []string, slots_offset: int) {
     put(var bytes, 0, 4)
     pad_to(var bytes, start + 0x20)
 
-    // Four segments, of which only the third has anything to fill.
-    put(var bytes, 4, 4)
+    // Four segments or five, of which only the third has anything to fill.
+    put(var bytes, if (has_data) 5 else 4, 4)
     put(var bytes, 0, 4)
     put(var bytes, 0, 4)
     put(var bytes, 0x18, 4)
@@ -791,7 +859,12 @@ private printing = (): emit.image {
         emit.line.code(arm.code.give)
     }
 
-    let made: emit.t = {routines = {{symbol = "_main", lines}}, texts = {}, errors = {}}
+    let made: emit.t = {
+        routines = {{symbol = "_main", lines}},
+        texts = {},
+        data_size = 0,
+        errors = {}
+    }
 
     made.assemble()
 }
@@ -833,4 +906,67 @@ test "a function from outside has a slot the loader fills, in a segment of its o
     std.check.equal(bytes[table + 0x5a], 'p')?
     std.check.equal(bytes[table + 0x62], '_')?
     std.check.equal(bytes[table + 0x63], 'g')?
+}
+
+test "the variables of files are a segment of zeros that the program may write to" {
+    let source =
+        |"
+        | var small: u8 = 1
+        | var hits = 5
+        |
+        | const main = (): int \{
+        |     hits
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let image = emit.program(made.program).assemble()
+    let bytes = lay_out(image, "_main", "test", true)!.bytes
+    let code_start = code_offset + segment_size + section_size
+
+    // One more command, after the one for the code.
+    std.check.equal(read(bytes, 16, 4), command_count + 1)?
+    std.check.equal(read(bytes, 20, 4), commands_size + segment_size + section_size)?
+
+    let command = header_size + segment_size + segment_size + section_size
+
+    // The segment is the page after the code in memory, and takes none of the file.
+    std.check.equal(read(bytes, command, 4), 0x19)?
+    std.check.equal(bytes[command + 8 + 2], 'D')?
+    std.check.equal(read(bytes, command + 24, 8), base_address + page_size)?
+    std.check.equal(read(bytes, command + 32, 8), page_size)?
+    std.check.equal(read(bytes, command + 48, 8), 0)?
+    std.check.equal(read(bytes, command + 56, 4), 3)?
+
+    // Its one section is as long as the variables, and is zeros the system fills in.
+    let section = command + segment_size
+
+    std.check.equal(bytes[section + 2], 'b')?
+    std.check.equal(read(bytes, section + 32, 8), base_address + page_size)?
+    std.check.equal(read(bytes, section + 40, 8), 16)?
+    std.check.equal(read(bytes, section + 64, 4), 1)?
+
+    // What follows it in memory is a page further on there than it is in the file.
+    let last = section + section_size
+
+    std.check.equal(read(bytes, last + 24, 8), base_address + 2 * page_size)?
+    std.check.equal(read(bytes, last + 40, 8), page_size)?
+
+    // `hits` is the second variable: four pages of 4096 bytes on from the code, and
+    // eight bytes into its page.
+    let reached: int = image.data_fixups[0].place
+
+    std.check.equal(
+        read(bytes, code_start + reached * 4, 4),
+        arm.encode(arm.code.data_page({target = 9, offset = 0}), 4)
+    )?
+
+    std.check.equal(
+        read(bytes, code_start + (reached + 1) * 4, 4),
+        arm.encode(arm.code.data_in_page({target = 9, offset = 0}), 8)
+    )?
+
+    // The table of fixups counts the segment, which has nothing for the loader to fill.
+    std.check.equal(read(bytes, page_size + 32, 4), 4)?
+    std.check.equal(read(bytes, page_size + 8, 4), 52)?
 }

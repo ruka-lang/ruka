@@ -75,6 +75,8 @@ const t = record {
     routines: [..]routine,
     /** Each text the program has written out, once, at the number it is known by. */
     texts: [..]string,
+    /** How many bytes the variables of the program's files take. */
+    data_size: u64,
     errors: [..]failure
 }
 
@@ -131,7 +133,14 @@ const image = record {
     text_fixups: [..]text_fixup,
     /** The symbol of each function from outside that the program calls, once. */
     outside: [..]string,
-    outside_fixups: [..]outside_fixup
+    outside_fixups: [..]outside_fixup,
+    /** How many bytes the variables of the program's files take, which start as zeros. */
+    data_size: u64,
+    /**
+     * The instructions that reach a variable of a file, which are finished as those
+     * that reach a text are. `offset` is where the variable is among the variables.
+     */
+    data_fixups: [..]text_fixup
 }
 
 /**
@@ -190,7 +199,10 @@ const emitter = record {
     /** The functions the one being emitted calls or takes the address of. */
     called: [..]linear.function_id,
     /** Why the function cannot be emitted, once something in it could not be. */
-    problem: ?string
+    problem: ?string,
+    /** Where each variable of a file is among the program's variables, in bytes. */
+    variable_places: [..]u64,
+    data_size: u64
 }
 
 /** The registers an instruction works in. None holds a value between instructions. */
@@ -279,7 +291,17 @@ const new_emitter = (lowered: linear.program): emitter {
         is_reached = {},
         waiting = {},
         called = {},
-        problem = none
+        problem = none,
+        variable_places = {},
+        data_size = 0
+    }
+
+    // Each variable of a file starts on a word, one after another.
+    for (found in lowered.variables) {
+        state.variable_places.push(state.data_size)
+
+        state.data_size =
+            state.data_size + layout.rounded(state.layouts.of(found.held_as).size, layout.word)
     }
 
     for (place in 0..lowered.functions.len()) {
@@ -315,7 +337,7 @@ const program = (lowered: linear.program): t {
         }
     }
 
-    {routines, texts = state.texts.texts, errors}
+    {routines, texts = state.texts.texts, data_size = state.data_size, errors}
 }
 
 /**
@@ -357,7 +379,7 @@ const reached_from = (lowered: linear.program, entry: string): t {
         }
     }
 
-    {routines, texts = state.texts.texts, errors}
+    {routines, texts = state.texts.texts, data_size = state.data_size, errors}
 }
 
 /**
@@ -2111,6 +2133,13 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.take_value(further(self.source_of(parts.source), part.offset), parts.target)
         },
+        variable_address(parts) => {
+            let offset = self.variable_places[parts.variable]
+
+            self.add(code.data_page({target = first, offset}))
+            self.add(code.data_in_page({target = first, offset}))
+            self.store(first, parts.target)
+        },
         address_of(parts) => {
             let from = self.slot_of(parts.source)
 
@@ -2610,6 +2639,7 @@ const assemble (self: t) = (): image {
     var text_fixups: [..]text_fixup = {}
     var outside = names.t.new()
     var outside_fixups: [..]outside_fixup = {}
+    var data_fixups: [..]text_fixup = {}
 
     for (found in self.texts) {
         text_starts.push(@cast(text.len()))
@@ -2709,6 +2739,24 @@ const assemble (self: t) = (): image {
 
                     0
                 },
+                data_page(parts) => {
+                    data_fixups.push({
+                        place = @cast(start + place),
+                        offset = @cast(parts.offset),
+                        is_page = true
+                    })
+
+                    0
+                },
+                data_in_page(parts) => {
+                    data_fixups.push({
+                        place = @cast(start + place),
+                        offset = @cast(parts.offset),
+                        is_page = false
+                    })
+
+                    0
+                },
                 else => 0
             }
 
@@ -2717,7 +2765,17 @@ const assemble (self: t) = (): image {
         }
     }
 
-    {words, symbols, fixups, text, text_fixups, outside = outside.texts, outside_fixups}
+    {
+        words,
+        symbols,
+        fixups,
+        text,
+        text_fixups,
+        outside = outside.texts,
+        outside_fixups,
+        data_size = self.data_size,
+        data_fixups
+    }
 }
 
 /** A word as the eight digits it is written with in base 16. */
@@ -3965,7 +4023,7 @@ test "an image names each function from outside once, and where it is reached fr
         line.code(code.outside_page({target = 16, name = "_putchar"}))
     }
 
-    let made: t = {routines = {{symbol = "_main", lines}}, texts = {}, errors = {}}
+    let made: t = {routines = {{symbol = "_main", lines}}, texts = {}, data_size = 0, errors = {}}
 
     std.check.equal(
         made.assemble().print_image(),
@@ -4795,4 +4853,99 @@ test "a number changes between whole and with a fraction, and stops the program 
             "L1:\n" +
             "    brk #1"
     )?
+}
+
+test "a variable of a file is at a place among the program's variables, found from the code" {
+    let source =
+        |"
+        | var small: u8 = 1
+        | var hits = 0
+        |
+        | const hit = (): int \{
+        |     hits = hits + small
+        |
+        |     hits
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let built = program(made.program)
+
+    std.check.equal(built.data_size, 16)?
+
+    std.check.equal(
+        built.print(),
+        "_hit:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #80\n" +
+            "L0:\n" +
+            "    adrp x9, data+8@PAGE\n" +
+            "    add x9, x9, data+8@PAGEOFF\n" +
+            "    str x9, [sp]\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #8]\n" +
+            "    adrp x9, data+0@PAGE\n" +
+            "    add x9, x9, data+0@PAGEOFF\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x10, [sp, #16]\n" +
+            "    ldrb w9, [x10]\n" +
+            "    strb w9, [sp, #64]\n" +
+            "    ldrb w9, [sp, #64]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L1\n" +
+            "    str x9, [sp, #32]\n" +
+            "    adrp x9, data+8@PAGE\n" +
+            "    add x9, x9, data+8@PAGEOFF\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x10, [sp, #40]\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    str x9, [x10]\n" +
+            "    adrp x9, data+8@PAGE\n" +
+            "    add x9, x9, data+8@PAGEOFF\n" +
+            "    str x9, [sp, #48]\n" +
+            "    ldr x10, [sp, #48]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #56]\n" +
+            "    ldr x0, [sp, #56]\n" +
+            "    add sp, sp, #80\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "\n" +
+            "_runtime.set_variables:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "L0:\n" +
+            "    adrp x9, data+0@PAGE\n" +
+            "    add x9, x9, data+0@PAGEOFF\n" +
+            "    str x9, [sp]\n" +
+            "    ldr x10, [sp]\n" +
+            "    movz x9, #1\n" +
+            "    strb w9, [x10]\n" +
+            "    adrp x9, data+8@PAGE\n" +
+            "    add x9, x9, data+8@PAGEOFF\n" +
+            "    str x9, [sp, #8]\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    movz x9, #0\n" +
+            "    str x9, [x10]\n" +
+            "    add sp, sp, #16\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+
+    let found = built.assemble()
+
+    std.check.equal(found.data_size, 16)?
+    std.check.equal(found.data_fixups.len(), 12)?
+    std.check.equal(found.data_fixups[0].offset, 8)?
+    std.check.equal(found.data_fixups[0].is_page, true)?
+    std.check.equal(found.data_fixups[1].is_page, false)?
+    std.check.equal(found.data_fixups[2].offset, 0)?
 }

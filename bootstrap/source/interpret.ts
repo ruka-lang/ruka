@@ -158,7 +158,12 @@ type Interpreter = {
 	 * What is shared by a program and the tests of its files: the `host` package, and
 	 * which interpreter is running now, since that is the one `host` prints through.
 	 */
-	session: { running: Interpreter | undefined; host: Value | undefined };
+	session: {
+		running: Interpreter | undefined;
+		host: Value | undefined;
+		/** What gives each variable of a file its first value again. */
+		variables: (() => void)[];
+	};
 	files: FileSystem;
 	arguments: string[];
 	/** The `return` or `?` that a function last returned through, for test reports. */
@@ -190,7 +195,7 @@ function createInterpreter(
 		depth: 0,
 		output: "",
 		errorOutput: "",
-		session: shared?.session ?? { running: undefined, host: undefined },
+		session: shared?.session ?? { running: undefined, host: undefined, variables: [] },
 		files: options?.files ?? noFiles,
 		arguments: options?.arguments ?? [],
 		returnedAt: undefined,
@@ -365,6 +370,13 @@ function loadFile(interpreter: Interpreter, path: string, source: string): FileV
 			state = "running";
 			inThisFile(() => evaluate(interpreter, declaration, scope));
 			state = "done";
+
+			// A variable of the file is given its first value again before each test.
+			if (declaration.keyword === "var") {
+				interpreter.session.variables.push(() =>
+					evaluate(interpreter, declaration, scope)
+				);
+			}
 
 			for (const name of names) pending.delete(name);
 		};
@@ -625,6 +637,9 @@ function runTest(
 	const file = fileOf(body.scope);
 
 	try {
+		// One test does not see what another did to a variable of a file.
+		for (const reset of loader.session.variables) reset();
+
 		const result = callFunction(interpreter, body, [], declaration, true);
 		const failed = result.kind === "result" && !result.isOk ? result.value : undefined;
 
@@ -1151,6 +1166,8 @@ type Place = {
 	rootName: string | undefined;
 	/** Whether that variable was declared with `var`, which is what allows a change. */
 	isMutable: boolean;
+	/** The file the variable belongs to, when it is reached through an import. */
+	owner?: string;
 	/** The type a value must take to be kept here. */
 	type: RuntimeType | undefined;
 };
@@ -1176,6 +1193,18 @@ function resolvePlace(interpreter: Interpreter, node: Node, scope: Scope): Place
 		const base = resolvePlace(interpreter, node.target, scope);
 		const record = dereference(base.read());
 		const current = readField(interpreter, record, node.name, node);
+
+		// A variable of another file is read, and only its own file changes it.
+		if (record.kind === "file") {
+			return {
+				read: () => readField(interpreter, record, node.name, node),
+				write: () => {},
+				rootName: node.name,
+				isMutable: false,
+				owner: record.path,
+				type: typeOf(current)
+			};
+		}
 
 		if (record.kind !== "record") throw notBuilt("this", node);
 
@@ -1227,6 +1256,13 @@ function resolvePlace(interpreter: Interpreter, node: Node, scope: Scope): Place
 /** Reports a change to something reached through a name that was not declared with `var`. */
 function expectMutable(place: Place, node: Node): void {
 	if (place.isMutable) return;
+
+	if (place.owner !== undefined) {
+		throw new RuntimeError(
+			`${place.rootName} is a variable of ${place.owner}, and only that file can change it`,
+			node
+		);
+	}
 
 	throw new RuntimeError(
 		`${place.rootName} cannot be changed, because it was not declared with var`,

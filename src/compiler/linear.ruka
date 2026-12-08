@@ -207,6 +207,11 @@ const instruction = variant {
         target: temporary,
         source: temporary
     },
+    /** The address of a variable of a file, by its number in the program. */
+    variable_address: record {
+        target: temporary,
+        variable: u32
+    },
     /** The address of a field of the record at an address. */
     field_address: record {
         target: temporary,
@@ -257,6 +262,16 @@ const block = record {
     instructions: [..]instruction
 }
 
+/**
+ * A variable of a file: one for the whole program, at an address that is the same
+ * for as long as the program runs. It starts as zeros, and is given its first value
+ * by the function the program starts in.
+ */
+const variable = record {
+    name: string,
+    held_as: type_id
+}
+
 /** One function in the linear form. */
 const function = record {
     /** Its name, or for a test its description. */
@@ -273,7 +288,9 @@ const function = record {
 /** Every function of a program, with the types they use. */
 const program = record {
     types: types.t,
-    functions: [..]function
+    functions: [..]function,
+    /** The variables of the program's files, which every function reaches by number. */
+    variables: [..]variable
 }
 
 /** An operand as text: `t3`, `10`, `-1` or `true`. */
@@ -453,6 +470,9 @@ const print_instruction (self: program) = (one: instruction): string {
             "t{parts.target} = payload {print_operand(parts.source)}, " +
                 self.tag_name(parts.owner, parts.place),
         address_of(parts) => "t{parts.target} = address_of t{parts.source}",
+        variable_address(parts) => {
+            "t{parts.target} = variable_address {self.variables[parts.variable].name}"
+        },
         field_address(parts) =>
             "t{parts.target} = field_address {print_operand(parts.source)}, " +
                 self.field_name(parts.owner, parts.place),
@@ -559,6 +579,7 @@ test "a function is printed as its blocks of instructions" {
 
     let made: program = {
         types = table,
+        variables = {},
         functions = {
             {
                 name = "double",

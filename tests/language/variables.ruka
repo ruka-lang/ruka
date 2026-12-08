@@ -1,0 +1,85 @@
+/*!
+ * Language tests for file-scope variables: one of them for the whole program,
+ * changed by the functions of its file and read by other files.
+ *
+ * Author: dwclake
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const tally = @import("support/tally.ruka")
+
+/** A place on a grid, to show that a file-scope variable holds a record. */
+const place = record {
+    column: int,
+    row: int
+}
+
+var hits = 0
+var ratio = 0.5
+var title = "none"
+var here: place = {column = 1, row = 2}
+var limits: [3]int = {10, 20, 30}
+
+private var names: [..]string = {}
+
+/** Counts one more hit, and gives how many there have been. */
+const hit = (): int {
+    hits = hits + 1
+
+    hits
+}
+
+/** Moves a place one column along, in place. */
+const step = (var target: place) {
+    target.column = target.column + 1
+}
+
+test "a file-scope variable is changed by the functions of its file" {
+    hit()
+    hit()
+
+    std.check.equal(hit(), 3)?
+    std.check.equal(hits, 3)?
+}
+
+test "each test starts with every file-scope variable as it was written" {
+    std.check.equal(hits, 0)?
+    std.check.equal(names.len(), 0)?
+    std.check.equal(tally.total, 0)?
+}
+
+test "a file-scope variable holds a value of any type" {
+    ratio = ratio * 3
+    title = title + "!"
+
+    std.check.equal(ratio, 1.5)?
+    std.check.equal(title, "none!")?
+    std.check.equal(here, place {column = 1, row = 2})?
+    std.check.equal(limits[1], 20)?
+}
+
+test "a field or an item of a file-scope variable is changed where it is" {
+    here.row = 7
+    limits[2] = 31
+    names.push("first")
+    names.push("second")
+
+    std.check.equal(here, place {column = 1, row = 7})?
+    std.check.equal(limits, {10, 20, 31})?
+    std.check.equal(names, {"first", "second"})?
+}
+
+test "a file-scope variable is passed as a var argument" {
+    step(var here)
+    step(var here)
+
+    std.check.equal(here.column, 3)?
+}
+
+test "another file reads a variable that only its own file changes" {
+    std.check.equal(tally.add(3), 1)?
+    std.check.equal(tally.add(4), 2)?
+    std.check.equal(tally.total, 7)?
+    std.check.equal(tally.added, {3, 4})?
+}

@@ -57,7 +57,12 @@ const t = record {
     /** The byte each function starts at in its file, at the function's own number. */
     starts: [..]u32,
     /** Every `test` block, in the order of the files and then as written. */
-    tests: [..]test_place
+    tests: [..]test_place,
+    /**
+     * The function that gives every variable of a file its first value, if the
+     * program has any. It is called once, before anything else of the program runs.
+     */
+    sets_variables: ?function_id
 }
 
 /** A `test` block: the function it became, and where it was written. */
@@ -87,6 +92,12 @@ const lowerer = record {
      * of a `var` parameter does.
      */
     by_address: [..]bool,
+    /** The variable of the program each declaration is, when it is a variable of a file. */
+    variable_of: [..]?u32,
+    variables: [..]linear.variable,
+    /** The declaration of each variable, at the variable's own number. */
+    variable_owners: [..]declaration_id,
+    sets_variables: ?function_id,
     store: types.t,
     functions: [..]linear.function,
     /** The file each function was written in, and where each test block is. */
@@ -135,11 +146,12 @@ const lowerer = record {
 const program = (checked: []check.t): t {
     if (checked.len() == 0) {
         return {
-            program = {types = types.t.new(), functions = {}},
+            program = {types = types.t.new(), functions = {}, variables = {}},
             errors = {},
             homes = {},
             starts = {},
-            tests = {}
+            tests = {},
+            sets_variables = none
         }
     }
 
@@ -149,6 +161,18 @@ const program = (checked: []check.t): t {
     // Every function has its place before any is lowered, so that each can call any.
     for (id in 0..state.declarations.len()) {
         state.outside_of[id] = state.outside_name(@cast(id))
+
+        // A variable of a file is held by its address, as a `var` parameter is.
+        if (state.is_variable(@cast(id))) {
+            state.variable_of[id] = some(@cast(state.variables.len()))
+            state.by_address[id] = true
+            state.variable_owners.push(@cast(id))
+
+            state.variables.push({
+                name = state.name_of(@cast(id)),
+                held_as = state.declarations[id].declared_type
+            })
+        }
 
         if (not state.is_function(@cast(id))) continue
 
@@ -191,25 +215,100 @@ const program = (checked: []check.t): t {
         }
     }
 
+    state.add_variable_setter()
     state.add_run_main()
 
     {
-        program = {types = state.store, functions = state.functions},
+        program = {
+            types = state.store,
+            functions = state.functions,
+            variables = state.variables
+        },
         errors = state.errors,
         homes = state.homes,
         starts = state.starts,
-        tests = state.tests
+        tests = state.tests,
+        sets_variables = state.sets_variables
     }
 }
 
-/** The name of the function that runs a `main` that can fail. */
+/** The name of the function a program starts in when `main` is not started as it is. */
 const run_main_name = "runtime.run_main"
 
+/** The name of the function that gives the variables of every file their first values. */
+const set_variables_name = "runtime.set_variables"
+
+/** Whether a declaration is a variable of a file: a `var` at the top of one. */
+const is_variable (self: lowerer) = (id: declaration_id): bool {
+    let declared = self.declarations[id]
+
+    declared.is_file_level and declared.is_mutable and declared.whole == none
+}
+
 /**
- * Adds the function a program starts in when its `main` gives a result: it calls
- * `main`, and gives the exit code 0 when that went well. When `main` gives an
- * error, the runtime prints the error and ends the program with the code 1. A
- * `main` that gives a number or nothing needs none of this, and is started as it is.
+ * The temporary a declaration is held in, or `none` for one that is not held: a
+ * constant or a function. A variable of a file is held by its address, which is
+ * found anew wherever it is used, since it is the same everywhere.
+ */
+const holder_of (var self: lowerer) = (found: declaration_id): ?temporary {
+    let variable = self.variable_of[found] or return self.temporary_of[found]
+    let held_as = self.declarations[found].declared_type
+    let target = self.new_temporary(self.store.add(type_kind.pointer(held_as)))
+
+    self.add(instruction.variable_address({target, variable}))
+
+    some(target)
+}
+
+/**
+ * Adds the function that gives each variable of a file its first value, when the
+ * program has any. The values are known when the program is built, so the order
+ * they are set in changes nothing; they are set by code so that a first value may
+ * be anything that code makes, an array that grows among them.
+ */
+const add_variable_setter (var self: lowerer) = () {
+    if (self.variables.len() == 0) return
+
+    self.begin(types.void_type)
+
+    for (found in self.variable_owners) {
+        let declared = self.declarations[found]
+
+        self.enter(declared.file)
+
+        let value = match (self.tree.nodes[declared.node]) {
+            declaration(written) => written.value,
+            else => continue
+        }
+
+        let written = self.lower(value)
+        let given = self.fit(value, written, self.node_types[value], declared.declared_type)
+        let address = self.holder_of(found) or continue
+
+        self.add(instruction.store({address = operand.held(address), value = given}))
+    }
+
+    self.leave(instruction.give(operand.nothing))
+    self.sets_variables = some(@cast(self.functions.len()))
+    self.homes.push(self.file)
+    self.starts.push(0)
+
+    self.functions.push({
+        name = set_variables_name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = self.temporaries,
+        result = types.void_type,
+        blocks = self.blocks
+    })
+}
+
+/**
+ * Adds the function a program starts in when its `main` gives a result, or when it
+ * has variables of a file to set first. It sets those, calls `main`, and gives the
+ * exit code: 0 when `main` gave `ok` or nothing, the number `main` gave, or 1 when
+ * it gave an error, which the runtime prints. A `main` that gives a number or
+ * nothing, in a program with no such variables, is started as it is.
  */
 const add_run_main (var self: lowerer) = () {
     var found: ?linear.function_id = none
@@ -225,16 +324,28 @@ const add_run_main (var self: lowerer) = () {
     let callee = found or return
     let owner = self.functions[callee].result
 
-    match (self.store.kind_of(owner)) {
-        result(parts) => {},
-        else => return
+    let gives_result = match (self.store.kind_of(owner)) {
+        result(parts) => true,
+        else => false
     }
+
+    if (not gives_result and self.sets_variables == none) return
 
     // A `main` that could not be lowered, or that takes something, is left alone.
     if (self.functions[callee].blocks.len() == 0) return
     if (self.functions[callee].parameter_count != 0) return
 
     self.begin(types.int_type)
+
+    if (some(setter) = self.sets_variables) {
+        self.add(instruction.call({target = none, callee = setter, arguments = {}}))
+    }
+
+    if (not gives_result) {
+        self.finish_plain_main(callee, owner)
+
+        return
+    }
 
     let subject = self.new_temporary(owner)
     let failed = self.new_block()
@@ -249,7 +360,29 @@ const add_run_main (var self: lowerer) = () {
 
     self.call_runtime("main_failed", {boxed}, types.void_type)
     self.leave(instruction.give(operand.whole({magnitude = 1, is_negative = false})))
+    self.push_run_main()
+}
 
+/**
+ * Ends the function a program starts in when its `main` gives a number or nothing:
+ * the number is the exit code, and nothing is the code 0.
+ */
+const finish_plain_main (var self: lowerer) = (callee: function_id, given: type_id) {
+    if (given == types.int_type) {
+        let code = self.new_temporary(types.int_type)
+
+        self.add(instruction.call({target = some(code), callee, arguments = {}}))
+        self.leave(instruction.give(operand.held(code)))
+    } else {
+        self.add(instruction.call({target = none, callee, arguments = {}}))
+        self.leave(instruction.give(operand.whole({magnitude = 0, is_negative = false})))
+    }
+
+    self.push_run_main()
+}
+
+/** Adds the function being lowered to the program as the one it starts in. */
+const push_run_main (var self: lowerer) = () {
     self.homes.push(self.file)
     self.starts.push(0)
 
@@ -271,8 +404,10 @@ const new_lowerer = (checked: []check.t): lowerer {
     var temporary_of: [..]?temporary = {}
     var member_of: [..]?u32 = {}
     var by_address: [..]bool = {}
+    var variable_of: [..]?u32 = {}
 
     for (0..first.declarations.len()) {
+        variable_of.push(none)
         function_of.push(none)
         outside_of.push(none)
         temporary_of.push(none)
@@ -290,6 +425,10 @@ const new_lowerer = (checked: []check.t): lowerer {
         members = first.members,
         member_of,
         by_address,
+        variable_of,
+        variables = {},
+        variable_owners = {},
+        sets_variables = none,
         store = first.types,
         functions = {},
         homes = {},
@@ -1394,7 +1533,7 @@ const lower_name (var self: lowerer) = (id: node_id): operand {
         none => return self.lower_bare_tag(id)
     }
 
-    let holder = match (self.temporary_of[found]) {
+    let holder = match (self.holder_of(found)) {
         some(held) => held,
         none => return self.lower_constant(id, self.aliased(found))
     }
@@ -2118,7 +2257,7 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             // A `var` parameter already holds the address.
             if (self.is_held_by_address(id)) {
                 if (some(found) = self.references[id]) {
-                    if (some(holder) = self.temporary_of[found]) return operand.held(holder)
+                    if (some(holder) = self.holder_of(found)) return operand.held(holder)
                 }
             }
 
@@ -2193,9 +2332,21 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
 
     let is_record = match (self.store.kind_of(owner)) {
         record_of(place) => true,
-        // A constant of another file, reached through the file.
+        // A constant of another file, reached through the file, or a variable of
+        // one, which is read from where it is.
         module(home) => match (self.references[id]) {
-            some(found) => return self.lower_constant(id, self.aliased(found)),
+            some(found) => {
+                let holder = match (self.holder_of(found)) {
+                    some(held) => held,
+                    none => return self.lower_constant(id, self.aliased(found))
+                }
+
+                let read = self.new_temporary(self.declarations[found].declared_type)
+
+                self.add(instruction.load({target = read, source = operand.held(holder)}))
+
+                return operand.held(read)
+            },
             none => return self.not_handled(id)
         },
         // A constant that belongs to a type, or a tag written through its type.
@@ -2678,7 +2829,8 @@ const lower_call (var self: lowerer) = (
             match (self.references[callee]) {
                 // A local or a parameter that holds a function.
                 some(found) => {
-                    let is_held = self.temporary_of[found] != none
+                    let is_held =
+                        self.temporary_of[found] != none or self.variable_of[found] != none
 
                     if (is_held) return self.lower_value_call(id, callee, arguments)
                 },
@@ -5073,5 +5225,62 @@ test "an item of a fixed array in a fixed array is put back in the array it came
             "    t20 = item_address t18, 0\n" +
             "    t21 = load t20\n" +
             "    return t21"
+    )?
+}
+
+test "a variable of a file is reached by its address, and set before the program starts" {
+    let source =
+        |"
+        | var hits = 0
+        | private var names: [..]string = \{\}
+        |
+        | const hit = (name: string): int \{
+        |     hits = hits + 1
+        |     names.push(name)
+        |
+        |     hits
+        | \}
+        |
+        | const main = () \{
+        |     hit("first")
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function hit(t0: string): int\n" +
+            "block0:\n" +
+            "    t1 = variable_address hits\n" +
+            "    t2 = load t1\n" +
+            "    t3 = add checked t2, 1\n" +
+            "    t4 = variable_address hits\n" +
+            "    store t4, t3\n" +
+            "    t5 = variable_address names\n" +
+            "    t6 = load t5\n" +
+            "    call runtime.push(t6, t0)\n" +
+            "    t7 = variable_address hits\n" +
+            "    t8 = load t7\n" +
+            "    return t8\n" +
+            "\n" +
+            "function main(): int\n" +
+            "block0:\n" +
+            "    t0 = string \"first\"\n" +
+            "    t1 = call hit(t0)\n" +
+            "    return t1\n" +
+            "\n" +
+            "function runtime.set_variables(): void\n" +
+            "block0:\n" +
+            "    t0 = variable_address hits\n" +
+            "    store t0, 0\n" +
+            "    t1 = call runtime.new_array()\n" +
+            "    t2 = variable_address names\n" +
+            "    store t2, t1\n" +
+            "    return\n" +
+            "\n" +
+            "function runtime.run_main(): int\n" +
+            "block0:\n" +
+            "    call runtime.set_variables()\n" +
+            "    t0 = call main()\n" +
+            "    return t0"
     )?
 }

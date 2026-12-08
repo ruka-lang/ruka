@@ -1641,6 +1641,23 @@ const parse_file_declaration (var self: parser) = (): node_id {
 
     if (self.at(kind.keyword_test)) return self.parse_test()
 
+    // A variable of the file is `var`, or `private var`, and one name. Its keyword
+    // is the `var`, and the token before that says whether it is private.
+    let is_private_variable =
+        self.at(kind.keyword_private) and self.peek(1).kind == kind.keyword_var
+
+    if (is_private_variable) {
+        self.advance()
+    }
+
+    if (self.at(kind.keyword_var)) {
+        let keyword = self.advance()
+
+        if (not self.at(kind.name)) return self.fail("expected a name")
+
+        return self.finish_declaration(keyword, false, self.parse_declared_name(), none, start)
+    }
+
     let is_declaration =
         self.at(kind.keyword_const) or
         self.at(kind.keyword_private) or
@@ -1651,7 +1668,7 @@ const parse_file_declaration (var self: parser) = (): node_id {
 
         self.add_error_with_help(
             "expected a declaration or a test",
-            "the top of a file holds only const declarations and tests; code that runs goes inside a function"
+            "the top of a file holds only declarations and tests; code that runs goes inside a function"
         )
 
         return made
@@ -2698,12 +2715,24 @@ test "the top of a file holds declarations" {
             message = "expected a declaration or a test",
             start = 0,
             length = 3,
-            help = some("the top of a file holds only const declarations and tests; code that runs goes inside a function")
+            help = some("the top of a file holds only declarations and tests; code that runs goes inside a function")
         }
     }
 
     std.check.equal(file("let a = 1\nconst b = 2").errors, expected)?
     std.check.equal(printed_file("let a = 1\nconst b = 2"), "<error>\n(const b 2)")?
+}
+
+test "a variable of a file is var or private var, and one name" {
+    std.check.equal(printed_file("var hits = 0"), "(var hits 0)")?
+
+    std.check.equal(
+        printed_file("private var names: [..]string = \{\}\nconst b = 2"),
+        "(var names: [..]string (literal))\n(const b 2)"
+    )?
+
+    std.check.equal(file("var hits = 0").errors.len(), 0)?
+    std.check.equal(file("var \{a, b\} = pair").errors[0].message, "expected a name")?
 }
 
 test "a declaration without a value" {
