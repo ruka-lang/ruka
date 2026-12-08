@@ -1,0 +1,490 @@
+/*!
+ * `rukaup`: installs toolchains of Ruka, keeps several versions side by side, and
+ * says which one `ruka` is.
+ *
+ * Everything it keeps is under one folder, `~/.ruka` unless `RUKA_HOME` names
+ * another:
+ *
+ *     bin/rukaup
+ *     toolchains/0.1.0/      a toolchain: bin/ruka, std/ and runtime/
+ *     current                a link to the toolchain in use
+ *     default                the version in use, as text
+ *
+ * `current/bin` is on the `PATH`, so `ruka` is the one in the toolchain in use,
+ * and finds the `std` beside it as any `ruka` does.
+ *
+ * A release is fetched with `curl` and unpacked with `tar`, which every Mac has.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const releases = @import("releases.ruka")
+const sha256 = @import("../src/compiler/sha256.ruka")
+const toolchain = @import("../src/version.ruka")
+
+/** Where the two programs `rukaup` runs are on a Mac. */
+const curl = "/usr/bin/curl"
+const tar = "/usr/bin/tar"
+
+/** Where `rukaup` keeps things, and where it fetches from. */
+const settings = record {
+    /** The folder everything is kept under, with no `/` at its end. */
+    home: string,
+    /** The address that describes the newest release. */
+    latest: string,
+    /** The address the files of every release are below. */
+    downloads: string
+}
+
+/**
+ * The settings of this run. `RUKA_HOME` names the folder to keep things in, and
+ * `RUKAUP_LATEST` and `RUKAUP_DOWNLOADS` name other addresses to fetch from, for a
+ * copy of the releases kept elsewhere and for trying `rukaup` out.
+ */
+const read_settings = (): settings!string {
+    let home = match (std.process.variable("RUKA_HOME")) {
+        some(named) => named,
+        none => match (std.process.variable("HOME")) {
+            some(user) => user + "/.ruka",
+            none => return err(
+                "neither RUKA_HOME nor HOME is set, so there is nowhere to keep toolchains"
+            )
+        }
+    }
+
+    ok({
+        home,
+        latest = std.process.variable("RUKAUP_LATEST") or releases.latest_address,
+        downloads = std.process.variable("RUKAUP_DOWNLOADS") or releases.downloads_address
+    })
+}
+
+/** The folder a version's toolchain is kept in. */
+const folder_of = (found: settings, wanted: releases.version): string {
+    "{found.home}/toolchains/{releases.show(wanted)}"
+}
+
+/** Whether a version is installed: whether its toolchain holds a `ruka`. */
+const is_installed = (found: settings, wanted: releases.version): bool {
+    match (std.files.list(folder_of(found, wanted) + "/bin")) {
+        ok(entries) => entries.len() > 0,
+        err(why) => false
+    }
+}
+
+/** The versions that are installed, oldest first. */
+const installed = (found: settings): [..]releases.version {
+    var versions: [..]releases.version = {}
+
+    let entries = std.files.list(found.home + "/toolchains") catch (why) {
+        return versions
+    }
+
+    for (one in entries) {
+        let named = match (releases.parse(one.name)) {
+            some(parsed) => parsed,
+            none => continue
+        }
+
+        if (not one.is_folder or not is_installed(found, named)) continue
+
+        // Each goes in before the first that is newer than it.
+        var place = versions.len()
+
+        versions.push(named)
+
+        while (place > 0 and releases.is_newer(versions[place - 1], named)) {
+            versions[place] = versions[place - 1]
+            place = place - 1
+        }
+
+        versions[place] = named
+    }
+
+    versions
+}
+
+/** The version in use, or `none` when none has been chosen or it is no longer installed. */
+const default_of = (found: settings): ?releases.version {
+    let text = match (std.files.read(found.home + "/default")) {
+        ok(written) => written.trim(),
+        err(why) => return none
+    }
+
+    let named = releases.parse(text)?
+
+    if (not is_installed(found, named)) return none
+
+    some(named)
+}
+
+/** Removes a folder and everything in it. A folder that is not there is left alone. */
+const remove_folder = (folder: string) {
+    let entries = std.files.list(folder) catch (why) {
+        return
+    }
+
+    for (one in entries) {
+        if (one.is_folder) {
+            remove_folder(folder + "/" + one.name)
+        } else {
+            let removed = std.files.remove(folder + "/" + one.name)
+        }
+    }
+
+    let removed = std.files.remove(folder)
+}
+
+/** Why a file operation failed, in words. */
+const reason = (why: std.files.error): string {
+    match (why) {
+        std.files.error.not_found => "it is not there",
+        std.files.error.permission_denied => "permission was denied",
+        std.files.error.is_directory => "it is a folder",
+        other(said) => said
+    }
+}
+
+/** Makes a version the one in use: `current` is linked to it, and `default` names it. */
+const use = (found: settings, wanted: releases.version): void!string {
+    let link = found.home + "/current"
+    let cleared = std.files.remove(link)
+
+    // The link is written from the folder it is in, so the folder can be moved.
+    std.files.link("toolchains/" + releases.show(wanted), link) catch (why) {
+        return err("the link {link} could not be made: {reason(why)}")
+    }
+
+    std.files.write(found.home + "/default", releases.show(wanted) + "\n") catch (why) {
+        return err("{found.home}/default could not be written: {reason(why)}")
+    }
+
+    ok(void)
+}
+
+/** Fetches what is at an address into a file. */
+const fetch = (address: string, into: string): void!string {
+    let given: [..]string = {
+        "--fail", "--silent", "--show-error", "--location", "--output", into, address
+    }
+
+    let code = std.process.run(curl, given) catch (why) {
+        return err("{curl} could not be run: {reason(why)}")
+    }
+
+    if (code != 0) return err("{address} could not be fetched")
+
+    ok(void)
+}
+
+/** The newest version that is released. */
+const newest = (found: settings): releases.version!string {
+    let folder = found.home + "/downloads"
+    let file = folder + "/latest.json"
+
+    std.files.make_folder(folder) catch (why) {
+        return err("the folder {folder} could not be made: {reason(why)}")
+    }
+
+    fetch(found.latest, file)?
+
+    let description = std.files.read(file) catch (why) {
+        return err("{file} could not be read: {reason(why)}")
+    }
+
+    let removed = std.files.remove(file)
+
+    releases.newest_in(description)
+}
+
+/**
+ * Installs a version: fetches its toolchain, checks it against the checksum that
+ * is published with it, and unpacks it. Nothing is left behind when a step fails.
+ */
+const install = (found: settings, wanted: releases.version): void!string {
+    let shown = releases.show(wanted)
+    let name = releases.archive_name(wanted)
+    let folder = found.home + "/downloads"
+    let archive = folder + "/" + name
+    let sum_file = archive + ".sha256"
+
+    std.files.make_folder(folder) catch (why) {
+        return err("the folder {folder} could not be made: {reason(why)}")
+    }
+
+    std.console.out.println("fetching ruka {shown}")
+
+    fetch(releases.address_of(found.downloads, wanted, name), archive) catch (why) {
+        return err("{why}; is {shown} a version that is released for {releases.platform}?")
+    }
+
+    fetch(releases.address_of(found.downloads, wanted, name + ".sha256"), sum_file)?
+
+    let sum_text = std.files.read(sum_file) catch (why) {
+        return err("{sum_file} could not be read: {reason(why)}")
+    }
+
+    let expected = match (releases.checksum_in(sum_text)) {
+        some(digits) => digits,
+        none => return err("the checksum published for {name} is not a SHA-256")
+    }
+
+    let bytes = std.files.read_bytes(archive) catch (why) {
+        return err("{archive} could not be read: {reason(why)}")
+    }
+
+    let actual = sha256.hex(sha256.digest(bytes))
+    let removed_sum = std.files.remove(sum_file)
+
+    if (actual != expected) {
+        let removed = std.files.remove(archive)
+
+        return err(
+            "{name} is not the file that was published: its SHA-256 is {actual}, " +
+                "and the one published is {expected}"
+        )
+    }
+
+    let target = folder_of(found, wanted)
+
+    remove_folder(target)
+
+    std.files.make_folder(target) catch (why) {
+        return err("the folder {target} could not be made: {reason(why)}")
+    }
+
+    let unpacked = std.process.run(tar, {"-xzf", archive, "-C", target}) catch (why) {
+        return err("{tar} could not be run: {reason(why)}")
+    }
+
+    let removed = std.files.remove(archive)
+
+    if (unpacked != 0 or not is_installed(found, wanted)) {
+        remove_folder(target)
+
+        return err("{name} could not be unpacked into a toolchain")
+    }
+
+    std.console.out.println("installed ruka {shown} in {target}")
+
+    ok(void)
+}
+
+/** Says how to put `ruka` on the `PATH`, when the toolchain in use is not on it. */
+const say_path = (found: settings) {
+    let wanted = found.home + "/current/bin"
+    let path = std.process.variable("PATH") or ""
+
+    for (start in 0..path.len() - wanted.len() + 1) {
+        if (path[start..start + wanted.len()] == wanted) return
+    }
+
+    std.console.out.println("")
+    std.console.out.println(
+        "ruka is not on your PATH yet. Add this line to your shell's start file:"
+    )
+    std.console.out.println("")
+    std.console.out.println("    export PATH=\"{found.home}/bin:{wanted}:$PATH\"")
+}
+
+/** The version an argument names, or an error that says how one is written. */
+const named = (text: string): releases.version!string {
+    match (releases.parse(text)) {
+        some(found) => ok(found),
+        none => err("{text} is not a version: one is written as three numbers, as in 0.1.0")
+    }
+}
+
+/** `rukaup install [version]`. */
+const run_install = (found: settings, arguments: []string): void!string {
+    let wanted = if (arguments.len() == 2) named(arguments[1])? else newest(found)?
+
+    if (is_installed(found, wanted)) {
+        std.console.out.println("ruka {releases.show(wanted)} is already installed")
+    } else {
+        install(found, wanted)?
+    }
+
+    // The first version installed is the one in use.
+    if (default_of(found) == none) {
+        use(found, wanted)?
+
+        std.console.out.println("ruka {releases.show(wanted)} is now the version in use")
+    }
+
+    say_path(found)
+
+    ok(void)
+}
+
+/** `rukaup default <version>`. */
+const run_default = (found: settings, arguments: []string): void!string {
+    let wanted = named(arguments[1])?
+
+    if (not is_installed(found, wanted)) {
+        let shown = releases.show(wanted)
+
+        return err("ruka {shown} is not installed; install it with rukaup install {shown}")
+    }
+
+    use(found, wanted)?
+
+    std.console.out.println("ruka {releases.show(wanted)} is now the version in use")
+
+    ok(void)
+}
+
+/** `rukaup list`. */
+const run_list = (found: settings): void!string {
+    let versions = installed(found)
+
+    if (versions.len() == 0) {
+        std.console.out.println(
+            "no version of ruka is installed; install the newest with rukaup install"
+        )
+
+        return ok(void)
+    }
+
+    let in_use = match (default_of(found)) {
+        some(chosen) => releases.show(chosen),
+        none => ""
+    }
+
+    for (one in versions) {
+        let shown = releases.show(one)
+
+        std.console.out.println(if (shown == in_use) shown + " (in use)" else shown)
+    }
+
+    ok(void)
+}
+
+/** `rukaup update`. */
+const run_update = (found: settings): void!string {
+    let wanted = newest(found)?
+    let shown = releases.show(wanted)
+
+    let in_use = match (default_of(found)) {
+        some(chosen) => releases.show(chosen),
+        none => ""
+    }
+
+    if (shown == in_use) {
+        std.console.out.println("ruka {shown} is the newest version, and is the one in use")
+
+        return ok(void)
+    }
+
+    if (not is_installed(found, wanted)) {
+        install(found, wanted)?
+    }
+
+    use(found, wanted)?
+
+    std.console.out.println("ruka {shown} is now the version in use")
+
+    ok(void)
+}
+
+/** `rukaup remove <version>`. */
+const run_remove = (found: settings, arguments: []string): void!string {
+    let wanted = named(arguments[1])?
+    let shown = releases.show(wanted)
+
+    if (not is_installed(found, wanted)) return err("ruka {shown} is not installed")
+
+    let in_use = match (default_of(found)) {
+        some(chosen) => releases.show(chosen),
+        none => ""
+    }
+
+    remove_folder(folder_of(found, wanted))
+
+    std.console.out.println("removed ruka {shown}")
+
+    // With the version in use gone, `ruka` is no version until one is chosen.
+    if (shown == in_use) {
+        let unlinked = std.files.remove(found.home + "/current")
+        let forgotten = std.files.remove(found.home + "/default")
+
+        std.console.out.println(
+            "it was the version in use; choose another with rukaup default <version>"
+        )
+    }
+
+    ok(void)
+}
+
+/** Says how `rukaup` is used. */
+const print_usage = () {
+    let lines: [..]string = {
+        "usage: rukaup install [version]    install a version, or the newest",
+        "       rukaup default <version>    make an installed version the one in use",
+        "       rukaup list                 show the installed versions",
+        "       rukaup update               install the newest version and use it",
+        "       rukaup remove <version>     remove an installed version",
+        "       rukaup version              print the version of rukaup",
+        "       rukaup help                 print this"
+    }
+
+    for (line in lines) {
+        std.console.error.println(line)
+    }
+}
+
+/** Does what the command line asks, or gives `none` when it asks for nothing `rukaup` does. */
+const run = (found: settings, arguments: []string): ?(void!string) {
+    if (arguments.len() == 0) return none
+
+    let command = arguments[0]
+    let count = arguments.len()
+
+    if (command == "install" and count <= 2) return some(run_install(found, arguments))
+    if (command == "default" and count == 2) return some(run_default(found, arguments))
+    if (command == "list" and count == 1) return some(run_list(found))
+    if (command == "update" and count == 1) return some(run_update(found))
+    if (command == "remove" and count == 2) return some(run_remove(found, arguments))
+
+    none
+}
+
+const main = () {
+    let arguments = std.process.arguments()
+
+    if (arguments.len() == 1 and arguments[0] == "version") {
+        std.console.out.println("rukaup " + toolchain.number)
+
+        return
+    }
+
+    if (arguments.len() == 1 and arguments[0] == "help") {
+        print_usage()
+
+        return
+    }
+
+    let found = read_settings() catch (why) {
+        std.console.error.println("rukaup: " + why)
+        std.process.exit(1)
+
+        return
+    }
+
+    let outcome = match (run(found, arguments)) {
+        some(done) => done,
+        none => {
+            print_usage()
+            std.process.exit(2)
+
+            return
+        }
+    }
+
+    outcome catch (why) {
+        std.console.error.println("rukaup: " + why)
+        std.process.exit(1)
+    }
+}

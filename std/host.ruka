@@ -35,6 +35,8 @@ const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
 const system_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
 const system_fork: () -> i32 = raw.extern("fork")
+const system_link: (raw.ptr(u8), raw.ptr(u8)) -> i32 = raw.extern("symlink")
+const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
 const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
 const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
 const system_write_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
@@ -486,6 +488,30 @@ const in_copy = (work: () -> void): int!string {
     ok(code)
 }
 
+/** Removes a file, a link, or a folder that holds nothing. */
+const remove = (path: string): void!string {
+    if (system_remove(c_text(path)) != 0) return err(reason())
+
+    ok(void)
+}
+
+/**
+ * Makes a link at `path` that stands for what is at `target`. The target is kept
+ * as it is written, so one that is not a full path is found from the link's folder.
+ */
+const link = (target: string, path: string): void!string {
+    if (system_link(c_text(target), c_text(path)) != 0) return err(reason())
+
+    ok(void)
+}
+
+/** What a variable of the program's environment holds, or `none` when it is not set. */
+const variable = (name: string): ?string {
+    let found = system_variable(c_text(name))?
+
+    some(text_from_c(found))
+}
+
 /** A pipe that holds `text` and nothing more: the handle it is read from. */
 const pipe_holding = (text: string): int {
     var ends: [2]i32 = {0, 0}
@@ -525,6 +551,34 @@ test "code run in a copy gives its exit code, and changes nothing here" {
     provided.check_equal(ended, ok(0))?
     provided.check_equal(left, ok(7))?
     provided.check_equal(count, 1)?
+}
+
+test "a link stands for a file, and both are removed" {
+    let folder = "/tmp/ruka-host-test/links"
+    let made = make_folder(folder)
+    let cleared = remove(folder + "/link")
+    let written = write_text(folder + "/kept.txt", "through")
+    let linked = link("kept.txt", folder + "/link")
+
+    let text = match (read_text(folder + "/link")) {
+        ok(found) => found,
+        err(why) => why
+    }
+
+    provided.check_equal(linked, ok(void))?
+    provided.check_equal(text, "through")?
+    provided.check_equal(link("kept.txt", folder + "/link"), err("File exists"))?
+    provided.check_equal(remove(folder + "/link"), ok(void))?
+    provided.check_equal(remove(folder + "/kept.txt"), ok(void))?
+    provided.check_equal(remove(folder), ok(void))?
+    provided.check_equal(remove(folder), err("not_found"))?
+}
+
+test "a variable of the environment is read, and one that is not set is none" {
+    let home = variable("HOME") or ""
+
+    provided.check_equal(home.len() > 0, true)?
+    provided.check_equal(variable("RUKA_IS_NOT_SET_ANYWHERE"), none)?
 }
 
 test "a file that is not there is not found" {

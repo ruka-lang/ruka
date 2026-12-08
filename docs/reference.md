@@ -1765,12 +1765,15 @@ The parts of `std` that reach outside the program:
 | `std.files.write_program(path, bytes)` | `void!std.files.error` | makes the file hold `bytes`, as a file that may be run as a program |
 | `std.files.make_folder(path)` | `void!std.files.error` | makes a folder, and the folders above it that are missing; one that is already there is left |
 | `std.files.list(path)` | `[..]std.files.entry!std.files.error` | what a folder holds, in the order of the names; an `entry` is a `name` and whether it `is_folder`. What its folders hold is not listed |
+| `std.files.remove(path)` | `void!std.files.error` | removes a file or a link, or a folder that holds nothing |
+| `std.files.link(target, path)` | `void!std.files.error` | makes a link at `path` that stands for what is at `target`; a `target` that is not a full path is found from the link's folder |
 | `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
 | `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `@print` and `@println` do |
 | `std.console.input` | `std.console.source` | standard input |
 | `source.read_line()` | `?string` | the next line, without the `\n` or `\r\n` that ends it; `none` when there is nothing more to read |
 | `source.read_bytes(count)` | `[..]u8` | the next `count` bytes; fewer only when there are no more |
 | `std.process.arguments()` | `[]string` | what follows the program's name on the command line |
+| `std.process.variable(name)` | `?string` | what a variable of the program's environment holds; `none` when it is not set |
 | `std.process.path()` | `string` | the full path of the file the running program was started from |
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
 | `std.process.run(path, arguments)` | `int!std.process.error` | runs the program at `path` with `arguments`, waits for it to end, and gives its exit code. What it prints goes where this program's output goes. `std.process.error` is `std.files.error` |
