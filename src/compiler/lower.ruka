@@ -1086,8 +1086,50 @@ const lower_function_literal (var self: lowerer) = (
     parameters: node_range,
     body: node_id
 ): operand {
-    let own = self.found_types[id]
+    self.lower_inner_function(id, parameters, body, self.found_types[id], none)
+}
 
+/**
+ * Lowers a method or an associated function that is declared in a function, beside
+ * its type. It becomes a function of its own, which what names it then calls.
+ */
+const lower_local_member (var self: lowerer) = (
+    id: node_id,
+    pattern: node_id,
+    value: node_id
+): operand {
+    let declared = match (self.references[pattern]) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    if (self.member_of[declared] == none) return self.not_handled(id)
+
+    let parts = match (self.tree.nodes[value]) {
+        function_literal(found) => found,
+        else => return self.not_handled(id)
+    }
+
+    let own = self.declarations[declared].declared_type
+
+    self.lower_inner_function(value, parts.parameters, parts.body, own, some(declared))
+
+    operand.nothing
+}
+
+/**
+ * Lowers a function written inside another, of type `own`, as a function of its
+ * own. One written as a value gives that value. One declared as a member of a type,
+ * by `member`, is noted as what the declaration stands for, and gives nothing: it
+ * takes `self` first when it is a method, and carries nothing with it.
+ */
+const lower_inner_function (var self: lowerer) = (
+    id: node_id,
+    parameters: node_range,
+    body: node_id,
+    own: type_id,
+    member: ?declaration_id
+): operand {
     let result = match (self.store.kind_of(own)) {
         function(found) => found.result,
         else => return self.not_handled(id)
@@ -1100,6 +1142,8 @@ const lower_function_literal (var self: lowerer) = (
             carried.push(found.declared)
         }
     }
+
+    if (member != none and carried.len() > 0) return self.not_handled(id)
 
     let captured = if (carried.len() > 0) self.environment_of(id, carried) else operand.nothing
 
@@ -1140,6 +1184,28 @@ const lower_function_literal (var self: lowerer) = (
     self.temporary_of = hidden
     self.begin(result)
 
+    var parameter_count: u32 = @cast(self.tree.children(parameters).len())
+
+    // A member is called by its declaration, and a method takes its value first,
+    // or the address of it when the method changes it.
+    if (some(declared) = member) {
+        self.function_of[declared] = some(made)
+
+        if (some(place) = self.member_of[declared]) {
+            let shape = self.members[place]
+
+            if (shape.takes_self) {
+                let held_type =
+                    if (shape.changes_self) self.store.add(type_kind.pointer(shape.owner))
+                    else shape.owner
+
+                self.self_holder = some(self.new_temporary(held_type))
+                self.self_is_address = shape.changes_self
+                parameter_count = parameter_count + 1
+            }
+        }
+    }
+
     let is_handled = self.take_parameters(parameters) and self.is_simple(result)
 
     // What it was given is taken apart first: each local is held by its address.
@@ -1178,7 +1244,7 @@ const lower_function_literal (var self: lowerer) = (
     self.functions[made] = {
         name = "function{made}",
         is_test = false,
-        parameter_count = @cast(self.tree.children(parameters).len()),
+        parameter_count,
         temporaries = self.temporaries,
         result,
         blocks = self.blocks
@@ -1199,6 +1265,8 @@ const lower_function_literal (var self: lowerer) = (
     for (place in 0..carried.len()) {
         self.by_address[carried[place]] = outer_by_address[place]
     }
+
+    if (member != none) return operand.nothing
 
     let target = self.new_temporary(own)
 
@@ -1329,7 +1397,13 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
 
             operand.nothing
         },
-        declaration(parts) => self.lower_local(id, parts.pattern, parts.value),
+        declaration(parts) => {
+            if (parts.receiver != none) {
+                return self.lower_local_member(id, parts.pattern, parts.value)
+            }
+
+            self.lower_local(id, parts.pattern, parts.value)
+        },
         assignment(parts) => self.lower_assignment(id, parts.target, parts.value),
         if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
         while_expression(parts) => self.lower_while(parts.label, parts.condition, parts.body),
@@ -2364,7 +2438,11 @@ const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id):
 
     // A function that is named and not called is a value.
     if (some(callee) = self.function_of[found]) {
-        if (self.member_of[found] != none) return self.not_handled(id)
+        // A method that changes its value takes the address of it, which a
+        // function that is given the value itself does not have.
+        if (some(place) = self.member_of[found]) {
+            if (self.members[place].changes_self) return self.not_handled(id)
+        }
 
         let target = self.new_temporary(self.found_types[id])
 
@@ -3321,7 +3399,17 @@ const lower_call (var self: lowerer) = (
                 none => return self.not_handled(callee)
             }
 
-            given.push(if (own.changes_self) self.lower_address(target) else self.lower(target))
+            // Named through its type, the method is given its value as an argument.
+            let is_through_type = match (self.store.kind_of(self.node_types[target])) {
+                meta(inner) => true,
+                else => false
+            }
+
+            if (not is_through_type) {
+                given.push(
+                    if (own.changes_self) self.lower_address(target) else self.lower(target)
+                )
+            }
         }
     }
 
@@ -3917,6 +4005,12 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
 
     let held_type = self.declarations[declared].declared_type
 
+    // A type is known only while compiling, so a name for one holds nothing.
+    match (self.store.kind_of(held_type)) {
+        meta(inner) => return operand.nothing,
+        else => {}
+    }
+
     if (not self.is_simple(held_type)) return self.not_handled(id)
 
     let given = self.lower(value)
@@ -4503,14 +4597,14 @@ test "what lowering does not handle yet is reported" {
     std.check.equal(
         lowered(
             "const f = (action: () -> void) \{\n    action()\n\}\n" +
-                "const g = (n: int): int \{\n    n ** 2\n\}"
+                "const g = (n: f32): f32 \{\n    n ** n\n\}"
         ),
         "function f(t0: () -> void): void\n" +
             "block0:\n" +
             "    call_value t0()\n" +
             "    return\n" +
             "\n" +
-            "function g(t0: int): int\n" +
+            "function g(t0: f32): f32\n" +
             "block0:\n" +
             "    t1 = string \"a function that never comes back came back\"\n" +
             "    panic t1\n" +
@@ -6369,3 +6463,25 @@ test "a plain value is held under some, ok or err where its type says which" {
     )?
 }
 
+test "a power is worked out by the runtime in 64 bits, then narrowed" {
+    std.check.equal(
+        lowered(
+            "const f = (n: u8): u8 \{\n    n ** 2\n\}\n" +
+                "const g = (x: float): float \{\n    x ** 0.5\n\}"
+        ),
+        "function f(t0: u8): u8\n" +
+            "block0:\n" +
+            "    t1 = widen t0\n" +
+            "    t2 = constant 2\n" +
+            "    t3 = widen t2\n" +
+            "    t4 = call runtime.power_unsigned(t1, t3)\n" +
+            "    t5 = narrow t4\n" +
+            "    return t5\n" +
+            "\n" +
+            "function g(t0: f64): f64\n" +
+            "block0:\n" +
+            "    t1 = constant 0.5\n" +
+            "    t2 = call runtime.power_float(t0, t1)\n" +
+            "    return t2"
+    )?
+}

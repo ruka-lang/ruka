@@ -553,7 +553,7 @@ From lowest to highest precedence:
 
 ### Integer arithmetic
 
-Integer overflow panics in every build mode. Wrapping arithmetic is explicit with `+%`, `-%`, and `*%`. Saturating and checked arithmetic are methods: `a.saturating_add(b)`, `a.checked_mul(b)` (returning `?T`).
+Integer overflow panics in every build mode. Wrapping arithmetic is explicit with `+%`, `-%`, and `*%`. `a ** b` on integers follows the same rule: a result that does not fit the type panics, and so does a negative `b`, since the result would not be an integer. Saturating and checked arithmetic are methods: `a.saturating_add(b)`, `a.checked_mul(b)` (returning `?T`).
 
 `/` truncates toward zero and `%` takes the sign of the dividend; division by zero panics. Floored modulo is `a.mod(b)`. Shifting by at least the bit width panics. `>>` is arithmetic on signed integers and logical on unsigned ones.
 
@@ -1129,7 +1129,7 @@ The terms used in this document: **fields** are a record's runtime data, **metho
 
 ### Method values
 
-`p.length` without a call is a bound function value of type `() -> f64`. `point.length` is the unbound function, taking the receiver as its first argument.
+`p.length` without a call is a bound function value of type `() -> f64`: it keeps a copy of `p` as it was when it was read. `point.length` is the unbound function, taking the receiver as its first argument, and may be called directly: `point.length(p)`.
 
 ```ruka
 let lengths = points.map(point.length)
