@@ -5,7 +5,7 @@
  * `host`, which only the files of `std` may import. The runtime will provide the same
  * functions for compiled programs.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 

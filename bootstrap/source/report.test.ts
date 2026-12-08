@@ -2,7 +2,7 @@
  * Tests of the test runner: which tests it finds, how it runs them, and the report it
  * prints. Everything runs in this one process, on the small project under fixtures/.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 

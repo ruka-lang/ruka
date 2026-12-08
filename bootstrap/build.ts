@@ -7,7 +7,7 @@
  * program is installed only when it is the first one byte for byte: a compiler
  * that does not reproduce itself has a mistake in it, and is not worth keeping.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-08
  */
 

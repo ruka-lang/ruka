@@ -24,7 +24,8 @@ Every file starts with a header comment that holds:
 
 - **Required:** what the file is for, and why it matters. Important details about it
   may follow, in a short paragraph or two.
-- **Required:** `Author:` and `Created:` lines, the date as `YYYY-MM-DD`.
+- **Required:** `Author:` and `Created:` lines: the author as a name and an email
+  address, `Name <address>`, and the date as `YYYY-MM-DD`.
 
 The header is the first thing in the file, in the language's comment form for
 describing a file (section 6).
@@ -33,7 +34,7 @@ describing a file (section 6).
 /*!
  * Turns source text into tokens, one at a time, for the parser.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -174,7 +175,7 @@ const set_role = (request: request): response {
 <!--
 The example viewer: a picker for the examples, the chosen program, and what it prints.
 
-Author: dwclake
+Author: Devon James Webb <clake.dw@gmail.com>
 Created: 2026-12-06
 -->
 <script lang="ts">

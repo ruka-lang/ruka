@@ -2,7 +2,7 @@
  * Tests of data in the interpreter: records, the three kinds of array, strings as
  * bytes, `ref`, `@fill`, `var` parameters, and which values copy and which share.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

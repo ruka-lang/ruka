@@ -2,7 +2,7 @@
  * Language tests for options and results, `?`, `!`, `or`, `catch`, `defer` and
  * `errdefer`.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -28,6 +28,105 @@ const last_doubled = (var numbers: [..]int): ?int {
     let last = numbers.pop()?
 
     some(last * 2)
+}
+
+/** Someone, with what may not be known of them. */
+const profile = record {
+    name: string,
+    title: ?string = none,
+    age: ?u8 = none
+}
+
+/** The first even number, given as it is where an option is wanted. */
+const first_even = (numbers: []int): ?int {
+    for (number in numbers) {
+        if (number % 2 == 0) return number
+    }
+
+    none
+}
+
+/** Half of a number or why it has none, each given as it is where a result is wanted. */
+const plain_half = (number: int): int!string {
+    if (number % 2 != 0) return "{number} is odd"
+
+    number / 2
+}
+
+/** What a title is shown as. */
+const shown = (title: ?string): string {
+    title or "nobody"
+}
+
+/** What the functions below did, in the order they did it. */
+var trail = ""
+
+/** Adds to the trail. */
+const note = (text: string) {
+    trail = trail + text
+}
+
+/** Puts two notes off, which are made last one first once the work is done. */
+const put_off_twice = () {
+    defer note("1")
+    defer note("2")
+
+    note("-")
+}
+
+/** Puts a note off in each turn of a loop that is left early, and one for the end. */
+const put_off_in_loop = (): int {
+    defer note("end")
+
+    for (number in 0..4) {
+        defer note("{number} ")
+
+        if (number == 0) continue
+        if (number == 2) break
+
+        note("body ")
+    }
+
+    return 5
+}
+
+/** Gives the trail as it is before the note that is put off. */
+const trail_before = (): string {
+    defer note("late")
+
+    return trail
+}
+
+/** Half of a number, undoing when it has none. */
+const save = (number: int): int!string {
+    defer note("close ")
+    errdefer (problem) note("undo: {problem}, ")
+
+    let value = half(number)?
+
+    ok(value)
+}
+
+/** An error given by `return`, or as the value of the body, with a block put off. */
+const refuse = (returns: bool): int!string {
+    errdefer {
+        note("un")
+        note("done ")
+    }
+
+    if (returns) return err("returned")
+
+    err("given")
+}
+
+/** The last of some numbers, with an `errdefer` that `none` does not run. */
+const last_noted = (var numbers: [..]int): ?int {
+    defer note("looked ")
+    errdefer note("never ")
+
+    let last = numbers.pop()?
+
+    some(last)
 }
 
 test "a result is ok with a value or err with an error" {
@@ -162,4 +261,98 @@ test "errdefer runs only when the function is giving back an error" {
 
     std.check.equal(save(7), err("7 is odd"))?
     std.check.equal(log, "undo: 7 is odd, close ")?
+}
+
+test "what a function puts off runs last one first" {
+    put_off_twice()
+
+    std.check.equal(trail, "-21")?
+}
+
+test "what a loop's body puts off runs each turn, and on continue and break" {
+    std.check.equal(put_off_in_loop(), 5)?
+    std.check.equal(trail, "0 body 1 2 end")?
+}
+
+test "a block that is not a function's runs what it put off at its end" {
+    if (trail.is_empty()) {
+        defer note("inner ")
+
+        note("body ")
+    }
+
+    note("after")
+
+    std.check.equal(trail, "body inner after")?
+}
+
+test "a return has its value before what was put off runs" {
+    std.check.equal(trail_before(), "")?
+    std.check.equal(trail, "late")?
+}
+
+test "errdefer runs when a function gives an error, whichever way it does" {
+    std.check.equal(save(10), ok(5))?
+    std.check.equal(trail, "close ")?
+
+    trail = ""
+
+    std.check.equal(save(7), err("7 is odd"))?
+    std.check.equal(trail, "undo: 7 is odd, close ")?
+
+    trail = ""
+
+    std.check.equal(refuse(true), err("returned"))?
+    std.check.equal(refuse(false), err("given"))?
+    std.check.equal(trail, "undone undone ")?
+}
+
+test "errdefer does not run for none" {
+    var numbers: [..]int = {4}
+
+    std.check.equal(last_noted(var numbers), some(4))?
+    std.check.equal(last_noted(var numbers), none)?
+    std.check.equal(trail, "looked looked ")?
+}
+
+test "a plain value is wrapped where an option is wanted" {
+    let direct: ?int = 5
+    let small: u8 = 7
+    let widened: ?int = small
+    var later: ?string = none
+
+    later = "set"
+
+    std.check.equal(direct, some(5))?
+    std.check.equal(widened, some(7))?
+    std.check.equal(later, some("set"))?
+    std.check.equal(first_even({1, 4, 6}), some(4))?
+    std.check.equal(first_even({1, 3}), none)?
+    std.check.equal(shown("Dr."), "Dr.")?
+    std.check.equal(shown(none), "nobody")?
+}
+
+test "a record literal wraps the fields that are options" {
+    let made: profile = {name = "Ruka", title = "Dr.", age = 30}
+    let bare: profile = {name = "Ruka"}
+
+    std.check.equal(made.title, some("Dr."))?
+    std.check.equal(made.age, some(30))?
+    std.check.equal(bare.title, none)?
+}
+
+test "a plain value is ok or err where a result is wanted, by its type" {
+    std.check.equal(plain_half(10), ok(5))?
+    std.check.equal(plain_half(7), err("7 is odd"))?
+}
+
+test "only one layer is wrapped, and none is the outer none" {
+    let deep: ??int = some(12)
+    let empty: ??int = none
+    let inner: ?int = some(3)
+    let lifted: ??int = inner
+
+    std.check.equal(deep, some(some(12)))?
+    std.check.equal(empty, none)?
+    std.check.equal(lifted, some(some(3)))?
 }

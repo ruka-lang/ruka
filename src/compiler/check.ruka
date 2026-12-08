@@ -17,7 +17,7 @@
  * The checker is not whole yet. What it does not handle yet it reports, so that
  * nothing passes unchecked.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -72,6 +72,22 @@ const declaration = record {
      * is in `const \{half\} = @import("math.ruka")`: the declaration of that value.
      */
     whole: ?declaration_id
+}
+
+/**
+ * A local that a function written inside another names, and so carries with it:
+ * the function, as the node it is written at in its file, and the local.
+ */
+const capture = record {
+    file: file_id,
+    literal: node_id,
+    declared: declaration_id
+}
+
+/** A function whose body is being checked, and how many names were in scope before it. */
+const enclosure = record {
+    literal: node_id,
+    floor: int
 }
 
 /**
@@ -140,6 +156,8 @@ const t = record {
     declarations: [..]declaration,
     /** The methods and the associated functions and constants of every type. */
     members: [..]member,
+    /** What the functions of every file checked with this one captured. */
+    captures: [..]capture,
     errors: [..]error.t
 }
 
@@ -177,6 +195,9 @@ const checker = record {
     found_types: [..]type_id,
     references: [..]?declaration_id,
     declarations: [..]declaration,
+    captures: [..]capture,
+    /** The functions around the place being checked, innermost last. */
+    enclosures: [..]enclosure,
     /** The declarations at the top of the file, which every function can see. */
     file_level: [..]declaration_id,
     /** The parameters and locals in scope, innermost last. */
@@ -319,6 +340,8 @@ const new_checker = (files: []load.source_file): checker {
         found_types = first.found_types,
         references = first.references,
         declarations = {},
+        captures = {},
+        enclosures = {},
         file_level = first.file_level,
         visible = {},
         bindings = {},
@@ -368,6 +391,7 @@ const finish (var self: checker) = (): [..]t {
             references = found.references,
             declarations = self.declarations,
             members = self.members,
+            captures = self.captures,
             errors = found.errors
         })
     }
@@ -723,13 +747,115 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
     }
 }
 
+/** Whether a plain value can be wrapped to go where an option or a result is wanted. */
+const wrapping = variant {
+    neither,
+    one_side,
+    either_side
+}
+
+/**
+ * Whether a type is known yet. A value is wrapped only for a type that is: one
+ * still to be worked out would take anything, and so say nothing of what was meant.
+ */
+const is_decided (self: checker) = (found: type_id): bool {
+    match (self.store.kind_of(self.resolve(found))) {
+        variable(number) => false,
+        else => true
+    }
+}
+
+/** Whether a value of type `found` goes where `wanted` is wanted as it is, or widened. */
+const fits (var self: checker) = (found: type_id, wanted: type_id): bool {
+    self.unify(found, wanted) or self.converts(found, wanted)
+}
+
+/**
+ * Whether a value that is not of the type wanted is what an option of that type
+ * holds, or the value or the error of a result of that type: it is then wrapped
+ * in `some`, `ok` or `err`, one layer and no more. A value that could be either
+ * side of a result is not wrapped, since nothing says which was meant.
+ */
+const wraps (var self: checker) = (found: type_id, wanted: type_id): wrapping {
+    match (self.store.kind_of(self.resolve(wanted))) {
+        option(inner) =>
+            if (self.is_decided(inner) and self.fits(found, inner)) wrapping.one_side
+            else wrapping.neither,
+        result(parts) => {
+            // Each side is tried from the same start, so that what trying one
+            // decided of a type does not stand in the way of the other.
+            let before = self.bindings.clone()
+            let is_value = self.is_decided(parts.value) and self.fits(found, parts.value)
+
+            self.bindings = before.clone()
+
+            let is_error = self.is_decided(parts.error) and self.fits(found, parts.error)
+
+            if (is_value and is_error) {
+                self.bindings = before
+
+                return wrapping.either_side
+            }
+
+            if (is_error) return wrapping.one_side
+
+            self.bindings = before
+
+            if (is_value and self.fits(found, parts.value)) return wrapping.one_side
+
+            wrapping.neither
+        },
+        else => wrapping.neither
+    }
+}
+
+/**
+ * What is wanted of a literal that is written where an option or a result is
+ * wanted: the type under the option, or the value of the result, which is what the
+ * literal is read as before it is wrapped.
+ */
+const literal_expectation (self: checker) = (id: node_id, wanted: expectation): expectation {
+    let expected = match (wanted) {
+        exactly(found) => self.resolve(found),
+        else => return wanted
+    }
+
+    let is_literal = match (self.tree.nodes[id]) {
+        data_literal(parts) => true,
+        function_literal(parts) => true,
+        rune_literal(literal) => true,
+        else => false
+    }
+
+    if (not is_literal) return wanted
+
+    match (self.store.kind_of(expected)) {
+        option(inner) => expectation.exactly(inner),
+        result(parts) => expectation.exactly(parts.value),
+        else => wanted
+    }
+}
+
 /**
  * Checks that a value of type `found` can go where `wanted` is wanted, and reports
  * it at `id` when it cannot. Gives the type the value has there.
  */
 const accept (var self: checker) = (id: node_id, found: type_id, wanted: type_id): type_id {
-    if (self.unify(found, wanted)) return wanted
-    if (self.converts(found, wanted)) return wanted
+    if (self.fits(found, wanted)) return wanted
+
+    match (self.wraps(found, wanted)) {
+        wrapping.one_side => return wanted,
+        wrapping.either_side => {
+            self.fail_with_help(
+                id,
+                "this could be the value or the error of {self.describe(wanted)}",
+                "write ok(…) or err(…) to say which"
+            )
+
+            return wanted
+        },
+        wrapping.neither => {}
+    }
 
     let message = "expected {self.describe(wanted)}, found {self.describe(found)}"
 
@@ -1486,7 +1612,7 @@ const check (var self: checker) = (id: node_id, wanted: expectation): type_id {
         self.is_tail = false
     }
 
-    let found = self.infer(id, wanted)
+    let found = self.infer(id, self.literal_expectation(id, wanted))
 
     self.is_tail = outer_tail
 
@@ -1539,6 +1665,8 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         propagate(operand) => self.check_propagate(id, operand),
         unwrap(operand) => self.check_unwrap(id, operand),
         catch_expression(parts) => self.check_catch(id, parts.operand, parts.binding, parts.body),
+        defer_statement(body) => self.check_defer(body),
+        errdefer_statement(parts) => self.check_errdefer(id, parts.binding, parts.body),
         match_expression(parts) => self.check_match(parts.subject, parts.arms, wanted),
         record_type(fields) => self.store.add(type_kind.meta(self.type_from(id))),
         variant_type(parts) => self.store.add(type_kind.meta(self.type_from(id))),
@@ -1629,6 +1757,7 @@ const check_name (var self: checker) = (
     // A name in scope is always that name, even where a tag of the same name is wanted.
     if (some(found) = self.lookup(self.store.names.intern(text))) {
         self.references[id] = some(found)
+        self.note_capture(found)
 
         return self.type_of_declaration(id, found)
     }
@@ -1645,6 +1774,43 @@ const check_name (var self: checker) = (
     self.fail(id, "nothing here is named {text}")
 
     types.unknown_type
+}
+
+/**
+ * Notes a use of a local from inside a function that is written in the local's
+ * own function: every function between the two carries the local, so that the
+ * innermost can be given it.
+ */
+const note_capture (var self: checker) = (found: declaration_id) {
+    if (self.declarations[found].is_file_level) return
+
+    var place = self.visible.len()
+    var is_visible = false
+
+    while (place > 0 and not is_visible) {
+        place = place - 1
+        is_visible = self.visible[place] == found
+    }
+
+    if (not is_visible) return
+
+    for (around in self.enclosures) {
+        if (around.floor <= place) continue
+
+        var is_noted = false
+
+        for (noted in self.captures) {
+            if (noted.file != self.current or noted.literal != around.literal) continue
+
+            if (noted.declared == found) {
+                is_noted = true
+            }
+        }
+
+        if (not is_noted) {
+            self.captures.push({file = self.current, literal = around.literal, declared = found})
+        }
+    }
 }
 
 /** Whether what is wanted is exactly this type. */
@@ -2069,8 +2235,6 @@ const check_call (var self: checker) = (
         else => {}
     }
 
-    if (trailing != none) return self.not_handled(id)
-
     let given = self.tree.children(arguments)
 
     // A name that nothing in scope has may be a constructor of the prelude, or a
@@ -2111,19 +2275,33 @@ const check_call (var self: checker) = (
     }
 
     let parameters = self.store.parameters_of(parts.parameters)
+    var open = parameters.len()
+    var count = given.len()
 
-    if (given.len() != parameters.len()) {
-        let were = if (given.len() == 1) "was" else "were"
+    // A function written after the call is for the last parameter.
+    if (some(function) = trailing) {
+        count = count + 1
+
+        if (open == 0) {
+            self.check(function, expectation.anything)
+        } else {
+            open = open - 1
+            self.check(function, expectation.exactly(parameters[open]))
+        }
+    }
+
+    if (count != parameters.len()) {
+        let were = if (count == 1) "was" else "were"
 
         self.fail(
             id,
-            "this function takes {counted(parameters.len(), "argument")}, but {given.len()} {were} given"
+            "this function takes {counted(parameters.len(), "argument")}, but {count} {were} given"
         )
     }
 
     for (place in 0..given.len()) {
         let argument_wanted =
-            if (place < parameters.len()) expectation.exactly(parameters[place])
+            if (place < open) expectation.exactly(parameters[place])
             else expectation.anything
 
         self.check_argument(given[place], argument_wanted)
@@ -2294,13 +2472,13 @@ const check_argument (var self: checker) = (id: node_id, wanted: expectation) {
     }
 
     // An argument marked `var` is a place the function changes, so it must be one
-    // that can be changed. Named arguments, and `move`, are not handled yet.
+    // that can be changed. `move` is not handled yet.
     let is_changed = match (parts.mode) {
         some(word) => self.text_of(word) == "var",
         none => false
     }
 
-    if (parts.name != none or (parts.mode != none and not is_changed)) {
+    if (parts.mode != none and not is_changed) {
         self.not_handled(id)
 
         return
@@ -2766,6 +2944,8 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     let outer_tail = self.is_tail
     let depth = self.visible.len()
 
+    self.enclosures.push({literal = id, floor = depth})
+
     // A function cannot break out of a loop around it.
     self.return_type = result
     self.is_in_function = true
@@ -2801,6 +2981,7 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     self.check(parts.body, body_wanted)
 
     self.leave(depth)
+    self.enclosures.pop()
 
     self.return_type = outer_return
     self.is_in_function = outer_in_function
@@ -2832,10 +3013,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
             var parameters: [..]type_id = {}
 
             for (parameter in self.tree.children(parts.parameters)) {
-                match (self.tree.nodes[parameter]) {
-                    type_parameter(found) => parameters.push(self.type_from(found.declared_type)),
-                    else => {}
-                }
+                parameters.push(self.type_from(parameter))
             }
 
             self.store.function(parameters, self.type_from(parts.result))
@@ -3236,6 +3414,52 @@ const check_catch (var self: checker) = (
     self.leave(depth)
 
     parts.value
+}
+
+/** Checks `defer`: what it puts off is run for what it does, and its value is dropped. */
+const check_defer (var self: checker) = (body: node_id): type_id {
+    let is_tail = self.is_tail
+
+    self.is_tail = false
+    self.check(body, expectation.anything)
+    self.is_tail = is_tail
+
+    types.void_type
+}
+
+/**
+ * Checks `errdefer`, which runs when its function gives back an error. A function
+ * that gives no result may have one, which a task that is cancelled still runs,
+ * but has no error for it to name.
+ */
+const check_errdefer (var self: checker) = (
+    id: node_id,
+    error_name: ?token_id,
+    body: node_id
+): type_id {
+    let depth = self.visible.len()
+
+    if (some(name) = error_name) {
+        let problem = self.fresh(binding.free, none)
+        let value = self.fresh(binding.free, none)
+        let given = self.store.add(type_kind.result({value, error = problem}))
+
+        if (not self.is_in_function or not self.unify(self.return_type, given)) {
+            self.fail_with_help(
+                id,
+                "errdefer names the error its function gives back, and this function " +
+                    "gives no result",
+                "leave the name out, or use defer for what runs however the function ends"
+            )
+        }
+
+        self.visible.push(self.declare(id, id, name, problem, false, false))
+    }
+
+    self.check_defer(body)
+    self.leave(depth)
+
+    types.void_type
 }
 
 /** Checks a `match`: each arm against the value, and that the arms handle every value. */
@@ -5520,7 +5744,7 @@ test "a cast names its type or takes it from where it goes" {
 
 test "what is not handled yet is reported" {
     std.check.equal(
-        messages("const f = (g: (int) -> int) \{\n    g(x = 1)\n\}"),
+        messages("const f = (g: (int) -> int, n: int) \{\n    g(move n)\n\}"),
         "the checker does not handle this yet\n"
     )?
 }
@@ -7044,6 +7268,174 @@ test "the mistakes of the methods of integers" {
     std.check.equal(
         messages("const f = (n: u8) \{\n    n.halve()\n\}"),
         "a u8 has no method named halve\n"
+    )?
+}
+
+test "defer and errdefer are checked, and errdefer names the error of its function" {
+    let source =
+        |"
+        | const close = () \{\}
+        |
+        | const report = (problem: string) \{\}
+        |
+        | const f = (n: int): int!string \{
+        |     defer close()
+        |     errdefer (problem) report(problem)
+        |
+        |     errdefer \{
+        |         close()
+        |     \}
+        |
+        |     ok(n)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of defer and errdefer" {
+    std.check.equal(
+        messages("const f = () \{\n    defer missing()\n\}"),
+        "nothing here is named missing\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (): int \{\n    errdefer (e) f()\n    errdefer f()\n\n    1\n\}"),
+        "errdefer names the error its function gives back, and this function gives no result\n"
+    )?
+
+    std.check.equal(
+        messages(
+            "const f = (): int!string \{\n    errdefer (e) \{ let n: int = e \}\n\n" +
+                "    ok(1)\n\}"
+        ),
+        "expected an int, found a string\n"
+    )?
+}
+
+test "a function written in another captures the locals of it that it names" {
+    let source =
+        |"
+        | const limit = 3
+        |
+        | const f = (step: int): () -> int \{
+        |     var count = 0
+        |     let unused = 1
+        |
+        |     () \{
+        |         let own = limit
+        |
+        |         count = count + step + own
+        |
+        |         count
+        |     \}
+        | \}
+        |"
+
+    let made = file(parse.file(source))
+    var named = ""
+
+    for (found in made.captures) {
+        named = named + made.types.names.text(made.declarations[found.declared].name) + " "
+    }
+
+    std.check.equal(made.errors.len(), 0)?
+    std.check.equal(named, "count step ")?
+}
+
+test "a function two deep is captured for by the one between" {
+    let source =
+        |"
+        | const f = (name: string) \{
+        |     let outer = () \{
+        |         let inner = () \{
+        |             name
+        |         \}
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(file(parse.file(source)).captures.len(), 2)?
+}
+
+test "a function written after a call is its last argument" {
+    let source =
+        |"
+        | const each = (count: int, action: (int) -> void) \{\}
+        |
+        | const f = () \{
+        |     each(3) (number: int) \{\}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = () \{\n    f() () \{\}\n\}"),
+        "this function takes 0 arguments, but 1 was given\n"
+    )?
+
+    std.check.equal(
+        messages(
+            "const each = (count: int, action: (int) -> void) \{\}\n" +
+                "const f = () \{\n    each() () \{ 4 \}\n\}"
+        ),
+        "expected a function (int) -> void, found a function () -> int\n" +
+            "this function takes 2 arguments, but 1 was given\n"
+    )?
+}
+
+test "a plain value goes where an option or a result of it is wanted" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: int,
+        |     label: ?string = none
+        | \}
+        |
+        | const f = (small: u8, text: string): ?int \{
+        |     let a: ?int = 5
+        |     let b: ?int = small
+        |     let c: ??int = some(12)
+        |     let d: ??int = none
+        |     let e: point = \{x = 1, label = text\}
+        |     let g: ?point = \{x = 2\}
+        |     var h: ?string = none
+        |
+        |     h = text
+        |
+        |     small
+        | \}
+        |
+        | const g = (n: int): int!string \{
+        |     if (n < 0) return "negative"
+        |
+        |     n
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of values that are not wrapped" {
+    std.check.equal(
+        messages("const f = (text: string): string!string \{\n    text\n\}"),
+        "this could be the value or the error of string!string\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (): int!u8 \{\n    5\n\}"),
+        "this could be the value or the error of int!u8\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (flag: bool): ?int \{\n    flag\n\}"),
+        "expected ?int, found a bool\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (): ??int \{\n    12\n\}"),
+        "expected ??int, found a number\n"
     )?
 }
 

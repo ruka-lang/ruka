@@ -1,7 +1,7 @@
 /**
  * Tests of the command line: what it prints and the exit code it gives.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

@@ -2,7 +2,7 @@
  * Tests of the scanner: every kind of token, every scan error, and the examples of
  * the language reference.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -262,7 +262,7 @@ describe("multiline strings", () => {
 describe("operators and punctuation", () => {
 	test("each operator is its own kind", () => {
 		const operators =
-			"+ - * / % ** +% -% *% == != < <= > >= = .. ..= | ^ & << >> |> -> => ? ! . , : ~";
+			"+ - * / % ** +% -% *% == != < <= > >= = .. ..= | ^ & << >> |> -> => ? ! . , :";
 
 		expect(kinds(operators)).toBe(operators);
 	});

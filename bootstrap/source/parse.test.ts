@@ -2,7 +2,7 @@
  * Tests of the parser's expressions: each rule of the grammar in the bootstrap subset,
  * the rule about brackets at the start of a line, and the errors.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -168,8 +168,10 @@ describe("calls, fields and indexes", () => {
 		expect(tree("f(\n    1,\n    2,\n)")).toBe("(call f 1 2)");
 	});
 
-	test("an argument may be named", () => {
-		expect(tree(`greet(greeting = "hi", name)`)).toBe(`(call greet greeting="hi" name)`);
+	test("an argument given by name is reported, and its value is still read", () => {
+		expect(errors(`greet(greeting = "hi", name)`)).toEqual([
+			"an argument is passed by its place, not by a name"
+		]);
 	});
 
 	test("an argument may be marked var or move", () => {
@@ -266,10 +268,8 @@ describe("functions", () => {
 		expect(tree("(a, b) { a + b }")).toBe("(fn (a, b) (+ a b))");
 	});
 
-	test("parameters may have qualifiers and may be named", () => {
-		expect(tree("(var buffer, ~name) { buffer }")).toBe(
-			"(fn (var buffer, ~name) buffer)"
-		);
+	test("parameters may have qualifiers", () => {
+		expect(tree("(var buffer, name) { buffer }")).toBe("(fn (var buffer, name) buffer)");
 		expect(tree("(local var scratch) { scratch }")).toBe(
 			"(fn (local var scratch) scratch)"
 		);

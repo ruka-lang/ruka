@@ -2,7 +2,7 @@
  * The command line of the bootstrap interpreter, which runs the Ruka compiler until
  * the compiler can build itself.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

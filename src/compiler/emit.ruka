@@ -27,7 +27,7 @@
  * A function that uses anything else is reported and left out. A panic stops the
  * program where it is, until there is a runtime to print its message.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -1373,6 +1373,12 @@ const reached = variant {
 const outside_register: register = 16
 
 /**
+ * The register that what a function captured is passed in, to a function that is
+ * called through a value. No call puts an argument or a working value in it.
+ */
+const environment_register: register = 17
+
+/**
  * Emits a call of the function known by a symbol, which gives a value of the type
  * `given`. One of the program's own is called where it is; one from outside is
  * called through the slot that holds its address.
@@ -2227,15 +2233,27 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             let name = self.symbol_of(parts.callee)
 
             self.add(code.function_address({target = first, name}))
-            self.store_pair(first, arm.zero, parts.target)
+
+            match (parts.captured) {
+                operand.nothing => self.store_pair(first, arm.zero, parts.target),
+                else => {
+                    self.read(parts.captured, second)
+                    self.store_pair(first, second, parts.target)
+                }
+            }
         },
+        // Nothing has run in the function yet, so the register is as it was passed.
+        environment(target) => self.store(environment_register, target),
         call_value(parts) => {
             let given = match (parts.target) {
                 some(found) => self.current.temporaries[found],
                 none => types.void_type
             }
 
-            self.load_word(self.source_of(parts.callee), outside_register)
+            let callee = self.source_of(parts.callee)
+
+            self.load_word(callee, outside_register)
+            self.load_word(further(callee, layout.word), environment_register)
             self.emit_call(parts.target, "", reached.by_value, given, parts.arguments)
         },
         call_outside(parts) => {
@@ -4636,6 +4654,7 @@ test "a function as a value is the address of its code, and is called through it
             "    str x2, [sp, #16]\n" +
             "L0:\n" +
             "    ldr x16, [sp]\n" +
+            "    ldr x17, [sp, #8]\n" +
             "    ldr x0, [sp, #16]\n" +
             "    blr x16\n" +
             "    str x0, [sp, #24]\n" +
@@ -4950,3 +4969,52 @@ test "a variable of a file is at a place among the program's variables, found fr
     std.check.equal(found.data_fixups[1].is_page, false)?
     std.check.equal(found.data_fixups[2].offset, 0)?
 }
+
+test "what a closure captured is passed in x17, which the closure keeps first" {
+    let source =
+        |"
+        | const f = (step: int): int \{
+        |     let add = (n: int) \{
+        |         n + step
+        |     \}
+        |
+        |     add(1)
+        | \}
+        |"
+
+    std.check.equal(
+        emitted(source),
+        "_function1:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp]\n" +
+            "L0:\n" +
+            "    str x17, [sp, #8]\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    movz x10, #0\n" +
+            "    movz x11, #8\n" +
+            "    mul x10, x10, x11\n" +
+            "    add x9, x9, x10\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x10, [sp, #16]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    ldr x9, [x10]\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x10, [sp, #32]\n" +
+            "    adds x9, x9, x10\n" +
+            "    b.vs L1\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x0, [sp, #40]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "L1:\n" +
+            "    brk #1\n" +
+            "error: f is not emitted: it needs runtime.allocate, and the program has no runtime"
+    )?
+}
+

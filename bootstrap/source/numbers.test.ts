@@ -3,7 +3,7 @@
  * the wrapping operators and saturating methods, shifts and bit operators, floats of
  * both sizes, and `@cast`.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

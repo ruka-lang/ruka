@@ -2,7 +2,7 @@
  * Shows an error to a person: the source line it is about, a mark beneath the exact
  * place, and a suggestion when there is one. docs/toolchain.md describes the form.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

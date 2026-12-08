@@ -2,7 +2,7 @@
  * Tests of the parser's statements, declarations, control flow and patterns, and of
  * how it carries on after a mistake.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -134,8 +134,8 @@ describe("defer", () => {
 		expect(bodyErrors("let a = b = 0")).toEqual(["expected a new line before this"]);
 	});
 
-	test("a name and = in a call or a literal still names an argument or a field", () => {
-		expect(tree("f(limit = 1)")).toBe("(call f limit=1)");
+	test("a name and = in a literal still names a field", () => {
+		expect(tree("f({limit = 1})")).toBe("(call f (literal limit=1))");
 		expect(tree("point {x = 1}")).toBe("(literal<point> x=1)");
 	});
 

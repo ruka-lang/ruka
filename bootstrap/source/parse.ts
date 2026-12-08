@@ -5,7 +5,7 @@
  * in the order the grammar lists them. Like the scanner, the parser records a mistake
  * and carries on.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -649,20 +649,27 @@ function parseArguments(parser: Parser): Argument[] {
 	return callArguments;
 }
 
-/** Parses one argument: `name = value`, `var value`, `move value`, or a value. */
+/** Parses one argument: `var value`, `move value`, or a value. */
 function parseArgument(parser: Parser): Argument {
+	// An argument is for the parameter at its place. A name and `=` is how a field
+	// of a record is written, so it is reported, and the value is read on.
 	if (at(parser, "name") && peek(parser, 1).kind === "=") {
-		const name = textOf(parser, advance(parser));
-		parser.index++;
+		addError(
+			parser,
+			"an argument is passed by its place, not by a name",
+			"take the name and = away, or pass a record: { name = value }"
+		);
 
-		return { name, mode: undefined, value: parseExpressionNode(parser) };
+		parser.index += 2;
+
+		return { mode: undefined, value: parseExpressionNode(parser) };
 	}
 
 	const token = current(parser);
 	const mode = token.kind === "var" || token.kind === "move" ? token.kind : undefined;
 	if (mode !== undefined) parser.index++;
 
-	return { name: undefined, mode, value: parseExpressionNode(parser) };
+	return { mode, value: parseExpressionNode(parser) };
 }
 
 /** Parses an expression that has no operator outside it. */
@@ -1060,22 +1067,12 @@ function parseParenthesisedType(parser: Parser): TypeNode {
 		return inner;
 	}
 
-	const parameters: { name: string | undefined; type: TypeNode }[] = [];
+	const parameters: TypeNode[] = [];
 
 	parser.index++;
 
 	while (!at(parser, ")") && !at(parser, "end")) {
-		let name: string | undefined;
-
-		if (accept(parser, "~")) {
-			name = at(parser, "name") ? textOf(parser, advance(parser)) : undefined;
-
-			if (name === undefined || !accept(parser, ":")) {
-				addError(parser, "expected a name and : after ~");
-			}
-		}
-
-		parameters.push({ name, type: parseType(parser) });
+		parameters.push(parseType(parser));
 
 		if (!accept(parser, ",")) break;
 	}
@@ -1268,7 +1265,6 @@ function tryParseParameters(parser: Parser): Parameter[] | undefined {
 	parser.index++;
 
 	while (!at(parser, ")")) {
-		const isNamed = accept(parser, "~");
 		const qualifiers: Parameter["qualifiers"] = [];
 
 		while (parameterQualifiers.has(current(parser).kind)) {
@@ -1280,7 +1276,7 @@ function tryParseParameters(parser: Parser): Parameter[] | undefined {
 		const name = textOf(parser, advance(parser));
 		const type = accept(parser, ":") ? parseType(parser) : undefined;
 
-		parameters.push({ name, type, isNamed, qualifiers });
+		parameters.push({ name, type, qualifiers });
 
 		if (!accept(parser, ",")) break;
 	}

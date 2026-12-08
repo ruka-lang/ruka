@@ -5,7 +5,7 @@
  *
  * The form is printed as text, which is what Lower's tests compare.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -237,11 +237,18 @@ const instruction = variant {
         callee: function_id,
         arguments: [..]operand
     },
-    /** A function as a value, which may be passed on and called later. */
+    /**
+     * A function as a value, which may be passed on and called later. With it goes
+     * what it captured: the address of a block that holds the address of each local
+     * the function names, or nothing when it names none.
+     */
     function_value: record {
         target: temporary,
-        callee: function_id
+        callee: function_id,
+        captured: operand
     },
+    /** What the function being run captured, as the address its value was made with. */
+    environment: temporary,
     /** A call of the function a value holds. */
     call_value: record {
         target: ?temporary,
@@ -499,7 +506,15 @@ const print_instruction (self: program) = (one: instruction): string {
                 none => printed
             }
         },
-        function_value(parts) => "t{parts.target} = function {self.functions[parts.callee].name}",
+        function_value(parts) => {
+            let name = self.functions[parts.callee].name
+
+            match (parts.captured) {
+                operand.nothing => "t{parts.target} = function {name}",
+                else => "t{parts.target} = function {name}, with {print_operand(parts.captured)}"
+            }
+        },
+        environment(target) => "t{target} = environment",
         call_value(parts) => {
             var printed = "call_value {print_operand(parts.callee)}("
 

@@ -2,7 +2,7 @@
  * Tests of how an error is shown: the source line it is about, the mark beneath the
  * exact place, and the suggestion.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

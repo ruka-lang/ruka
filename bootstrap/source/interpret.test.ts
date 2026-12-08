@@ -2,7 +2,7 @@
  * Tests of the interpreter's core: values, names, arithmetic, control flow, functions
  * and closures, and the limits that stop a program that will not end.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -327,17 +327,10 @@ describe("functions", () => {
 		).toBe("true\n");
 	});
 
-	test("arguments may be given by name", () => {
+	test("a function written after a call is its last argument", () => {
 		expect(
-			result(
-				`let greet = (greeting, name) { "{greeting}, {name}" }\ngreet(name = "ruka", greeting = "hi")`
-			)
-		).toBe("hi, ruka");
-		expect(
-			result(
-				`let greet = (greeting, name) { "{greeting}, {name}" }\ngreet("hi", name = "ruka")`
-			)
-		).toBe("hi, ruka");
+			result("let twice = (start, step) { step(step(start)) }\ntwice(3) (n) { n * 2 }")
+		).toBe("12");
 	});
 
 	test("a function is a value", () => {
@@ -357,9 +350,9 @@ describe("functions", () => {
 		);
 	});
 
-	test("an argument named for a parameter that is not there", () => {
-		expect(failure("let add = (a, b) { a + b }\nadd(1, c = 2)")).toBe(
-			"add has no parameter named c"
+	test("an argument given by name", () => {
+		expect(failure("let add = (a, b) { a + b }\nadd(1, b = 2)")).toBe(
+			"an argument is passed by its place, not by a name"
 		);
 	});
 

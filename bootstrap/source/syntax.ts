@@ -2,7 +2,7 @@
  * The definitions the scanner and the parser share: what a token is, and the errors
  * found in source text.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -83,8 +83,7 @@ export const operators = [
 	"}",
 	"&",
 	"|",
-	"^",
-	"~"
+	"^"
 ] as const;
 
 /**
@@ -141,7 +140,6 @@ export type SourceError = {
 
 /** An argument of a call: positional, named, or marked `var` or `move`. */
 export type Argument = {
-	name: string | undefined;
 	mode: "var" | "move" | undefined;
 	value: Node;
 };
@@ -176,7 +174,7 @@ export type TypeNode =
 	  }
 	| {
 			kind: "function";
-			parameters: { name: string | undefined; type: TypeNode }[];
+			parameters: TypeNode[];
 			result: TypeNode;
 	  }
 	| { kind: "record"; fields: Field[] }
@@ -204,8 +202,6 @@ export type Tag = {
 export type Parameter = {
 	name: string;
 	type: TypeNode | undefined;
-	/** Whether it is written `~name`, and so must be passed by name. */
-	isNamed: boolean;
 	qualifiers: ("local" | "var" | "move" | "const")[];
 };
 

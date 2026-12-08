@@ -2,7 +2,7 @@
  * Tests of errors in the interpreter: options and results, `?`, `!`, `or`, `catch`,
  * `defer` and `errdefer`, and panics with the trail of calls that led to them.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -66,9 +66,11 @@ describe("results", () => {
 		).toBe(`err("no")`);
 	});
 
-	test("any other result has to be written", () => {
-		expect(failure("let bad = (): !int { 5 }\nbad()")).toBe(
-			"an int cannot be used as a result; write ok(…) or err(…)"
+	test("a plain value is ok or err by its type, and refused when it could be either", () => {
+		expect(result("let good = (): int!string { 5 }\ngood()")).toBe("ok(5)");
+		expect(result(`let bad = (): int!string { "no" }\nbad()`)).toBe(`err("no")`);
+		expect(failure("let either = (): int!int { 5 }\neither()")).toBe(
+			"an int could be the value or the error of this result; write ok(…) or err(…)"
 		);
 	});
 

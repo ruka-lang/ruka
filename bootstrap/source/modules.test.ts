@@ -2,7 +2,7 @@
  * Tests of methods, of declarations at file scope, and of programs made of several
  * files. The files are kept in memory, so nothing here reads the disk.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 

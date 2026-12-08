@@ -2,7 +2,7 @@
  * Tests of `std` as a running program sees it: files, the two output streams,
  * command-line arguments and exit codes. The files are kept in memory.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 

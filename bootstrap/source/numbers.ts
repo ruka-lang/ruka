@@ -2,7 +2,7 @@
  * Numbers in the interpreter: the integer and float types, how a number takes the type
  * of the place it goes to, the operators and methods on numbers, and `@cast`.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

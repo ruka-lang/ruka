@@ -6,7 +6,7 @@
  * read from, so the tree holds no text of its own. Expressions, statements, types and
  * patterns are all nodes.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -85,7 +85,6 @@ const node = variant {
     },
     /** An argument of a call. `mode` is the `var` or `move` written before it. */
     argument: record {
-        name: ?token_id,
         mode: ?token_id,
         value: node_id
     },
@@ -123,8 +122,6 @@ const node = variant {
     parameter: record {
         name: token_id,
         declared_type: ?node_id,
-        /** Whether it is written `~name`, and so must be passed by name. */
-        is_named: bool,
         qualifiers: u32
     },
     block: node_range,
@@ -218,10 +215,6 @@ const node = variant {
     function_type: record {
         parameters: node_range,
         result: node_id
-    },
-    type_parameter: record {
-        name: ?token_id,
-        declared_type: node_id
     },
     record_type: node_range,
     field_definition: record {
@@ -619,7 +612,6 @@ const print_node (self: t) = (id: node_id): string {
         argument(parts) => {
             let value = self.print_node(parts.value)
 
-            if (some(name) = parts.name) return self.token_text(name) + "=" + value
             if (some(mode) = parts.mode) return "({self.token_text(mode)} {value})"
 
             value
@@ -648,10 +640,9 @@ const print_node (self: t) = (id: node_id): string {
         },
         parameter(parts) => {
             let qualifiers = self.print_qualifiers(parts.name, parts.qualifiers)
-            let marker = if (parts.is_named) "~" else ""
             let declared_type = self.print_optional(": ", parts.declared_type, "")
 
-            qualifiers + marker + self.token_text(parts.name) + declared_type
+            qualifiers + self.token_text(parts.name) + declared_type
         },
         block(statements) => "(block{self.print_run(statements, " ", "")})",
         declaration(parts) => {
@@ -757,14 +748,6 @@ const print_node (self: t) = (id: node_id): string {
             let parameters = self.print_run(parts.parameters, "", ", ")
 
             "({parameters}) -> {self.print_node(parts.result)}"
-        },
-        type_parameter(parts) => {
-            let declared_type = self.print_node(parts.declared_type)
-
-            match (parts.name) {
-                some(found) => "~{self.token_text(found)}: {declared_type}",
-                none => declared_type
-            }
         },
         record_type(fields) => "record \{{self.print_run(fields, "", ", ")}\}",
         field_definition(parts) => {

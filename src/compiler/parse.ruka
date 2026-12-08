@@ -7,7 +7,7 @@
  * its place, skips to the next statement or declaration and carries on, so that a
  * file that is half written still gives a tree.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -864,22 +864,27 @@ const parse_arguments (var self: parser) = (): node_range {
     self.add_list(found)
 }
 
-/** Parses one argument: positional, named, or marked `var` or `move`. */
+/** Parses one argument, which may be marked `var` or `move`. */
 const parse_argument (var self: parser) = (): node_id {
     let start = self.here()
-    var name: ?token_id = none
     var mode: ?token_id = none
 
+    // An argument is for the parameter at its place. A name and `=` is how a
+    // field of a record is written, so it is reported, and the value is read on.
     if (self.at(kind.name) and self.peek(1).kind == kind.equal) {
-        name = some(self.advance())
-        self.index = self.index + 1
+        self.add_error_with_help(
+            "an argument is passed by its place, not by a name",
+            "take the name and = away, or pass a record: \{name = value\}"
+        )
+
+        self.index = self.index + 2
     } else if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
         mode = some(self.advance())
     }
 
     let value = self.parse_expression()
 
-    self.add(node.argument({name, mode, value}), start, self.end_of(value))
+    self.add(node.argument({mode, value}), start, self.end_of(value))
 }
 
 /** Parses what an expression is built from: a literal, a name, or a keyword's form. */
@@ -1223,29 +1228,7 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
     self.index = self.index + 1
 
     while (not self.at(kind.right_parenthesis) and not self.at(kind.end)) {
-        let parameter_start = self.here()
-        var name: ?token_id = none
-
-        if (self.accept(kind.tilde)) {
-            var has_name = false
-
-            if (self.at(kind.name)) {
-                name = some(self.advance())
-                has_name = true
-            }
-
-            if (not has_name or not self.accept(kind.colon)) {
-                self.add_error("expected a name and : after ~")
-            }
-        }
-
-        let declared_type = self.parse_type()
-
-        parameters.push(self.add(
-            node.type_parameter({name, declared_type}),
-            parameter_start,
-            self.previous_end()
-        ))
+        parameters.push(self.parse_type())
 
         if (not self.accept(kind.comma)) break
     }
@@ -1463,7 +1446,6 @@ const try_parameters (var self: parser) = (): ?node_range {
 
     while (not self.at(kind.right_parenthesis)) {
         let start = self.here()
-        let is_named = self.accept(kind.tilde)
         var qualifiers: u32 = 0
 
         while (is_parameter_qualifier(self.current().kind)) {
@@ -1481,7 +1463,7 @@ const try_parameters (var self: parser) = (): ?node_range {
         }
 
         parameters.push(self.add(
-            node.parameter({name, declared_type, is_named, qualifiers}),
+            node.parameter({name, declared_type, qualifiers}),
             start,
             self.previous_end()
         ))
@@ -2329,8 +2311,8 @@ test "what is written after an operand" {
     std.check.equal(printed("list.items[0].name"), "(. (index (. list items) 0) name)")?
 }
 
-test "arguments may be named or marked" {
-    std.check.equal(printed("f(x = 1, y)"), "(call f x=1 y)")?
+test "arguments may be marked" {
+    std.check.equal(printed("f(var x, y)"), "(call f (var x) y)")?
     std.check.equal(
         printed("f(var total, move text)"),
         "(call f (var total) (move text))"
@@ -2403,8 +2385,8 @@ test "functions" {
     std.check.equal(printed("() \{ 1 \}"), "(fn () 1)")?
     std.check.equal(printed("(a, b) \{ a + b \}"), "(fn (a, b) (+ a b))")?
     std.check.equal(
-        printed("(a: int, ~var b: ?u8): !void \{ a \}"),
-        "(fn (a: int, var ~b: ?u8): !void a)"
+        printed("(a: int, var b: ?u8): !void \{ a \}"),
+        "(fn (a: int, var b: ?u8): !void a)"
     )?
     std.check.equal(printed("(local items) \{ items \}"), "(fn (local items) items)")?
     std.check.equal(printed("move (x) \{ x \}"), "(fn (x) x)")?
@@ -2584,8 +2566,8 @@ test "types as they are written" {
     std.check.equal(printed_file("const a: int!failure = b"), "(const a: int!failure b)")?
     std.check.equal(printed_file("const a: [..][4]?u8 = b"), "(const a: [..][4]?u8 b)")?
     std.check.equal(
-        printed_file("const a: (int, ~name: string) -> ?bool = b"),
-        "(const a: (int, ~name: string) -> ?bool b)"
+        printed_file("const a: (int, string) -> ?bool = b"),
+        "(const a: (int, string) -> ?bool b)"
     )?
     std.check.equal(printed_file("const a: (int) = b"), "(const a: int b)")?
     std.check.equal(
@@ -2854,4 +2836,12 @@ test "trying a function and going back leaves no nodes behind" {
 
     std.check.equal(parsed.nodes.len(), 1)?
     std.check.equal(parsed.lists.len(), 0)?
+}
+
+test "an argument given by name is reported, and its value is still read" {
+    let made = file("const a = f(x = 1, 2)")
+
+    std.check.equal(made.errors.len(), 1)?
+    std.check.equal(made.errors[0].message, "an argument is passed by its place, not by a name")?
+    std.check.equal(printed_file("const a = f(x = 1, 2)"), "(const a (call f 1 2))")?
 }

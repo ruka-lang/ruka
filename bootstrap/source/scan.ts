@@ -6,7 +6,7 @@
  * every scan error in a file. Positions count the units of a JavaScript string, which
  * is enough for this interpreter; the real compiler counts bytes.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

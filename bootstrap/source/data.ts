@@ -4,7 +4,7 @@
  * to, which is where a literal learns whether it is a record, a fixed array or a
  * dynamic one.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -120,6 +120,12 @@ export function enter(
 		return cast(value.value, type, node);
 	}
 
+	// A plain value given where an option is wanted is held under `some`. Only
+	// one layer is added: what is under it is entered as the type under the option.
+	if (type?.kind === "option" && value.kind !== "option") {
+		return { kind: "option", value: store(value, type.inner, node) };
+	}
+
 	if (value.kind === "tag") {
 		if (type?.kind === "variant") return buildVariant(type, value, node);
 
@@ -161,10 +167,7 @@ export function enter(
 			return { kind: "result", isOk: true, value };
 		}
 
-		throw new RuntimeError(
-			`${describe(value)} cannot be used as a result; write ok(…) or err(…)`,
-			node
-		);
+		return wrapInResult(value, type, node);
 	}
 
 	if (value.kind === "result") {
@@ -205,6 +208,64 @@ export function enter(
 	if (settles) settle(value, node);
 
 	return enterNumber(value, type, node, settles);
+}
+
+/**
+ * Whether a value is of a type, as far as the interpreter can tell from the kind
+ * of each. A type it does not follow takes anything, so of that it cannot say.
+ */
+function isOfType(value: Value, type: RuntimeType | undefined): boolean | undefined {
+	if (type === undefined) return undefined;
+
+	switch (type.kind) {
+		case "unknown":
+			return undefined;
+
+		case "float":
+			return value.kind === "int" || value.kind === "float";
+
+		case "record":
+			return value.kind === "record" || (value.kind === "array" && value.isLiteral);
+
+		case "variant":
+			return value.kind === "variant" || value.kind === "tag";
+
+		default:
+			return value.kind === type.kind;
+	}
+}
+
+/**
+ * A plain value given where a result is wanted: `ok` when it is a value of the
+ * result, `err` when it is an error of it. One that could be either is refused.
+ */
+function wrapInResult(
+	value: Value,
+	type: Extract<RuntimeType, { kind: "result" }>,
+	node: Node
+): Value {
+	const isValue = isOfType(value, type.value);
+	const isError = isOfType(value, type.error);
+
+	if (isValue === true && isError === true) {
+		throw new RuntimeError(
+			`${describe(value)} could be the value or the error of this result; write ok(…) or err(…)`,
+			node
+		);
+	}
+
+	if (isValue === false && isError === false) {
+		throw new RuntimeError(
+			`${describe(value)} cannot be used as a result; write ok(…) or err(…)`,
+			node
+		);
+	}
+
+	// Where neither side says no, the value is taken for the result's value.
+	const isOk = isValue === true || (isError !== true && isValue !== false);
+	const side = isOk ? type.value : type.error;
+
+	return { kind: "result", isOk, value: store(value, side, node) };
 }
 
 /** The error for a name that nothing declares and that turned out to be no tag. */

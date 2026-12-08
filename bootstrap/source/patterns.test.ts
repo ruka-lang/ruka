@@ -2,7 +2,7 @@
  * Tests of variants and patterns in the interpreter: tags and how they find their type,
  * `match`, destructuring, pattern conditions, and equality of whole values.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

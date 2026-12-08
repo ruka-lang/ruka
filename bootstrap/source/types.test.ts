@@ -2,7 +2,7 @@
  * Tests of the parser's types: annotations, the forms a type can take, and the
  * definitions of records and variants.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -76,7 +76,7 @@ describe("the forms of a type", () => {
 		expect(type("(i32, raw.ptr(u8), uint) -> int")).toBe(
 			"(i32, raw.ptr(u8), uint) -> int"
 		);
-		expect(type("(~name: string) -> ?int")).toBe("(~name: string) -> ?int");
+		expect(type("(int, string) -> ?int")).toBe("(int, string) -> ?int");
 		expect(type("(int) -> (int) -> int")).toBe("(int) -> (int) -> int");
 	});
 
@@ -107,8 +107,8 @@ describe("where a type is written", () => {
 		expect(file("const add = (a: int, b: int) { a + b }")).toBe(
 			"(const add (fn (a: int, b: int) (+ a b)))"
 		);
-		expect(file("const fill = (var buffer: [..]u8, ~byte: u8) { 1 }")).toBe(
-			"(const fill (fn (var buffer: [..]u8, ~byte: u8) 1))"
+		expect(file("const fill = (var buffer: [..]u8, byte: u8) { 1 }")).toBe(
+			"(const fill (fn (var buffer: [..]u8, byte: u8) 1))"
 		);
 	});
 

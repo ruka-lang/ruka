@@ -11,7 +11,7 @@
  * constants and calls from one file to another. What it does not handle
  * yet it reports, so that nothing is lowered wrongly.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -77,7 +77,18 @@ const loop_target = record {
     /** The name written before the loop, as in `outer: while`, if it has one. */
     label: ?string,
     continue_to: block_id,
-    break_to: block_id
+    break_to: block_id,
+    /** How much was put off when the loop began: leaving it runs what came after. */
+    deferred: int
+}
+
+/** What a `defer` or an `errdefer` put off, which runs when its block is left. */
+const deferral = record {
+    /** The statement, at which the checker declared the name an `errdefer` binds. */
+    statement: node_id,
+    body: node_id,
+    /** Whether it is an `errdefer`, which runs only when the function gives an error. */
+    is_error: bool
 }
 
 /** Everything lowering changes as it goes. */
@@ -92,6 +103,10 @@ const lowerer = record {
      * of a `var` parameter does.
      */
     by_address: [..]bool,
+    /** What the functions written inside others carry with them, in every file. */
+    captures: [..]check.capture,
+    /** Whether a function written inside the declaration's own names it. */
+    is_captured: [..]bool,
     /** The variable of the program each declaration is, when it is a variable of a file. */
     variable_of: [..]?u32,
     variables: [..]linear.variable,
@@ -139,7 +154,11 @@ const lowerer = record {
      */
     is_reachable: bool,
     /** The loops around the place being lowered, innermost last. */
-    loops: [..]loop_target
+    loops: [..]loop_target,
+    /** What the blocks around the place being lowered have put off, latest last. */
+    deferred: [..]deferral,
+    /** The block that is the body of the function being lowered, if it is a block. */
+    body: ?node_id
 }
 
 /** Lowers every function of the files that were checked together. */
@@ -404,6 +423,7 @@ const new_lowerer = (checked: []check.t): lowerer {
     var temporary_of: [..]?temporary = {}
     var member_of: [..]?u32 = {}
     var by_address: [..]bool = {}
+    var is_captured: [..]bool = {}
     var variable_of: [..]?u32 = {}
 
     for (0..first.declarations.len()) {
@@ -413,6 +433,11 @@ const new_lowerer = (checked: []check.t): lowerer {
         temporary_of.push(none)
         member_of.push(none)
         by_address.push(false)
+        is_captured.push(false)
+    }
+
+    for (found in first.captures) {
+        is_captured[found.declared] = true
     }
 
     for (place in 0..first.members.len()) {
@@ -425,6 +450,8 @@ const new_lowerer = (checked: []check.t): lowerer {
         members = first.members,
         member_of,
         by_address,
+        captures = first.captures,
+        is_captured,
         variable_of,
         variables = {},
         variable_owners = {},
@@ -450,7 +477,9 @@ const new_lowerer = (checked: []check.t): lowerer {
         result_type = types.void_type,
         current = 0,
         is_reachable = false,
-        loops = {}
+        loops = {},
+        deferred = {},
+        body = none
     }
 }
 
@@ -625,28 +654,40 @@ const holds_nothing (self: lowerer) = (found: type_id): bool {
     true
 }
 
-/** The values of the arguments of a call, in the order written. */
-const lower_arguments (var self: lowerer) = (arguments: node_range, var given: [..]operand) {
-    for (one in self.tree.children(arguments)) {
+/**
+ * The values of the arguments of the call at `id`, in the order written. A
+ * function written after the call is the last of them.
+ */
+const lower_arguments (var self: lowerer) = (id: node_id, var given: [..]operand) {
+    let parts = match (self.tree.nodes[id]) {
+        call(found) => found,
+        else => return
+    }
+
+    for (one in self.tree.children(parts.arguments)) {
         match (self.tree.nodes[one]) {
-            argument(parts) => {
-                // An argument passed to be changed is passed as its address. Named
-                // arguments are not handled yet.
-                let is_changed = match (parts.mode) {
+            argument(written) => {
+                // An argument passed to be changed is passed as its address. `move`
+                // is not handled yet.
+                let is_changed = match (written.mode) {
                     some(word) => self.tree.token_text(word) == "var",
                     none => false
                 }
 
-                if (parts.name != none or (parts.mode != none and not is_changed)) {
+                if (is_changed) {
+                    given.push(self.lower_address(written.value))
+                } else if (written.mode != none) {
                     self.not_handled(one)
-                } else if (is_changed) {
-                    given.push(self.lower_address(parts.value))
                 } else {
-                    given.push(self.lower(parts.value))
+                    given.push(self.lower(written.value))
                 }
             },
             else => given.push(self.lower(one))
         }
+    }
+
+    if (some(function) = parts.trailing) {
+        given.push(self.lower(function))
     }
 }
 
@@ -788,15 +829,43 @@ const fit (var self: lowerer) = (
 ): operand {
     if (own == wanted or own == types.unknown_type or own == types.never_type) return value
 
-    // A body that gives `!void` and ends without a result gives `ok(void)`.
+    // A plain value given where an option or a result of it is wanted is held
+    // under `some`, `ok` or `err`: the checker let it through because its type is
+    // that of one side, as it is or once widened.
     match (self.store.kind_of(wanted)) {
-        result(parts) => {
-            let ends_without_result = match (self.store.kind_of(own)) {
-                result(found) => false,
-                else => parts.value == types.void_type
+        option(inner) => {
+            let is_option = match (self.store.kind_of(own)) {
+                option(held) => true,
+                else => false
             }
 
-            if (ends_without_result) return self.make(wanted, 0, operand.nothing)
+            if (own == inner or not is_option) {
+                let held = self.typed(self.fit(id, value, own, inner), inner)
+
+                return self.make(wanted, 1, held)
+            }
+        },
+        result(parts) => {
+            let is_result = match (self.store.kind_of(own)) {
+                result(found) => true,
+                else => false
+            }
+
+            // A body that gives `!void` and ends without a result gives `ok(void)`.
+            if (not is_result and own == types.void_type and parts.value == types.void_type) {
+                return self.make(wanted, 0, operand.nothing)
+            }
+
+            if (own == parts.value or own == parts.error or not is_result) {
+                let is_error =
+                    own != parts.value and
+                    (own == parts.error or not self.widens(own, parts.value))
+
+                let side = if (is_error) parts.error else parts.value
+                let held = self.typed(self.fit(id, value, own, side), side)
+
+                return self.make(wanted, if (is_error) 1 else 0, held)
+            }
         },
         else => {}
     }
@@ -838,11 +907,29 @@ const fit (var self: lowerer) = (
     operand.held(target)
 }
 
+/** Whether a value of one type goes where another is wanted by being widened or seen as a view. */
+const widens (self: lowerer) = (own: type_id, wanted: type_id): bool {
+    if (self.is_integer(own) or self.is_float(own)) {
+        return self.is_integer(wanted) or self.is_float(wanted)
+    }
+
+    match (self.store.kind_of(wanted)) {
+        view(element) => match (self.store.kind_of(own)) {
+            dynamic_array(found) => true,
+            fixed_array(parts) => true,
+            else => false
+        },
+        else => false
+    }
+}
+
 /** Starts a function that gives `result`, with nothing in it yet. */
 const begin (var self: lowerer) = (result: type_id) {
     self.temporaries = {}
     self.blocks = {}
     self.loops = {}
+    self.deferred = {}
+    self.body = none
     self.self_holder = none
     self.self_is_address = false
     self.result_type = result
@@ -922,7 +1009,7 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
         match (self.tree.nodes[parameter]) {
             parameter(shape) => {
                 is_changed = shape.qualifiers == 1 and self.tree.token_text(shape.name - 1) == "var"
-                is_plain = not shape.is_named and (shape.qualifiers == 0 or is_changed)
+                is_plain = shape.qualifiers == 0 or is_changed
             },
             else => {}
         }
@@ -940,10 +1027,59 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
     is_handled
 }
 
+/** A value in a new cell of its own, which outlives the function that made it. */
+const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operand {
+    var layouts = layout.new(self.store)
+
+    let size = operand.whole({magnitude = layouts.of(held_type).size, is_negative = false})
+    let cell = self.call_runtime("allocate", {size}, self.store.add(type_kind.pointer(held_type)))
+
+    self.add(instruction.store({address = cell, value}))
+
+    cell
+}
+
+/**
+ * What a function written here carries with it: a block of the addresses of the
+ * locals it names, in the order the checker noted them. A local that changes is in
+ * a cell already, and the function is given the cell. One that never changes is
+ * copied to a cell of its own, which reads the same.
+ */
+const environment_of (var self: lowerer) = (id: node_id, carried: []declaration_id): operand {
+    let slots = self.store.add(type_kind.pointer(types.uint_type))
+    let size = operand.whole({magnitude = @cast(carried.len() * 8), is_negative = false})
+    let block = self.call_runtime("allocate", {size}, slots)
+
+    for (place in 0..carried.len()) {
+        let declared = carried[place]
+
+        let holder = match (self.holder_of(declared)) {
+            some(found) => found,
+            none => return self.not_handled(id)
+        }
+
+        var address = operand.held(holder)
+
+        if (not self.by_address[declared]) {
+            // A name that may change and has no cell would be copied as it is now.
+            if (self.declarations[declared].is_mutable) return self.not_handled(id)
+
+            address = self.cell_of(address, self.declarations[declared].declared_type)
+        }
+
+        let index = operand.whole({magnitude = @cast(place), is_negative = false})
+        let slot = self.item_address(block, index, types.uint_type)
+
+        self.add(instruction.store({address = slot, value = address}))
+    }
+
+    block
+}
+
 /**
  * Lowers a function written where a value goes. It becomes a function of its own,
- * and the value is that function. One that uses a local of the function it is
- * written in would have to carry it along, which is not handled yet.
+ * and the value is that function, with what it captured: inside it, each local of
+ * the function around it is reached through the address it was given.
  */
 const lower_function_literal (var self: lowerer) = (
     id: node_id,
@@ -957,10 +1093,22 @@ const lower_function_literal (var self: lowerer) = (
         else => return self.not_handled(id)
     }
 
+    var carried: [..]declaration_id = {}
+
+    for (found in self.captures) {
+        if (found.file == self.file and found.literal == id) {
+            carried.push(found.declared)
+        }
+    }
+
+    let captured = if (carried.len() > 0) self.environment_of(id, carried) else operand.nothing
+
     // The function being built is put aside while this one is built.
     let outer_temporaries = self.temporaries
     let outer_blocks = self.blocks
     let outer_loops = self.loops
+    let outer_deferred = self.deferred
+    let outer_body = self.body
     let outer_self = self.self_holder
     let outer_self_is_address = self.self_is_address
     let outer_result = self.result_type
@@ -994,7 +1142,31 @@ const lower_function_literal (var self: lowerer) = (
 
     let is_handled = self.take_parameters(parameters) and self.is_simple(result)
 
+    // What it was given is taken apart first: each local is held by its address.
+    var outer_by_address: [..]bool = {}
+
+    if (carried.len() > 0) {
+        let block = self.new_temporary(self.store.add(type_kind.pointer(types.uint_type)))
+
+        self.add(instruction.environment(block))
+
+        for (place in 0..carried.len()) {
+            let declared = carried[place]
+            let held_type = self.declarations[declared].declared_type
+            let index = operand.whole({magnitude = @cast(place), is_negative = false})
+            let slot = self.item_address(operand.held(block), index, types.uint_type)
+            let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+
+            self.add(instruction.load({target = address, source = slot}))
+            self.temporary_of[declared] = some(address)
+            outer_by_address.push(self.by_address[declared])
+            self.by_address[declared] = true
+        }
+    }
+
     if (is_handled) {
+        self.body = some(body)
+
         let value = self.lower(body)
 
         self.give_body(value, result)
@@ -1015,6 +1187,8 @@ const lower_function_literal (var self: lowerer) = (
     self.temporaries = outer_temporaries
     self.blocks = outer_blocks
     self.loops = outer_loops
+    self.deferred = outer_deferred
+    self.body = outer_body
     self.self_holder = outer_self
     self.self_is_address = outer_self_is_address
     self.result_type = outer_result
@@ -1022,9 +1196,13 @@ const lower_function_literal (var self: lowerer) = (
     self.is_reachable = outer_is_reachable
     self.temporary_of = outer_temporary_of
 
+    for (place in 0..carried.len()) {
+        self.by_address[carried[place]] = outer_by_address[place]
+    }
+
     let target = self.new_temporary(own)
 
-    self.add(instruction.function_value({target, callee = made}))
+    self.add(instruction.function_value({target, callee = made, captured}))
 
     operand.held(target)
 }
@@ -1080,6 +1258,8 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     parameter_count = parameter_count + written_count
 
     if (is_handled) {
+        self.body = some(parts.body)
+
         let value = self.lower(parts.body)
 
         // A body that reaches its end gives its last value, or nothing.
@@ -1138,7 +1318,17 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         unary(parts) => self.lower_unary(id, parts.operator, parts.operand),
         binary(parts) => self.lower_binary(id, parts.operator, parts.left, parts.right),
         call(parts) => self.lower_call(id, parts.callee, parts.arguments, parts.trailing),
-        block(statements) => self.lower_block(statements),
+        block(statements) => self.lower_block(id, statements),
+        defer_statement(body) => {
+            self.deferred.push({statement = id, body, is_error = false})
+
+            operand.nothing
+        },
+        errdefer_statement(parts) => {
+            self.deferred.push({statement = id, body = parts.body, is_error = true})
+
+            operand.nothing
+        },
         declaration(parts) => self.lower_local(id, parts.pattern, parts.value),
         assignment(parts) => self.lower_assignment(id, parts.target, parts.value),
         if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
@@ -1522,7 +1712,12 @@ const lower_for (var self: lowerer) = (
         }
     }
 
-    self.loops.push({label = self.label_of(label), continue_to = step_block, break_to = end})
+    self.loops.push({
+        label = self.label_of(label),
+        continue_to = step_block,
+        break_to = end,
+        deferred = self.deferred.len()
+    })
     self.lower(body)
     self.loops.pop()
     self.leave(instruction.jump(step_block))
@@ -2048,10 +2243,12 @@ const lower_propagate (var self: lowerer) = (inner: node_id, passes_on: bool): o
 
         self.leave(instruction.panic(self.text_value("! was used on {what}")))
     } else if (is_option) {
+        self.run_deferred(0, false, operand.nothing)
         self.leave(instruction.give(self.make(self.result_type, 0, operand.nothing)))
     } else {
         let problem = self.take_payload(subject, owner, 1)
 
+        self.run_deferred(0, true, problem)
         self.leave(instruction.give(self.make(self.result_type, 1, problem)))
     }
 
@@ -2171,7 +2368,7 @@ const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id):
 
         let target = self.new_temporary(self.found_types[id])
 
-        self.add(instruction.function_value({target, callee}))
+        self.add(instruction.function_value({target, callee, captured = operand.nothing}))
 
         return operand.held(target)
     }
@@ -2785,8 +2982,6 @@ const lower_call (var self: lowerer) = (
     arguments: node_range,
     trailing: ?node_id
 ): operand {
-    if (trailing != none) return self.not_handled(id)
-
     // `std.check.equal` is the runtime's, whatever name it is reached by.
     match (self.store.kind_of(self.node_types[callee])) {
         type_kind.equality_check => {
@@ -2882,7 +3077,7 @@ const lower_call (var self: lowerer) = (
                     type_kind.host_module => {
                         var given: [..]operand = {}
 
-                        self.lower_arguments(arguments, var given)
+                        self.lower_arguments(id, var given)
 
                         return self.call_runtime("host." + text, given, self.found_types[id])
                     },
@@ -2918,7 +3113,7 @@ const lower_call (var self: lowerer) = (
     if (some(name) = self.outside_of[declared]) {
         var passed: [..]operand = {}
 
-        self.lower_arguments(arguments, var passed)
+        self.lower_arguments(id, var passed)
 
         let given_back = self.found_types[id]
 
@@ -2957,7 +3152,7 @@ const lower_call (var self: lowerer) = (
         }
     }
 
-    self.lower_arguments(arguments, var given)
+    self.lower_arguments(id, var given)
 
     let own = self.found_types[id]
 
@@ -3024,7 +3219,7 @@ const lower_raw_call (var self: lowerer) = (
     if (is_pair) {
         var given: [..]operand = {}
 
-        self.lower_arguments(arguments, var given)
+        self.lower_arguments(id, var given)
 
         return self.call_runtime("pair", given, self.found_types[id])
     }
@@ -3313,7 +3508,7 @@ const lower_value_call (var self: lowerer) = (
     let held = self.lower(callee)
     var given: [..]operand = {}
 
-    self.lower_arguments(arguments, var given)
+    self.lower_arguments(id, var given)
 
     let own = self.found_types[id]
 
@@ -3395,8 +3590,12 @@ const aliased (self: lowerer) = (id: declaration_id): declaration_id {
     id
 }
 
-/** Lowers the statements of a block. Its value is that of its last statement. */
-const lower_block (var self: lowerer) = (statements: node_range): operand {
+/**
+ * Lowers the statements of a block. Its value is that of its last statement. What
+ * the block put off runs when its end is reached, after that value is worked out.
+ */
+const lower_block (var self: lowerer) = (id: node_id, statements: node_range): operand {
+    let depth = self.deferred.len()
     var last = operand.nothing
 
     for (statement in self.tree.children(statements)) {
@@ -3406,7 +3605,120 @@ const lower_block (var self: lowerer) = (statements: node_range): operand {
         last = self.lower(statement)
     }
 
+    if (self.deferred.len() == depth) return last
+
+    if (self.is_reachable) {
+        last = self.kept(last)
+
+        // The end of a function's body is where it gives its value, which may
+        // be an error. The end of any other block gives nothing back.
+        let is_body = match (self.body) {
+            some(found) => found == id,
+            none => false
+        }
+
+        if (is_body) {
+            self.run_leaving(depth, last)
+        } else {
+            self.run_deferred(depth, false, operand.nothing)
+        }
+    }
+
+    while (self.deferred.len() > depth) {
+        self.deferred.pop()
+    }
+
     last
+}
+
+/**
+ * A value in a temporary nothing else changes. What is put off runs after the value
+ * it follows is worked out, and may change the variable the value was read from.
+ */
+const kept (var self: lowerer) = (value: operand): operand {
+    match (value) {
+        held(found) => self.copied(value, self.temporaries[found]),
+        else => value
+    }
+}
+
+/**
+ * Runs what was put off since `depth`, latest first. There is no one place that
+ * does: it is lowered again wherever its block is left. An `errdefer` is skipped
+ * unless `runs_errors`, and then the name it binds holds `problem`.
+ */
+const run_deferred (var self: lowerer) = (depth: int, runs_errors: bool, problem: operand) {
+    let waiting = self.deferred.clone()
+    var place = waiting.len()
+
+    while (place > depth) {
+        place = place - 1
+
+        let found = waiting[place]
+
+        if (found.is_error and not runs_errors) continue
+        if (not self.is_reachable) break
+
+        // Anything this leaves by runs only what was put off before it.
+        while (self.deferred.len() > place) {
+            self.deferred.pop()
+        }
+
+        if (some(declared) = self.references[found.statement]) {
+            match (problem) {
+                held(holder) => {
+                    self.temporary_of[declared] = some(holder)
+                },
+                else => {}
+            }
+        }
+
+        self.lower(found.body)
+    }
+
+    self.deferred = waiting
+}
+
+/**
+ * Runs what was put off since `depth` where the function gives `value` back. When
+ * that may be an error and an `errdefer` is waiting, the two sides part: one runs
+ * everything, and the other only what `defer` put off.
+ */
+const run_leaving (var self: lowerer) = (depth: int, value: operand) {
+    var has_errdefer = false
+
+    for (place in depth..self.deferred.len()) {
+        if (self.deferred[place].is_error) {
+            has_errdefer = true
+        }
+    }
+
+    let is_result = match (self.store.kind_of(self.result_type)) {
+        result(parts) => true,
+        else => false
+    }
+
+    let is_held = match (value) {
+        held(found) => true,
+        else => false
+    }
+
+    if (not has_errdefer or not is_result or not is_held) {
+        self.run_deferred(depth, false, operand.nothing)
+
+        return
+    }
+
+    let failed = self.new_block()
+    let end = self.new_block()
+
+    self.continue_if(self.has_tag(value, 0, true), failed)
+    self.run_deferred(depth, false, operand.nothing)
+    self.leave(instruction.jump(end))
+    self.start(failed)
+    self.run_deferred(depth, true, self.take_payload(value, self.result_type, 1))
+    self.leave(instruction.jump(end))
+    self.start(end)
 }
 
 /** Lowers `let` or `var`: the name gets a temporary, which holds its value. */
@@ -3435,6 +3747,21 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
     if (not self.is_simple(held_type)) return self.not_handled(id)
 
     let given = self.lower(value)
+
+    // A variable that a function written here names is in a cell from the start,
+    // so that the two share it, and it is still there when this function has ended.
+    if (self.is_captured[declared] and self.declarations[declared].is_mutable) {
+        match (self.cell_of(self.typed(given, held_type), held_type)) {
+            held(cell) => {
+                self.temporary_of[declared] = some(cell)
+                self.by_address[declared] = true
+            },
+            else => {}
+        }
+
+        return operand.nothing
+    }
+
     let target = self.new_temporary(held_type)
 
     self.temporary_of[declared] = some(target)
@@ -3696,7 +4023,12 @@ const lower_while (var self: lowerer) = (
 
     self.lower_test(head, body_block, end)
     self.start(body_block)
-    self.loops.push({label = self.label_of(label), continue_to = head_block, break_to = end})
+    self.loops.push({
+        label = self.label_of(label),
+        continue_to = head_block,
+        break_to = end,
+        deferred = self.deferred.len()
+    })
     self.lower(body)
     self.loops.pop()
     self.leave(instruction.jump(head_block))
@@ -3738,9 +4070,14 @@ const lower_return (var self: lowerer) = (value: ?node_id): operand {
         else => false
     }
 
-    let given = match (value) {
+    var given = match (value) {
         some(found) => self.lower(found),
         none => if (gives_ok) self.make(self.result_type, 0, operand.nothing) else operand.nothing
+    }
+
+    if (self.deferred.len() > 0) {
+        given = self.kept(given)
+        self.run_leaving(0, given)
     }
 
     self.leave(instruction.give(given))
@@ -3786,6 +4123,7 @@ const lower_jump (var self: lowerer) = (
 
     let target = self.loops[chosen]
 
+    self.run_deferred(target.deferred, false, operand.nothing)
     self.leave(instruction.jump(if (is_break) target.break_to else target.continue_to))
 
     operand.nothing
@@ -3990,13 +4328,19 @@ test "functions call each other, and a return ends a block" {
 
 test "what lowering does not handle yet is reported" {
     std.check.equal(
-        lowered("const f = (action: () -> void) \{\n    action()\n\}\nconst g = (n: int) \{\n    defer g(n)\n\}"),
+        lowered(
+            "const f = (action: () -> void) \{\n    action()\n\}\n" +
+                "const g = (n: int): int \{\n    n ** 2\n\}"
+        ),
         "function f(t0: () -> void): void\n" +
             "block0:\n" +
             "    call_value t0()\n" +
             "    return\n" +
             "\n" +
-            "function g(t0: int): unknown\n" +
+            "function g(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = string \"a function that never comes back came back\"\n" +
+            "    panic t1\n" +
             "error: lowering does not handle this yet"
     )?
 }
@@ -4991,10 +5335,15 @@ test "a function written in place is a function of its own" {
             "\n" +
             "function g(t0: int): int\n" +
             "block0:\n" +
-            "    t1 = function function4\n" +
-            "    t2 = copy t1\n" +
-            "    t3 = call_value t2(1)\n" +
-            "    return t3\n" +
+            "    t1 = call runtime.allocate(8)\n" +
+            "    t2 = call runtime.allocate(8)\n" +
+            "    store t2, t0\n" +
+            "    t3 = item_address t1, 0\n" +
+            "    store t3, t2\n" +
+            "    t4 = function function4, with t1\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = call_value t5(1)\n" +
+            "    return t6\n" +
             "\n" +
             "function function3(t0: int): int\n" +
             "block0:\n" +
@@ -5003,9 +5352,12 @@ test "a function written in place is a function of its own" {
             "\n" +
             "function function4(t0: int): int\n" +
             "block0:\n" +
-            "    t1 = add checked t0, nothing\n" +
-            "    return t1\n" +
-            "error: lowering does not handle this yet"
+            "    t1 = environment\n" +
+            "    t2 = item_address t1, 0\n" +
+            "    t3 = load t2\n" +
+            "    t4 = load t3\n" +
+            "    t5 = add checked t0, t4\n" +
+            "    return t5"
     )?
 }
 
@@ -5607,6 +5959,240 @@ test "the methods of integers wrap in place, or ask the runtime where the answer
             "    jump block3\n" +
             "block3:\n" +
             "    return t20"
+    )?
+}
+
+test "what is put off is lowered again at each way out of its block" {
+    let source =
+        |"
+        | const close = () \{\}
+        |
+        | const f = (n: int): int \{
+        |     defer close()
+        |
+        |     while (n > 0) \{
+        |         defer close()
+        |
+        |         if (n == 1) break
+        |         if (n == 2) return 2
+        |     \}
+        |
+        |     n
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    jump block1\n" +
+            "block1:\n" +
+            "    t1 = greater t0, 0\n" +
+            "    branch t1, block2, block3\n" +
+            "block2:\n" +
+            "    t2 = equal t0, 1\n" +
+            "    branch t2, block4, block5\n" +
+            "block3:\n" +
+            "    t4 = copy t0\n" +
+            "    call close()\n" +
+            "    return t4\n" +
+            "block4:\n" +
+            "    call close()\n" +
+            "    jump block3\n" +
+            "block5:\n" +
+            "    t3 = equal t0, 2\n" +
+            "    branch t3, block6, block7\n" +
+            "block6:\n" +
+            "    call close()\n" +
+            "    call close()\n" +
+            "    return 2\n" +
+            "block7:\n" +
+            "    call close()\n" +
+            "    jump block1"
+    )?
+}
+
+test "an errdefer runs on the side of a result that is an error, with the error named" {
+    let source =
+        |"
+        | const half = (n: int): int!string \{
+        |     ok(n / 2)
+        | \}
+        |
+        | const report = (problem: string) \{\}
+        |
+        | const f = (n: int): int!string \{
+        |     errdefer (problem) report(problem)
+        |
+        |     let value = half(n)?
+        |
+        |     ok(value)
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(t0: int): int!string\n" +
+            "block0:\n" +
+            "    t1 = call half(t0)\n" +
+            "    t2 = tag t1\n" +
+            "    t3 = equal t2, 0\n" +
+            "    branch t3, block2, block1\n" +
+            "block1:\n" +
+            "    t4 = payload t1, err\n" +
+            "    call report(t4)\n" +
+            "    t5 = make_variant err, t4\n" +
+            "    return t5\n" +
+            "block2:\n" +
+            "    t6 = payload t1, ok\n" +
+            "    t7 = copy t6\n" +
+            "    t8 = make_variant ok, t7\n" +
+            "    t9 = copy t8\n" +
+            "    t10 = tag t9\n" +
+            "    t11 = equal t10, 0\n" +
+            "    branch t11, block5, block3\n" +
+            "block3:\n" +
+            "    t12 = payload t9, err\n" +
+            "    call report(t12)\n" +
+            "    jump block4\n" +
+            "block4:\n" +
+            "    return t9\n" +
+            "block5:\n" +
+            "    jump block4"
+    )?
+}
+
+test "a closure is given the addresses of what it captured, and a captured var has a cell" {
+    let source =
+        |"
+        | const f = (step: int): () -> int \{
+        |     var count = 0
+        |
+        |     count = count + 1
+        |
+        |     () \{
+        |         count = count + step
+        |
+        |         count
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function f(t0: int): () -> int\n" +
+            "block0:\n" +
+            "    t1 = constant 0\n" +
+            "    t2 = call runtime.allocate(8)\n" +
+            "    store t2, t1\n" +
+            "    t3 = load t2\n" +
+            "    t4 = add checked t3, 1\n" +
+            "    store t2, t4\n" +
+            "    t5 = call runtime.allocate(16)\n" +
+            "    t6 = item_address t5, 0\n" +
+            "    store t6, t2\n" +
+            "    t7 = call runtime.allocate(8)\n" +
+            "    store t7, t0\n" +
+            "    t8 = item_address t5, 1\n" +
+            "    store t8, t7\n" +
+            "    t9 = function function1, with t5\n" +
+            "    return t9\n" +
+            "\n" +
+            "function function1(): int\n" +
+            "block0:\n" +
+            "    t0 = environment\n" +
+            "    t1 = item_address t0, 0\n" +
+            "    t2 = load t1\n" +
+            "    t3 = item_address t0, 1\n" +
+            "    t4 = load t3\n" +
+            "    t5 = load t2\n" +
+            "    t6 = load t4\n" +
+            "    t7 = add checked t5, t6\n" +
+            "    store t2, t7\n" +
+            "    t8 = load t2\n" +
+            "    return t8"
+    )?
+}
+
+test "a function written after a call is passed last" {
+    let source =
+        |"
+        | const fold = (start: int, step: (int) -> int): int \{
+        |     step(start)
+        | \}
+        |
+        | const f = (): int \{
+        |     fold(2) (n: int) \{ n * 2 \}
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function fold(t0: int, t1: (int) -> int): int\n" +
+            "block0:\n" +
+            "    t2 = call_value t1(t0)\n" +
+            "    return t2\n" +
+            "\n" +
+            "function f(): int\n" +
+            "block0:\n" +
+            "    t0 = function function2\n" +
+            "    t1 = call fold(2, t0)\n" +
+            "    return t1\n" +
+            "\n" +
+            "function function2(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = multiply checked t0, 2\n" +
+            "    return t1"
+    )?
+}
+
+test "a plain value is held under some, ok or err where its type says which" {
+    let source =
+        |"
+        | const f = (small: u8, flag: bool): ?int \{
+        |     let deep: ??int = some(12)
+        |
+        |     if (flag) return 5
+        |
+        |     small
+        | \}
+        |
+        | const g = (n: int): int!string \{
+        |     if (n < 0) return "negative"
+        |
+        |     n
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function f(t0: u8, t1: bool): ?int\n" +
+            "block0:\n" +
+            "    t2 = constant 12\n" +
+            "    t3 = make_variant some, t2\n" +
+            "    t4 = make_variant some, t3\n" +
+            "    t5 = copy t4\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    t6 = constant 5\n" +
+            "    t7 = make_variant some, t6\n" +
+            "    return t7\n" +
+            "block2:\n" +
+            "    t8 = widen t0\n" +
+            "    t9 = make_variant some, t8\n" +
+            "    return t9\n" +
+            "\n" +
+            "function g(t0: int): int!string\n" +
+            "block0:\n" +
+            "    t1 = less t0, 0\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    t2 = string \"negative\"\n" +
+            "    t3 = make_variant err, t2\n" +
+            "    return t3\n" +
+            "block2:\n" +
+            "    t4 = make_variant ok, t0\n" +
+            "    return t4"
     )?
 }
 

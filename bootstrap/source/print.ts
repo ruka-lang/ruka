@@ -3,7 +3,7 @@
  * tests compare this text with what they expect, and it is what to read when a
  * program is parsed differently from how it looks.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -188,11 +188,10 @@ function printString(parts: (string | Node)[]): string {
 	return `(string ${printed.join(" ")})`;
 }
 
-/** An argument, with its name or its mode when it has one. */
+/** An argument, with its mode when it has one. */
 function printArgument(argument: Argument): string {
 	const value = print(argument.value);
 
-	if (argument.name !== undefined) return `${argument.name}=${value}`;
 	if (argument.mode !== undefined) return `(${argument.mode} ${value})`;
 
 	return value;
@@ -207,10 +206,9 @@ function printItem(item: Item): string {
 
 /** A parameter as it is written: its qualifiers, its name, and its type if it has one. */
 function printParameter(parameter: Parameter): string {
-	const name = parameter.isNamed ? `~${parameter.name}` : parameter.name;
 	const type = parameter.type === undefined ? "" : `: ${printType(parameter.type)}`;
 
-	return [...parameter.qualifiers, name].join(" ") + type;
+	return [...parameter.qualifiers, parameter.name].join(" ") + type;
 }
 
 /** The type in front of a literal. */
@@ -258,11 +256,7 @@ export function printType(type: TypeNode): string {
 		}
 
 		case "function": {
-			const parameters = type.parameters.map((parameter) =>
-				parameter.name === undefined
-					? printType(parameter.type)
-					: `~${parameter.name}: ${printType(parameter.type)}`
-			);
+			const parameters = type.parameters.map(printType);
 
 			return `(${parameters.join(", ")}) -> ${printType(type.result)}`;
 		}

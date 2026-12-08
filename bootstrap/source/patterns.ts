@@ -2,7 +2,7 @@
  * Patterns in the interpreter: whether a value fits a pattern, and the names the
  * pattern gives to the parts of it.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

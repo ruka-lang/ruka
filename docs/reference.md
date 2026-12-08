@@ -369,6 +369,27 @@ let missing: ?int = none
 const parse = (text: string): int!string { ... }
 ```
 
+#### Automatic wrapping
+
+Where an option or a result is wanted and its type is already known, a plain value of the type it holds is wrapped: in `some` for an option, and in `ok` or `err` for a result, by which side the value's type is. This holds at every typed location: an annotated `let` or `var`, an argument, a record field, an assignment, a `return` and the last value of a function body, and the branches of an `if` or `match` that end there. A value that could be widened to the type held is widened, then wrapped.
+
+```ruka
+let count: ?int = 5
+let person: profile = {name = "Ruka", title = "Dr."}
+
+const half = (number: int): int!string {
+    if (number % 2 != 0) return "{number} is odd"
+
+    number / 2
+}
+```
+
+Three rules keep this unambiguous:
+
+- **One layer.** Only one `some`, `ok` or `err` is added. For `??int`, `some(12)` becomes `some(some(12))`, and a plain `12` is an error.
+- **A value that already fits is left alone.** `none` where `??int` is wanted is the outer `none`; the inner one is written `some(none)`.
+- **A result's side must be certain.** A value that fits both the value and the error of a result, such as a string for `string!string` or a number literal for `int!u8`, is not wrapped, and leaving `ok` or `err` out is an error. For `!T`, whose error type is inferred, a plain value is only ever the `ok` side; errors are written `err(…)`.
+
 ### Ranges
 
 `a..b` is half-open and `a..=b` is inclusive. Ranges are values of type `range(T)` and are iterable. Either end may be omitted in patterns and slices (`..5`, `3..`).
@@ -501,7 +522,7 @@ Ruka has no destructors and does not require resources to be consumed; `defer f.
 
 ### Qualifier order
 
-Qualifiers come before the name, storage and ownership first, then mutability: `local var buf`, `(local var buf: [64]u8)`, `(move self)`, `(const t: type)`. A named parameter puts `~` first: `~const t: type`. `move` and `var` never combine.
+Qualifiers come before the name, storage and ownership first, then mutability: `local var buf`, `(local var buf: [64]u8)`, `(move self)`, `(const t: type)`. `move` and `var` never combine.
 
 ## Operators
 
@@ -882,36 +903,28 @@ A parameter without an annotation takes its type from how the function's body us
 
 Parameters are read-only unless qualified: `var` (in-out), `move` (consumed), `local` (stack-guaranteed), or `const` (compile-time). See [Memory model](#memory-model) and [Compile-time evaluation](#compile-time-evaluation).
 
-### Named parameters
+### Options as a record
 
-A parameter declared with `~` is named. Named arguments are passed as `name = value`, after the positional arguments and in any order. Arguments fill positional parameters first; once those are filled, a bare name matching a named parameter is shorthand for `name = name`.
-
-```ruka
-const greet = (message: string, ~name: string) {
-    "{message}, {name}!"
-}
-
-let name = "Ruka"
-greet("Hello", name = "World")
-
-// shorthand
-greet("Hello", name)
-```
-
-A named parameter of type `?T` is optional: omitted, it is `none`; given a plain value, the value is wrapped in `some`. There are no other default values.
+Arguments are passed by position: there are no named arguments and no default values for parameters. A function that takes values best given by name, or values that may be left out, takes a record. A field with a default may be left out of the literal, and the fields are written in any order.
 
 ```ruka
-const label = (~name: string, ~title: ?string): string {
-    if (some(t) = title) "{t} {name}" else name
+const label_options = record {
+    name: string,
+    title: ?string = none,
+    width: int = 80
 }
 
-label(name = "Ruka")
-label(name = "Ruka", title = "Dr.")
+const label = (options: label_options): string {
+    if (some(title) = options.title) "{title} {options.name}" else options.name
+}
+
+label({name = "Ruka"})
+label({title = "Dr.", name = "Ruka"})
 ```
 
 ### Trailing functions
 
-The final function-typed argument may be written after the call's parentheses. A trailing function always writes its parameter list, even when it is empty.
+A function given as the last argument may be written after the call's parentheses: it is always for the last parameter. A trailing function always writes its parameter list, even when it is empty.
 
 ```ruka
 let doubled = xs.map() (x) { x * 2 }
@@ -929,14 +942,14 @@ The call's own `()` is always required. Trailing functions work anywhere a call 
 
 ### Function types
 
-A function type lists parameter types and the return type. Named parameters keep their labels because they are part of how the function is called.
+A function type lists parameter types and the return type.
 
 ```ruka
 const apply = (f: (int) -> int, x: int) {
     f(x)
 }
 
-const join: ([]string, ~sep: string) -> string = ...
+const join: ([]string, string) -> string = ...
 ```
 
 Ruka has no overloading (one name, one function) and no variadic parameters (pass an array).
@@ -1264,7 +1277,7 @@ const parse_port = (text: string): !u16 {
 }
 ```
 
-A function returning `!void` that reaches its end returns `ok(void)`; it does not have to be written. Every other result is written out with `ok(…)` or `err(…)`.
+A function returning `!void` that reaches its end returns `ok(void)`; it does not have to be written. A plain value whose type is one side of the result is wrapped for it; see [Automatic wrapping](#automatic-wrapping).
 
 ### Propagation
 

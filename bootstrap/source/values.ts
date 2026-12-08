@@ -2,7 +2,7 @@
  * What a Ruka value is while the interpreter runs a program, and how values and types
  * are shown and named in messages.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 

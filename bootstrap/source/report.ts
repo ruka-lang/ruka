@@ -2,7 +2,7 @@
  * The test runner: finds the `test` blocks of a project, runs each one in this
  * process, and prints the report that docs/toolchain.md describes.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 

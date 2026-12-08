@@ -279,8 +279,7 @@ type-primary  ::=  identifier ( "." identifier )*
 
 function-type ::=  "(" fn-type-params? ")" "->" type
 fn-type-params
-              ::=  fn-type-param ( "," fn-type-param )*
-fn-type-param ::=  type | "~" identifier ":" type
+              ::=  type ( "," type )*
 ```
 
 ### Type definitions
@@ -387,16 +386,14 @@ postfix-op    ::=  "(" arg-list? ")" trailing-fn?
 
 arg-list      ::=  arg ( "," arg )* ","?
 arg           ::=  ( "var" | "move" )? expr
-                   -- positional; marker for in-out / move params
-               |   identifier "=" expr
-                   -- named argument
+                   -- by position; marker for in-out / move params
 
 trailing-fn   ::=  function-expr
                    -- a trailing function with no parameters still writes them:
                    -- f() () { … }
 ```
 
-A bare identifier argument after all positional parameters are filled is shorthand for `name = name`; this is resolved by the type checker.
+An argument is for the parameter at its place, and a trailing function is for the last parameter. There are no named arguments: a function that wants names takes a record.
 
 A postfix operator that opens with a bracket must start on the same line as the expression it follows: the `(` of a call, the `[` of an index, the `{` of a typed literal, and a trailing function. A `(`, `[`, or `{` at the start of a line begins a new statement. The other postfix operators (`.name`, `.await`, `?`, `!`) and binary operators may start a line and continue the expression above. The one exception is `-`: at the start of a line and with no space after it, it is the unary operator and begins a new statement; with a space after it, it is the binary operator.
 
@@ -468,7 +465,7 @@ A record type prefix is a postfix `data-lit` on a type expression: `point {x = 1
 function-expr ::=  "(" param-list? ")" type-annot? block
 
 param-list    ::=  param ( "," param )* ","?
-param         ::=  "~"? param-qual* identifier type-annot?
+param         ::=  param-qual* identifier type-annot?
 
 param-qual    ::=  "local" | "var" | "move" | "const"
                    -- order: local, then var; move and var never combine

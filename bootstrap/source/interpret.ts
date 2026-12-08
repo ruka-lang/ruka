@@ -5,7 +5,7 @@
  * Every node it evaluates counts against a step limit and every call against a depth
  * limit, so a program that would never end stops with an error instead.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-06
  */
 
@@ -548,7 +548,6 @@ function attachMember(
 		const self: Parameter = {
 			name: "self",
 			type: receiver.type,
-			isNamed: false,
 			qualifiers: receiver.qualifier === "var" ? ["var"] : []
 		};
 
@@ -1993,7 +1992,7 @@ function evaluateCall(
 	const callArguments = [...node.arguments];
 
 	if (node.trailing !== undefined) {
-		callArguments.push({ name: undefined, mode: undefined, value: node.trailing });
+		callArguments.push({ mode: undefined, value: node.trailing });
 	}
 
 	if (node.callee.kind === "field") {
@@ -2164,8 +2163,8 @@ function passByReference(interpreter: Interpreter, node: Node, scope: Scope): Pa
 }
 
 /**
- * Works out the arguments of a call and puts them in the order of the function's
- * parameters: those given by position first, then those given by name.
+ * Works out the arguments of a call, in the order written, which is the order of
+ * the function's parameters. A function written after the call is the last.
  */
 function arrangeArguments(
 	interpreter: Interpreter,
@@ -2175,42 +2174,8 @@ function arrangeArguments(
 	node: Node
 ): Passed[] {
 	const { parameters } = callee;
-	const passed: (Passed | undefined)[] = parameters.map(() => undefined);
-	let position = 0;
 
-	for (const argument of callArguments) {
-		const index =
-			argument.name === undefined
-				? position++
-				: parameters.findIndex((parameter) => parameter.name === argument.name);
-
-		if (index === -1) {
-			throw new RuntimeError(
-				`${functionName(callee)} has no parameter named ${argument.name}`,
-				argument.value
-			);
-		}
-
-		const parameter = parameters[index];
-		const isVarParameter = parameter?.qualifiers.includes("var") ?? false;
-
-		if (parameter !== undefined && isVarParameter !== (argument.mode === "var")) {
-			throw new RuntimeError(
-				isVarParameter
-					? `the argument for ${parameter.name} must be marked var`
-					: `${parameter.name} is not a var parameter, so its argument cannot be marked var`,
-				argument.value
-			);
-		}
-
-		passed[index] = isVarParameter
-			? passByReference(interpreter, argument.value, scope)
-			: { value: evaluate(interpreter, argument.value, scope) };
-	}
-
-	const given = passed.filter((argument) => argument !== undefined);
-
-	if (given.length !== parameters.length || position > parameters.length) {
+	if (callArguments.length !== parameters.length) {
 		const count = parameters.length;
 
 		throw new RuntimeError(
@@ -2219,7 +2184,23 @@ function arrangeArguments(
 		);
 	}
 
-	return given;
+	return callArguments.map((argument, index) => {
+		const parameter = parameters[index]!;
+		const isVarParameter = parameter.qualifiers.includes("var");
+
+		if (isVarParameter !== (argument.mode === "var")) {
+			throw new RuntimeError(
+				isVarParameter
+					? `the argument for ${parameter.name} must be marked var`
+					: `${parameter.name} is not a var parameter, so its argument cannot be marked var`,
+				argument.value
+			);
+		}
+
+		return isVarParameter
+			? passByReference(interpreter, argument.value, scope)
+			: { value: evaluate(interpreter, argument.value, scope) };
+	});
 }
 
 /** Calls a Ruka function with its arguments already worked out and in order. */

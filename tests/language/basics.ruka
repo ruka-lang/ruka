@@ -1,7 +1,7 @@
 /*!
  * Language tests for names, control flow, functions and closures.
  *
- * Author: dwclake
+ * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
@@ -36,6 +36,22 @@ const make_counter = () {
         count = count + 1
 
         count
+    }
+}
+
+/** A function that adds what this one was given, and twice that again. */
+const make_adder = (step: int): (int) -> int {
+    let doubled = step * 2
+
+    (number: int) {
+        number + step + doubled
+    }
+}
+
+/** Calls an action so many times. */
+const repeat = (times: int, action: () -> void) {
+    for (0..times) {
+        action()
     }
 }
 
@@ -140,12 +156,53 @@ test "functions of a file may call each other in any order" {
     std.check.equal(is_odd(10), false)?
 }
 
-test "arguments may be given by name" {
-    let join = (first: string, second: string) {
-        "{first}-{second}"
+/** What a greeting is made from: a name, and what may be left out. */
+const greeting = record {
+    name: string,
+    message: string = "Hello",
+    times: int = 1
+}
+
+/** The greeting some options ask for. */
+const greet = (options: greeting): string {
+    var said = ""
+
+    for (0..options.times) {
+        said = said + "{options.message}, {options.name}! "
     }
 
-    std.check.equal(join(second = "b", first = "a"), "a-b")?
+    said
+}
+
+test "a record gives arguments names, any order, and values to leave out" {
+    let name = "World"
+
+    std.check.equal(greet({name = "Ruka"}), "Hello, Ruka! ")?
+    std.check.equal(greet({times = 2, name = "Ruka", message = "Hi"}), "Hi, Ruka! Hi, Ruka! ")?
+    std.check.equal(greet({name}), "Hello, World! ")?
+}
+
+test "a trailing function follows the arguments in the parentheses" {
+    let fold = (numbers: []int, start: int, step: (int, int) -> int): int {
+        var total = start
+
+        for (number in numbers) {
+            total = step(total, number)
+        }
+
+        total
+    }
+
+    let numbers = {1, 2, 3}
+    let sum = fold(numbers, 10) (total: int, number: int) { total + number }
+
+    std.check.equal(sum, 16)?
+
+    if (fold(numbers, 0) (total: int, number: int) { total + number } == 6) {
+        return ok(void)
+    }
+
+    err("a trailing function in the head of an if was not called")
 }
 
 test "a function is a value, and may trail the call it is given to" {
@@ -163,4 +220,53 @@ test "a closure changes the variable it captured" {
     std.check.equal(counter(), 1)?
     std.check.equal(counter(), 2)?
     std.check.equal(other(), 1)?
+}
+
+test "a closure keeps what it captured after its function has ended" {
+    let add = make_adder(2)
+    let more = make_adder(10)
+
+    std.check.equal(add(1), 7)?
+    std.check.equal(more(1), 31)?
+}
+
+test "a closure and the function it is written in share a variable" {
+    var total = 0
+
+    let bump = () {
+        total = total + 10
+    }
+
+    bump()
+
+    total = total + 1
+
+    bump()
+
+    std.check.equal(total, 21)?
+
+    repeat(3, () {
+        total = total + 1
+    })
+
+    std.check.equal(total, 24)?
+}
+
+test "a closure inside a closure reaches what both captured" {
+    var log = ""
+
+    let namer = (name: string): () -> void {
+        () {
+            log = log + name
+        }
+    }
+
+    let first = namer("a")
+    let second = namer("b")
+
+    first()
+    second()
+    first()
+
+    std.check.equal(log, "aba")?
 }
