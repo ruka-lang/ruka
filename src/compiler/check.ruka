@@ -711,12 +711,10 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
     }
 }
 
-/** Makes two function types the same type, parameter by parameter. */
-const unify_functions (var self: checker) = (
+/** Makes the parameters of two functions the same types, one by one. */
+const unify_parameters (var self: checker) = (
     first: types.type_range,
-    first_result: type_id,
-    second: types.type_range,
-    second_result: type_id
+    second: types.type_range
 ): bool {
     if (first.length != second.length) return false
 
@@ -726,6 +724,18 @@ const unify_functions (var self: checker) = (
     for (place in 0..left.len()) {
         if (not self.unify(left[place], right[place])) return false
     }
+
+    true
+}
+
+/** Makes two function types the same type, parameter by parameter. */
+const unify_functions (var self: checker) = (
+    first: types.type_range,
+    first_result: type_id,
+    second: types.type_range,
+    second_result: type_id
+): bool {
+    if (not self.unify_parameters(first, second)) return false
 
     self.unify(first_result, second_result)
 }
@@ -773,6 +783,16 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
         },
         fixed_array(parts) => match (self.store.kind_of(to)) {
             view(seen) => self.unify(parts.element, seen),
+            else => false
+        },
+        // A function that never returns is called like one that gives any type:
+        // whoever waits for what it gives is never given anything wrong.
+        function(source) => match (self.store.kind_of(to)) {
+            function(target) => {
+                if (self.resolve(source.result) != types.never_type) return false
+
+                self.unify_parameters(source.parameters, target.parameters)
+            },
             else => false
         },
         else => false
@@ -8456,6 +8476,56 @@ test "a constant with a fraction is used as a number written there" {
     std.check.equal(
         messages(source + "\nconst g = (count: int): int \{\n    count * half\n\}"),
         "expected an int, found a number with a fraction\n"
+    )?
+}
+
+test "a function that never returns goes where one that gives any type is wanted" {
+    let source =
+        |"
+        | const stop = (code: int): never \{
+        |     @panic("stopped")
+        | \}
+        |
+        | const run = (work: () -> void) \{
+        |     work()
+        | \}
+        |
+        | const pick = (choose: (int) -> int): int \{
+        |     choose(1)
+        | \}
+        |
+        | const f = (): int \{
+        |     run(() \{
+        |         @panic("left")
+        |     \})
+        |
+        |     pick(stop)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    let wrong =
+        |"
+        |
+        | const g = (leave: () -> never) \{
+        |     leave()
+        | \}
+        |
+        | const h = (text: string): never \{
+        |     @panic(text)
+        | \}
+        |
+        | const i = () \{
+        |     g(() \{\})
+        |     pick(h)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source + wrong),
+        "expected a function () -> never, found a function () -> void\n" +
+            "expected a function (int) -> int, found a function (string) -> never\n"
     )?
 }
 

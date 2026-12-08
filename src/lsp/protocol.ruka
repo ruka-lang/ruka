@@ -1,0 +1,251 @@
+/*!
+ * The messages of the Language Server Protocol: how one is framed on the wire, what
+ * an editor's message says once decoded, and the answers a server sends back.
+ *
+ * A message is a JSON text with a header before it that says how many bytes it is:
+ * `Content-Length: 52`, then an empty line, then the text. Lines of the header end
+ * with `\r\n`.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const raw = @import("raw")
+
+const json = std.json
+
+/**
+ * What an editor sent. A request has an `id`, which its answer carries back; a
+ * notification has none, and is not answered. `method` is empty for a message that
+ * is neither, such as the editor's answer to something the server asked.
+ */
+const message = record {
+    id: ?json.value,
+    method: string,
+    parameters: json.value
+}
+
+/** The codes the protocol gives the failures a server reports. */
+const not_json = -32700
+const no_such_method = -32601
+
+/** The name the header gives the length of a message by, in lower case. */
+const length_name = "content-length:"
+
+/** A byte as a lower-case letter, when it is an upper-case one. */
+const lowered = (byte: u8): u8 {
+    if (byte >= 'A' and byte <= 'Z') return byte + 32
+
+    byte
+}
+
+/**
+ * The length a line of the header gives, or `none` when the line is another part
+ * of the header or does not hold a number. The name is matched in any case.
+ */
+const length_of = (line: string): ?int {
+    if (line.len() < length_name.len()) return none
+
+    for (place in 0..length_name.len()) {
+        if (lowered(line[place]) != length_name[place]) return none
+    }
+
+    var length = 0
+    var digits = 0
+
+    for (place in length_name.len()..line.len()) {
+        let byte = line[place]
+
+        if (byte == ' ' and digits == 0) continue
+        if (byte < '0' or byte > '9') return none
+
+        length = length * 10 + (byte - '0')
+        digits = digits + 1
+    }
+
+    if (digits == 0) return none
+
+    some(length)
+}
+
+/** A message as it goes on the wire: its header, then its text. */
+const framed = (body: string): string {
+    "Content-Length: {body.len()}\r\n\r\n" + body
+}
+
+/**
+ * Reads the next message an editor sent, or gives `none` when there are no more or
+ * the header gives no length. Only the text is given: the header is used and dropped.
+ */
+const read = (input: std.console.source): ?string {
+    var length: ?int = none
+
+    while (true) {
+        let line = input.read_line()?
+
+        // An empty line ends the header.
+        if (line.len() == 0) break
+
+        if (some(found) = length_of(line)) {
+            length = some(found)
+        }
+    }
+
+    let count = length?
+    let bytes = input.read_bytes(count)
+
+    if (bytes.len() < count) return none
+
+    some(raw.text(raw.items(bytes), count))
+}
+
+/** What the text of a message says, or why it cannot be read. */
+const decode = (body: string): message!string {
+    let found = json.decode(body) catch (why) {
+        return err("the message is not JSON: {why.message}, at byte {why.place}")
+    }
+
+    let method = match (found.get("method")) {
+        some(held) => match (held) {
+            text(name) => name,
+            else => ""
+        },
+        none => ""
+    }
+
+    ok({
+        id = found.get("id"),
+        method,
+        parameters = found.get("params") or json.value.null
+    })
+}
+
+/** A member of a JSON object, to write one with. */
+const member = (name: string, held: json.value): json.member {
+    {name, value = held}
+}
+
+/** A whole number as a JSON value. */
+const whole = (number: int): json.value {
+    let held: float = @cast(number)
+
+    json.value.number(held)
+}
+
+/** The text a member of an object holds, or `none` when it holds anything else. */
+const text_in = (found: json.value, name: string): ?string {
+    match (found.get(name)?) {
+        text(held) => some(held),
+        else => none
+    }
+}
+
+/** The whole number a member of an object holds, or `none` when it holds anything else. */
+const whole_in = (found: json.value, name: string): ?int {
+    match (found.get(name)?) {
+        number(held) => {
+            let rounded: int = @cast(held)
+
+            some(rounded)
+        },
+        else => none
+    }
+}
+
+/** The answer to a request: its `id`, and what was asked for. */
+const answer = (id: json.value, result: json.value): string {
+    json.encode(json.value.object({
+        member("jsonrpc", json.value.text("2.0")),
+        member("id", id),
+        member("result", result)
+    }))
+}
+
+/** The answer to a request that could not be done: its `id`, a code and why. */
+const failure = (id: json.value, code: int, why: string): string {
+    let problem = json.value.object({
+        member("code", whole(code)),
+        member("message", json.value.text(why))
+    })
+
+    json.encode(json.value.object({
+        member("jsonrpc", json.value.text("2.0")),
+        member("id", id),
+        member("error", problem)
+    }))
+}
+
+/** Something the server tells the editor without being asked, such as a file's errors. */
+const notification = (method: string, parameters: json.value): string {
+    json.encode(json.value.object({
+        member("jsonrpc", json.value.text("2.0")),
+        member("method", json.value.text(method)),
+        member("params", parameters)
+    }))
+}
+
+test "the header gives the length of a message, in any case" {
+    std.check.equal(length_of("Content-Length: 52"), some(52))?
+    std.check.equal(length_of("content-length:7"), some(7))?
+    std.check.equal(length_of("CONTENT-LENGTH:   120"), some(120))?
+    std.check.equal(length_of("Content-Type: application/json"), none)?
+    std.check.equal(length_of("Content-Length: many"), none)?
+    std.check.equal(length_of("Content-Length:"), none)?
+    std.check.equal(length_of(""), none)?
+}
+
+test "a message is framed with its length in bytes" {
+    std.check.equal(framed("\{\}"), "Content-Length: 2\r\n\r\n\{\}")?
+    std.check.equal(framed("\"é\""), "Content-Length: 4\r\n\r\n\"é\"")?
+}
+
+test "a request has an id, a method and parameters" {
+    let found = decode(
+        "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"open\",\"params\":\{\"line\":4\}\}"
+    )?
+
+    std.check.equal(found.id, some(json.value.number(3.0)))?
+    std.check.equal(found.method, "open")?
+    std.check.equal(whole_in(found.parameters, "line"), some(4))?
+    std.check.equal(text_in(found.parameters, "line"), none)?
+    std.check.equal(whole_in(found.parameters, "other"), none)?
+}
+
+test "a notification has no id, and what is neither has no method" {
+    let told = decode("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\"\}")?
+    let answered = decode("\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":null\}")?
+
+    std.check.equal(told.id, none)?
+    std.check.equal(told.method, "exit")?
+    std.check.equal(told.parameters, json.value.null)?
+    std.check.equal(answered.id, some(json.value.text("a")))?
+    std.check.equal(answered.method, "")?
+}
+
+test "a message that is not JSON says why" {
+    let why = match (decode("\{\"id\": \}")) {
+        ok(found) => "",
+        err(reason) => reason
+    }
+
+    std.check.equal(why, "the message is not JSON: a value is expected here, at byte 7")?
+}
+
+test "answers, failures and notifications are written as the protocol has them" {
+    std.check.equal(
+        answer(whole(3), json.value.null),
+        "\{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null\}"
+    )?
+
+    std.check.equal(
+        failure(json.value.text("a"), no_such_method, "nothing here is named open"),
+        "\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"error\":" +
+            "\{\"code\":-32601,\"message\":\"nothing here is named open\"\}\}"
+    )?
+
+    std.check.equal(
+        notification("exit", json.value.list({whole(1)})),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":[1]\}"
+    )?
+}
