@@ -17,6 +17,7 @@ import type { Node } from "./syntax.ts";
 import {
 	itemsOf,
 	RuntimeError,
+	intType,
 	show,
 	showInside,
 	voidValue,
@@ -37,14 +38,26 @@ export type FileSystem = {
 	writeProgram: (path: string, bytes: Uint8Array) => FileFailure | undefined;
 	/** Makes a folder, and the folders above it that are missing. One that is there is left. */
 	makeFolder: (path: string) => FileFailure | undefined;
+	/** The names of what a folder holds, in any order. The name of a folder ends with `/`. */
+	list: (path: string) => string[] | FileFailure;
+	/**
+	 * Runs a program with arguments, waits for it to end, and gives its exit code
+	 * with what it printed, which is then printed as this program's own.
+	 */
+	runProgram: (path: string, programArguments: string[]) => ProgramRun | FileFailure;
 };
+
+/** How a program that was run ended, and what it printed to each of its outputs. */
+export type ProgramRun = { code: number; output: string; errorOutput: string };
 
 /** The file system of a program that is given none: every operation fails. */
 export const noFiles: FileSystem = {
 	read: () => ({ failure: "files cannot be reached here" }),
 	write: () => ({ failure: "files cannot be reached here" }),
 	writeProgram: () => ({ failure: "files cannot be reached here" }),
-	makeFolder: () => ({ failure: "files cannot be reached here" })
+	makeFolder: () => ({ failure: "files cannot be reached here" }),
+	list: () => ({ failure: "files cannot be reached here" }),
+	runProgram: () => ({ failure: "files cannot be reached here" })
 };
 
 /** What the host functions need from the program that is running. */
@@ -244,6 +257,29 @@ export function hostLibrary(host: Host): Value {
 			const failure = host.files.makeFolder(stringOf(path));
 
 			return failure === undefined ? succeed(voidValue) : fail(failure.failure);
+		}),
+
+		list_folder: hostFunction("list_folder", ["string"], ([path]) => {
+			const names = host.files.list(stringOf(path));
+			if (!Array.isArray(names)) return fail(names.failure);
+
+			return succeed(makeArray("dynamic", names.map(text), { kind: "string" }));
+		}),
+
+		run_program: hostFunction("run_program", ["string", "array"], ([path, given]) => {
+			const items = given?.kind === "array" ? itemsOf(given) : [];
+			const ran = host.files.runProgram(stringOf(path), items.map(stringOf));
+			if ("failure" in ran) return fail(ran.failure);
+
+			if (ran.output !== "") host.write(1, ran.output);
+			if (ran.errorOutput !== "") host.write(2, ran.errorOutput);
+
+			return succeed({
+				kind: "int",
+				value: BigInt(ran.code),
+				type: intType,
+				isLiteral: false
+			});
 		}),
 
 		write: {

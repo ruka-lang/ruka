@@ -39,6 +39,33 @@ const system_argument_count: () -> raw.ptr(i32) = raw.extern("_NSGetArgc")
 const system_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetArgv")
 const system_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 =
     raw.extern("_NSGetExecutablePath")
+const system_open_folder: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("opendir")
+const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
+const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
+const system_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
+const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
+const system_fork: () -> i32 = raw.extern("fork")
+const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
+const system_duplicate: (i32, i32) -> i32 = raw.extern("dup2")
+const system_close_handle: (i32) -> i32 = raw.extern("close")
+const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
+
+/** Ends the program at once, without the work C's library does when a program ends. */
+const system_leave: (i32) -> never = raw.extern("_exit")
+const system_clock: (u32) -> uint = raw.extern("clock_gettime_nsec_np")
+
+/**
+ * Starts a program: where to put its number, its path, two settings that are not
+ * used, its arguments, and its environment. It gives 0, or the number of a failure.
+ */
+const system_start: (
+    raw.ptr(i32),
+    raw.ptr(u8),
+    ?raw.ptr(u8),
+    ?raw.ptr(u8),
+    raw.ptr(raw.ptr(u8)),
+    raw.ptr(raw.ptr(u8))
+) -> i32 = raw.extern("posix_spawn")
 
 /** The handles the system gives every program for what it prints, and for when it fails. */
 const standard_output: i32 = 1
@@ -623,6 +650,23 @@ const main_failed = (box: raw.ptr(uint)): never {
     system_exit(panic_code)
 }
 
+/** What a box holds, as it is shown inside an array or a record: a string in quotes. */
+const text_inside_of = (box: raw.ptr(uint)): string {
+    let description: raw.ptr(u8) = raw.from_address(box.value)
+    let out = new_builder()
+
+    show(out, description, 0, box.offset(1).cast(raw.ptr(u8)), true)
+
+    built(out)
+}
+
+/** Whether a box holds a string. */
+const holds_text = (box: raw.ptr(uint)): bool {
+    let description: raw.ptr(u8) = raw.from_address(box.value)
+
+    description.offset(entry_place(description, 0)).value == 't'
+}
+
 /** Prints what a box holds to standard output, as `@print` does. */
 const print = (box: raw.ptr(uint)) {
     write_to(standard_output, text_of(box))
@@ -734,8 +778,11 @@ const is_there_already: i32 = 17
  * names `std.files` knows, or else what the system itself says of the failure.
  */
 const reason = (): string {
-    let code = system_error().value
+    reason_of(system_error().value)
+}
 
+/** Why a call of the system failed, from the number the system gives the failure. */
+const reason_of = (code: i32): string {
     if (code == no_such_file) return "not_found"
     if (code == not_permitted or code == no_access) return "permission_denied"
     if (code == is_a_folder) return "is_directory"
@@ -916,4 +963,350 @@ const host_path = (): string {
 /** `host.exit`: ends the program with an exit code. Nothing deferred runs. */
 const host_exit = (code: int): never {
     system_exit(@cast(code))
+}
+
+/**
+ * Where the parts of an entry of a folder are, in what the system gives for one:
+ * how long its name is, what kind of thing it is, and its name.
+ */
+const entry_name_length = 18
+const entry_kind = 20
+const entry_name = 21
+
+/** The kind the system gives an entry that is a folder. */
+const kind_of_folder: u8 = 4
+
+/**
+ * `host.list_folder`: the names of what a folder holds, in the order the system
+ * gives them, without the folder itself and the one above it. The name of a
+ * folder ends with `/`.
+ */
+const host_list_folder = (path: string): [..]string!string {
+    let folder = system_open_folder(c_text(path)) or return err(reason())
+    var names: [..]string = {}
+
+    while (some(found) = system_next_entry(folder)) {
+        let length: int = found.offset(entry_name_length).cast(raw.ptr(u16)).value
+        let name = join(raw.text(found.offset(entry_name), length), "")
+
+        if (name == "." or name == "..") continue
+
+        if (found.offset(entry_kind).value == kind_of_folder) {
+            names.push(name + "/")
+        } else {
+            names.push(name)
+        }
+    }
+
+    let _ = system_close_folder(folder)
+
+    ok(names)
+}
+
+/** The exit code the shell gives a program that a signal ended: this, and the signal. */
+const ended_by_signal = 128
+
+/**
+ * `host.run_program`: starts a program with arguments, waits for it to end, and
+ * gives its exit code. The program is given this program's environment.
+ */
+const host_run_program = (path: string, arguments: []string): int!string {
+    // What a program is given starts with its own path and ends with a zero.
+    let word: uint = @size_of(raw.ptr(u8))
+    let count: uint = @cast(arguments.len())
+    let given = allocate((count + 2) * word).cast(raw.ptr(raw.ptr(u8)))
+
+    given.value = c_text(path)
+
+    for (place in 0..arguments.len()) {
+        given.offset(place + 1).value = c_text(arguments[place])
+    }
+
+    given.offset(arguments.len() + 1).cast(raw.ptr(uint)).value = 0
+
+    var started: i32 = 0
+    let environment = system_environment().value
+    let failed =
+        system_start(raw.address_of(var started), given.value, none, none, given, environment)
+
+    if (failed != 0) return err(reason_of(failed))
+
+    var status: i32 = 0
+
+    if (system_wait(started, raw.address_of(var status), 0) < 0) return err(reason())
+
+    // The low seven bits say which signal ended the program, and are zero when it
+    // ended itself; its exit code is the byte above them.
+    let signal: int = status & 127
+
+    if (signal != 0) return ok(ended_by_signal + signal)
+
+    let code: int = (status >> 8) & 255
+
+    ok(code)
+}
+
+/**
+ * `host.check_equal`, behind `std.check.equal`: `ok` when the two values are equal,
+ * and otherwise an error that says what was expected, what was found, and on its
+ * second line where the check is. The two are of one type, and two values of one
+ * type are equal when they are shown the same, so that is what is compared.
+ */
+const host_check_equal = (
+    actual: raw.ptr(uint),
+    expected: raw.ptr(uint),
+    place: string
+): void!string {
+    // Most checks compare two strings, which need not be shown to be compared.
+    if (holds_text(actual) and holds_text(expected)) {
+        if (string_equal(text_of(actual), text_of(expected))) return ok(void)
+    }
+
+    let found = text_inside_of(actual)
+    let wanted = text_inside_of(expected)
+
+    if (string_equal(found, wanted)) return ok(void)
+
+    err("expected " + wanted + ", found " + found + "\n" + place)
+}
+
+/** The clock that counts the time a program has run, in billionths of a second. */
+const running_clock: u32 = 8
+
+/** What a run of tests has counted so far, and when it and its current test began. */
+const test_run = record {
+    passed: int,
+    failed: int,
+    began: uint,
+    test_began: uint,
+    /** The two ends of the pipe a test's errors come back through, read then write. */
+    ends: raw.ptr(i32),
+    /** Where what is read from that pipe is put, a piece at a time. */
+    piece: raw.ptr(u8)
+}
+
+/** How many bytes are read at a time of what a test wrote to standard error. */
+const piece_size: uint = 4096
+
+/**
+ * The exit codes of the program a test runs in, when the test ended as a test
+ * does. Any other code, or a signal, means the test ended the program itself.
+ */
+const test_passed_code: i32 = 200
+const test_failed_code: i32 = 201
+
+/**
+ * Starts a run of tests. `failed` is how many are known to fail before any is run:
+ * the tests that could not be built.
+ */
+const tests_begin = (failed: int): raw.ptr(test_run) {
+    let run = allocate(@size_of(test_run)).cast(raw.ptr(test_run))
+    let now = system_clock(running_clock)
+
+    run.value = {
+        passed = 0,
+        failed,
+        began = now,
+        test_began = now,
+        ends = allocate(2 * @size_of(i32)).cast(raw.ptr(i32)),
+        piece = allocate(piece_size)
+    }
+
+    run
+}
+
+/** Prints one line of a report of tests as it is. */
+const test_line = (text: string) {
+    write_to(standard_output, text)
+    write_to(standard_output, "\n")
+}
+
+/**
+ * Starts a test in a copy of the program, so that a test that panics, or ends the
+ * program in any other way, ends only its own copy. Gives true in the copy, which
+ * runs the test, reports it and ends. In the program itself it waits for the copy,
+ * counts the test, and gives false; a test that ended its copy is reported here,
+ * with why. `name` is as wide as its column, and `place` is where the test is.
+ *
+ * What the copy writes to standard error comes back through a pipe, so that the
+ * message of a panic can be told from the rest and put in the report.
+ */
+const test_start = (run: raw.ptr(test_run), indent: string, name: string, place: string): bool {
+    let ends = run.value.ends
+
+    if (system_pipe(ends) != 0) panic("a test could not be started: " + reason())
+
+    run.value.test_began = system_clock(running_clock)
+
+    let copy = system_fork()
+
+    if (copy < 0) panic("a test could not be started: " + reason())
+
+    if (copy == 0) {
+        let _ = system_duplicate(ends.offset(1).value, standard_error)
+        let _ = system_close_handle(ends.value)
+        let _ = system_close_handle(ends.offset(1).value)
+
+        // The time a test took is its own, without the making of the copy.
+        run.value.test_began = system_clock(running_clock)
+
+        return true
+    }
+
+    // The pipe ends when the copy does, since then nothing holds its other end.
+    let _ = system_close_handle(ends.offset(1).value)
+    let written = new_builder()
+
+    while (true) {
+        let count = system_read_handle(ends.value, run.value.piece, piece_size)
+
+        if (count <= 0) break
+
+        append_bytes(written, run.value.piece, count)
+    }
+
+    let _ = system_close_handle(ends.value)
+    var status: i32 = 0
+    let _ = system_wait(copy, raw.address_of(var status), 0)
+    let signal: int = status & 127
+    let code: int = (status >> 8) & 255
+    let said = built(written)
+
+    if (signal == 0 and code == test_passed_code) {
+        run.value.passed = run.value.passed + 1
+        write_to(standard_error, said)
+
+        return false
+    }
+
+    run.value.failed = run.value.failed + 1
+
+    if (signal == 0 and code == test_failed_code) {
+        write_to(standard_error, said)
+
+        return false
+    }
+
+    // A panic is the last thing a program says, so its message is the last line.
+    let panicked = last_panic(said)
+
+    let before = panicked or said.len()
+
+    write_to(standard_error, said[0..before])
+    test_ended(run, indent, "FAIL", name)
+
+    let detail = indent + "      "
+
+    if (some(start) = panicked) {
+        var end = said.len()
+
+        if (end > start and said[end - 1] == '\n') {
+            end = end - 1
+        }
+
+        test_line(detail + said[start..end])
+    } else if (signal != 0) {
+        test_line(detail + "the test was stopped by signal " + text_of_signed(signal))
+    } else {
+        test_line(detail + "the test ended the program, with exit code " + text_of_signed(code))
+    }
+
+    test_line(detail + place)
+
+    false
+}
+
+/** Where the last line of a text starts, when that line is the message of a panic. */
+const last_panic = (said: string): ?int {
+    var end = said.len()
+
+    if (end > 0 and said[end - 1] == '\n') {
+        end = end - 1
+    }
+
+    var start = end
+
+    while (start > 0 and said[start - 1] != '\n') {
+        start = start - 1
+    }
+
+    let opening = "panic: "
+
+    if (end - start < opening.len()) return none
+
+    if (said[start..start + opening.len()] == opening) some(start) else none
+}
+
+/** A time in billionths of a second as so many of a larger unit, to one decimal place. */
+const text_of_time = (time: uint, unit: uint): string {
+    let tenths = (time + unit / 20) / (unit / 10)
+
+    text_of_unsigned(tenths / 10) + "." + text_of_unsigned(tenths % 10)
+}
+
+/** Prints the line of a test that has ended: its mark, its name, and its time. */
+const test_ended = (run: raw.ptr(test_run), indent: string, mark: string, name: string) {
+    let taken = system_clock(running_clock) - run.value.test_began
+
+    test_line(indent + mark + "  " + name + "  " + text_of_time(taken, 1000000) + " ms")
+}
+
+/**
+ * Prints the line of a test that passed, and ends the copy of the program the test
+ * ran in. `name` is as wide as its column.
+ */
+const test_passed = (run: raw.ptr(test_run), indent: string, name: string): never {
+    test_ended(run, indent, "ok  ", name)
+    system_leave(test_passed_code)
+}
+
+/**
+ * Prints the line of a test that failed, then the error it gave and where, and ends
+ * the copy of the program the test ran in. A failed check says where it is itself,
+ * on the second line of its error; for any other error, where the test is written
+ * is given.
+ */
+const test_failed = (
+    run: raw.ptr(test_run),
+    indent: string,
+    name: string,
+    box: raw.ptr(uint),
+    place: string
+): never {
+    test_ended(run, indent, "FAIL", name)
+
+    let message = text_of(box)
+    let detail = indent + "      "
+    var start = 0
+    var lines = 0
+
+    for (at in 0..=message.len()) {
+        if (at < message.len() and message[at] != '\n') continue
+
+        test_line(detail + message[start..at])
+        start = at + 1
+        lines = lines + 1
+    }
+
+    if (lines < 2) {
+        test_line(detail + place)
+    }
+
+    system_leave(test_failed_code)
+}
+
+/**
+ * Ends a run of tests: prints how many passed and failed and how long the run took,
+ * and gives the exit code, which is 0 when none failed and at least one passed.
+ */
+const tests_end = (run: raw.ptr(test_run)): int {
+    let counted = run.value
+    let taken = system_clock(running_clock) - counted.began
+    let passed = text_of_signed(counted.passed)
+    let failed = text_of_signed(counted.failed)
+
+    test_line("")
+    test_line(passed + " passed, " + failed + " failed, " + text_of_time(taken, 1000000000) + " s")
+
+    if (counted.failed == 0 and counted.passed > 0) 0 else 1
 }

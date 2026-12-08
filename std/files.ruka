@@ -17,7 +17,7 @@ const error = variant {
 }
 
 /** The error that the host's `code` for a failure stands for. */
-private failure = (code: string): error {
+const failure = (code: string): error {
     match (code) {
         "not_found" => not_found,
         "permission_denied" => permission_denied,
@@ -84,6 +84,57 @@ const make_folder = (path: string): void!error {
     }
 
     ok(void)
+}
+
+/** One thing a folder holds: its name, and whether it is itself a folder. */
+const entry = record {
+    name: string,
+    is_folder: bool
+}
+
+/** Whether one text comes before another when the two are put in order, byte by byte. */
+private comes_before = (left: string, right: string): bool {
+    var place = 0
+
+    while (place < left.len() and place < right.len()) {
+        if (left[place] != right[place]) return left[place] < right[place]
+
+        place = place + 1
+    }
+
+    left.len() < right.len()
+}
+
+/** What a folder holds, in the order of the names. What its folders hold is not listed. */
+const list = (path: string): [..]entry!error {
+    let names = host.list_folder(path) catch (code) {
+        return err(failure(code))
+    }
+
+    var found: [..]entry = {}
+
+    // The host marks a folder with a `/` after its name.
+    for (name in names) {
+        let is_folder = name[name.len() - 1] == '/'
+        let length = if (is_folder) name.len() - 1 else name.len()
+
+        found.push({name = name[0..length], is_folder})
+    }
+
+    // Each entry is moved back past those whose names come after its own.
+    for (place in 1..found.len()) {
+        let moved = found[place]
+        var gap = place
+
+        while (gap > 0 and comes_before(moved.name, found[gap - 1].name)) {
+            found[gap] = found[gap - 1]
+            gap = gap - 1
+        }
+
+        found[gap] = moved
+    }
+
+    ok(found)
 }
 
 test "a failure the host names becomes its tag" {

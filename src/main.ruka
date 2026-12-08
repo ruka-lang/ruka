@@ -2,8 +2,9 @@
  * The command line of the `ruka` tool.
  *
  * The commands in docs/toolchain.md are being built. So far `ruka check <file>`
- * prints the errors in a file and in every file it imports, and `ruka build <file>`
- * writes the program to `.ruka/build/`. Two more show what the first stages of the
+ * prints the errors in a file and in every file it imports, `ruka build <file>`
+ * writes the program to `.ruka/build/`, and `ruka test` builds and runs the tests
+ * of the folder it is run in. Two more show what the first stages of the
  * compiler make of a file: `ruka tokens <file>` prints its tokens, and
  * `ruka tree <file>` its syntax tree.
  *
@@ -19,11 +20,21 @@ const load = @import("compiler/load.ruka")
 const lower = @import("compiler/lower.ruka")
 const parse = @import("compiler/parse.ruka")
 const scan = @import("compiler/scan.ruka")
+const testing = @import("test/run.ruka")
 const types = @import("compiler/types.ruka")
 const write = @import("compiler/write.ruka")
 
 const main = (): !void {
     let arguments = std.process.arguments()
+
+    // `ruka test` may be given a section or a file, and need not be.
+    if (arguments.len() >= 1 and arguments.len() <= 2 and arguments[0] == "test") {
+        let filter: ?string = if (arguments.len() == 2) some(arguments[1]) else none
+
+        testing.run(filter, read_source)?
+
+        return
+    }
 
     if (arguments.len() != 2) {
         print_usage()
@@ -216,6 +227,7 @@ const print_usage = () {
     std.console.error.println("       ruka tree <file>")
     std.console.error.println("       ruka check <file>")
     std.console.error.println("       ruka build <file>")
+    std.console.error.println("       ruka test [section[/file]]")
     std.process.exit(2)
 }
 

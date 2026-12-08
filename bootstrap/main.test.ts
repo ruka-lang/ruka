@@ -7,7 +7,14 @@
 
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, usage } from "./main.ts";
@@ -177,7 +184,8 @@ test("the tool says how it is used when it is given no file", () => {
 	const result = capture(["run", tool]);
 
 	expect(result.errors).toBe(
-		"usage: ruka tokens <file>\n       ruka tree <file>\n       ruka check <file>\n       ruka build <file>"
+		"usage: ruka tokens <file>\n       ruka tree <file>\n       ruka check <file>\n" +
+			"       ruka build <file>\n       ruka test [section[/file]]"
 	);
 	expect(result.exitCode).toBe(2);
 });
@@ -221,6 +229,78 @@ test("the tool builds a file into a program in .ruka/build", () => {
 				'the answer is 42\nhalves {first = 20, second = some("twenty")}\n'
 			);
 			expect(ran.status).toBe(42);
+		}
+	} finally {
+		process.chdir(startedIn);
+		rmSync(folder, { recursive: true });
+	}
+});
+
+test("the tool builds the tests of a folder into a program that reports them", () => {
+	const tool = new URL("../src/main.ruka", import.meta.url).pathname;
+	const folder = mkdtempSync(join(tmpdir(), "ruka-"));
+	const startedIn = process.cwd();
+
+	// One file under `tests`, with a test that passes, one that fails a check, one
+	// that cannot be built yet, and one that panics, after which the rest still run.
+	const source = [
+		'const std = @import("std")',
+		"",
+		'test "one and one" {',
+		"    std.check.equal(1 + 1, 2)?",
+		"}",
+		"",
+		'test "a wrong sum" {',
+		'    std.check.equal("three", "four")?',
+		"}",
+		"",
+		'test "a half" {',
+		"    let half = 0.5",
+		"}",
+		"",
+		'test "past the end" {',
+		"    let items: [..]int = {}",
+		"",
+		"    std.check.equal(items[3], 1)?",
+		"}",
+		"",
+		'test "still run" {',
+		"    std.check.equal(2, 2)?",
+		"}",
+		""
+	].join("\n");
+
+	try {
+		mkdirSync(join(folder, "tests"));
+		writeFileSync(join(folder, "tests/sums.ruka"), source);
+		process.chdir(folder);
+
+		// The tool builds the program and runs it, which only this machine can do.
+		if (process.platform === "darwin" && process.arch === "arm64") {
+			const result = capture(["run", tool, "--", "test", "sums"]);
+
+			expect(result.errors).toBe("");
+
+			// Every time is its own, so each is made the same before comparing.
+			expect(result.output.replace(/\d+\.\d (ms|s)/g, "0.0 $1")).toBe(
+				[
+					"sums",
+					`    ok    ${"one and one".padEnd(40)}  0.0 ms`,
+					`    FAIL  ${"a wrong sum".padEnd(40)}  0.0 ms`,
+					'          expected "four", found "three"',
+					"          tests/sums.ruka:8",
+					"    FAIL  a half",
+					"          not built: it uses a value of type f64, which is not handled yet",
+					"          tests/sums.ruka:11",
+					`    FAIL  ${"past the end".padEnd(40)}  0.0 ms`,
+					"          panic: an index is outside the array or string it is used on",
+					"          tests/sums.ruka:15",
+					`    ok    ${"still run".padEnd(40)}  0.0 ms`,
+					"",
+					"2 passed, 3 failed, 0.0 s"
+				].join("\n")
+			);
+			expect(result.exitCode).toBe(1);
 		}
 	} finally {
 		process.chdir(startedIn);

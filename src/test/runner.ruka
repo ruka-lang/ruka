@@ -1,0 +1,629 @@
+/*!
+ * The function a test program starts in, which runs each test and reports it.
+ *
+ * `ruka test` builds every test of a run into one program. Lower has made each
+ * `test` block a function that gives a result; this writes, in the linear form,
+ * the function that calls them in turn. Everything that is known before the tests
+ * run is worked out here and written into that function as text: the headings, the
+ * name of each test made as wide as its column, and where each test is. The
+ * runtime does what is left: it times each test, counts, and prints.
+ *
+ * A test that reaches something the compiler cannot build yet is not run. It is
+ * reported as failed, with what could not be built, and the rest still run. So is
+ * every test of a file that does not parse or check.
+ *
+ * Author: dwclake
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const check = @import("../compiler/check.ruka")
+const emit = @import("../compiler/emit.ruka")
+const linear = @import("../compiler/linear.ruka")
+const lower = @import("../compiler/lower.ruka")
+const parse = @import("../compiler/parse.ruka")
+const types = @import("../compiler/types.ruka")
+
+const type_id = types.type_id
+const type_kind = types.kind
+const temporary = linear.temporary
+const operand = linear.operand
+const instruction = linear.instruction
+
+/** The name of the function a test program starts in. */
+const name = "runtime.run_tests"
+
+/** How wide the column of test names is, unless a file has a longer name. */
+const name_width = 40
+
+/** Why none of a file's tests can be run: what is wrong in it, and where. */
+const file_problem = record {
+    /** What the file does not do: `parse` or `check`. */
+    stage: string,
+    message: string,
+    start: u32
+}
+
+/** A file whose tests are part of the run. */
+const tested_file = record {
+    /** Its place among the files that were checked. */
+    file: u32,
+    /** Its path as the report shows it, from the folder the tests are run in. */
+    shown: string,
+    /** The headings it is reported under: its folders, then its own name. */
+    sections: [..]string,
+    source: string,
+    problem: ?file_problem
+}
+
+/** A program with the function that runs its tests, and how many tests are in the run. */
+const plan = record {
+    program: linear.program,
+    count: int
+}
+
+/** The function being written: its temporaries, its blocks, and the block being filled. */
+private writer = record {
+    store: types.t,
+    temporaries: [..]type_id,
+    blocks: [..]linear.block,
+    current: u32,
+    /** A temporary for each thing every test needs, used again for each test. */
+    run: temporary,
+    line: temporary,
+    indent: temporary,
+    label: temporary,
+    place: temporary,
+    box: temporary,
+    number: temporary,
+    answer: temporary,
+    /** The temporary a test's result goes in, for each type of result met so far. */
+    result_types: [..]type_id,
+    result_holders: [..]temporary
+}
+
+/** A new temporary of a type. */
+const new_temporary (var self: writer) = (held: type_id): temporary {
+    self.temporaries.push(held)
+
+    @cast(self.temporaries.len() - 1)
+}
+
+/** A new, empty block. */
+const new_block (var self: writer) = (): u32 {
+    self.blocks.push({instructions = {}})
+
+    @cast(self.blocks.len() - 1)
+}
+
+/** Adds an instruction to the block being filled. */
+const add (var self: writer) = (one: instruction) {
+    self.blocks[self.current].instructions.push(one)
+}
+
+/** Puts a text in a temporary. */
+const set_text (var self: writer) = (target: temporary, value: string) {
+    self.add(instruction.text({target, value}))
+}
+
+/** Calls a function of the runtime that gives nothing. */
+const tell (var self: writer) = (called: string, arguments: [..]operand) {
+    self.add(instruction.call_runtime({target = none, name = called, arguments}))
+}
+
+/** Prints a line of the report that is known already. */
+const print_line (var self: writer) = (text: string) {
+    self.set_text(self.line, text)
+    self.tell("test_line", {operand.held(self.line)})
+}
+
+/** The temporary the result of a test goes in, which tests of one result type share. */
+const holder_of (var self: writer) = (result: type_id): temporary {
+    for (place in 0..self.result_types.len()) {
+        if (self.result_types[place] == result) return self.result_holders[place]
+    }
+
+    let made = self.new_temporary(result)
+
+    self.result_types.push(result)
+    self.result_holders.push(made)
+
+    made
+}
+
+/**
+ * Writes the running of one test: the call, and then the report of a pass or of the
+ * error the test gave. `label` is the test's name, as wide as its column.
+ */
+const run_test (var self: writer) = (
+    callee: linear.function_id,
+    result: type_id,
+    indent: string,
+    label: string,
+    place: string
+) {
+    let run = operand.held(self.run)
+    let held_indent = operand.held(self.indent)
+    let held_label = operand.held(self.label)
+
+    self.set_text(self.indent, indent)
+    self.set_text(self.label, label)
+    self.set_text(self.place, place)
+
+    // The test runs in a copy of the program, which is where `test_start` gives
+    // true. The copy ends when it has reported the test, so only the program
+    // itself goes on to the next one.
+    let runs = self.new_block()
+    let after = self.new_block()
+
+    self.add(instruction.call_runtime({
+        target = some(self.answer),
+        name = "test_start",
+        arguments = {run, held_indent, held_label, operand.held(self.place)}
+    }))
+
+    self.add(instruction.branch({
+        condition = operand.held(self.answer),
+        then = runs,
+        otherwise = after
+    }))
+
+    self.current = runs
+
+    let error_type = match (self.store.kind_of(result)) {
+        result(parts) => parts.error,
+        // A test that gives no result cannot fail.
+        else => {
+            self.add(instruction.call({target = none, callee, arguments = {}}))
+            self.tell("test_passed", {run, held_indent, held_label})
+            self.add(instruction.jump(after))
+            self.current = after
+
+            return
+        }
+    }
+
+    let outcome = self.holder_of(result)
+    let passed = self.new_block()
+    let failed = self.new_block()
+
+    self.add(instruction.call({target = some(outcome), callee, arguments = {}}))
+    self.add(instruction.tag({target = self.number, source = operand.held(outcome)}))
+
+    self.add(instruction.binary({
+        target = self.answer,
+        operation = linear.binary_operation.equal,
+        mode = linear.overflow.checked,
+        left = operand.held(self.number),
+        right = operand.whole({magnitude = 0, is_negative = false})
+    }))
+
+    self.add(instruction.branch({
+        condition = operand.held(self.answer),
+        then = passed,
+        otherwise = failed
+    }))
+
+    self.current = passed
+    self.tell("test_passed", {run, held_indent, held_label})
+    self.add(instruction.jump(after))
+
+    self.current = failed
+
+    // The error goes to the runtime in a box, since it may be of any type. An
+    // error that holds nothing has nothing to show but that there was one.
+    var shown = operand.held(self.line)
+
+    if (error_type == types.void_type or error_type == types.unknown_type) {
+        self.set_text(self.line, "the test gave an error")
+    } else {
+        let problem = self.new_temporary(error_type)
+
+        self.add(instruction.payload({
+            target = problem,
+            source = operand.held(outcome),
+            owner = result,
+            place = 1
+        }))
+
+        shown = operand.held(problem)
+    }
+
+    self.add(instruction.call_runtime({target = some(self.box), name = "box", arguments = {shown}}))
+    self.tell(
+        "test_failed",
+        {run, held_indent, held_label, operand.held(self.box), operand.held(self.place)}
+    )
+    self.add(instruction.jump(after))
+
+    self.current = after
+}
+
+/** A text with spaces after it, to make it as wide as a column. */
+private padded = (text: string, width: int): string {
+    var made = text
+
+    while (made.len() < width) {
+        made = made + " "
+    }
+
+    made
+}
+
+/** The space before a line that is so many headings deep. */
+private indent_of = (depth: int): string {
+    var made = ""
+
+    for (0..depth) {
+        made = made + "    "
+    }
+
+    made
+}
+
+/**
+ * Why each function cannot be built, or `none`: the error in its source, what the
+ * survey found wrong in it, or that it calls a function that cannot be built, which
+ * is then named with what is wrong in that one.
+ */
+const reasons_of = (lowered: lower.t, found: emit.surveyed, faults: []?string): [..]?string {
+    var reasons: [..]?string = {}
+
+    for (place in 0..lowered.program.functions.len()) {
+        if (faults[place] != none) {
+            reasons.push(faults[place])
+        } else {
+            reasons.push(found.problems[place])
+        }
+    }
+
+    // A function that calls one that cannot be built cannot be built either, and
+    // so on outward until nothing changes.
+    var has_changed = true
+
+    while (has_changed) {
+        has_changed = false
+
+        for (place in 0..reasons.len()) {
+            if (reasons[place] != none) continue
+
+            for (callee in found.calls[place]) {
+                let cause = reasons[callee] or continue
+                let called = lowered.program.functions[callee].name
+
+                // What a function further off is missing is passed on as it is.
+                let is_own = found.problems[callee] != none or faults[callee] != none
+
+                reasons[place] =
+                    if (is_own) some("{called} is not built: {cause}")
+                    else some(cause)
+
+                has_changed = true
+
+                break
+            }
+        }
+    }
+
+    reasons
+}
+
+/**
+ * Adds to a program the function that runs the tests of the files given, in the
+ * order given. `faults` says of each function what error its source has, if it has
+ * one, and `found` what of the program can be built.
+ */
+const with_runner = (
+    lowered: lower.t,
+    found: emit.surveyed,
+    faults: []?string,
+    files: []tested_file
+): plan {
+    let reasons = reasons_of(lowered, found, faults)
+    var store = lowered.program.types
+
+    var made: writer = {
+        store,
+        temporaries = {},
+        blocks = {},
+        current = 0,
+        run = 0,
+        line = 0,
+        indent = 0,
+        label = 0,
+        place = 0,
+        box = 0,
+        number = 0,
+        answer = 0,
+        result_types = {},
+        result_holders = {}
+    }
+
+    made.run = made.new_temporary(made.store.add(type_kind.pointer(types.uint_type)))
+    made.line = made.new_temporary(types.string_type)
+    made.indent = made.new_temporary(types.string_type)
+    made.label = made.new_temporary(types.string_type)
+    made.place = made.new_temporary(types.string_type)
+    made.box = made.new_temporary(made.store.add(type_kind.anything))
+    made.number = made.new_temporary(made.store.integer(8, false))
+    made.answer = made.new_temporary(types.bool_type)
+    made.current = made.new_block()
+
+    // The tests that will not be run are counted first, since the runtime is told
+    // of them before it runs any.
+    var not_run = 0
+    var count = 0
+
+    for (one in files) {
+        if (one.problem != none) {
+            not_run = not_run + 1
+            count = count + 1
+
+            continue
+        }
+
+        for (block in lowered.tests) {
+            if (block.file != one.file) continue
+
+            count = count + 1
+
+            if (reasons[block.function] != none) {
+                not_run = not_run + 1
+            }
+        }
+    }
+
+    made.add(instruction.call_runtime({
+        target = some(made.run),
+        name = "tests_begin",
+        arguments = {operand.whole({magnitude = @cast(not_run), is_negative = false})}
+    }))
+
+    var headings: [..]string = {}
+
+    for (one in files) {
+        var width = name_width
+        var has_tests = one.problem != none
+
+        for (block in lowered.tests) {
+            if (block.file != one.file) continue
+
+            let length = lowered.program.functions[block.function].name.len()
+
+            has_tests = true
+
+            if (length > width) {
+                width = length
+            }
+        }
+
+        if (not has_tests) continue
+
+        // Only the headings the file before did not share are printed, with a blank
+        // line before a new first heading.
+        var first_new = 0
+
+        while (first_new < one.sections.len() and first_new < headings.len()) {
+            if (headings[first_new] != one.sections[first_new]) break
+
+            first_new = first_new + 1
+        }
+
+        if (first_new == 0 and headings.len() > 0) {
+            made.print_line("")
+        }
+
+        for (depth in first_new..one.sections.len()) {
+            made.print_line(indent_of(depth) + one.sections[depth])
+        }
+
+        headings = one.sections
+
+        let indent = indent_of(one.sections.len())
+        let detail = indent + "      "
+
+        if (some(problem) = one.problem) {
+            let line = lower.line_of(one.source, problem.start)
+
+            made.print_line("{indent}FAIL  the file does not {problem.stage}")
+            made.print_line(detail + problem.message)
+            made.print_line("{detail}{one.shown}:{line}")
+
+            continue
+        }
+
+        for (block in lowered.tests) {
+            if (block.file != one.file) continue
+
+            let written = lowered.program.functions[block.function]
+            let line = lower.line_of(one.source, block.start)
+            let place = "{one.shown}:{line}"
+
+            if (some(reason) = reasons[block.function]) {
+                made.print_line("{indent}FAIL  {written.name}")
+                // What is wrong in a function the test calls already says which.
+                let is_own =
+                    found.problems[block.function] != none or faults[block.function] != none
+
+                made.print_line(if (is_own) "{detail}not built: {reason}" else detail + reason)
+                made.print_line(detail + place)
+
+                continue
+            }
+
+            let label = padded(written.name, width)
+
+            made.run_test(block.function, written.result, indent, label, place)
+        }
+    }
+
+    let code = made.new_temporary(types.int_type)
+
+    made.add(instruction.call_runtime({
+        target = some(code),
+        name = "tests_end",
+        arguments = {operand.held(made.run)}
+    }))
+
+    made.add(instruction.give(operand.held(code)))
+
+    var functions: [..]linear.function = {}
+
+    for (one in lowered.program.functions) functions.push(one)
+
+    functions.push({
+        name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = made.temporaries,
+        result = types.int_type,
+        blocks = made.blocks
+    })
+
+    {program = {types = made.store, functions}, count}
+}
+
+/** The function that runs the tests of one file, written out, for a test to read. */
+private written = (source: string, problem: ?file_problem): string {
+    let checked = check.file(parse.file(source))
+    let lowered = lower.program({checked})
+    let found = emit.survey(lowered.program)
+
+    var faults: [..]?string = {}
+
+    for (one in lowered.program.functions) faults.push(none)
+
+    let made = with_runner(lowered, found, faults, {{
+        file = 0,
+        shown = "tests/sums.ruka",
+        sections = {"tests", "sums"},
+        source,
+        problem
+    }})
+
+    let printed = made.program.print()
+    var start = 0
+
+    // The runner is the last function of the program.
+    for (place in 0..printed.len()) {
+        if (place + 2 <= printed.len() and printed[place..place + 2] == "\n\n") {
+            start = place + 2
+        }
+    }
+
+    "{made.count} listed\n" + printed[start..printed.len()]
+}
+
+test "a test is called, and its pass or its error goes to the runtime" {
+    let source =
+        |"
+        | test "one is one" \{
+        |     if (1 != 1) return err("no")
+        | \}
+        |"
+
+    std.check.equal(
+        written(source, none),
+        "1 listed\n" +
+            "function runtime.run_tests(): int\n" +
+            "block0:\n" +
+            "    t0 = call runtime.tests_begin(0)\n" +
+            "    t1 = string \"tests\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"    sums\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t2 = string \"        \"\n" +
+            "    t3 = string \"one is one                              \"\n" +
+            "    t4 = string \"tests/sums.ruka:1\"\n" +
+            "    t7 = call runtime.test_start(t0, t2, t3, t4)\n" +
+            "    branch t7, block1, block2\n" +
+            "block1:\n" +
+            "    t8 = call one is one()\n" +
+            "    t6 = tag t8\n" +
+            "    t7 = equal t6, 0\n" +
+            "    branch t7, block3, block4\n" +
+            "block2:\n" +
+            "    t10 = call runtime.tests_end(t0)\n" +
+            "    return t10\n" +
+            "block3:\n" +
+            "    call runtime.test_passed(t0, t2, t3)\n" +
+            "    jump block2\n" +
+            "block4:\n" +
+            "    t9 = payload t8, err\n" +
+            "    t5 = call runtime.box(t9)\n" +
+            "    call runtime.test_failed(t0, t2, t3, t5, t4)\n" +
+            "    jump block2"
+    )?
+}
+
+test "a test that cannot be built is reported and not called" {
+    let source =
+        |"
+        | const half = (n: f64): f64 \{
+        |     n
+        | \}
+        |
+        | const count = (): int \{
+        |     let small = half(1.0)
+        |
+        |     1
+        | \}
+        |
+        | const wrapped = (): int \{
+        |     count()
+        | \}
+        |
+        | test "halves" \{
+        |     let found = wrapped()
+        | \}
+        |"
+
+    std.check.equal(
+        written(source, none),
+        "1 listed\n" +
+            "function runtime.run_tests(): int\n" +
+            "block0:\n" +
+            "    t0 = call runtime.tests_begin(1)\n" +
+            "    t1 = string \"tests\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"    sums\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"        FAIL  halves\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"              count is not built: it uses a value of type f64, " +
+            "which is not handled yet\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"              tests/sums.ruka:15\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t8 = call runtime.tests_end(t0)\n" +
+            "    return t8"
+    )?
+}
+
+test "the tests of a file with errors are one failure" {
+    let source =
+        |"
+        | test "never run" \{
+        | \}
+        |"
+
+    std.check.equal(
+        written(source, some({stage = "check", message = "something is wrong", start = 3})),
+        "1 listed\n" +
+            "function runtime.run_tests(): int\n" +
+            "block0:\n" +
+            "    t0 = call runtime.tests_begin(1)\n" +
+            "    t1 = string \"tests\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"    sums\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"        FAIL  the file does not check\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"              something is wrong\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t1 = string \"              tests/sums.ruka:1\"\n" +
+            "    call runtime.test_line(t1)\n" +
+            "    t8 = call runtime.tests_end(t0)\n" +
+            "    return t8"
+    )?
+}

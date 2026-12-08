@@ -186,6 +186,8 @@ const emitter = record {
     /** Whether each function is called by one that was emitted, and those still to emit. */
     is_reached: [..]bool,
     waiting: [..]linear.function_id,
+    /** The functions the one being emitted calls or takes the address of. */
+    called: [..]linear.function_id,
     /** Why the function cannot be emitted, once something in it could not be. */
     problem: ?string
 }
@@ -271,6 +273,7 @@ const new_emitter = (lowered: linear.program): emitter {
         stops = {},
         is_reached = {},
         waiting = {},
+        called = {},
         problem = none
     }
 
@@ -352,8 +355,48 @@ const reached_from = (lowered: linear.program, entry: string): t {
     {routines, texts = state.texts.texts, errors}
 }
 
+/**
+ * What can be built of a program, a function at a time: why each function cannot
+ * be emitted, or `none`, and the functions each one calls.
+ */
+const surveyed = record {
+    problems: [..]?string,
+    calls: [..][..]linear.function_id
+}
+
+/**
+ * Emits every function to learn which cannot be, and what each calls. A run of
+ * tests uses this to leave out the tests that reach something not handled yet,
+ * and still run the rest.
+ */
+const survey = (lowered: linear.program): surveyed {
+    var state = new_emitter(lowered)
+    var problems: [..]?string = {}
+    var calls: [..][..]linear.function_id = {}
+
+    for (found in lowered.functions) {
+        state.called = {}
+
+        // A function with no blocks is one Lower could not handle, and reported.
+        if (found.blocks.len() == 0) {
+            problems.push(some("lowering does not handle something in it yet"))
+            calls.push({})
+
+            continue
+        }
+
+        state.emit_function(found)
+        problems.push(state.problem)
+        calls.push(state.called)
+    }
+
+    {problems, calls}
+}
+
 /** Notes that a function is called, so that it is emitted too. */
 const reach (var self: emitter) = (callee: linear.function_id) {
+    self.called.push(callee)
+
     if (self.is_reached[callee]) return
 
     self.is_reached[callee] = true
@@ -569,6 +612,10 @@ const is_handled (var self: emitter) = (found: type_id): bool {
 const holds_handled (var self: emitter) = (owner: type_id): bool {
     for (one in self.layouts.payloads_of(owner)) {
         if (self.layouts.part_of(owner, one).is_boxed) return false
+
+        // A result that nothing ever makes an error has no type for its error, as a
+        // test with no check in it does. Such an error takes no room and is never made.
+        if (one == types.unknown_type) continue
 
         if (not self.is_handled(one)) return false
     }
@@ -4324,4 +4371,34 @@ test "a function as a value is the address of its code, and is called through it
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
     )?
+}
+
+test "a survey says which functions cannot be built, and what each calls" {
+    let source =
+        |"
+        | const half = (n: f64): f64 \{
+        |     n
+        | \}
+        |
+        | const double = (n: int): int \{
+        |     n * 2
+        | \}
+        |
+        | const twice = (n: int): int \{
+        |     double(double(n))
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let found = survey(made.program)
+
+    std.check.equal(
+        found.problems[0],
+        some("it gives a value of type f64, which is not handled yet")
+    )?
+
+    std.check.equal(found.problems[1], none)?
+    std.check.equal(found.calls[1].len(), 0)?
+    std.check.equal(found.problems[2], none)?
+    std.check.equal(found.calls[2], {1, 1})?
 }

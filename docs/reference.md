@@ -1704,11 +1704,13 @@ The parts of `std` that reach outside the program:
 | `std.files.write_bytes(path, bytes)` | `void!std.files.error` | the same, from a `[]u8` |
 | `std.files.write_program(path, bytes)` | `void!std.files.error` | makes the file hold `bytes`, as a file that may be run as a program |
 | `std.files.make_folder(path)` | `void!std.files.error` | makes a folder, and the folders above it that are missing; one that is already there is left |
+| `std.files.list(path)` | `[..]std.files.entry!std.files.error` | what a folder holds, in the order of the names; an `entry` is a `name` and whether it `is_folder`. What its folders hold is not listed |
 | `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
 | `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `@print` and `@println` do |
 | `std.process.arguments()` | `[]string` | what follows the program's name on the command line |
 | `std.process.path()` | `string` | the full path of the file the running program was started from |
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
+| `std.process.run(path, arguments)` | `int!std.process.error` | runs the program at `path` with `arguments`, waits for it to end, and gives its exit code. What it prints goes where this program's output goes. `std.process.error` is `std.files.error` |
 
 `std.files.error` says why a file operation failed:
 

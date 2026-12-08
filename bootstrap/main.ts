@@ -6,7 +6,9 @@
  * Created: 2026-12-06
  */
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
 import { renderError } from "./source/diagnostic.ts";
 import { runFile } from "./source/interpret.ts";
 import type { FileFailure, FileSystem } from "./source/library.ts";
@@ -108,6 +110,29 @@ const diskFiles: FileSystem = {
 		} catch (error) {
 			return failureOf(error);
 		}
+	},
+	list: (path) => {
+		try {
+			return readdirSync(path, { withFileTypes: true }).map((found) =>
+				found.isDirectory() ? `${found.name}/` : found.name
+			);
+		} catch (error) {
+			return failureOf(error);
+		}
+	},
+	runProgram: (path, programArguments) => {
+		const ran = spawnSync(path, programArguments, { encoding: "utf8" });
+
+		if (ran.error !== undefined) return failureOf(ran.error);
+
+		// A program that a signal ended has no code of its own; the shell's is given.
+		const signal = ran.signal === null ? 0 : (constants.signals[ran.signal] ?? 0);
+
+		return {
+			code: ran.status ?? 128 + signal,
+			output: ran.stdout,
+			errorOutput: ran.stderr
+		};
 	}
 };
 

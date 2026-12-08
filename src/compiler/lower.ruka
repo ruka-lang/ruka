@@ -51,11 +51,26 @@ const failure = record {
 /** What lowering a program gives. */
 const t = record {
     program: linear.program,
-    errors: [..]failure
+    errors: [..]failure,
+    /** The file each function was written in, at the function's own number. */
+    homes: [..]u32,
+    /** The byte each function starts at in its file, at the function's own number. */
+    starts: [..]u32,
+    /** Every `test` block, in the order of the files and then as written. */
+    tests: [..]test_place
+}
+
+/** A `test` block: the function it became, and where it was written. */
+const test_place = record {
+    function: function_id,
+    file: u32,
+    start: u32
 }
 
 /** Where `continue` and `break` go in a loop that is being lowered. */
 const loop_target = record {
+    /** The name written before the loop, as in `outer: while`, if it has one. */
+    label: ?string,
     continue_to: block_id,
     break_to: block_id
 }
@@ -74,6 +89,10 @@ const lowerer = record {
     by_address: [..]bool,
     store: types.t,
     functions: [..]linear.function,
+    /** The file each function was written in, and where each test block is. */
+    homes: [..]u32,
+    starts: [..]u32,
+    tests: [..]test_place,
     /** The function each declaration is lowered to, at the declaration's own place. */
     function_of: [..]?function_id,
     /**
@@ -115,7 +134,13 @@ const lowerer = record {
 /** Lowers every function of the files that were checked together. */
 const program = (checked: []check.t): t {
     if (checked.len() == 0) {
-        return {program = {types = types.t.new(), functions = {}}, errors = {}}
+        return {
+            program = {types = types.t.new(), functions = {}},
+            errors = {},
+            homes = {},
+            starts = {},
+            tests = {}
+        }
     }
 
     var state = new_lowerer(checked)
@@ -129,6 +154,11 @@ const program = (checked: []check.t): t {
 
         state.function_of[id] = some(@cast(state.functions.len()))
         owners.push(@cast(id))
+        state.homes.push(state.declarations[id].file)
+
+        let home = state.files[state.declarations[id].file]
+
+        state.starts.push(home.tree.spans[state.declarations[id].node].start)
 
         state.functions.push({
             name = state.name_of(@cast(id)),
@@ -163,7 +193,13 @@ const program = (checked: []check.t): t {
 
     state.add_run_main()
 
-    {program = {types = state.store, functions = state.functions}, errors = state.errors}
+    {
+        program = {types = state.store, functions = state.functions},
+        errors = state.errors,
+        homes = state.homes,
+        starts = state.starts,
+        tests = state.tests
+    }
 }
 
 /** The name of the function that runs a `main` that can fail. */
@@ -214,6 +250,9 @@ const add_run_main (var self: lowerer) = () {
     self.call_runtime("main_failed", {boxed}, types.void_type)
     self.leave(instruction.give(operand.whole({magnitude = 1, is_negative = false})))
 
+    self.homes.push(self.file)
+    self.starts.push(0)
+
     self.functions.push({
         name = run_main_name,
         is_test = false,
@@ -253,6 +292,9 @@ const new_lowerer = (checked: []check.t): lowerer {
         by_address,
         store = first.types,
         functions = {},
+        homes = {},
+        starts = {},
+        tests = {},
         function_of,
         outside_of,
         temporary_of,
@@ -693,6 +735,15 @@ const lower_test_block (var self: lowerer) = (description: node_id, body: node_i
         self.blocks = {}
     }
 
+    self.homes.push(self.file)
+    self.starts.push(self.tree.spans[description].start)
+
+    self.tests.push({
+        function = @cast(self.functions.len()),
+        file = self.file,
+        start = self.tree.spans[description].start
+    })
+
     self.functions.push({
         name,
         is_test = true,
@@ -780,6 +831,9 @@ const lower_function_literal (var self: lowerer) = (
 
     let made: function_id = @cast(self.functions.len())
 
+    self.homes.push(self.file)
+    self.starts.push(self.tree.spans[id].start)
+
     self.functions.push({
         name = "function{made}",
         is_test = false,
@@ -797,7 +851,7 @@ const lower_function_literal (var self: lowerer) = (
     if (is_handled) {
         let value = self.lower(body)
 
-        self.leave(instruction.give(if (self.gives_value(result)) value else operand.nothing))
+        self.give_body(value, result)
     } else {
         self.not_handled(id)
         self.blocks = {}
@@ -883,7 +937,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
         let value = self.lower(parts.body)
 
         // A body that reaches its end gives its last value, or nothing.
-        self.leave(instruction.give(if (self.gives_value(result)) value else operand.nothing))
+        self.give_body(value, result)
     } else {
         self.not_handled(declared.name_node)
         self.blocks = {}
@@ -923,11 +977,13 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         string_literal(parts) => self.lower_string(parts),
         function_literal(parts) => self.lower_function_literal(id, parts.parameters, parts.body),
         index(parts) => self.lower_index(id, parts.target, parts.index),
-        for_expression(parts) => {
-            if (parts.label != none) return self.not_handled(id)
-
-            self.lower_for(id, parts.pattern, parts.iterable, parts.body)
-        },
+        for_expression(parts) => self.lower_for(
+            id,
+            parts.label,
+            parts.pattern,
+            parts.iterable,
+            parts.body
+        ),
         data_literal(parts) => self.lower_literal(id, parts.items),
         match_expression(parts) => self.lower_match(id, parts.subject, parts.arms),
         propagate(inner) => self.lower_propagate(inner, true),
@@ -940,14 +996,15 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         declaration(parts) => self.lower_local(id, parts.pattern, parts.value),
         assignment(parts) => self.lower_assignment(id, parts.target, parts.value),
         if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
-        while_expression(parts) => self.lower_while(parts.condition, parts.body),
+        while_expression(parts) => self.lower_while(parts.label, parts.condition, parts.body),
         return_expression(value) => self.lower_return(value),
-        break_expression(parts) => self.lower_jump(
-            id,
-            true,
-            parts.label != none or parts.value != none
-        ),
-        continue_expression(label) => self.lower_jump(id, false, label != none),
+        break_expression(parts) => {
+            // A `break` with a value is not handled yet.
+            if (parts.value != none) return self.not_handled(id)
+
+            self.lower_jump(id, true, parts.label)
+        },
+        continue_expression(label) => self.lower_jump(id, false, label),
         else => self.not_handled(id)
     }
 }
@@ -1182,6 +1239,7 @@ const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): op
  */
 const lower_for (var self: lowerer) = (
     id: node_id,
+    label: ?token_id,
     pattern: ?node_id,
     iterable: node_id,
     body: node_id
@@ -1276,7 +1334,7 @@ const lower_for (var self: lowerer) = (
         }
     }
 
-    self.loops.push({continue_to = step_block, break_to = end})
+    self.loops.push({label = self.label_of(label), continue_to = step_block, break_to = end})
     self.lower(body)
     self.loops.pop()
     self.leave(instruction.jump(step_block))
@@ -2171,11 +2229,10 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
     if (not is_record) return self.lower_array(id, items)
 
     let given = self.tree.children(items)
-
-    // A field left to its default is not handled yet.
-    if (given.len() != self.store.fields_of(owner).len()) return self.not_handled(id)
-
     let target = self.new_temporary(owner)
+    var is_given: [..]bool = {}
+
+    for (expected in self.store.fields_of(owner)) is_given.push(false)
 
     for (one in given) {
         let parts = match (self.tree.nodes[one]) {
@@ -2200,6 +2257,24 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
         let value = self.lower(parts.value)
 
         self.add(instruction.set_field({target, owner, place, value}))
+        is_given[place] = true
+    }
+
+    // A field that is left out has the value its record gives it, which is written
+    // in the record's file and is worked out anew for each literal.
+    for (place in 0..is_given.len()) {
+        if (is_given[place]) continue
+
+        let expected = self.store.fields_of(owner)[place]
+        let initial = expected.initial or return self.not_handled(id)
+        let here = self.file
+
+        self.enter(expected.home)
+
+        let value = self.lower(initial)
+
+        self.enter(here)
+        self.add(instruction.set_field({target, owner, place = @cast(place), value}))
     }
 
     operand.held(target)
@@ -2475,6 +2550,34 @@ const lower_short_circuit (var self: lowerer) = (
     decided
 }
 
+/** The line of a text that a byte is on, counted from one. */
+const line_of = (source: string, offset: int): int {
+    var line = 1
+
+    for (place in 0..offset) {
+        if (source[place] == '\n') {
+            line = line + 1
+        }
+    }
+
+    line
+}
+
+/** A path as it is shown: a file of `std` is shown in the folder `std`. */
+const shown_path = (path: string): string {
+    if (path.len() > 4 and path[0..4] == "std:") return "std/" + path[4..path.len()]
+
+    path
+}
+
+/** Where a node is, as a failed check says it: the file's path, and the line. */
+const place_of (self: lowerer) = (id: node_id): string {
+    let path = shown_path(self.files[self.file].path)
+    let line = line_of(self.tree.source, self.tree.spans[id].start)
+
+    "{path}:{line}"
+}
+
 /** Lowers a call of a function that is declared at the top of a file. */
 const lower_call (var self: lowerer) = (
     id: node_id,
@@ -2487,9 +2590,23 @@ const lower_call (var self: lowerer) = (
     // `std.check.equal` is the runtime's, whatever name it is reached by.
     match (self.store.kind_of(self.node_types[callee])) {
         type_kind.equality_check => {
+            // The runtime cannot name the type of what is compared, so each value
+            // goes in a box, and it is told where the check is, to say so if it fails.
             var given: [..]operand = {}
+            let any_value = self.store.add(type_kind.anything)
 
-            self.lower_arguments(arguments, var given)
+            for (one in self.tree.children(arguments)) {
+                let value = match (self.tree.nodes[one]) {
+                    argument(parts) => parts.value,
+                    else => one
+                }
+
+                let shown = self.typed(self.lower(value), self.node_types[value])
+
+                given.push(self.call_runtime("box", {shown}, any_value))
+            }
+
+            given.push(self.text_value(self.place_of(id)))
 
             return self.call_runtime("host.check_equal", given, self.found_types[id])
         },
@@ -2923,48 +3040,7 @@ const lower_assignment (var self: lowerer) = (
 
     // An item is written where it is, after a check that it is there.
     match (self.tree.nodes[target]) {
-        index(parts) => {
-            let element = match (self.element_of(self.node_types[parts.target])) {
-                some(found) => found,
-                none => return self.not_handled(id)
-            }
-
-            // A fixed array holds its items itself, so only one a local holds is
-            // changed where it is; the others share their items with every copy.
-            match (self.store.kind_of(self.node_types[parts.target])) {
-                fixed_array(shape) => {
-                    let is_local = match (self.tree.nodes[parts.target]) {
-                        name(literal) => not self.is_through_address(parts.target),
-                        else => false
-                    }
-
-                    if (not is_local) {
-                        self.lower_held_item(
-                            parts.target,
-                            parts.index,
-                            shape.length,
-                            shape.element,
-                            given
-                        )
-
-                        return operand.nothing
-                    }
-                },
-                type_kind.text => return self.not_handled(id),
-                else => {}
-            }
-
-            let source = self.lower(parts.target)
-            let place = self.lower(parts.index)
-
-            self.add(instruction.check_index({index = place, length = self.length_of(source)}))
-            self.add(instruction.store({
-                address = self.item_address(source, place, element),
-                value = given
-            }))
-
-            return operand.nothing
-        },
+        index(parts) => return self.put_item(id, parts.target, parts.index, given),
         else => {}
     }
 
@@ -2978,6 +3054,52 @@ const lower_assignment (var self: lowerer) = (
     }
 
     self.put(target, given)
+
+    operand.nothing
+}
+
+/**
+ * Puts a value in an item of an array, after a check that the item is there. `id`
+ * is the node that is reported when the array is of a kind that cannot be changed.
+ */
+const put_item (var self: lowerer) = (
+    id: node_id,
+    array: node_id,
+    index: node_id,
+    given: operand
+): operand {
+    let element = match (self.element_of(self.node_types[array])) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    // A fixed array holds its items itself, so only one a local holds is
+    // changed where it is; the others share their items with every copy.
+    match (self.store.kind_of(self.node_types[array])) {
+        fixed_array(shape) => {
+            let is_local = match (self.tree.nodes[array]) {
+                name(literal) => not self.is_through_address(array),
+                else => false
+            }
+
+            if (not is_local) {
+                self.lower_held_item(array, index, shape.length, shape.element, given)
+
+                return operand.nothing
+            }
+        },
+        type_kind.text => return self.not_handled(id),
+        else => {}
+    }
+
+    let source = self.lower(array)
+    let place = self.lower(index)
+
+    self.add(instruction.check_index({index = place, length = self.length_of(source)}))
+    self.add(instruction.store({
+        address = self.item_address(source, place, element),
+        value = given
+    }))
 
     operand.nothing
 }
@@ -3055,6 +3177,9 @@ const put (var self: lowerer) = (target: node_id, value: operand) {
                 name(literal) => {},
                 else => self.put(parts.target, operand.held(holder))
             }
+        },
+        index(parts) => {
+            self.put_item(target, parts.target, parts.index, value)
         },
         else => {
             self.not_handled(target)
@@ -3144,7 +3269,11 @@ const lower_side (var self: lowerer) = (
 }
 
 /** Lowers a `while`: a block for its condition, which its body jumps back to. */
-const lower_while (var self: lowerer) = (head: node_id, body: node_id): operand {
+const lower_while (var self: lowerer) = (
+    label: ?token_id,
+    head: node_id,
+    body: node_id
+): operand {
     let head_block = self.new_block()
     let body_block = self.new_block()
     let end = self.new_block()
@@ -3154,13 +3283,38 @@ const lower_while (var self: lowerer) = (head: node_id, body: node_id): operand 
 
     self.lower_test(head, body_block, end)
     self.start(body_block)
-    self.loops.push({continue_to = head_block, break_to = end})
+    self.loops.push({label = self.label_of(label), continue_to = head_block, break_to = end})
     self.lower(body)
     self.loops.pop()
     self.leave(instruction.jump(head_block))
     self.start(end)
 
     operand.nothing
+}
+
+/**
+ * Ends a function with the value of its body. A body that ends in a call that
+ * never comes back has no value to give, though the function gives one: the end of
+ * such a body is never reached, and says so if it somehow is.
+ */
+const give_body (var self: lowerer) = (value: operand, result: type_id) {
+    // A body that left already, with a `return` or a panic, needs no ending.
+    if (not self.is_reachable) return
+
+    if (not self.gives_value(result)) {
+        self.leave(instruction.give(operand.nothing))
+
+        return
+    }
+
+    match (value) {
+        operand.nothing => {
+            let message = self.text_value("a function that never comes back came back")
+
+            self.leave(instruction.panic(message))
+        },
+        else => self.leave(instruction.give(value))
+    }
 }
 
 /** Lowers `return`, with the value it gives if it has one. */
@@ -3181,14 +3335,45 @@ const lower_return (var self: lowerer) = (value: ?node_id): operand {
     operand.nothing
 }
 
-/** Lowers `break` or `continue`, which jump out of or back into the innermost loop. */
-const lower_jump (var self: lowerer) = (id: node_id, is_break: bool, has_more: bool): operand {
-    // A label, and a `break` with a value, are not handled yet.
-    if (has_more or self.loops.len() == 0) return self.not_handled(id)
+/** The name a loop is given, from the token it is written with. */
+const label_of (self: lowerer) = (written: ?token_id): ?string {
+    let found = written or return none
 
-    let innermost = self.loops[self.loops.len() - 1]
+    some(self.tree.token_text(found))
+}
 
-    self.leave(instruction.jump(if (is_break) innermost.break_to else innermost.continue_to))
+/**
+ * Lowers `break` or `continue`, which jump out of or back into a loop: the one
+ * they name, or else the innermost.
+ */
+const lower_jump (var self: lowerer) = (
+    id: node_id,
+    is_break: bool,
+    label: ?token_id
+): operand {
+    if (self.loops.len() == 0) return self.not_handled(id)
+
+    var chosen = self.loops.len() - 1
+
+    if (some(wanted) = self.label_of(label)) {
+        var is_found = false
+
+        // The innermost loop of a name is the one meant, so the last is kept.
+        for (place in 0..self.loops.len()) {
+            if (some(named) = self.loops[place].label) {
+                if (named == wanted) {
+                    chosen = place
+                    is_found = true
+                }
+            }
+        }
+
+        if (not is_found) return self.not_handled(id)
+    }
+
+    let target = self.loops[chosen]
+
+    self.leave(instruction.jump(if (is_break) target.break_to else target.continue_to))
 
     operand.nothing
 }
@@ -4438,17 +4623,21 @@ test "std.check.equal is a call of the runtime" {
         "test \"sums\"(): void!string\n" +
             "block0:\n" +
             "    t0 = add checked 1, 1\n" +
-            "    t1 = call runtime.host.check_equal(t0, 2)\n" +
-            "    t2 = tag t1\n" +
-            "    t3 = equal t2, 0\n" +
-            "    branch t3, block2, block1\n" +
+            "    t1 = call runtime.box(t0)\n" +
+            "    t2 = constant 2\n" +
+            "    t3 = call runtime.box(t2)\n" +
+            "    t4 = string \"main.ruka:4\"\n" +
+            "    t5 = call runtime.host.check_equal(t1, t3, t4)\n" +
+            "    t6 = tag t5\n" +
+            "    t7 = equal t6, 0\n" +
+            "    branch t7, block2, block1\n" +
             "block1:\n" +
-            "    t4 = payload t1, err\n" +
-            "    t5 = make_variant err, t4\n" +
-            "    return t5\n" +
+            "    t8 = payload t5, err\n" +
+            "    t9 = make_variant err, t8\n" +
+            "    return t9\n" +
             "block2:\n" +
-            "    t6 = make_variant ok\n" +
-            "    return t6"
+            "    t10 = make_variant ok\n" +
+            "    return t10"
     )?
 }
 
@@ -4698,5 +4887,168 @@ test "a return with no value, where a result of nothing is given, gives ok" {
             "    t3 = string \"small\"\n" +
             "    t4 = make_variant err, t3\n" +
             "    return t4"
+    )?
+}
+
+test "a body that ends in a call that never comes back gives nothing after it" {
+    let source =
+        |"
+        | const stop = (): never \{
+        |     stop()
+        | \}
+        |
+        | const f = (n: int): int!string \{
+        |     if (n > 5) return ok(n)
+        |
+        |     stop()
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(t0: int): int!string\n" +
+            "block0:\n" +
+            "    t1 = greater t0, 5\n" +
+            "    branch t1, block1, block2\n" +
+            "block1:\n" +
+            "    t2 = make_variant ok, t0\n" +
+            "    return t2\n" +
+            "block2:\n" +
+            "    call stop()\n" +
+            "    t3 = string \"a function that never comes back came back\"\n" +
+            "    panic t3"
+    )?
+}
+
+test "break and continue may name the loop they leave or go on with" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     var count = 0
+        |
+        |     outer: while (count < 9) \{
+        |         while (true) \{
+        |             count = count + 1
+        |
+        |             if (count == 3) continue outer
+        |             if (count == 5) break outer
+        |         \}
+        |     \}
+        |
+        |     count
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(): int\n" +
+            "block0:\n" +
+            "    t0 = constant 0\n" +
+            "    jump block1\n" +
+            "block1:\n" +
+            "    t1 = less t0, 9\n" +
+            "    branch t1, block2, block3\n" +
+            "block2:\n" +
+            "    jump block4\n" +
+            "block3:\n" +
+            "    return t0\n" +
+            "block4:\n" +
+            "    branch true, block5, block6\n" +
+            "block5:\n" +
+            "    t2 = add checked t0, 1\n" +
+            "    t0 = copy t2\n" +
+            "    t3 = equal t0, 3\n" +
+            "    branch t3, block7, block8\n" +
+            "block6:\n" +
+            "    jump block1\n" +
+            "block7:\n" +
+            "    jump block1\n" +
+            "block8:\n" +
+            "    t4 = equal t0, 5\n" +
+            "    branch t4, block9, block10\n" +
+            "block9:\n" +
+            "    jump block3\n" +
+            "block10:\n" +
+            "    jump block4"
+    )?
+}
+
+test "a field a literal leaves out is given its default" {
+    let source =
+        |"
+        | const settings = record \{
+        |     width: u32 = 800,
+        |     title: string
+        | \}
+        |
+        | const f = (): u32 \{
+        |     let chosen = settings \{title = "app"\}
+        |
+        |     chosen.width
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(): u32\n" +
+            "block0:\n" +
+            "    t1 = string \"app\"\n" +
+            "    set_field t0, title, t1\n" +
+            "    set_field t0, width, 800\n" +
+            "    t2 = copy t0\n" +
+            "    t3 = field t2, width\n" +
+            "    return t3"
+    )?
+}
+
+test "an item of a fixed array in a fixed array is put back in the array it came from" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     var grid: [2][2]int = \{\{1, 2\}, \{3, 4\}\}
+        |
+        |     grid[1][0] = 9
+        |
+        |     grid[1][0]
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(): int\n" +
+            "block0:\n" +
+            "    t1 = item_address t0, 0\n" +
+            "    store t1, 1\n" +
+            "    t2 = item_address t0, 1\n" +
+            "    store t2, 2\n" +
+            "    t4 = item_address t3, 0\n" +
+            "    store t4, 3\n" +
+            "    t5 = item_address t3, 1\n" +
+            "    store t5, 4\n" +
+            "    t7 = item_address t6, 0\n" +
+            "    store t7, t0\n" +
+            "    t8 = item_address t6, 1\n" +
+            "    store t8, t3\n" +
+            "    t9 = copy t6\n" +
+            "    check_index 0, 2\n" +
+            "    t10 = length t9\n" +
+            "    check_index 1, t10\n" +
+            "    t11 = item_address t9, 1\n" +
+            "    t12 = load t11\n" +
+            "    t13 = item_address t12, 0\n" +
+            "    store t13, 9\n" +
+            "    t14 = length t9\n" +
+            "    check_index 1, t14\n" +
+            "    t15 = item_address t9, 1\n" +
+            "    store t15, t12\n" +
+            "    t16 = length t9\n" +
+            "    check_index 1, t16\n" +
+            "    t17 = item_address t9, 1\n" +
+            "    t18 = load t17\n" +
+            "    t19 = length t18\n" +
+            "    check_index 0, t19\n" +
+            "    t20 = item_address t18, 0\n" +
+            "    t21 = load t20\n" +
+            "    return t21"
     )?
 }

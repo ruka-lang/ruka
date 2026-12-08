@@ -1,0 +1,340 @@
+/*!
+ * `ruka test`: finds the tests of a project, builds them into one program, and
+ * runs it.
+ *
+ * A test belongs to the folders its file is in: `src/compiler/scan.ruka` is
+ * reported as `compiler`, then `scan`. The files are those under `src`, `tests`
+ * and `std` in the folder the command is run in, and `std` is set apart under a
+ * heading of its own. A filter keeps the files whose headings start with it, so
+ * `compiler` is a section and `compiler/scan` one file. A filter that ends in
+ * `.ruka` names one file, wherever it is.
+ *
+ * The report itself is printed by the program that is built, as its tests run:
+ * `runner.ruka` writes the function that program starts in.
+ *
+ * Author: dwclake
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+const check = @import("../compiler/check.ruka")
+const emit = @import("../compiler/emit.ruka")
+const load = @import("../compiler/load.ruka")
+const lower = @import("../compiler/lower.ruka")
+const write = @import("../compiler/write.ruka")
+const runner = @import("runner.ruka")
+
+/** Where the program of a run of tests is written, in the folder the run is in. */
+const program_folder = ".ruka/build"
+const program_path = ".ruka/build/tests"
+
+/** A file that may hold tests: how it is loaded, how it is shown, and its headings. */
+const listed = record {
+    path: string,
+    shown: string,
+    sections: [..]string
+}
+
+/** The parts of a text that `/` sets apart. */
+const parts_of = (text: string): [..]string {
+    var parts: [..]string = {}
+    var start = 0
+
+    for (place in 0..=text.len()) {
+        if (place < text.len() and text[place] != '/') continue
+
+        parts.push(text[start..place])
+        start = place + 1
+    }
+
+    parts
+}
+
+/** Whether a name is that of a Ruka file. */
+const is_source = (name: string): bool {
+    name.len() > 5 and name[name.len() - 5..name.len()] == ".ruka"
+}
+
+/**
+ * Adds every Ruka file under a folder, in the order of the names, with the folders
+ * each is in as its headings. `inside` is the way from `folder` to the folder being
+ * listed, and is empty at the top. `prefix` is put before the way to a file to make
+ * the path it is loaded by, and `above` are the headings every file here is under.
+ */
+const find = (
+    var found: [..]listed,
+    folder: string,
+    inside: string,
+    prefix: string,
+    above: []string
+) {
+    let here = if (inside == "") folder else folder + "/" + inside
+
+    // A folder that is not there holds no tests.
+    let entries = std.files.list(here) catch (problem) {
+        return
+    }
+
+    for (one in entries) {
+        let way = if (inside == "") one.name else inside + "/" + one.name
+
+        if (one.is_folder) {
+            find(var found, folder, way, prefix, above)
+
+            continue
+        }
+
+        if (not is_source(one.name)) continue
+
+        var sections: [..]string = {}
+
+        for (heading in above) sections.push(heading)
+        for (heading in parts_of(way[0..way.len() - 5])) sections.push(heading)
+
+        found.push({path = prefix + way, shown = folder + "/" + way, sections})
+    }
+}
+
+/** The files a run of tests is over, in the order they are reported. */
+const files_of = (filter: ?string): [..]listed {
+    var found: [..]listed = {}
+
+    // A file that is named is the run, with no headings.
+    if (some(wanted) = filter) {
+        if (is_source(wanted)) {
+            found.push({path = load.normalize(wanted), shown = wanted, sections = {}})
+
+            return found
+        }
+    }
+
+    find(var found, "src", "", "src/", {})
+    find(var found, "tests", "", "tests/", {})
+
+    // The tests of `std` are set apart from those of the tool, under their own
+    // heading, and its files are loaded as files of `std`, which they are.
+    find(var found, "std", "", "std:", {"std"})
+
+    let wanted = match (filter) {
+        some(written) => parts_of(written),
+        none => return found
+    }
+
+    var kept: [..]listed = {}
+
+    for (one in found) {
+        var is_wanted = one.sections.len() >= wanted.len()
+
+        for (depth in 0..wanted.len()) {
+            if (not is_wanted) break
+
+            is_wanted = one.sections[depth] == wanted[depth]
+        }
+
+        if (is_wanted) kept.push(one)
+    }
+
+    kept
+}
+
+/**
+ * Notes which functions of a file have an error in their source, so that only the
+ * tests that reach one of those are left out of the run. An error is laid to the
+ * function or the test it is in. An error that is in neither, or a file that does
+ * not parse, is laid to every function of the file, and is given back as what is
+ * wrong with the file as a whole.
+ */
+const find_faults = (
+    checked: check.t,
+    file: u32,
+    lowered: lower.t,
+    var faults: [..]?string
+): ?runner.file_problem {
+    if (checked.tree.errors.len() > 0) {
+        let first = checked.tree.errors[0]
+
+        return lay_to_file(
+            {stage = "parse", message = first.message, start = first.start},
+            file,
+            lowered,
+            var faults
+        )
+    }
+
+    let top = match (checked.tree.nodes[checked.tree.root]) {
+        file(found) => checked.tree.children(found),
+        else => return none
+    }
+
+    var whole: ?runner.file_problem = none
+
+    for (found in checked.errors) {
+        let reason = "it does not check: {found.message}"
+
+        if (lay_to_functions(checked, top, found.start, reason, file, lowered, var faults)) continue
+
+        if (whole == none) {
+            whole = some({stage = "check", message = found.message, start = found.start})
+        }
+    }
+
+    // What Lower could not handle is left out too: a function it gave up on part
+    // of the way would be built to do something other than what is written.
+    for (problem in lowered.errors) {
+        if (problem.file != file) continue
+
+        let found = problem.found
+
+        if (lay_to_functions(checked, top, found.start, found.message, file, lowered, var faults)) {
+            continue
+        }
+
+        if (whole == none) {
+            whole = some({stage = "build", message = found.message, start = found.start})
+        }
+    }
+
+    let problem = whole or return none
+
+    lay_to_file(problem, file, lowered, var faults)
+}
+
+/**
+ * Lays an error at `start` in a file to the functions of the declaration it is in,
+ * and says whether it was in one that has any.
+ */
+const lay_to_functions = (
+    checked: check.t,
+    top: []u32,
+    start: u32,
+    reason: string,
+    file: u32,
+    lowered: lower.t,
+    var faults: [..]?string
+): bool {
+    var is_placed = false
+
+    for (declared in top) {
+        let span = checked.tree.spans[declared]
+
+        if (start < span.start or start >= span.end) continue
+
+        for (place in 0..faults.len()) {
+            let begins = lowered.starts[place]
+            let is_inside = begins >= span.start and begins < span.end
+
+            if (lowered.homes[place] != file or not is_inside) continue
+
+            is_placed = true
+
+            if (faults[place] == none) {
+                faults[place] = some(reason)
+            }
+        }
+    }
+
+    is_placed
+}
+
+/** Lays what is wrong with a file as a whole to each of its functions, and gives it back. */
+const lay_to_file = (
+    problem: runner.file_problem,
+    file: u32,
+    lowered: lower.t,
+    var faults: [..]?string
+): ?runner.file_problem {
+    for (place in 0..faults.len()) {
+        if (lowered.homes[place] == file and faults[place] == none) {
+            faults[place] = some("its file does not {problem.stage}: {problem.message}")
+        }
+    }
+
+    some(problem)
+}
+
+/** Says that a run has no tests, and ends the tool with the code for failure. */
+const no_tests = (filter: ?string): never {
+    let place = filter or "this folder"
+
+    std.console.out.println("there are no tests under {place}")
+    std.process.exit(1)
+}
+
+/**
+ * Runs the tests of the folder the tool is run in, or of the part of them that
+ * `filter` names, and ends the tool with the code the test program gave. `read`
+ * gives the source of a file of the program.
+ */
+const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
+    let wanted = files_of(filter)
+
+    if (wanted.len() == 0) no_tests(filter)
+
+    // Every file is part of one program, which carries the runtime as any does.
+    var also: [..]string = {}
+
+    for (place in 1..wanted.len()) also.push(wanted[place].path)
+
+    also.push(load.runtime_root)
+
+    let every = check.program(load.program(wanted[0].path, also, read))
+    let lowered = lower.program(every)
+    var faults: [..]?string = {}
+    var files: [..]runner.tested_file = {}
+
+    for (one in lowered.program.functions) faults.push(none)
+
+    for (place in 0..every.len()) {
+        let problem = find_faults(every[place], @cast(place), lowered, var faults)
+
+        for (one in wanted) {
+            if (every[place].path != one.path) continue
+
+            files.push({
+                file = @cast(place),
+                shown = one.shown,
+                sections = one.sections,
+                source = every[place].tree.source,
+                problem
+            })
+        }
+    }
+
+    // The files are reported in the order they were found, not the order they
+    // were loaded in.
+    var ordered: [..]runner.tested_file = {}
+
+    for (one in wanted) {
+        for (found in files) {
+            if (found.shown == one.shown) ordered.push(found)
+        }
+    }
+
+    let made = runner.with_runner(lowered, emit.survey(lowered.program), faults, ordered)
+
+    if (made.count == 0) no_tests(filter)
+
+    let code = emit.reached_from(made.program, runner.name)
+
+    for (problem in code.errors) {
+        std.console.error.println("{problem.function} is not built: {problem.message}")
+    }
+
+    if (code.errors.len() > 0) {
+        std.process.exit(1)
+    }
+
+    let entry = "_" + runner.name
+
+    let bytes = write.executable(code.assemble(), entry, "tests", true) catch (message) {
+        std.console.error.println("the tests are not built: {message}")
+        std.process.exit(1)
+    }
+
+    std.files.make_folder(program_folder)?
+    std.files.write_program(program_path, bytes)?
+
+    let ended = std.process.run(program_path, {})?
+
+    std.process.exit(@cast(ended))
+}

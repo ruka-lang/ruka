@@ -57,6 +57,25 @@ function memoryFiles(start: Record<string, string>): FileSystem & {
 			folders.add(path);
 
 			return undefined;
+		},
+		list: (path) => {
+			const names = new Set<string>();
+
+			for (const heldPath of held.keys()) {
+				if (!heldPath.startsWith(`${path}/`)) continue;
+
+				const [first, ...rest] = heldPath.slice(path.length + 1).split("/");
+
+				names.add(rest.length === 0 ? first! : `${first}/`);
+			}
+
+			// The order a system lists a folder in is its own, so this one is not sorted.
+			return names.size === 0 ? { failure: "not_found" } : [...names].reverse();
+		},
+		runProgram: (path, programArguments) => {
+			if (!runnable.has(path)) return { failure: "not_found" };
+
+			return { code: programArguments.length, output: "ran\n", errorOutput: "" };
 		}
 	};
 }
@@ -83,6 +102,35 @@ function program(
 }
 
 describe("std.files", () => {
+	test("list gives what a folder holds, by name, and says which are folders", () => {
+		const run = program(
+			'    @println(std.files.list("src")?)\n    @println(std.files.list("no"))',
+			{
+				"src/b.txt": "",
+				"src/a.txt": "",
+				"src/deep/c.txt": "",
+				"other.txt": ""
+			}
+		);
+
+		expect(run.errors).toEqual([]);
+		expect(run.output).toBe(
+			'{entry {name = "a.txt", is_folder = false}, entry {name = "b.txt", is_folder = false}, ' +
+				'entry {name = "deep", is_folder = true}}\nerr(not_found)\n'
+		);
+	});
+
+	test("std.process.run runs a program and gives its exit code", () => {
+		const run = program(
+			'    std.files.write_program("tool", {1})?\n' +
+				'    @println(std.process.run("tool", {"a", "b"}))\n' +
+				'    @println(std.process.run("missing", {}))'
+		);
+
+		expect(run.errors).toEqual([]);
+		expect(run.output).toBe("ran\nok(2)\nerr(not_found)\n");
+	});
+
 	test("read gives the text of a file", () => {
 		const run = program('    @println(std.files.read("notes.txt")?)', {
 			"notes.txt": "héllo"
