@@ -622,8 +622,9 @@ const is_handled (var self: emitter) = (found: type_id): bool {
             for (place in 0..fields.len()) {
                 let at: u32 = @cast(place)
 
-                // A field that holds its own record is kept on the heap.
-                if (self.layouts.field_at(found, at).is_boxed) return false
+                // A field that holds its own record is kept on the heap, and is a
+                // pointer here whatever it holds.
+                if (self.layouts.field_at(found, at).is_boxed) continue
 
                 if (not self.is_handled(fields[place].field_type)) return false
             }
@@ -640,7 +641,8 @@ const is_handled (var self: emitter) = (found: type_id): bool {
 /** Whether everything a variant, an option or a result may hold is handled. */
 const holds_handled (var self: emitter) = (owner: type_id): bool {
     for (one in self.layouts.payloads_of(owner)) {
-        if (self.layouts.part_of(owner, one).is_boxed) return false
+        // What holds its own owner is kept on the heap, and is a pointer here.
+        if (self.layouts.part_of(owner, one).is_boxed) continue
 
         // A result that nothing ever makes an error has no type for its error, as a
         // test with no check in it does. Such an error takes no room and is never made.
@@ -1091,6 +1093,15 @@ const put_value (var self: emitter) = (value: operand, to: location, held_as: ty
     }
 
     self.copy_bytes(self.source_of(value), to, size)
+}
+
+/**
+ * Writes the address a temporary holds to a place in memory: where a part that is
+ * kept in a heap block is, in the value it is part of.
+ */
+const put_address (var self: emitter) = (value: operand, to: location) {
+    self.read(value, first)
+    self.store_word(first, to)
 }
 
 /**
@@ -2075,8 +2086,13 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         set_field(parts) => {
             let part = self.layouts.field_at(parts.owner, parts.place)
             let held_as = self.program.types.fields_of(parts.owner)[parts.place].field_type
+            let to = further(self.slot_of(parts.target), part.offset)
 
-            self.put_value(parts.value, further(self.slot_of(parts.target), part.offset), held_as)
+            if (part.is_boxed) {
+                self.put_address(parts.value, to)
+            } else {
+                self.put_value(parts.value, to, held_as)
+            }
         },
         make_variant(parts) => {
             let shape = self.layouts.tagged_layout(parts.owner)
@@ -2087,6 +2103,8 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             if (shape.tag_size == 0) {
                 if (parts.place == 0) {
                     self.store_word(arm.zero, to)
+                } else if (self.layouts.part_of(parts.owner, held_as).is_boxed) {
+                    self.put_address(parts.payload, to)
                 } else {
                     self.put_value(parts.payload, to, held_as)
                 }
@@ -2102,7 +2120,11 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 size = shape.tag_size
             }))
 
-            self.put_value(parts.payload, further(to, shape.payload_offset), held_as)
+            if (self.layouts.part_of(parts.owner, held_as).is_boxed) {
+                self.put_address(parts.payload, further(to, shape.payload_offset))
+            } else {
+                self.put_value(parts.payload, further(to, shape.payload_offset), held_as)
+            }
         },
         tag(parts) => {
             let from = self.source_of(parts.source)
@@ -3705,7 +3727,7 @@ test "a method that changes self writes through its address" {
     )?
 }
 
-test "a field kept on the heap is reported" {
+test "a field that holds its own record is a pointer to where it is kept" {
     std.check.equal(
         emitted(
             "const node = record \{\n" +
@@ -3713,11 +3735,29 @@ test "a field kept on the heap is reported" {
                 "    next: ?node\n" +
                 "\}\n" +
                 "\n" +
-                "const f = (found: node): int \{\n" +
-                "    found.value\n" +
+                "const f = (found: node): ?node \{\n" +
+                "    found.next\n" +
                 "\}"
         ),
-        "error: f is not emitted: it uses a value of type node, which is not handled yet"
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "L0:\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    str x9, [sp, #32]\n" +
+            "    ldr x10, [sp, #32]\n" +
+            "    ldr x12, [x10]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x12, [x10, #8]\n" +
+            "    str x12, [sp, #24]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    ldr x1, [sp, #24]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
     )?
 }
 

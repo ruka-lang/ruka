@@ -850,7 +850,7 @@ Names bound by a pattern are immutable unless written `var`. `var {a, b} = pair`
 
 ## Match
 
-`match (value) { … }` dispatches on a value. Each arm is a pattern, an optional guard, `=>`, and a body: a single expression or a block. Arms are separated by commas; a trailing comma is allowed. `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
+`match (value) { … }` dispatches on a value. For a whole number, ranges and numbers that are written out and together leave no number of the type out are exhaustive, as `..0`, `0` and `1..` are for an `int`; an end that is worked out, or an arm with a guard, counts for nothing. Each arm is a pattern, an optional guard, `=>`, and a body: a single expression or a block. Arms are separated by commas; a trailing comma is allowed. `else` is a catch-all arm. Match is an expression; every arm must produce the same type, and the arms together must be exhaustive.
 
 ```ruka
 let label = match (c) {
@@ -1083,7 +1083,7 @@ const area = (s: shape): f64 {
 
 ### Tag values
 
-A variant whose tags have no payloads may declare a backing integer type and give each tag a value. `@cast` converts between the variant and the integer; casting an integer to the variant is checked.
+A variant whose tags have no payloads may declare a backing integer type and give each tag a value. A tag that is given none has the value after that of the tag before it, and the first has 0. Two tags cannot have the same value. `@cast` converts between the variant and the integer; casting an integer to the variant is checked, and panics when no tag has that value.
 
 ```ruka
 const opcode = variant(u8) {

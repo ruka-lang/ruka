@@ -727,6 +727,201 @@ const show = (
     append(out, "<a value this runtime cannot show>")
 }
 
+/** Whether the items of two arrays of one length are the same, each to each. */
+const same_items = (
+    description: raw.ptr(u8),
+    entry: int,
+    first: raw.ptr(u8),
+    second: raw.ptr(u8),
+    count: int,
+    item_size: int
+): bool {
+    for (place in 0..count) {
+        let offset = place * item_size
+
+        if (not same(description, entry, first.offset(offset), second.offset(offset))) return false
+    }
+
+    true
+}
+
+/**
+ * Whether the values at two addresses are the same, part by part. Both are of the
+ * type that `entry` of the description says, and are walked as `show` walks one.
+ * Two numbers with a fraction are compared as `==` compares them, and two pointers
+ * are the same when they hold one address.
+ */
+const same = (
+    description: raw.ptr(u8),
+    entry: int,
+    first: raw.ptr(u8),
+    second: raw.ptr(u8)
+): bool {
+    let start = entry_place(description, entry)
+    let kind = description.offset(start).value
+    let place = start + 1
+
+    if (kind == 't') {
+        return string_equal(first.cast(raw.ptr(string)).value, second.cast(raw.ptr(string)).value)
+    }
+
+    if (kind == 'i' or kind == 'u') {
+        let size: int = description.offset(place).value - 48
+
+        return unsigned_at(first, size) == unsigned_at(second, size)
+    }
+
+    if (kind == 'd') {
+        let size: int = description.offset(place).value - 48
+
+        if (size == 8) {
+            return first.cast(raw.ptr(f64)).value == second.cast(raw.ptr(f64)).value
+        }
+
+        return first.cast(raw.ptr(f32)).value == second.cast(raw.ptr(f32)).value
+    }
+
+    if (kind == 'b') return (first.value != 0) == (second.value != 0)
+    if (kind == 'c') return first.cast(raw.ptr(u32)).value == second.cast(raw.ptr(u32)).value
+    if (kind == 'v') return true
+    if (kind == 'p') return unsigned_at(first, 8) == unsigned_at(second, 8)
+
+    if (kind == 'r') {
+        let named = name_length(description, place)
+        let count = number_at(description, place + named + 1)
+        var next = count.next
+
+        for (index in 0..count.value) {
+            let field = name_length(description, next)
+            let offset = number_at(description, next + field + 1)
+            let held = number_at(description, offset.next)
+            let one = first.offset(offset.value)
+            let other = second.offset(offset.value)
+
+            if (not same(description, held.value, one, other)) return false
+
+            next = held.next
+        }
+
+        return true
+    }
+
+    if (kind == 'e') {
+        let tag_size = number_at(description, place)
+        let payload = number_at(description, tag_size.next)
+        let count = number_at(description, payload.next)
+        let tag: int = @cast(unsigned_at(first, tag_size.value))
+        let other_tag: int = @cast(unsigned_at(second, tag_size.value))
+        var next = count.next
+
+        if (tag != other_tag) return false
+
+        for (index in 0..count.value) {
+            let named = name_length(description, next)
+            let held = number_at(description, next + named + 1)
+
+            if (index == tag) {
+                let one = first.offset(payload.value)
+                let other = second.offset(payload.value)
+
+                return same(description, held.value, one, other)
+            }
+
+            next = held.next
+        }
+
+        return true
+    }
+
+    if (kind == 'o') {
+        let tag_size = number_at(description, place)
+        let payload = number_at(description, tag_size.next)
+        let held = number_at(description, payload.next)
+
+        // With no tag of its own, an option is `none` when its one word is zero.
+        let tag_bytes = if (tag_size.value == 0) 8 else tag_size.value
+        let is_some = unsigned_at(first, tag_bytes) != 0
+        let other_is_some = unsigned_at(second, tag_bytes) != 0
+
+        if (is_some != other_is_some) return false
+        if (not is_some) return true
+
+        let one = first.offset(payload.value)
+        let other = second.offset(payload.value)
+
+        return same(description, held.value, one, other)
+    }
+
+    if (kind == 'x') {
+        let tag_size = number_at(description, place)
+        let payload = number_at(description, tag_size.next)
+        let good = number_at(description, payload.next)
+        let bad = number_at(description, good.next)
+        let tag = unsigned_at(first, tag_size.value)
+
+        if (tag != unsigned_at(second, tag_size.value)) return false
+
+        let held = if (tag == 0) good.value else bad.value
+
+        return same(description, held, first.offset(payload.value), second.offset(payload.value))
+    }
+
+    if (kind == 'a') {
+        let item_size = number_at(description, place)
+        let held = number_at(description, item_size.next)
+        let one = first.cast(raw.ptr(raw.ptr(array))).value.value
+        let other = second.cast(raw.ptr(raw.ptr(array))).value.value
+
+        if (one.length != other.length) return false
+
+        let items = match (one.items) {
+            some(found) => found,
+            none => return true
+        }
+
+        let other_items = match (other.items) {
+            some(found) => found,
+            none => return true
+        }
+
+        return same_items(description, held.value, items, other_items, one.length, item_size.value)
+    }
+
+    if (kind == 'w') {
+        let item_size = number_at(description, place)
+        let held = number_at(description, item_size.next)
+        let count = first.offset(8).cast(raw.ptr(int)).value
+
+        if (count != second.offset(8).cast(raw.ptr(int)).value) return false
+
+        let items = first.cast(raw.ptr(raw.ptr(u8))).value
+        let other_items = second.cast(raw.ptr(raw.ptr(u8))).value
+
+        return same_items(description, held.value, items, other_items, count, item_size.value)
+    }
+
+    if (kind == 'f') {
+        let count = number_at(description, place)
+        let item_size = number_at(description, count.next)
+        let held = number_at(description, item_size.next)
+
+        return same_items(description, held.value, first, second, count.value, item_size.value)
+    }
+
+    false
+}
+
+/**
+ * Whether two boxes hold the same value, which is what `==` gives for two values
+ * that are not single numbers. The compiler has checked that they are of one type,
+ * so the description of the first says what both are.
+ */
+const equal = (first: raw.ptr(uint), second: raw.ptr(uint)): bool {
+    let description: raw.ptr(u8) = raw.from_address(first.value)
+
+    same(description, 0, first.offset(1).cast(raw.ptr(u8)), second.offset(1).cast(raw.ptr(u8)))
+}
+
 /** What a box holds, as the text that printing it shows. */
 const text_of = (box: raw.ptr(uint)): string {
     let description: raw.ptr(u8) = raw.from_address(box.value)

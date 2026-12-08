@@ -103,6 +103,12 @@ const lowerer = record {
      * of a `var` parameter does.
      */
     by_address: [..]bool,
+    /**
+     * The records and variants asked about so far, and for each whether any part of
+     * it is kept in a heap block because it holds the type it is part of.
+     */
+    asked_owners: [..]type_id,
+    owners_box: [..]bool,
     /** What the functions written inside others carry with them, in every file. */
     captures: [..]check.capture,
     /** Whether a function written inside the declaration's own names it. */
@@ -450,6 +456,8 @@ const new_lowerer = (checked: []check.t): lowerer {
         members = first.members,
         member_of,
         by_address,
+        asked_owners = {},
+        owners_box = {},
         captures = first.captures,
         is_captured,
         variable_of,
@@ -1912,8 +1920,17 @@ const payload_type (self: lowerer) = (owner: type_id, place: u32): type_id {
 /** A value of a variant, an option or a result, made from a tag and what it holds. */
 const make (var self: lowerer) = (owner: type_id, place: u32, payload: operand): operand {
     let target = self.new_temporary(owner)
+    var held = payload
 
-    self.add(instruction.make_variant({target, owner, place, payload}))
+    // What holds its own variant is put in a block of its own, and the variant
+    // holds where that is.
+    if (self.is_boxed(owner, self.payload_type(owner, place))) {
+        let held_type = self.payload_type(owner, place)
+
+        held = self.cell_of(self.typed(payload, held_type), held_type)
+    }
+
+    self.add(instruction.make_variant({target, owner, place, payload = held}))
 
     operand.held(target)
 }
@@ -1944,9 +1961,106 @@ const take_payload (var self: lowerer) = (subject: operand, owner: type_id, plac
 
     let target = self.new_temporary(held_type)
 
+    // What holds its own variant is read from the block the variant says it is in.
+    if (self.is_boxed(owner, held_type)) {
+        let cell = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+
+        self.add(instruction.payload({target = cell, source = subject, owner, place}))
+        self.add(instruction.load({target, source = operand.held(cell)}))
+
+        return operand.held(target)
+    }
+
     self.add(instruction.payload({target, source = subject, owner, place}))
 
     operand.held(target)
+}
+
+/**
+ * Whether a part of type `part` is kept in a heap block in a value of type `owner`,
+ * because it holds that type. Most types have no such part, which is remembered,
+ * so that asking about them again costs nothing.
+ */
+const is_boxed (var self: lowerer) = (owner: type_id, part: type_id): bool {
+    var known: ?bool = none
+
+    for (place in 0..self.asked_owners.len()) {
+        if (self.asked_owners[place] == owner) {
+            known = some(self.owners_box[place])
+        }
+    }
+
+    var layouts = layout.new(self.store)
+
+    if (known == none) {
+        var any = false
+
+        match (self.store.kind_of(owner)) {
+            record_of(place) => {
+                for (one in self.store.fields_of(owner)) {
+                    if (layouts.part_of(owner, one.field_type).is_boxed) {
+                        any = true
+                    }
+                }
+            },
+            else => {
+                for (one in layouts.payloads_of(owner)) {
+                    if (layouts.part_of(owner, one).is_boxed) {
+                        any = true
+                    }
+                }
+            }
+        }
+
+        self.asked_owners.push(owner)
+        self.owners_box.push(any)
+        known = some(any)
+    }
+
+    if (known != some(true)) return false
+
+    layouts.part_of(owner, part).is_boxed
+}
+
+/** Reads a field of a record into a temporary of the field's type. */
+const read_field (var self: lowerer) = (
+    target: temporary,
+    source: operand,
+    owner: type_id,
+    place: u32
+) {
+    let field_type = self.store.fields_of(owner)[place].field_type
+
+    // A field that holds its own record is read from the block the record says it is in.
+    if (self.is_boxed(owner, field_type)) {
+        let cell = self.new_temporary(self.store.add(type_kind.pointer(field_type)))
+
+        self.add(instruction.field({target = cell, source, owner, place}))
+        self.add(instruction.load({target, source = operand.held(cell)}))
+
+        return
+    }
+
+    self.add(instruction.field({target, source, owner, place}))
+}
+
+/** Puts a value in a field of the record a temporary holds. */
+const write_field (var self: lowerer) = (
+    target: temporary,
+    owner: type_id,
+    place: u32,
+    value: operand
+) {
+    let field_type = self.store.fields_of(owner)[place].field_type
+    var held = value
+
+    // A field that holds its own record is put in a block of its own. The block is
+    // a new one each time, so that a copy of the record keeps what it had.
+    if (self.is_boxed(owner, field_type)) {
+        held = self.cell_of(self.typed(value, field_type), field_type)
+    }
+
+    self.add(instruction.set_field({target, owner, place, value = held}))
 }
 
 /**
@@ -2157,6 +2271,83 @@ const lower_tag_pattern (var self: lowerer) = (
     }
 }
 
+/**
+ * Matches an array against a pattern that takes its items in order. An item of a
+ * fixed array is read as it is. One of any other array is read as an option, which
+ * is `none` when the array is too short to have it.
+ */
+const lower_array_pattern (var self: lowerer) = (
+    items: node_range,
+    subject: operand,
+    owner: type_id,
+    element: type_id,
+    on_fail: ?block_id
+) {
+    let is_fixed = match (self.store.kind_of(owner)) {
+        fixed_array(parts) => true,
+        else => false
+    }
+
+    let written = self.tree.children(items)
+
+    for (place in 0..written.len()) {
+        let index = operand.whole({magnitude = @cast(place), is_negative = false})
+
+        if (is_fixed) {
+            let item = self.new_temporary(element)
+
+            self.add(instruction.load({
+                target = item,
+                source = self.item_address(subject, index, element)
+            }))
+
+            self.lower_pattern(written[place], operand.held(item), element, on_fail)
+
+            continue
+        }
+
+        let option_type = self.store.add(type_kind.option(element))
+        let taken = self.new_temporary(option_type)
+        let is_there = self.new_temporary(types.bool_type)
+        let there = self.new_block()
+        let missing = self.new_block()
+        let done = self.new_block()
+
+        self.add(instruction.binary({
+            target = is_there,
+            operation = binary_operation.less,
+            mode = overflow.checked,
+            left = index,
+            right = self.length_of(subject)
+        }))
+
+        self.leave(instruction.branch({
+            condition = operand.held(is_there),
+            then = there,
+            otherwise = missing
+        }))
+
+        self.start(there)
+
+        let item = self.new_temporary(element)
+
+        self.add(instruction.load({
+            target = item,
+            source = self.item_address(subject, index, element)
+        }))
+
+        self.assign(taken, self.make(option_type, 1, operand.held(item)))
+        self.leave(instruction.jump(done))
+
+        self.start(missing)
+        self.assign(taken, self.make(option_type, 0, operand.nothing))
+        self.leave(instruction.jump(done))
+
+        self.start(done)
+        self.lower_pattern(written[place], operand.held(taken), option_type, on_fail)
+    }
+}
+
 /** Matches a record against a pattern that takes its fields by name. */
 const lower_record_pattern (var self: lowerer) = (
     id: node_id,
@@ -2165,6 +2356,12 @@ const lower_record_pattern (var self: lowerer) = (
     owner: type_id,
     on_fail: ?block_id
 ) {
+    if (some(element) = self.element_of(owner)) {
+        self.lower_array_pattern(items, subject, owner, element, on_fail)
+
+        return
+    }
+
     for (one in self.tree.children(items)) {
         // `name` binds the field of that name; `name as pattern` matches the field
         // against the pattern.
@@ -2206,7 +2403,7 @@ const lower_record_pattern (var self: lowerer) = (
         let field_type = self.store.fields_of(owner)[place].field_type
         let target = self.new_temporary(field_type)
 
-        self.add(instruction.field({target, source = subject, owner, place}))
+        self.read_field(target, subject, owner, place)
 
         if (inner == one) {
             // The name is the field's own, so it is bound to what was just read.
@@ -2630,8 +2827,13 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
                 none => return self.not_handled(id)
             }
 
-            let source = self.lower_address(parts.target)
             let field_type = self.store.fields_of(owner)[place].field_type
+
+            // A field kept in a heap block is shared by every copy of its record, so
+            // changing it where it is would change them all.
+            if (self.is_boxed(owner, field_type)) return self.not_handled(id)
+
+            let source = self.lower_address(parts.target)
             let target = self.new_temporary(self.store.add(type_kind.pointer(field_type)))
 
             self.add(instruction.field_address({target, source, owner, place}))
@@ -2827,7 +3029,7 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
 
     let source = self.lower(target)
 
-    self.add(instruction.field({target = made, source, owner, place}))
+    self.read_field(made, source, owner, place)
 
     operand.held(made)
 }
@@ -2871,7 +3073,7 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
 
         let value = self.lower(parts.value)
 
-        self.add(instruction.set_field({target, owner, place, value}))
+        self.write_field(target, owner, place, value)
         is_given[place] = true
     }
 
@@ -2889,7 +3091,7 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
         let value = self.lower(initial)
 
         self.enter(here)
-        self.add(instruction.set_field({target, owner, place = @cast(place), value}))
+        self.write_field(target, owner, @cast(place), value)
     }
 
     operand.held(target)
@@ -2910,6 +3112,9 @@ const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): ope
 
     let from = self.node_types[value]
     let to = self.found_types[id]
+
+    if (self.is_backed(from)) return self.lower_tag_number(value, from, to)
+    if (self.is_backed(to)) return self.lower_number_tag(value, to)
 
     if (not self.is_scalar(from) or not self.is_scalar(to)) return self.not_handled(id)
     if (from == types.bool_type or to == types.bool_type) return self.not_handled(id)
@@ -2939,6 +3144,107 @@ const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): ope
     let target = self.new_temporary(to)
 
     self.add(instruction.convert({target, operation, source}))
+
+    operand.held(target)
+}
+
+/** Whether a type is a variant that gives its tags values, which a cast converts. */
+const is_backed (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        variant_of(place) => self.store.variants[place].backing != none,
+        else => false
+    }
+}
+
+/** A whole number that is written out, as an operand. */
+const whole_value = (value: i64): operand {
+    let magnitude: u64 = if (value < 0) @cast(0 - value) else @cast(value)
+
+    operand.whole({magnitude, is_negative = value < 0})
+}
+
+/**
+ * Lowers a cast of a variant to the number its tag is given. A value is stored as
+ * which tag it has, so each tag in turn is asked about, and the last one is what
+ * is left.
+ */
+const lower_tag_number (var self: lowerer) = (
+    value: node_id,
+    owner: type_id,
+    to: type_id
+): operand {
+    let tags = self.store.tags_of(owner)
+    let source = self.lower(value)
+    let target = self.new_temporary(to)
+    let done = self.new_block()
+
+    for (place in 0..tags.len()) {
+        if (place + 1 < tags.len()) {
+            let next = self.new_block()
+            let found = self.new_block()
+
+            self.leave(instruction.branch({
+                condition = self.has_tag(source, @cast(place), true),
+                then = found,
+                otherwise = next
+            }))
+
+            self.start(found)
+            self.assign(target, whole_value(tags[place].value))
+            self.leave(instruction.jump(done))
+            self.start(next)
+        } else {
+            self.assign(target, whole_value(tags[place].value))
+            self.leave(instruction.jump(done))
+        }
+    }
+
+    self.start(done)
+
+    operand.held(target)
+}
+
+/**
+ * Lowers a cast of a number to a variant that gives its tags values: the tag with
+ * that value, or a panic when no tag has it.
+ */
+const lower_number_tag (var self: lowerer) = (value: node_id, owner: type_id): operand {
+    let tags = self.store.tags_of(owner)
+    let number_type = self.node_types[value]
+    let source = self.lower(value)
+    let target = self.new_temporary(owner)
+    let done = self.new_block()
+
+    for (place in 0..tags.len()) {
+        let next = self.new_block()
+        let found = self.new_block()
+        let answer = self.new_temporary(types.bool_type)
+
+        self.add(instruction.binary({
+            target = answer,
+            operation = binary_operation.equal,
+            mode = overflow.checked,
+            left = self.typed(source, number_type),
+            right = whole_value(tags[place].value)
+        }))
+
+        self.leave(instruction.branch({
+            condition = operand.held(answer),
+            then = found,
+            otherwise = next
+        }))
+        self.start(found)
+        self.assign(target, self.make(owner, @cast(place), operand.nothing))
+        self.leave(instruction.jump(done))
+        self.start(next)
+    }
+
+    let name = self.store.print(owner)
+
+    let message = self.text_value("a number that no tag of {name} has was cast to it")
+
+    self.leave(instruction.panic(message))
+    self.start(done)
 
     operand.held(target)
 }
@@ -3099,8 +3405,17 @@ const lower_binary (var self: lowerer) = (
             return operand.held(answer)
         }
 
-        // Anything else is compared part by part, by the runtime.
-        let given: [..]operand = {self.lower(left), self.lower(right)}
+        // Anything else is compared part by part, by the runtime, which cannot name
+        // the type of what is compared: each value goes in a box that says.
+        let any_value = self.store.add(type_kind.anything)
+        let first = self.typed(self.lower(left), left_type)
+        let second = self.typed(self.lower(right), right_type)
+
+        let given: [..]operand = {
+            self.call_runtime("box", {first}, any_value),
+            self.call_runtime("box", {second}, any_value)
+        }
+
         let same = self.call_runtime("equal", given, types.bool_type)
 
         return if (kind == token_kind.equal_equal) same else self.inverted(same)
@@ -4177,7 +4492,7 @@ const put (var self: lowerer) = (target: node_id, value: operand) {
                 else => return
             }
 
-            self.add(instruction.set_field({target = holder, owner, place, value}))
+            self.write_field(holder, owner, place, value)
 
             // A local is changed where it is; anything else is put back.
             match (self.tree.nodes[parts.target]) {
@@ -5312,21 +5627,23 @@ test "strings are matched, and variants compared, by what they hold" {
         lowered(source),
         "function f(t0: string, t1: shape, t2: shape): int\n" +
             "block0:\n" +
-            "    t3 = call runtime.equal(t1, t2)\n" +
-            "    branch t3, block1, block2\n" +
+            "    t3 = call runtime.box(t1)\n" +
+            "    t4 = call runtime.box(t2)\n" +
+            "    t5 = call runtime.equal(t3, t4)\n" +
+            "    branch t5, block1, block2\n" +
             "block1:\n" +
             "    return 9\n" +
             "block2:\n" +
-            "    t5 = string \"let\"\n" +
-            "    t6 = call runtime.string_equal(t0, t5)\n" +
-            "    branch t6, block5, block4\n" +
+            "    t7 = string \"let\"\n" +
+            "    t8 = call runtime.string_equal(t0, t7)\n" +
+            "    branch t8, block5, block4\n" +
             "block3:\n" +
-            "    return t4\n" +
+            "    return t6\n" +
             "block4:\n" +
-            "    t4 = constant 0\n" +
+            "    t6 = constant 0\n" +
             "    jump block3\n" +
             "block5:\n" +
-            "    t4 = constant 1\n" +
+            "    t6 = constant 1\n" +
             "    jump block3\n" +
             "\n" +
             "function g(t0: color, t1: color): bool\n" +
