@@ -1,0 +1,200 @@
+/*!
+ * What `rukaup` knows of releases without reaching for one: how a version is
+ * written and which of two is newer, what a release's files are called and where
+ * they are published, and how the answers it fetches are read.
+ *
+ * Nothing here fetches or writes anything, so all of it is tested as it is.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = @import("std")
+
+/** A version of the toolchain: `0.1.0` is major 0, minor 1 and patch 0. */
+const version = record {
+    major: int,
+    minor: int,
+    patch: int
+}
+
+/** The machines a toolchain is published for. There is one so far. */
+const platform = "aarch64-macos"
+
+/** Where the newest release is described, as JSON that holds its tag. */
+const latest_address = "https://api.github.com/repos/ruka-lang/ruka/releases/latest"
+
+/** Where the files of every release are, each release under its tag. */
+const downloads_address = "https://github.com/ruka-lang/ruka/releases/download"
+
+/** The whole number a text of digits is, or `none` when it is anything else. */
+const number_of = (text: string): ?int {
+    if (text.len() == 0 or text.len() > 9) return none
+
+    var value: int = 0
+
+    for (place in 0..text.len()) {
+        let byte = text[place]
+
+        if (byte < '0' or byte > '9') return none
+
+        let digit: int = byte - '0'
+
+        value = value * 10 + digit
+    }
+
+    some(value)
+}
+
+/**
+ * The version a text names, or `none` when it is not three numbers with dots
+ * between. A `v` before the numbers is allowed, since a release's tag has one.
+ */
+const parse = (text: string): ?version {
+    let numbers = if (text.len() > 0 and text[0] == 'v') text[1..text.len()] else text
+    var parts: [..]int = {}
+    var start = 0
+
+    for (place in 0..numbers.len() + 1) {
+        if (place < numbers.len() and numbers[place] != '.') continue
+
+        parts.push(number_of(numbers[start..place])?)
+        start = place + 1
+    }
+
+    if (parts.len() != 3) return none
+
+    some({major = parts[0], minor = parts[1], patch = parts[2]})
+}
+
+/** A version as it is written: `0.1.0`. */
+const show = (found: version): string {
+    "{found.major}.{found.minor}.{found.patch}"
+}
+
+/** Whether one version is newer than another. */
+const is_newer = (one: version, other: version): bool {
+    if (one.major != other.major) return one.major > other.major
+    if (one.minor != other.minor) return one.minor > other.minor
+
+    one.patch > other.patch
+}
+
+/** The name of the file that holds a version's toolchain. */
+const archive_name = (found: version): string {
+    "ruka-{show(found)}-{platform}.tar.gz"
+}
+
+/** Where a file of a version's release is fetched from, below `downloads`. */
+const address_of = (downloads: string, found: version, file: string): string {
+    "{downloads}/v{show(found)}/{file}"
+}
+
+/**
+ * The version the description of the newest release names, or why it names none.
+ * The description is what GitHub gives for a release: an object whose `tag_name`
+ * is the release's tag.
+ */
+const newest_in = (description: string): version!string {
+    let found = std.json.decode(description) catch (why) {
+        return err("the description of the newest release is not JSON: {why.message}")
+    }
+
+    let tag = match (found.get("tag_name")) {
+        some(held) => match (held) {
+            text(name) => name,
+            else => return err("the description of the newest release has no tag")
+        },
+        none => return err("the description of the newest release has no tag")
+    }
+
+    match (parse(tag)) {
+        some(named) => ok(named),
+        none => err("the newest release is tagged {tag}, which is not a version")
+    }
+}
+
+/**
+ * The SHA-256 a checksum file gives: the 64 hex digits it starts with, in lower
+ * case, which is how `shasum` writes one. `none` when it starts with anything else.
+ */
+const checksum_in = (text: string): ?string {
+    if (text.len() < 64) return none
+
+    for (place in 0..64) {
+        let byte = text[place]
+        let is_digit = (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')
+
+        if (not is_digit) return none
+    }
+
+    some(text[0..64])
+}
+
+test "a version is three numbers with dots between, with or without a v" {
+    std.check.equal(parse("0.1.0"), some({major = 0, minor = 1, patch = 0}))?
+    std.check.equal(parse("v12.3.45"), some({major = 12, minor = 3, patch = 45}))?
+    std.check.equal(parse("0.1"), none)?
+    std.check.equal(parse("0.1.0.2"), none)?
+    std.check.equal(parse("0.1.x"), none)?
+    std.check.equal(parse("0..1"), none)?
+    std.check.equal(parse("latest"), none)?
+    std.check.equal(parse(""), none)?
+    std.check.equal(parse("v"), none)?
+    std.check.equal(show({major = 1, minor = 20, patch = 3}), "1.20.3")?
+}
+
+test "a version is newer by its first number that differs" {
+    let low: version = {major = 0, minor = 9, patch = 9}
+    let middle: version = {major = 0, minor = 10, patch = 0}
+    let high: version = {major = 1, minor = 0, patch = 0}
+
+    std.check.equal(is_newer(middle, low), true)?
+    std.check.equal(is_newer(low, middle), false)?
+    std.check.equal(is_newer(high, middle), true)?
+    std.check.equal(is_newer(high, high), false)?
+    std.check.equal(is_newer({major = 1, minor = 0, patch = 1}, high), true)?
+}
+
+test "the files of a release are named by its version and found under its tag" {
+    let found: version = {major = 0, minor = 1, patch = 0}
+
+    std.check.equal(archive_name(found), "ruka-0.1.0-aarch64-macos.tar.gz")?
+
+    std.check.equal(
+        address_of(downloads_address, found, archive_name(found)),
+        "https://github.com/ruka-lang/ruka/releases/download/v0.1.0/" +
+            "ruka-0.1.0-aarch64-macos.tar.gz"
+    )?
+}
+
+test "the newest release is read from its description" {
+    std.check.equal(
+        newest_in("\{\"url\": \"x\", \"tag_name\": \"v0.2.1\", \"draft\": false\}"),
+        ok({major = 0, minor = 2, patch = 1})
+    )?
+
+    std.check.equal(
+        newest_in("\{\"message\": \"Not Found\"\}"),
+        err("the description of the newest release has no tag")
+    )?
+
+    std.check.equal(
+        newest_in("\{\"tag_name\": \"seed-1\"\}"),
+        err("the newest release is tagged seed-1, which is not a version")
+    )?
+
+    std.check.equal(
+        newest_in("<html>"),
+        err("the description of the newest release is not JSON: a value is expected here")
+    )?
+}
+
+test "a checksum file starts with the 64 hex digits of the checksum" {
+    let digits = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    std.check.equal(checksum_in(digits + "  ruka-0.1.0-aarch64-macos.tar.gz\n"), some(digits))?
+    std.check.equal(checksum_in(digits), some(digits))?
+    std.check.equal(checksum_in("Not Found"), none)?
+    std.check.equal(checksum_in("E3B0" + digits), none)?
+}

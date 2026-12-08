@@ -34,6 +34,7 @@ The language server is part of the same binary, so it is always the same version
 | `ruka add name` | Adds a dependency to the manifest and fetches it. |
 | `ruka remove name` | Takes a dependency out of the manifest. |
 | `ruka lsp` | Runs the language server, speaking to an editor over standard input and output. |
+| `ruka version` | Prints the version of the toolchain, as `ruka 0.1.0`. |
 | `ruka help` | Prints the commands. `ruka` alone does the same. |
 
 - **Command names are whole words.** There is no command to format code.
@@ -53,13 +54,60 @@ bin/
 std/
     root.ruka
     ...
+runtime/
+    root.ruka
 ```
 
 - **The tool finds `std` from its own place:** the `std` folder beside the `bin` folder its binary is in. `@import("std")` is `std/root.ruka` there. Nothing is searched for and nothing is configured.
 - **`std` is a library, and is not in the binary.** It is ordinary Ruka source that a program imports, that a reader can open, and that the language server can jump into.
-- **What the language needs in order to work is in the compiler.** The prelude and the runtime are part of the binary, and no program has to import anything to get them. A program that imports nothing still compiles and runs.
+- **What the language needs in order to work comes with the compiler.** The prelude is part of the binary. The runtime is Ruka source in the `runtime` folder beside `std`, which the tool compiles into every program it builds; it is to be built into the binary. No program has to import anything to get either, and a program that imports nothing still compiles and runs.
 - **A toolchain is one version of both.** The binary and the `std` beside it are released together and are never mixed with those of another version. `std` stays in the same repository as the tool for the same reason.
-- **A separate tool manages toolchains,** as rustup does for Rust: it fetches a toolchain, keeps several versions side by side, picks the one in use, and updates them. It is not designed yet. A release holds only the toolchain folder, so installing one never fetches the repository.
+- **A separate tool manages toolchains:** `rukaup`, described next. A release holds only the toolchain folder, so installing one never fetches the repository.
+
+## The toolchain manager
+
+`rukaup` installs toolchains, keeps several versions side by side, and says which one `ruka` is, as rustup does for Rust. It is a program of its own, written in Ruka in `rukaup/`, and is released with the toolchain.
+
+| Command | Does |
+| --- | --- |
+| `rukaup install [version]` | Fetches a version, or the newest when none is named, checks it against the SHA-256 published with it, and unpacks it. The first version installed becomes the one in use. |
+| `rukaup default <version>` | Makes an installed version the one in use. |
+| `rukaup list` | Shows the installed versions, oldest first, and marks the one in use. |
+| `rukaup update` | Installs the newest version if it is not installed, and makes it the one in use. |
+| `rukaup remove <version>` | Removes an installed version. When it was the one in use, none is until another is chosen. |
+| `rukaup version`, `rukaup help` | Print the version of `rukaup`, and the commands. |
+
+Everything it keeps is under `~/.ruka`, or the folder `RUKA_HOME` names:
+
+```
+bin/
+    rukaup
+toolchains/
+    0.1.0/          a toolchain: bin/ruka, std/ and runtime/
+current             a link to the toolchain in use
+default             the version in use, as text
+```
+
+- **One version is in use for the user.** `current` is a link to its toolchain, and `current/bin` is on the `PATH`, so `ruka` is that toolchain's and finds the `std` beside it as any `ruka` does. The link is written from the folder it is in, so the folder may be moved. A version for one package is not chosen yet: that waits for packages.
+- **Only versions are released.** There is no nightly. A version is three numbers, as in `0.1.0`, and `rukaup` takes it with or without a `v`.
+- **It fetches with `curl` and unpacks with `tar`,** which every Mac has, since `std` has no networking. The newest version is read from GitHub's description of the latest release, with `std.json`.
+- **A toolchain that does not match its checksum is not installed,** and a step that fails leaves nothing behind.
+- **`RUKAUP_LATEST` and `RUKAUP_DOWNLOADS`** name other addresses to fetch from: a copy of the releases kept elsewhere, or a folder of them as `file://` addresses, which is how `rukaup` is tried without the network.
+
+### Releases
+
+The version is in `src/version.ruka`, and nowhere else. A release is a GitHub release of the repository tagged with the version and a `v`, as in `v0.1.0`, that holds:
+
+| File | Holds |
+| --- | --- |
+| `ruka-0.1.0-aarch64-macos.tar.gz` | the toolchain: `bin/ruka`, `std/` and `runtime/`, with no folder above them |
+| `ruka-0.1.0-aarch64-macos.tar.gz.sha256` | its SHA-256, as `shasum` writes one |
+| `rukaup-aarch64-macos` | the toolchain manager |
+
+- **`scripts/package.sh`** packs these into `dist/` from the `bin/ruka` that was built.
+- **`scripts/check-release.sh`** has `rukaup` install what was packed into a folder of its own, builds and runs a program with the `ruka` it installed, and removes it again. The pull request check runs both.
+- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tool is built from the seed and tested, the tag is checked against `src/version.ruka`, and the three files are published.
+- **`install.sh`** at the top of the repository is the first install: it fetches `rukaup` from the latest release into `~/.ruka/bin`, and runs `rukaup install`. Running it again fetches a newer `rukaup`; `rukaup` does not update itself yet.
 
 ## Packages
 
@@ -157,7 +205,9 @@ The server is tested by giving `handle` whole messages as text. No test starts a
 ## Repository layout
 
 ```
-scripts/        the script that builds the tool from the tool
+install.sh      the first install: fetches rukaup, which installs a toolchain
+scripts/        the scripts that build the tool from the tool, and pack a release
+rukaup/         the toolchain manager, in Ruka
 src/            the tool, in Ruka
     main.ruka   the command line
     compiler/
@@ -292,6 +342,9 @@ The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordina
 | `host.read(handle, count)` | the next `count` bytes of a handle, such as standard input (0), as a `[..]u8`; fewer only when there are no more |
 | `host.read_line(handle)` | the next line of a handle without the `\n` or `\r\n` that ends it, or `none` at the end. It reads a byte at a time, so nothing after the line is taken. `std.console.input.read_line()` and `read_bytes(count)` are over these two. |
 | `host.in_copy(work)` | runs a function in a copy of the program (`fork`), waits for the copy, and gives its exit code, or 128 and the signal that ended it; or an `err` holding the reason. Nothing the copy changes is seen by the program, and what it used goes back to the system when it ends. |
+| `host.remove(path)` | removes a file, a link, or a folder that holds nothing; `ok(void)`, or an `err` holding the reason |
+| `host.link(target, path)` | makes a symbolic link at `path` to `target`; `ok(void)`, or an `err` holding the reason |
+| `host.variable(name)` | a variable of the environment (`getenv`), or `none` |
 | `host.arguments()` | the program's arguments |
 | `host.path()` | the full path of the program's own binary, which is how the tool finds `std` beside it |
 | `host.exit(code)` | ends the program |

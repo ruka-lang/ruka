@@ -1,0 +1,44 @@
+name: Release
+
+# A release is made by pushing a tag that is the version in src/version.ruka
+# with a v before it, as in v0.1.0.
+on:
+  push:
+    tags: [ "v[0-9]+.[0-9]+.[0-9]+" ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The tool's own backend makes programs for aarch64 macOS, so it is built and
+    # run on an Apple silicon runner.
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Check that the tag is the version
+      run: |
+        version=$(sed -n 's/^const number = "\(.*\)"$/\1/p' src/version.ruka)
+
+        if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          echo "the tag is $GITHUB_REF_NAME, and src/version.ruka says $version" >&2
+          exit 1
+        fi
+
+    - name: Build
+      run: scripts/build.sh
+
+    - name: Test
+      run: bin/ruka test
+
+    - name: Pack
+      run: scripts/package.sh
+
+    - name: Check that what was packed installs
+      run: scripts/check-release.sh
+
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release create "$GITHUB_REF_NAME" dist/* --title "Ruka ${GITHUB_REF_NAME#v}" --generate-notes
