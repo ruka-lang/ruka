@@ -141,6 +141,14 @@ const code = variant {
         size: u64,
         is_signed: bool
     },
+    /**
+     * The address of a function of the program, which is encoded with how far on
+     * from this instruction the function is. It reaches a megabyte either way.
+     */
+    function_address: record {
+        target: register,
+        name: string
+    },
     /** The address `offset` bytes above the one in `base`. */
     address: record {
         target: register,
@@ -345,6 +353,7 @@ const print = (found: code): string {
         },
         address(parts) =>
             "add x{parts.target}, {print_base(parts.base)}, {print_amount(parts.offset)}",
+        function_address(parts) => "adr x{parts.target}, {parts.name}",
         outside_page(parts) => "adrp x{parts.target}, {parts.name}@GOTPAGE",
         outside_address(parts) =>
             "ldr x{parts.target}, [x{parts.target}, {parts.name}@GOTPAGEOFF]",
@@ -558,6 +567,13 @@ const encode = (found: code, distance: int): u32 {
                 else 0x39000000
 
             base | (offset << 10) | (to << 5) | source
+        },
+        // The distance is in instructions, each four bytes, so its two low bits,
+        // which have a place of their own in the instruction, are zero.
+        function_address(parts) => {
+            let target: u32 = parts.target
+
+            0x10000000 | (distance_bits(distance, 19) << 5) | target
         },
         text_page(parts) => {
             let target: u32 = parts.target
@@ -906,4 +922,12 @@ test "an amount past what one instruction reaches is given in units of 4096" {
 
     std.check.equal(print(far_slot), "add x17, sp, #1, lsl #12")?
     std.check.equal(print(room), "sub sp, sp, #2, lsl #12")?
+}
+
+test "the address of a function is counted from the instruction that takes it" {
+    let found = code.function_address({target = 9, name = "_double"})
+
+    std.check.equal(encode(found, 2), 0x10000049)?
+    std.check.equal(encode(found, -1), 0x10FFFFE9)?
+    std.check.equal(print(found), "adr x9, _double")?
 }

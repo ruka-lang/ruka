@@ -45,6 +45,9 @@ const header_size = 32
 const segment_size = 72
 const section_size = 80
 const fixups_command_size = 16
+
+/** How many instructions on or back the address of a function can be taken from. */
+const address_reach = 262144
 const symbols_command_size = 24
 const dynamic_symbols_command_size = 80
 const loader_command_size = 32
@@ -265,7 +268,20 @@ const lay_out = (
 
         let place: int = found.place
 
-        words[place] = arm.encode(arm.code.call(found.symbol), target - place)
+        if (not found.takes_address) {
+            words[place] = arm.encode(arm.code.call(found.symbol), target - place)
+
+            continue
+        }
+
+        if (target - place >= address_reach or place - target > address_reach) {
+            return err("the address of {found.symbol} is taken too far from it")
+        }
+
+        let register: arm.register = @cast(words[place] & 31)
+        let taken = arm.code.function_address({target = register, name = found.symbol})
+
+        words[place] = arm.encode(taken, target - place)
     }
 
     let entry_place = words.len()

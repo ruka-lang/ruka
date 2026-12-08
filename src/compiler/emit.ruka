@@ -89,7 +89,9 @@ const symbol = record {
  */
 const fixup = record {
     place: u32,
-    symbol: string
+    symbol: string,
+    /** Whether the instruction takes the function's address, and does not call it. */
+    takes_address: bool
 }
 
 /**
@@ -539,6 +541,8 @@ const is_handled (var self: emitter) = (found: type_id): bool {
         type_kind.text => true,
         // What a view shows is elsewhere, and is only ever reached an item at a time.
         view(element) => true,
+        // A function is where its code is; what it takes and gives is its own matter.
+        function(parts) => true,
         fixed_array(parts) => self.is_handled(parts.element),
         record_of(number) => {
             let fields = self.program.types.fields_of(found)
@@ -1016,6 +1020,18 @@ const take_arguments (var self: emitter) = () {
 const array_items: u64 = 0
 const array_length: u64 = 8
 
+/**
+ * How a call reaches its function: by the function's name, through the slot that
+ * holds the address of a function from outside, or through the address a value
+ * holds, which is in the register such calls go through before the arguments are
+ * put in theirs.
+ */
+const reached = variant {
+    by_name,
+    outside,
+    by_value
+}
+
 /** The register a function from outside is called through, which the platform sets aside. */
 const outside_register: register = 16
 
@@ -1027,7 +1043,7 @@ const outside_register: register = 16
 const emit_call (var self: emitter) = (
     target: ?temporary,
     symbol: string,
-    is_outside: bool,
+    how: reached,
     given: type_id,
     arguments: [..]operand
 ) {
@@ -1085,12 +1101,14 @@ const emit_call (var self: emitter) = (
         self.add(code.address({target = result_address, base = to.base, offset = to.offset}))
     }
 
-    if (is_outside) {
-        self.add(code.outside_page({target = outside_register, name = symbol}))
-        self.add(code.outside_address({target = outside_register, name = symbol}))
-        self.add(code.call_register(outside_register))
-    } else {
-        self.add(code.call(symbol))
+    match (how) {
+        reached.by_name => self.add(code.call(symbol)),
+        reached.outside => {
+            self.add(code.outside_page({target = outside_register, name = symbol}))
+            self.add(code.outside_address({target = outside_register, name = symbol}))
+            self.add(code.call_register(outside_register))
+        },
+        reached.by_value => self.add(code.call_register(outside_register))
     }
 
     let kept = match (target) {
@@ -1618,7 +1636,7 @@ const emit_runtime_call (var self: emitter) = (
         self.emit_call(
             target,
             self.symbol_of(callee),
-            false,
+            reached.by_name,
             self.program.functions[callee].result,
             arguments
         )
@@ -1810,23 +1828,42 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         call(parts) => self.emit_call(
             parts.target,
             self.symbol_of(parts.callee),
-            false,
+            reached.by_name,
             self.program.functions[parts.callee].result,
             parts.arguments
         ),
         // The system's library names a function with an underscore in front.
+        // A function as a value is where its code is, then what it captured, which
+        // is nothing so far.
+        function_value(parts) => {
+            let name = self.symbol_of(parts.callee)
+
+            self.add(code.function_address({target = first, name}))
+            self.store_pair(first, arm.zero, parts.target)
+        },
+        call_value(parts) => {
+            let given = match (parts.target) {
+                some(found) => self.current.temporaries[found],
+                none => types.void_type
+            }
+
+            self.load_word(self.source_of(parts.callee), outside_register)
+            self.emit_call(parts.target, "", reached.by_value, given, parts.arguments)
+        },
         call_outside(parts) => {
             let given = match (parts.target) {
                 some(found) => self.current.temporaries[found],
                 none => types.void_type
             }
 
-            self.emit_call(parts.target, "_" + parts.name, true, given, parts.arguments)
+            self.emit_call(parts.target, "_" + parts.name, reached.outside, given, parts.arguments)
         },
         // The runtime prints the message and does not come back.
         panic(message) => match (self.runtime_function("panic")) {
             some(callee) => {
-                self.emit_call(none, self.symbol_of(callee), false, types.void_type, {message})
+                let gives = types.void_type
+
+                self.emit_call(none, self.symbol_of(callee), reached.by_name, gives, {message})
                 self.add(code.trap)
             },
             none => self.add(code.jump(self.panic_target()))
@@ -2235,7 +2272,20 @@ const assemble (self: t) = (): image {
                 jump_if(parts) => places[parts.target] - place,
                 jump_on_zero(parts) => places[parts.target] - place,
                 call(wanted) => {
-                    fixups.push({place = @cast(start + place), symbol = wanted})
+                    fixups.push({
+                        place = @cast(start + place),
+                        symbol = wanted,
+                        takes_address = false
+                    })
+
+                    0
+                },
+                function_address(parts) => {
+                    fixups.push({
+                        place = @cast(start + place),
+                        symbol = parts.name,
+                        takes_address = true
+                    })
 
                     0
                 },
@@ -4006,5 +4056,64 @@ test "a value far from the stack pointer is reached in two steps" {
             "    ret\n" +
             "L4:\n" +
             "    brk #1"
+    )?
+}
+
+test "a function as a value is the address of its code, and is called through it" {
+    let source =
+        |"
+        | const double = (n: int): int \{
+        |     n * 2
+        | \}
+        |
+        | const apply = (action: (int) -> int, n: int): int \{
+        |     action(n)
+        | \}
+        |
+        | const main = (): int \{
+        |     apply(double, 21)
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    let found = program(made.program)
+
+    std.check.equal(found.errors.len(), 0)?
+
+    std.check.equal(
+        print_routine(found.routines[1]) + "\n" + print_routine(found.routines[2]),
+        "_apply:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
+            "    str x2, [sp, #16]\n" +
+            "L0:\n" +
+            "    ldr x16, [sp]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    blr x16\n" +
+            "    str x0, [sp, #24]\n" +
+            "    ldr x0, [sp, #24]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "_main:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "L0:\n" +
+            "    adr x9, _double\n" +
+            "    str x9, [sp]\n" +
+            "    str xzr, [sp, #8]\n" +
+            "    ldr x0, [sp]\n" +
+            "    ldr x1, [sp, #8]\n" +
+            "    movz x2, #21\n" +
+            "    bl _apply\n" +
+            "    str x0, [sp, #16]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
     )?
 }
