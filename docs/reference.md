@@ -58,7 +58,7 @@ The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u12
 
 The prelude is everything the compiler provides. It is available in every file without an import.
 
-- Prelude **types** are ordinary reserved names: `int`, `string`, `ref`, `task`. Their constructors (`some`, `none`, `ok`, `err`, `ref(value)`) are part of those types and are also written bare.
+- Prelude **types** are ordinary reserved names: `int`, `string`, `ref`, `task`. The constructors of options and results (`some`, `none`, `ok`, `err`) are tags of those types and are also written bare.
 - Prelude **functions and values** are written with a leading `@`: `@println`, `@import`, `@cast`. No user declaration can begin with `@`, so prelude functions never collide with user names.
 
 Where it makes sense, a prelude function takes its type argument from the result location.
@@ -180,7 +180,7 @@ let avogadro = 6.022e23
 let tiny = 1e-9
 ```
 
-An integer literal with no other context is an `int`; a float literal is a `float`. A literal adapts to its result location when its value fits exactly: `1` in a float location becomes `1.0`, while `1.5` in an integer location or `300` in a `u8` location is an error. The same applies to compile-time-known constants.
+An integer literal with no other context is an `int`; a float literal is a `float`. A literal adapts to its result location when its value fits exactly: `1` in a float location becomes `1.0`, while `1.5` in an integer location or `300` in a `u8` location is an error. The same applies to compile-time-known constants: a `const` with no type written whose value is a whole number, made of numbers that are written out and other such constants, is used as that number written where its name is. `const step = 2 * 3` is 6 as a `u8` beside a `u8` and 6.0 beside a float. Writing the type, as in `const step: int = 6`, pins it. A constant with a fraction adapts the same way between the float types: `const half = 0.5` is worked out as an `f64` and is the nearest `f32` where an `f32` is wanted.
 
 ### Characters
 
@@ -253,9 +253,12 @@ Braces also delimit [blocks](#blocks). Which one a `{` starts is decided by wher
 | Floats | `f32 f64`, `float` (always `f64`) |
 | Other primitives | `bool`, `rune`, `string`, `void`, `never`, `type` |
 | Arrays | `[..]T` (dynamic), `[N]T` (fixed), `[]T` (view) |
-| Prelude generics | `?T` (option), `!T` / `T!E` (result), `ref(T)`, `range(T)`, `task(T)` |
+| Options and results | `?T` (option), `!T` / `T!E` (result) |
+| Shared references | `ref(T)` |
+| Ranges | `range(T)` |
+| Tasks | `task(T)` |
 
-Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time is written with the prelude functions `@uint(width)` and `@int(width)`: `@uint(8)` is `u8`, and `@int(n + 1)` is a signed integer one bit wider than `n`.
+Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time, from numbers that are written out and names declared with `const`, is written with the prelude functions `@uint(width)` and `@int(width)`: `@uint(8)` is `u8`, and `@int(n + 1)` is a signed integer one bit wider than `n`.
 
 From the developer's point of view every prelude type is an ordinary record or variant with methods defined in the [prelude](#prelude-and-std). Operators, equality, interpolation, iteration, and casts on prelude types go through the same [interfaces](#interfaces) as user types.
 
@@ -473,7 +476,7 @@ For a mutable local copy, shadow the parameter: `var p = p`.
 
 ### Shared references
 
-`ref(T)` is a garbage-collected, never-null handle to a shared value, created with `ref(value)`. Field access and method calls go through it automatically. Use it when two places must see the same mutable value.
+`ref(T)` is a garbage-collected, never-null handle to a shared value, created with `ref(value)`. Field access and method calls go through it automatically. Use it when two places must see the same mutable value. Changing the value through a handle needs the name that holds the handle to be a `var`, as changing anything through a name does. A `ref` is shown as `ref(…)` around its value, and two are `==` when they are handles to the same value.
 
 ```ruka
 var shared = ref(point {x = 0.0, y = 0.0})

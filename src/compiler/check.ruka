@@ -76,7 +76,19 @@ const declaration = record {
      * The name it has in the value it was taken out of, which is its own unless the
      * pattern gives it another: `start_limit` for `start` in `\{start_limit as start\}`.
      */
-    part: name_id
+    part: name_id,
+    /**
+     * For a `const` with no type written whose value is a whole number made of
+     * numbers that are written out: that number. A use of the name is then a
+     * number written there, and takes its type from where it goes.
+     */
+    folded: ?i64 = none,
+    /**
+     * Whether it is a `const` with no type written whose value is a number with a
+     * fraction, made of numbers that are written out. A use of the name is then a
+     * number with a fraction written there, and is an `f32` where one is wanted.
+     */
+    is_fraction: bool = false
 }
 
 /**
@@ -131,7 +143,9 @@ const pending_literal = record {
     blame: node_id,
     literal: token_id,
     is_negative: bool,
-    literal_type: type_id
+    literal_type: type_id,
+    /** The number, when it is a constant's and not one that is written at `literal`. */
+    known: ?i64 = none
 }
 
 /** What checking a file gives. Every table is filled even when there are errors. */
@@ -687,6 +701,10 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         },
         meta(inner) => match (right_kind) {
             meta(other) => self.unify(inner, other),
+            else => false
+        },
+        reference(target) => match (right_kind) {
+            reference(other) => self.unify(target, other),
             else => false
         },
         else => false
@@ -1418,6 +1436,12 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     self.settle(variables_before, literals_before)
 
+    // A constant with no type written that is a whole number is used as one written.
+    if (parts.declared_type == none and not self.declarations[id].is_mutable) {
+        self.declarations[id].folded = self.fold(parts.value)
+        self.declarations[id].is_fraction = self.is_written_fraction(parts.value)
+    }
+
     if (self.declarations[id].is_mutable and not self.is_known(parts.value)) {
         self.fail_with_help(
             parts.value,
@@ -1574,21 +1598,38 @@ const range_help (self: checker) = (id: type_id, bits: u16, is_signed: bool): ?s
 /** Checks that a number that was written fits the type it turned out to have. */
 const check_fit (var self: checker) = (written: pending_literal) {
     let target = self.resolve(written.literal_type)
-    let text = self.text_of(written.literal)
-    let shown = if (written.is_negative) "-" + text else text
+    var is_negative = written.is_negative
+    var shown = ""
+    var value: u64 = 0
 
-    let value = match (literal_value(text)) {
-        some(found) => found,
+    match (written.known) {
+        // A constant is shown by its name and what it is.
+        some(found) => {
+            let place = self.tree.spans[written.blame]
+
+            is_negative = found < 0
+            value = if (found < 0) @cast(0 - found) else @cast(found)
+            shown = "{self.tree.source[place.start..place.end]}, which is {found},"
+        },
         none => {
-            self.fail(written.blame, "{shown} is too large to be written as a number")
+            let text = self.text_of(written.literal)
 
-            return
+            shown = if (is_negative) "-" + text else text
+
+            value = match (literal_value(text)) {
+                some(found) => found,
+                none => {
+                    self.fail(written.blame, "{shown} is too large to be written as a number")
+
+                    return
+                }
+            }
         }
     }
 
     match (self.store.kind_of(target)) {
         integer(parts) => {
-            if (fits_integer(value, written.is_negative, parts.bits, parts.is_signed)) return
+            if (fits_integer(value, is_negative, parts.bits, parts.is_signed)) return
 
             let message = "{shown} does not fit in {self.store.describe(target)}"
 
@@ -1797,7 +1838,27 @@ const check_name (var self: checker) = (
         self.references[id] = some(found)
         self.note_capture(found)
 
-        return self.type_of_declaration(id, found)
+        let declared = self.type_of_declaration(id, found)
+
+        // A constant that is a whole number is a number written here.
+        if (some(value) = self.declarations[found].folded) {
+            let literal_type = self.fresh(binding.any_number, none)
+
+            self.literals.push({
+                blame = id,
+                literal,
+                is_negative = value < 0,
+                literal_type,
+                known = some(value)
+            })
+
+            return literal_type
+        }
+
+        // One that is a number with a fraction is of whichever float type is wanted.
+        if (self.declarations[found].is_fraction) return self.fresh(binding.any_fraction, none)
+
+        return declared
     }
 
     // `void` is the empty type and also its only value.
@@ -2285,6 +2346,8 @@ const check_call (var self: checker) = (
                 if (text == "some" or text == "ok" or text == "err") {
                     return self.check_constructor(id, text, given, wanted)
                 }
+
+                if (text == "ref") return self.check_reference(id, given, wanted)
 
                 if (some(made) = self.check_tag_call(id, text, given, wanted)) return made
             }
@@ -2785,6 +2848,11 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
 
     let made = self.declare(id, parts.pattern, name, declared_type, keyword == "var", false)
 
+    if (keyword == "const" and parts.declared_type == none) {
+        self.declarations[made].folded = self.fold(parts.value)
+        self.declarations[made].is_fraction = self.is_written_fraction(parts.value)
+    }
+
     self.visible.push(made)
 
     types.void_type
@@ -3214,8 +3282,37 @@ const built_type (var self: checker) = (
     callee: node_id,
     arguments: node_range
 ): type_id {
+    // `ref(t)` is a handle to a value of the type in its parentheses.
+    match (self.tree.nodes[callee]) {
+        named_type(path) => {
+            if (path.names == 1 and self.text_of(path.first) == "ref") {
+                let given = self.tree.children(arguments)
+
+                if (given.len() != 1) {
+                    self.fail(id, "ref takes one type, that of the value it is a handle to")
+
+                    return types.unknown_type
+                }
+
+                let held = self.type_of_value(self.argument_value(given[0]))
+
+                return self.store.add(type_kind.reference(held))
+            }
+        },
+        else => {}
+    }
+
     let found = match (self.tree.nodes[callee]) {
         named_type(path) => self.named_value(callee, path.first, path.names),
+        prelude_name(literal) => {
+            let text = self.text_of(literal)
+
+            if (text == "@uint" or text == "@int") {
+                return self.sized_integer(id, text, self.tree.children(arguments))
+            }
+
+            return self.not_handled(id)
+        },
         else => return self.not_handled(id)
     }
 
@@ -3238,6 +3335,70 @@ const built_type (var self: checker) = (
         type_kind.unknown => types.unknown_type,
         else => self.not_handled(id)
     }
+}
+
+/**
+ * Checks `ref(value)`, which makes a handle to a new copy of the value that every
+ * copy of the handle shares.
+ */
+const check_reference (var self: checker) = (
+    id: node_id,
+    given: []node_id,
+    wanted: expectation
+): type_id {
+    let value = match (self.one_value(id, "ref", given)) {
+        some(found) => found,
+        none => return types.unknown_type
+    }
+
+    // Where a `ref` of a type is wanted, the value is checked as one of that type.
+    let expected = self.wanted_type(wanted) or types.unknown_type
+
+    let inner_wanted = match (self.store.kind_of(self.resolve(expected))) {
+        reference(target) => expectation.exactly(target),
+        else => expectation.anything
+    }
+
+    let held = self.check(value, inner_wanted)
+
+    self.store.add(type_kind.reference(held))
+}
+
+/**
+ * `@uint(width)` or `@int(width)`: the integer type of a width that is worked out
+ * from numbers that are written and constants.
+ */
+const sized_integer (var self: checker) = (id: node_id, text: string, given: []node_id): type_id {
+    if (given.len() != 1) {
+        self.fail(id, "{text} takes one argument, the width in bits")
+
+        return types.unknown_type
+    }
+
+    let width = self.argument_value(given[0])
+
+    self.check(width, expectation.exactly(types.int_type))
+
+    let bits = match (self.fold(width)) {
+        some(found) => found,
+        none => {
+            self.fail_with_help(
+                width,
+                "the width of {text} must be known when the program is built",
+                "make it from numbers that are written out and names declared with const"
+            )
+
+            return types.unknown_type
+        }
+    }
+
+    if (bits < 1 or bits > 128) {
+        self.fail(width, "{text} makes an integer of 1 to 128 bits, and this width is {bits}")
+
+        return types.unknown_type
+    }
+
+    self.store.integer(@cast(bits), text == "@int")
 }
 
 /**
@@ -3702,6 +3863,66 @@ const check_errdefer (var self: checker) = (
     types.void_type
 }
 
+/** The least and the most whole numbers that 64 bits with a sign hold. */
+const lowest_whole: i64 = -0x8000_0000_0000_0000
+const highest_whole: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+/**
+ * What an operator gives for two whole numbers that are known, or `none` when the
+ * answer is not one that 64 bits hold or the operator is not arithmetic.
+ */
+const folded_binary = (symbol: string, left: i64, right: i64): ?i64 {
+    if (symbol == "+") {
+        if (right > 0 and left > highest_whole - right) return none
+        if (right < 0 and left < lowest_whole - right) return none
+
+        return some(left + right)
+    }
+
+    if (symbol == "-") {
+        if (right < 0 and left > highest_whole + right) return none
+        if (right > 0 and left < lowest_whole + right) return none
+
+        return some(left - right)
+    }
+
+    if (symbol == "*") {
+        if (left == 0 or right == 0) return some(0)
+        if (left == lowest_whole or right == lowest_whole) return none
+
+        let size = if (left < 0) 0 - left else left
+        let other = if (right < 0) 0 - right else right
+
+        if (size > highest_whole / other) return none
+
+        return some(left * right)
+    }
+
+    if (symbol == "/" or symbol == "%") {
+        if (right == 0) return none
+        if (left == lowest_whole and right == -1) return none
+
+        return some(if (symbol == "/") left / right else left % right)
+    }
+
+    if (symbol == "**") {
+        if (right < 0) return none
+
+        var answer: i64 = 1
+
+        for (step in 0..right) {
+            // A power this large fits only for 0, 1 and -1, which are not followed.
+            if (step > 64) return none
+
+            answer = folded_binary("*", answer, left)?
+        }
+
+        return some(answer)
+    }
+
+    none
+}
+
 /**
  * The whole numbers one arm of a match handles: those from `from` to `to`, or all
  * of those below or above when it is open at that end.
@@ -3736,6 +3957,92 @@ const written_whole (self: checker) = (id: node_id): ?i64 {
             let inner = self.written_whole(parts.operand)?
 
             some(0 - inner)
+        },
+        else => none
+    }
+}
+
+/**
+ * Whether an expression is a number with a fraction made only of numbers that are
+ * written out, constants that are such numbers, and arithmetic on them. It is an
+ * `f64`, and its value is not worked out here: a use of the constant works it out
+ * as an `f64`, and narrows the answer.
+ */
+const is_written_fraction (var self: checker) = (id: node_id): bool {
+    if (not self.is_written_number(id)) return false
+
+    let found = self.resolve(self.node_types[id])
+
+    // In a function nothing has decided the type yet. It is decided here, so that
+    // a later use of the constant does not make the constant itself an `f32`.
+    match (self.store.kind_of(found)) {
+        variable(number) => {
+            if (self.bindings[number] != binding.any_fraction) return false
+
+            self.bindings[number] = binding.bound(types.float_type)
+
+            return true
+        },
+        else => {}
+    }
+
+    found == types.float_type
+}
+
+/** Whether an expression is made only of written numbers and arithmetic on them. */
+const is_written_number (self: checker) = (id: node_id): bool {
+    match (self.tree.nodes[id]) {
+        integer_literal(literal) => true,
+        float_literal(literal) => true,
+        name(literal) => match (self.references[id]) {
+            some(found) => {
+                self.declarations[found].folded != none or self.declarations[found].is_fraction
+            },
+            none => false
+        },
+        unary(parts) => {
+            self.text_of(parts.operator) == "-" and self.is_written_number(parts.operand)
+        },
+        binary(parts) => {
+            let symbol = self.text_of(parts.operator)
+            let is_arithmetic = symbol == "+" or symbol == "-" or symbol == "*" or symbol == "/"
+
+            is_arithmetic and
+                self.is_written_number(parts.left) and
+                self.is_written_number(parts.right)
+        },
+        else => false
+    }
+}
+
+/**
+ * The whole number an expression is, when it is made only of whole numbers that
+ * are written out, constants that are such numbers, and arithmetic on them. An
+ * answer that 64 bits do not hold, or a division by zero, is not followed here: it
+ * is left to be found when the program runs.
+ */
+const fold (self: checker) = (id: node_id): ?i64 {
+    match (self.tree.nodes[id]) {
+        integer_literal(literal) => self.written_whole(id),
+        name(literal) => {
+            let found = self.references[id]?
+
+            self.declarations[found].folded
+        },
+        unary(parts) => {
+            if (self.text_of(parts.operator) != "-") return none
+
+            let inner = self.fold(parts.operand)?
+
+            if (inner == lowest_whole) return none
+
+            some(0 - inner)
+        },
+        binary(parts) => {
+            let left = self.fold(parts.left)?
+            let right = self.fold(parts.right)?
+
+            folded_binary(self.text_of(parts.operator), left, right)
         },
         else => none
     }
@@ -4737,6 +5044,14 @@ const check_field (var self: checker) = (id: node_id, target: node_id, name: tok
         else => {}
     }
 
+    // A field or a method of a `ref` is that of the value it is a handle to.
+    match (self.store.kind_of(target_type)) {
+        reference(held) => {
+            target_type = self.resolve(held)
+        },
+        else => {}
+    }
+
     match (self.store.kind_of(target_type)) {
         meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
         module(home) => return self.module_member(id, home, text),
@@ -5412,11 +5727,13 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
     if (written == "raw") return self.store.add(type_kind.raw_module)
 
     if (written == "host") {
-        let is_standard = importer.len() > 4 and importer[0..4] == "std:"
+        if (importer == "std:host.ruka") return self.store.add(type_kind.host_module)
 
-        if (is_standard) return self.store.add(type_kind.host_module)
-
-        self.fail(id, "host is the layer under std, and only std imports it")
+        self.fail_with_help(
+            id,
+            "host is what the runtime provides to std, and only std's host.ruka imports it",
+            "the layer under std is std.host"
+        )
 
         return types.unknown_type
     }
@@ -5523,62 +5840,24 @@ const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id
 }
 
 /**
- * A function of `host`, the layer under std that the runtime provides. Its functions
- * are listed in docs/toolchain.md, and are known here by name because nothing
- * declares them in Ruka.
+ * What the runtime provides to `std.host`: the two functions that take a value of
+ * any type, which nothing written in Ruka can name until it has generics. Every
+ * other function of the layer under std is written in `std/host.ruka`.
  */
 const host_member (var self: checker) = (id: node_id, text: string): type_id {
-    let string_type = types.string_type
-    let bytes = self.store.add(type_kind.dynamic_array(self.store.integer(8, false)))
-    let byte_view = self.store.add(type_kind.view(self.store.integer(8, false)))
-    let nothing_or_reason = self.failing_with_reason(types.void_type)
-
-    if (text == "read_text") {
-        return self.store.function({string_type}, self.failing_with_reason(string_type))
-    }
-
-    if (text == "read_bytes") {
-        return self.store.function({string_type}, self.failing_with_reason(bytes))
-    }
-
-    if (text == "write_text") {
-        return self.store.function({string_type, string_type}, nothing_or_reason)
-    }
-
-    if (text == "write_bytes" or text == "write_program") {
-        return self.store.function({string_type, byte_view}, nothing_or_reason)
-    }
-
-    if (text == "make_folder") return self.store.function({string_type}, nothing_or_reason)
-
-    if (text == "list_folder") {
-        let names = self.store.add(type_kind.dynamic_array(string_type))
-
-        return self.store.function({string_type}, self.failing_with_reason(names))
-    }
-
-    if (text == "run_program") {
-        let given = self.store.add(type_kind.view(string_type))
-        let code = self.failing_with_reason(types.int_type)
-
-        return self.store.function({string_type, given}, code)
-    }
-
     if (text == "write") {
         let any_value = self.store.add(type_kind.anything)
 
         return self.store.function({types.int_type, any_value}, types.void_type)
     }
 
-    if (text == "arguments") {
-        return self.store.function({}, self.store.add(type_kind.view(string_type)))
-    }
-
-    if (text == "path") return self.store.function({}, string_type)
-    if (text == "exit") return self.store.function({types.int_type}, types.never_type)
     if (text == "check_equal") return self.store.add(type_kind.equality_check)
 
-    self.fail(id, "host has nothing named {text}")
+    self.fail_with_help(
+        id,
+        "the runtime provides nothing named {text}",
+        "it provides write and check_equal; the rest of the layer is in std/host.ruka"
+    )
 
     types.unknown_type
 }
@@ -6000,7 +6279,7 @@ test "the mistakes of a call" {
         messages(add + "const c = add(1, \"two\")"),
         "expected an int, found a string\n"
     )?
-    std.check.equal(messages("const a = 1\nconst b = a(2)"), "an int cannot be called\n")?
+    std.check.equal(messages("const a = 1\nconst b = a(2)"), "a number cannot be called\n")?
     std.check.equal(messages("const a = missing(2)"), "nothing here is named missing\n")?
 }
 
@@ -7249,58 +7528,70 @@ test "the name catch binds is declared whatever is caught" {
     )?
 }
 
-test "std reaches the host, whose functions the checker knows" {
+test "std's host.ruka reaches what the runtime provides, which the checker knows" {
     let library =
         |"
-        | const host = @import("host")
+        | const provided = @import("host")
         |
-        | const equal = host.check_equal
+        | const equal = provided.check_equal
         |
         | const show = (value) \{
-        |     host.write(1, value)
+        |     provided.write(1, value)
         | \}
         |
-        | const read = (path: string) \{
-        |     host.read_text(path)
-        | \}
-        |
-        | const stop = (code: u8) \{
-        |     host.exit(code)
-        | \}
-        |
-        | const wrong = host.missing
+        | const wrong = provided.read_text
+        |"
+
+    let root =
+        |"
+        | const host = @import("host.ruka")
+        | const provided = @import("host")
         |"
 
     let main =
         |"
         | const std = @import("std")
-        | const host = @import("host")
         |
         | const main = () \{
-        |     std.show(1)
-        |     std.show("text")
+        |     std.host.show(1)
+        |     std.host.show("text")
         | \}
         |
         | test "checks" \{
-        |     std.equal(1 + 1, 2)?
-        |     std.equal("a", 1)?
-        |     std.equal(1)?
+        |     std.host.equal(1 + 1, 2)?
+        |     std.host.equal("a", 1)?
+        |     std.host.equal(1)?
         | \}
         |"
 
-    let checked = check_sources({"main.ruka", main, "std:root.ruka", library})
+    let checked = check_sources({
+        "main.ruka",
+        main,
+        "std:root.ruka",
+        root,
+        "std:host.ruka",
+        library
+    })
 
     std.check.equal(
-        checked[1].print(),
-        "host: host\nequal: (value, value) -> !void\nshow: (any) -> void\nvalue: any\n" +
-            "read: (string) -> string!string\npath: string\nstop: (u8) -> never\ncode: u8\n" +
+        checked[2].print(),
+        "provided: host\n" +
+            "equal: (value, value) -> !void\n" +
+            "show: (any) -> void\n" +
+            "value: any\n" +
             "wrong: unknown"
     )?
-    std.check.equal(messages_of(checked[1]), "host has nothing named missing\n")?
+    std.check.equal(
+        messages_of(checked[2]),
+        "the runtime provides nothing named read_text\n"
+    )?
+    std.check.equal(
+        messages_of(checked[1]),
+        "host is what the runtime provides to std, and only std's host.ruka imports it\n"
+    )?
     std.check.equal(
         messages_of(checked[0]),
-        "host is the layer under std, and only std imports it\n" +
-            "expected a string, found a number\n" +
+        "expected a string, found a number\n" +
             "std.check.equal takes the value found and the value expected\n"
     )?
 }
@@ -8063,6 +8354,108 @@ test "an array is taken apart in order, and a tag has a number of its own" {
     std.check.equal(
         messages("const level = variant(u8) \{low = 1, middle = 0, high\}"),
         "the tags low and high have the same value, 1\n"
+    )?
+}
+
+test "a constant that is a whole number is used as a number written there" {
+    let source =
+        |"
+        | const step = 2 * 3
+        | const wide = step ** 2 - 1
+        |
+        | const f = (byte: u8, ratio: f32): f32 \{
+        |     const bits = 4
+        |     let sum: u8 = byte + step
+        |     let sized: @uint(bits * 2) = 255
+        |     let signed: @int(wide) = -1
+        |
+        |     ratio / step
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        checked(source),
+        "step: int\nwide: int\nf: (u8, f32) -> f32\nbyte: u8\nratio: f32\nbits: int\n" +
+            "sum: u8\nsized: u8\nsigned: i35"
+    )?
+
+    std.check.equal(
+        messages("const large = 100 * 3\nconst f = (): u8 \{\n    large\n\}"),
+        "large, which is 300, does not fit in a u8\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (n: int) \{\n    let a: @uint(n) = 1\n    let b: @int(0) = 0\n\}"),
+        "the width of @uint must be known when the program is built\n" +
+            "@int makes an integer of 1 to 128 bits, and this width is 0\n"
+    )?
+}
+
+test "a ref is a handle whose fields and methods are those of its value" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const twice (self: point) = (): int \{
+        |     self.x * 2
+        | \}
+        |
+        | const f = (given: ref(point)): int \{
+        |     var made = ref(point \{x = 1\})
+        |     let typed: ref(point) = ref(\{x = 2\})
+        |
+        |     made.x = given.x
+        |
+        |     made.twice() + typed.x
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(source + "\nconst g = (place: point): ref(point) \{\n    place\n\}"),
+        "expected a ref(point), found a point\n"
+    )?
+
+    std.check.equal(
+        messages(
+            source +
+                "\nconst g = (): int \{\n    let made = ref(point \{x = 1\})\n\n    made.y\n\}"
+        ),
+        "a point has no field or method named y\n"
+    )?
+}
+
+test "a constant with a fraction is used as a number written there" {
+    let source =
+        |"
+        | const step = 2 * 3
+        | const half = 1.0 / step * 3
+        | const pinned: f64 = 0.5
+        |
+        | const f = (ratio: f32): f32 \{
+        |     const quarter = half / 2
+        |     let wide = half
+        |
+        |     ratio * half + quarter
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        checked(source),
+        "step: int\nhalf: f64\npinned: f64\nf: (f32) -> f32\nratio: f32\nquarter: f64\nwide: f64"
+    )?
+
+    std.check.equal(
+        messages(source + "\nconst g = (ratio: f32): f32 \{\n    ratio * pinned\n\}"),
+        "expected an f32, found an f64\n"
+    )?
+
+    std.check.equal(
+        messages(source + "\nconst g = (count: int): int \{\n    count * half\n\}"),
+        "expected an int, found a number with a fraction\n"
     )?
 }
 
