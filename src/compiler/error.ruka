@@ -6,6 +6,9 @@
  * Created: 2026-12-07
  */
 
+const std = @import("std")
+const position = @import("position.ruka")
+
 /**
  * One mistake in a file's source text. `start` and `length` mark the stretch of text
  * it is about, as byte offsets; the line and column are worked out only when it is
@@ -26,4 +29,156 @@ const new (t) = (message: string, start: int, end: int): t {
         length = @cast(end - start),
         help = none
     }
+}
+
+/** `count` copies of a text, one after another. */
+const repeated = (text: string, count: int): string {
+    var result = ""
+
+    for (step in 0..count) {
+        result = result + text
+    }
+
+    result
+}
+
+/**
+ * The error as it is printed: what is wrong, the file, line and column it is at,
+ * the line of source with the stretch it is about marked beneath, and the fix when
+ * there is one. Lines and columns count from 1, and a column counts characters.
+ *
+ *     error: 300 does not fit in a u8
+ *       --> src/main.ruka:4:21
+ *        |
+ *      4 |     let level: u8 = 300
+ *        |                     ^^^
+ *        |
+ *     help: a u8 holds 0 to 255
+ */
+const show (self) = (path: string, source: position.lines): string {
+    let start: int = self.start
+    let length: int = self.length
+    let line = source.line_of(start)
+    let column = source.columns(start)
+    let number = "{line + 1}"
+    let margin = repeated(" ", number.len() + 1)
+    let written = source.text_of(line)
+
+    // A stretch that runs past its line is marked to the end of the line, and one
+    // with nothing in it, such as the end of the file, with a single mark.
+    let line_start = source.start_of(line)
+    let line_end = source.end_of(line)
+    let from = if (start > line_end) line_end else start
+    let until = if (start + length > line_end) line_end else start + length
+    let marks = source.columns(until) - source.columns(from)
+
+    // A tab before the stretch is kept, so the marks stand under it however wide
+    // a tab is shown.
+    var lead = ""
+
+    for (place in line_start..from) {
+        let byte = source.text[place]
+
+        if (byte == '\t') {
+            lead = lead + "\t"
+        } else if (position.units_of(byte) > 0) {
+            lead = lead + " "
+        }
+    }
+
+    var shown =
+        "error: {self.message}\n" +
+        "{margin}--> {path}:{number}:{column + 1}\n" +
+        "{margin} |\n" +
+        " {number} | {written}\n" +
+        "{margin} | {lead}{repeated("^", if (marks < 1) 1 else marks)}\n"
+
+    if (some(help) = self.help) {
+        shown = shown + "{margin} |\nhelp: {help}\n"
+    }
+
+    shown
+}
+
+test "an error is shown with its line, and the stretch it is about marked" {
+    let source = position.of("const f = () \{\n    let level: u8 = 300\n\}\n")
+    let plain = t.new("300 does not fit in a u8", 35, 38)
+    let helped: t = {
+        message = plain.message,
+        start = 35,
+        length = 3,
+        help = some("a u8 holds 0 to 255")
+    }
+
+    std.check.equal(
+        plain.show("src/main.ruka", source),
+        "error: 300 does not fit in a u8\n" +
+            "  --> src/main.ruka:2:21\n" +
+            "   |\n" +
+            " 2 |     let level: u8 = 300\n" +
+            "   |                     ^^^\n"
+    )?
+
+    std.check.equal(
+        helped.show("src/main.ruka", source),
+        "error: 300 does not fit in a u8\n" +
+            "  --> src/main.ruka:2:21\n" +
+            "   |\n" +
+            " 2 |     let level: u8 = 300\n" +
+            "   |                     ^^^\n" +
+            "   |\n" +
+            "help: a u8 holds 0 to 255\n"
+    )?
+}
+
+test "marks stand under what they mark after a tab or a wide character" {
+    let source = position.of("\tlet é = missing\nlet 😀 = 1")
+
+    std.check.equal(
+        t.new("nothing here is named missing", 10, 17).show("a.ruka", source),
+        "error: nothing here is named missing\n" +
+            "  --> a.ruka:1:10\n" +
+            "   |\n" +
+            " 1 | \tlet é = missing\n" +
+            "   | \t        ^^^^^^^\n"
+    )?
+}
+
+test "a stretch past its line, or with nothing in it, is still marked" {
+    var text = ""
+
+    for (step in 0..9) {
+        text = text + "one two\n"
+    }
+
+    text = text + "f(\n"
+
+    let source = position.of(text)
+
+    std.check.equal(
+        t.new("this runs on", 4, 12).show("a.ruka", source),
+        "error: this runs on\n" +
+            "  --> a.ruka:1:5\n" +
+            "   |\n" +
+            " 1 | one two\n" +
+            "   |     ^^^\n"
+    )?
+
+    std.check.equal(
+        t.new("expected )", text.len(), text.len()).show("a.ruka", source),
+        "error: expected )\n" +
+            "   --> a.ruka:11:1\n" +
+            "    |\n" +
+            " 11 | \n" +
+            "    | ^\n"
+    )?
+
+    std.check.equal(
+        t.new("expected )", text.len() - 1, text.len() - 1).show("a.ruka", source),
+        "error: expected )\n" +
+            "   --> a.ruka:10:3\n" +
+            "    |\n" +
+            " 10 | f(\n" +
+            "    |   ^\n"
+    )?
 }

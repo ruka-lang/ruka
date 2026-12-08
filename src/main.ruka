@@ -19,6 +19,7 @@ const error = @import("compiler/error.ruka")
 const load = @import("compiler/load.ruka")
 const lower = @import("compiler/lower.ruka")
 const parse = @import("compiler/parse.ruka")
+const position = @import("compiler/position.ruka")
 const scan = @import("compiler/scan.ruka")
 const testing = @import("test/run.ruka")
 const types = @import("compiler/types.ruka")
@@ -63,13 +64,13 @@ const main = (): !void {
             @println("{token.start} {token.kind}")
         }
 
-        report(path, scanned.errors)
+        report(path, source, scanned.errors)
     } else if (arguments[0] == "tree") {
         let parsed = parse.file(source)
 
         @println(parsed.print())
 
-        report(path, parsed.errors)
+        report(path, source, parsed.errors)
     } else {
         print_usage()
     }
@@ -115,19 +116,13 @@ const check_program = (path: string, also: []string): [..]check.t {
     var count = 0
 
     for (parsed in files) {
-        for (found in parsed.tree.errors) {
-            std.console.error.println("{parsed.path}: {found.message}, at byte {found.start}")
-            count = count + 1
-        }
+        count = count + print_errors(parsed.path, parsed.tree.source, parsed.tree.errors)
     }
 
     let every = check.program(files)
 
     for (checked in every) {
-        for (found in checked.errors) {
-            std.console.error.println("{checked.path}: {found.message}, at byte {found.start}")
-            count = count + 1
-        }
+        count = count + print_errors(checked.path, checked.tree.source, checked.errors)
     }
 
     if (count > 0) {
@@ -165,13 +160,9 @@ const build_program = (path: string): void!std.files.error {
     var count = 0
 
     for (problem in lowered.errors) {
-        let found = problem.found
+        let home = checked[problem.file]
 
-        std.console.error.println(
-            "{checked[problem.file].path}: {found.message}, at byte {found.start}"
-        )
-
-        count = count + 1
+        count = count + print_errors(home.path, home.tree.source, {problem.found})
     }
 
     // A program whose `main` can fail starts in the function Lower added to run it.
@@ -231,13 +222,25 @@ const print_usage = () {
     std.process.exit(2)
 }
 
-/** Prints the errors found in a file, and ends the program if there were any. */
-const report = (path: string, errors: [..]error.t) {
+/**
+ * Prints the errors found in a file to standard error, each with the line it is
+ * about and an empty line after it, and gives how many there were.
+ */
+const print_errors = (path: string, source: string, errors: []error.t): int {
+    if (errors.len() == 0) return 0
+
+    let lines = position.of(source)
+
     for (found in errors) {
-        std.console.error.println("{path}: {found.message}, at byte {found.start}")
+        std.console.error.println(found.show(path, lines))
     }
 
-    if (errors.len() > 0) {
+    errors.len()
+}
+
+/** Prints the errors found in a file, and ends the program if there were any. */
+const report = (path: string, source: string, errors: [..]error.t) {
+    if (print_errors(path, source, errors) > 0) {
         std.process.exit(1)
     }
 }

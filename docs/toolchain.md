@@ -136,18 +136,19 @@ Formatting is not a feature, since the tool has no formatter.
 
 JSON is read and written with `std.json`: `decode(text)` gives a `value` or an `error` with a message and the byte it is at, `encode(found)` gives the text, and `found.get(name)` finds a member of an object. A `value` is a variant of `null`, `boolean`, `number` (a `float`), `text`, `list` and `object`; an object is an array of `member {name, value}` in the order written, as there is no `std.map` yet.
 
+A byte in a file is turned into a line and a column, and back, by `src/compiler/position.ruka`, which printing an error uses too. A place on the wire counts UTF-16 units; one outside the text is taken as the nearest place inside it, and one inside a character as the start of the character.
+
 Its other parts, each a file of `src/lsp/`:
 
 | File | Holds |
 | --- | --- |
 | `protocol.ruka` | a message's `Content-Length` header and body, and the few messages the server uses |
-| `position.ruka` | a byte in a file to its line and column, and back |
 | `answer.ruka` | scans, parses and checks, then reads the checker's tables for errors, a definition or a hover |
 | `server.ruka` | the open files, and which request goes where |
 
 The server is tested by giving it whole messages as text. No test starts a process.
 
-**Built so far:** reading standard input (`std.console.input`) and running code in a copy of the program (`std.host.in_copy`), and `std.json`. `protocol.ruka`: reading a message from standard input by its header, what a message says once decoded (`id`, `method`, `parameters`), and writing an answer, a failure and a notification.
+**Built so far:** reading standard input (`std.console.input`) and running code in a copy of the program (`std.host.in_copy`), and `std.json`. `protocol.ruka`: reading a message from standard input by its header, what a message says once decoded (`id`, `method`, `parameters`), and writing an answer, a failure and a notification. `position.ruka`.
 
 ## Repository layout
 
@@ -341,10 +342,14 @@ error: 300 does not fit in a u8
   --> src/main.ruka:4:21
    |
  4 |     let level: u8 = 300
-   |                     ^^^ a u8 holds 0 to 255
+   |                     ^^^
    |
-help: use a wider type, such as u16
+help: a u8 holds 0 to 255
 ```
+
+- **Lines and columns count from 1,** and a column counts characters, not bytes.
+- **The marks stand under the stretch the error is about.** One that runs past its line is marked to the end of the line, and one with nothing in it, such as a `)` missing at the end of a file, has a single mark. A tab before the stretch is repeated in front of the marks, so they line up however wide a tab is shown.
+- **`ruka check`, `ruka build`, `ruka tokens` and `ruka tree` print errors this way** (`error.show`), each followed by an empty line. Notes and the trail are not built yet, and an error a test file does not build with is still one line of the test report.
 
 - **An error is reported where the mistake is,** not where it was noticed. A wrong argument is marked at the argument, not at the line inside the function that could not use it.
 - **One mistake, one error.** A stage that has reported a problem does not report the problems that follow from it.
