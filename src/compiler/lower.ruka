@@ -1332,6 +1332,33 @@ const lower_prelude_method (var self: lowerer) = (
 
     if (name == "len") return self.length_of(source)
 
+    if (name == "is_empty") {
+        let answer = self.new_temporary(types.bool_type)
+
+        self.add(instruction.binary({
+            target = answer,
+            operation = binary_operation.equal,
+            mode = overflow.checked,
+            left = self.length_of(source),
+            right = operand.whole({magnitude = 0, is_negative = false})
+        }))
+
+        return operand.held(answer)
+    }
+
+    let own = self.node_types[target]
+
+    // The runtime reads a string to count its runes, list them, or find its ends.
+    if (own == types.string_type) {
+        if (name == "rune_count" or name == "runes" or name == "trim") {
+            return self.call_runtime(name, {source}, self.found_types[id])
+        }
+
+        return self.not_handled(id)
+    }
+
+    if (name == "clone") return self.lower_clone(id, source, own)
+
     let is_known = name == "push" or name == "pop" or name == "clear" or name == "get"
 
     if (not is_known) return self.not_handled(id)
@@ -2789,6 +2816,15 @@ const lower_call (var self: lowerer) = (
             field(parts) => return self.copied(self.lower(parts.target), self.found_types[id]),
             else => return self.not_handled(id)
         },
+        // The low bits of the number, in a temporary of the type written.
+        truncation(from) => match (self.tree.nodes[callee]) {
+            field(parts) => {
+                let source = self.typed(self.lower(parts.target), from)
+
+                return self.resized(source, linear.conversion.wrap, self.found_types[id])
+            },
+            else => return self.not_handled(id)
+        },
         else => {}
     }
 
@@ -2860,6 +2896,10 @@ const lower_call (var self: lowerer) = (
 
                 if (self.element_of(self.node_types[parts.target]) != none) {
                     return self.lower_prelude_method(id, parts.target, text, arguments)
+                }
+
+                if (self.is_integer(self.node_types[parts.target])) {
+                    return self.lower_integer_method(id, parts.target, text, arguments)
                 }
 
                 return self.lower_tag_call(id, text, arguments)
@@ -3063,6 +3103,205 @@ const lower_size (var self: lowerer) = (id: node_id, name: string, arguments: no
     let magnitude = if (name == "@size_of") found.size else found.alignment
 
     operand.whole({magnitude, is_negative = false})
+}
+
+/**
+ * Lowers `array.clone()`. A fixed array is a value, so a copy of it is the value
+ * again. The items of anything else are copied to a new array that grows, by the
+ * runtime, which is given them as a view and told how large each one is.
+ */
+const lower_clone (var self: lowerer) = (id: node_id, source: operand, own: type_id): operand {
+    let element = match (self.store.kind_of(own)) {
+        fixed_array(parts) => return self.copied(source, own),
+        dynamic_array(found) => found,
+        view(found) => found,
+        else => return self.not_handled(id)
+    }
+
+    let seen = match (self.store.kind_of(own)) {
+        view(found) => source,
+        else => self.call_runtime("view", {source}, self.store.add(type_kind.view(element)))
+    }
+
+    var layouts = layout.new(self.store)
+
+    let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
+
+    self.call_runtime("clone", {seen, size}, self.found_types[id])
+}
+
+/** An integer in a temporary of another integer type, changed as `operation` says. */
+const resized (var self: lowerer) = (
+    source: operand,
+    operation: linear.conversion,
+    wanted: type_id
+): operand {
+    // A number that is of the type already is left where it is.
+    match (source) {
+        held(found) => {
+            if (self.temporaries[found] == wanted) return source
+        },
+        else => {}
+    }
+
+    let target = self.new_temporary(wanted)
+
+    self.add(instruction.convert({target, operation, source}))
+
+    operand.held(target)
+}
+
+/** How the runtime numbers the operations it is asked about. */
+const operation_code = (name: string): ?u64 {
+    if (name.len() < 4) return none
+
+    let ending = name[name.len() - 4..]
+
+    if (ending == "_add") return some(0)
+    if (ending == "_sub") return some(1)
+    if (ending == "_mul") return some(2)
+
+    none
+}
+
+/**
+ * Lowers a method every integer has. Wrapping is the operator's own instruction.
+ * The others are worked out by the runtime on numbers of 64 bits, which hold every
+ * integer handled so far, and it is told the least and the most the type holds.
+ */
+const lower_integer_method (var self: lowerer) = (
+    id: node_id,
+    target: node_id,
+    name: string,
+    arguments: node_range
+): operand {
+    let own = self.node_types[target]
+    let bits: u64 = @cast(self.bits_of(own))
+
+    if (bits > 64) return self.not_handled(id)
+
+    let is_signed = self.is_signed(own)
+    let wide = self.store.integer(64, is_signed)
+    let source = self.typed(self.lower(target), own)
+
+    if (name == "abs") {
+        if (not is_signed) return source
+
+        let given: [..]operand = {self.resized(source, linear.conversion.widen, wide)}
+        let found = self.call_runtime("absolute", given, wide)
+
+        return self.resized(found, linear.conversion.narrow, own)
+    }
+
+    let value = match (self.only_argument(arguments)) {
+        some(found) => found,
+        none => return self.not_handled(id)
+    }
+
+    let fitted = self.fit(value, self.lower(value), self.node_types[value], own)
+    let other = self.typed(fitted, own)
+
+    if (name == "mod") {
+        // Without a sign, the remainder is never on the other side of zero.
+        if (not is_signed) return self.binary_of(own, binary_operation.remainder, source, other)
+
+        let given: [..]operand = {
+            self.resized(source, linear.conversion.widen, wide),
+            self.resized(other, linear.conversion.widen, wide)
+        }
+
+        let found = self.call_runtime("floored", given, wide)
+
+        return self.resized(found, linear.conversion.narrow, own)
+    }
+
+    let code = operation_code(name) or return self.not_handled(id)
+
+    let operation =
+        if (code == 0) binary_operation.add
+        else if (code == 1) binary_operation.subtract
+        else binary_operation.multiply
+
+    let is_wrapping = name.len() > 9 and name[0..9] == "wrapping_"
+    let is_saturating = name.len() > 11 and name[0..11] == "saturating_"
+    let is_checked = name.len() > 8 and name[0..8] == "checked_"
+
+    if (is_wrapping) return self.wrapping_of(own, operation, source, other)
+    if (not is_saturating and not is_checked) return self.not_handled(id)
+
+    // What the type holds: with a sign, as far below zero as above it and one more.
+    let one: u64 = 1
+    let every: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+    var given: [..]operand = {
+        operand.whole({magnitude = code, is_negative = false}),
+        self.resized(source, linear.conversion.widen, wide),
+        self.resized(other, linear.conversion.widen, wide)
+    }
+
+    if (is_signed) {
+        let half = one << (bits - 1)
+
+        given.push(operand.whole({magnitude = half, is_negative = true}))
+        given.push(operand.whole({magnitude = half - 1, is_negative = false}))
+    } else {
+        given.push(operand.whole({magnitude = every >> (64 - bits), is_negative = false}))
+    }
+
+    let ending = if (is_signed) "_signed" else "_unsigned"
+
+    if (is_saturating) {
+        let found = self.call_runtime("saturated" + ending, given, wide)
+
+        return self.resized(found, linear.conversion.narrow, own)
+    }
+
+    // An answer that fits is the one wrapping gives, and is held under `some`.
+    let maybe = self.found_types[id]
+    let answer = self.new_temporary(maybe)
+    let fits = self.call_runtime("fits" + ending, given, types.bool_type)
+    let inside = self.new_block()
+    let outside = self.new_block()
+    let end = self.new_block()
+
+    self.leave(instruction.branch({condition = fits, then = inside, otherwise = outside}))
+    self.start(inside)
+    self.assign(answer, self.make(maybe, 1, self.wrapping_of(own, operation, source, other)))
+    self.leave(instruction.jump(end))
+    self.start(outside)
+    self.assign(answer, self.make(maybe, 0, operand.nothing))
+    self.leave(instruction.jump(end))
+    self.start(end)
+
+    operand.held(answer)
+}
+
+/** The answer of an operator on two integers of the type `own`, which panics past its edge. */
+const binary_of (var self: lowerer) = (
+    own: type_id,
+    operation: binary_operation,
+    left: operand,
+    right: operand
+): operand {
+    let target = self.new_temporary(own)
+
+    self.add(instruction.binary({target, operation, mode = overflow.checked, left, right}))
+
+    operand.held(target)
+}
+
+/** The answer of an operator on two integers of the type `own`, which wraps past its edge. */
+const wrapping_of (var self: lowerer) = (
+    own: type_id,
+    operation: binary_operation,
+    left: operand,
+    right: operand
+): operand {
+    let target = self.new_temporary(own)
+
+    self.add(instruction.binary({target, operation, mode = overflow.wrapping, left, right}))
+
+    operand.held(target)
 }
 
 /** Lowers a call of the function that a value holds. */
@@ -5284,3 +5523,90 @@ test "a variable of a file is reached by its address, and set before the program
             "    return t0"
     )?
 }
+
+test "is_empty compares a length, and the runtime copies an array or counts runes" {
+    let source =
+        |"
+        | const f = (xs: [..]u16, text: string): bool \{
+        |     let copy = xs.clone()
+        |     let count = text.rune_count()
+        |
+        |     copy.is_empty() or text.is_empty()
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function f(t0: [..]u16, t1: string): bool\n" +
+            "block0:\n" +
+            "    t2 = call runtime.view(t0)\n" +
+            "    t3 = call runtime.clone(t2, 2)\n" +
+            "    t4 = copy t3\n" +
+            "    t5 = call runtime.rune_count(t1)\n" +
+            "    t6 = copy t5\n" +
+            "    t9 = length t4\n" +
+            "    t8 = equal t9, 0\n" +
+            "    t7 = copy t8\n" +
+            "    branch t7, block2, block1\n" +
+            "block1:\n" +
+            "    t11 = length t1\n" +
+            "    t10 = equal t11, 0\n" +
+            "    t7 = copy t10\n" +
+            "    jump block2\n" +
+            "block2:\n" +
+            "    return t7"
+    )?
+}
+
+test "the methods of integers wrap in place, or ask the runtime where the answer stands" {
+    let source =
+        |"
+        | const f = (small: u8, wide: i64): ?u8 \{
+        |     let a = small.wrapping_add(1)
+        |     let b = small.saturating_mul(a)
+        |     let c = wide.mod(3)
+        |     let d = wide.abs()
+        |     let e = wide.truncate(u16)
+        |
+        |     small.checked_sub(2)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function f(t0: u8, t1: i64): ?u8\n" +
+            "block0:\n" +
+            "    t2 = constant 1\n" +
+            "    t3 = add wrapping t0, t2\n" +
+            "    t4 = copy t3\n" +
+            "    t5 = widen t0\n" +
+            "    t6 = widen t4\n" +
+            "    t7 = call runtime.saturated_unsigned(2, t5, t6, 255)\n" +
+            "    t8 = narrow t7\n" +
+            "    t9 = copy t8\n" +
+            "    t10 = constant 3\n" +
+            "    t11 = call runtime.floored(t1, t10)\n" +
+            "    t12 = copy t11\n" +
+            "    t13 = call runtime.absolute(t1)\n" +
+            "    t14 = copy t13\n" +
+            "    t15 = wrap t1\n" +
+            "    t16 = copy t15\n" +
+            "    t17 = constant 2\n" +
+            "    t18 = widen t0\n" +
+            "    t19 = widen t17\n" +
+            "    t21 = call runtime.fits_unsigned(1, t18, t19, 255)\n" +
+            "    branch t21, block1, block2\n" +
+            "block1:\n" +
+            "    t22 = subtract wrapping t0, t17\n" +
+            "    t23 = make_variant some, t22\n" +
+            "    t20 = copy t23\n" +
+            "    jump block3\n" +
+            "block2:\n" +
+            "    t24 = make_variant none\n" +
+            "    t20 = copy t24\n" +
+            "    jump block3\n" +
+            "block3:\n" +
+            "    return t20"
+    )?
+}
+

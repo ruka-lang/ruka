@@ -2097,6 +2097,7 @@ const check_call (var self: checker) = (
         type_kind.equality_check => return self.check_equality(id, given),
         raw_member(which) => return self.check_raw_call(id, which, arguments, wanted),
         pointer_cast(from) => return self.check_pointer_cast(id, given),
+        truncation(from) => return self.check_truncation(id, given),
         type_kind.unknown => {
             for (argument in given) self.check_argument(argument, expectation.anything)
 
@@ -3963,6 +3964,77 @@ const place_root (self: checker) = (target: node_id): ?node_id {
     none
 }
 
+/** The type of a method every string has, if `text` names one. */
+const text_method (var self: checker) = (text: string): ?type_id {
+    if (text == "len" or text == "rune_count") {
+        return some(self.store.function({}, types.int_type))
+    }
+
+    if (text == "is_empty") return some(self.store.function({}, types.bool_type))
+    if (text == "trim") return some(self.store.function({}, types.string_type))
+
+    if (text == "runes") {
+        let runes = self.store.add(type_kind.dynamic_array(types.rune_type))
+
+        return some(self.store.function({}, runes))
+    }
+
+    none
+}
+
+/** The type of a method every integer of the type `own` has, if `text` names one. */
+const integer_method (var self: checker) = (own: type_id, text: string): ?type_id {
+    if (text == "abs") return some(self.store.function({}, own))
+    if (text == "truncate") return some(self.store.add(type_kind.truncation(own)))
+
+    let gives_own =
+        text == "mod" or
+        text == "wrapping_add" or
+        text == "wrapping_sub" or
+        text == "wrapping_mul" or
+        text == "saturating_add" or
+        text == "saturating_sub" or
+        text == "saturating_mul"
+
+    if (gives_own) return some(self.store.function({own}, own))
+
+    if (text == "checked_add" or text == "checked_sub" or text == "checked_mul") {
+        let maybe = self.store.add(type_kind.option(own))
+
+        return some(self.store.function({own}, maybe))
+    }
+
+    none
+}
+
+/**
+ * Checks `number.truncate(type)`, which gives the low bits of an integer as an
+ * integer of the type written.
+ */
+const check_truncation (var self: checker) = (id: node_id, given: []node_id): type_id {
+    if (given.len() != 1) {
+        self.fail(id, "truncate takes the integer type to cut this number to")
+
+        return types.unknown_type
+    }
+
+    let made = self.type_argument(given[0])
+
+    match (self.store.kind_of(made)) {
+        integer(parts) => made,
+        type_kind.unknown => made,
+        else => {
+            self.fail_with_help(
+                given[0],
+                "truncate cuts a number to an integer type, not to {self.describe(made)}",
+                "use @cast to make a number of another kind"
+            )
+
+            types.unknown_type
+        }
+    }
+}
+
 /**
  * Checks an assignment: its target must be something that can be changed, which is
  * a `var`, or a field or an item reached through one.
@@ -3986,9 +4058,26 @@ const check_assignment (var self: checker) = (target: node_id, value: node_id): 
 
 /** Checks `target.name`: a field, a method, or something named through its type. */
 const check_field (var self: checker) = (id: node_id, target: node_id, name: token_id): type_id {
-    let target_type = self.resolve(self.check(target, expectation.anything))
+    var target_type = self.resolve(self.check(target, expectation.anything))
     let text = self.text_of(name)
     let field_name = self.store.names.intern(text)
+
+    // A number that was written, with nothing yet to say its type, takes its
+    // default here: a method is of one type, and cannot wait to learn which.
+    match (self.store.kind_of(target_type)) {
+        variable(number) => match (self.bindings[number]) {
+            binding.any_number => {
+                self.bindings[number] = binding.bound(types.int_type)
+                target_type = types.int_type
+            },
+            binding.any_fraction => {
+                self.bindings[number] = binding.bound(types.float_type)
+                target_type = types.float_type
+            },
+            else => {}
+        },
+        else => {}
+    }
 
     match (self.store.kind_of(target_type)) {
         meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
@@ -4120,15 +4209,23 @@ const prelude_method (var self: checker) = (
         },
         fixed_array(parts) => parts.element,
         view(found) => found,
-        type_kind.text => {
-            if (text == "len") return some(self.store.function({}, types.int_type))
-
-            return none
-        },
+        type_kind.text => return self.text_method(text),
+        integer(parts) => return self.integer_method(target_type, text),
         else => return none
     }
 
     if (text == "len") return some(self.store.function({}, types.int_type))
+    if (text == "is_empty") return some(self.store.function({}, types.bool_type))
+
+    // A copy of a fixed array is another, and of anything else an array that grows.
+    if (text == "clone") {
+        let copy = match (self.store.kind_of(target_type)) {
+            fixed_array(parts) => target_type,
+            else => self.store.add(type_kind.dynamic_array(element))
+        }
+
+        return some(self.store.function({}, copy))
+    }
 
     let maybe = self.store.add(type_kind.option(element))
 
@@ -6880,3 +6977,73 @@ test "another file reads a variable of a file, and changes nothing through it" {
             ""
     )?
 }
+
+test "arrays and strings say whether they are empty, and are copied or counted" {
+    let source =
+        |"
+        | const f = (xs: [..]int, part: []u8, fixed: [2]bool, text: string) \{
+        |     let a: bool = xs.is_empty()
+        |     let b: [..]int = xs.clone()
+        |     let c: [..]u8 = part.clone()
+        |     let d: [2]bool = fixed.clone()
+        |     let e: bool = text.is_empty()
+        |     let g: int = text.rune_count()
+        |     let h: [..]rune = text.runes()
+        |     let i: string = text.trim()
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = (text: string) \{\n    text.clone()\n\}"),
+        "a string has no method named clone\n"
+    )?
+}
+
+test "an integer has methods that wrap, stop at the edge, or give none" {
+    let source =
+        |"
+        | const f = (small: u8, wide: i64) \{
+        |     let a: u8 = small.wrapping_add(1)
+        |     let b: u8 = small.saturating_mul(small)
+        |     let c: ?u8 = small.checked_sub(2)
+        |     let d: ?i64 = wide.checked_mul(wide)
+        |     let e: i64 = wide.mod(3)
+        |     let g: i64 = wide.abs()
+        |     let h: u16 = wide.truncate(u16)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a number that was written is an int once a method is called on it" {
+    let source = "const f = (): int \{\n    let n = -7\n\n    n.mod(3) + n.abs()\n\}"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(checked(source), "f: () -> int\nn: int")?
+}
+
+test "the mistakes of the methods of integers" {
+    std.check.equal(
+        messages("const f = (n: u8, wide: int) \{\n    n.saturating_add(wide)\n\}"),
+        "expected a u8, found an int\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (n: u8) \{\n    n.truncate(bool)\n\}"),
+        "truncate cuts a number to an integer type, not to a bool\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (n: u8) \{\n    n.truncate()\n\}"),
+        "truncate takes the integer type to cut this number to\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (n: u8) \{\n    n.halve()\n\}"),
+        "a u8 has no method named halve\n"
+    )?
+}
+

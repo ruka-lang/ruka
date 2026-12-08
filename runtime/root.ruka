@@ -850,6 +850,220 @@ const pop = (found: raw.ptr(array), item_size: uint): ?raw.ptr(u8) {
     some(items.offset((held.length - 1) * size))
 }
 
+/**
+ * The items of an array of any kind, which is given as a view of them, in a new
+ * array that grows. An item is `item_size` bytes, and is copied as it is: an item
+ * that is itself an array that grows is still shared.
+ */
+const clone = (found: []u8, item_size: uint): raw.ptr(array) {
+    let made = new_array()
+
+    if (found.len() == 0) return made
+
+    let count: uint = @cast(found.len())
+    let items = allocate(count * item_size)
+    let _ = system_copy(items, raw.items(found), count * item_size)
+
+    made.value = {items = some(items), length = found.len(), capacity = found.len()}
+
+    made
+}
+
+/** How many runes a string holds: every byte but those that carry a rune on. */
+const rune_count = (text: string): int {
+    var count = 0
+
+    for (place in 0..text.len()) {
+        if (text[place] & 0xC0 != 0x80) {
+            count = count + 1
+        }
+    }
+
+    count
+}
+
+/** The runes of a string, in an array that grows. */
+const runes = (text: string): [..]rune {
+    var made: [..]rune = {}
+    var place = 0
+
+    while (place < text.len()) {
+        let lead: u32 = text[place]
+        var count = 1
+        var code = lead
+
+        // The first byte of a rune says how many bytes it takes.
+        if (lead >= 0xF0) {
+            count = 4
+            code = lead & 0x07
+        } else if (lead >= 0xE0) {
+            count = 3
+            code = lead & 0x0F
+        } else if (lead >= 0xC0) {
+            count = 2
+            code = lead & 0x1F
+        }
+
+        // A string that ends part of the way through a rune gives what it has.
+        if (place + count > text.len()) {
+            count = text.len() - place
+        }
+
+        for (step in 1..count) {
+            let next: u32 = text[place + step]
+
+            code = (code << 6) | (next & 0x3F)
+        }
+
+        let found: rune = @cast(code)
+
+        made.push(found)
+        place = place + count
+    }
+
+    made
+}
+
+/** Whether a byte is a space, a tab, or the end of a line. */
+const is_blank = (byte: u8): bool {
+    byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
+}
+
+/** A string without the blank bytes at its two ends. */
+const trim = (text: string): string {
+    var from = 0
+    var to = text.len()
+
+    while (from < to and is_blank(text[from])) {
+        from = from + 1
+    }
+
+    while (to > from and is_blank(text[to - 1])) {
+        to = to - 1
+    }
+
+    text[from..to]
+}
+
+/** A number without its sign. The least number of all has none that fits, and panics. */
+const absolute = (value: i64): i64 {
+    if (value < 0) return 0 - value
+
+    value
+}
+
+/**
+ * The remainder that takes the sign of the number divided by, where `%` takes the
+ * sign of the number divided.
+ */
+const floored = (left: i64, right: i64): i64 {
+    let rest = left % right
+
+    if (rest != 0 and (rest < 0) != (right < 0)) return rest + right
+
+    rest
+}
+
+/** The least number that 64 bits hold with a sign. */
+const lowest: i64 = -9_223_372_036_854_775_808
+
+/**
+ * What an operation gives when it wraps in 64 bits. The compiler numbers the
+ * operations: 0 adds, 1 subtracts and 2 multiplies.
+ */
+const wrapped_signed = (operation: int, left: i64, right: i64): i64 {
+    if (operation == 0) return left +% right
+    if (operation == 1) return left -% right
+
+    left *% right
+}
+
+/**
+ * Where the exact answer of an operation stands against the least and the most
+ * that a type holds: -1 when it is below them, 1 when above, 0 when it fits.
+ */
+const standing_signed = (operation: int, left: i64, right: i64, least: i64, most: i64): int {
+    let wrapped = wrapped_signed(operation, left, right)
+
+    // An answer that 64 bits do not hold has wrapped to the far side of `left`.
+    if (operation == 0) {
+        if (right >= 0 and wrapped < left) return 1
+        if (right < 0 and wrapped > left) return -1
+    }
+
+    if (operation == 1) {
+        if (right < 0 and wrapped < left) return 1
+        if (right >= 0 and wrapped > left) return -1
+    }
+
+    // A product that 64 bits hold divides back to what was multiplied. The one
+    // division that cannot be done is of the least number by -1.
+    if (operation == 2 and left != 0 and right != 0) {
+        let past = if ((left < 0) != (right < 0)) -1 else 1
+
+        if (right == -1 and left == lowest) return 1
+        if (right != -1 and wrapped / right != left) return past
+    }
+
+    if (wrapped < least) return -1
+    if (wrapped > most) return 1
+
+    0
+}
+
+/** The answer of an operation, or the edge of the type that it went past. */
+const saturated_signed = (operation: int, left: i64, right: i64, least: i64, most: i64): i64 {
+    let stands = standing_signed(operation, left, right, least, most)
+
+    if (stands < 0) return least
+    if (stands > 0) return most
+
+    wrapped_signed(operation, left, right)
+}
+
+/** Whether the answer of an operation is one the type holds. */
+const fits_signed = (operation: int, left: i64, right: i64, least: i64, most: i64): bool {
+    standing_signed(operation, left, right, least, most) == 0
+}
+
+/** What an operation on numbers without a sign gives when it wraps in 64 bits. */
+const wrapped_unsigned = (operation: int, left: u64, right: u64): u64 {
+    if (operation == 0) return left +% right
+    if (operation == 1) return left -% right
+
+    left *% right
+}
+
+/**
+ * Where the exact answer of an operation on numbers without a sign stands: -1
+ * when it is below zero, 1 when it is above the most the type holds, 0 when it fits.
+ */
+const standing_unsigned = (operation: int, left: u64, right: u64, most: u64): int {
+    let wrapped = wrapped_unsigned(operation, left, right)
+
+    if (operation == 0 and wrapped < left) return 1
+    if (operation == 1 and left < right) return -1
+    if (operation == 2 and right != 0 and wrapped / right != left) return 1
+    if (wrapped > most) return 1
+
+    0
+}
+
+/** The answer of an operation without a sign, or the edge of the type that it went past. */
+const saturated_unsigned = (operation: int, left: u64, right: u64, most: u64): u64 {
+    let stands = standing_unsigned(operation, left, right, most)
+
+    if (stands < 0) return 0
+    if (stands > 0) return most
+
+    wrapped_unsigned(operation, left, right)
+}
+
+/** Whether the answer of an operation without a sign is one the type holds. */
+const fits_unsigned = (operation: int, left: u64, right: u64, most: u64): bool {
+    standing_unsigned(operation, left, right, most) == 0
+}
+
 /** A text as C takes one: its bytes in a new block, with a zero byte after them. */
 const c_text = (text: string): raw.ptr(u8) {
     let size: uint = @cast(text.len())
