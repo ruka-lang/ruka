@@ -130,7 +130,11 @@ Formatting is not a feature, since the tool has no formatter.
 **The basic server, for the first release, has the first two rows:** errors, go to definition and hover. References, rename and completion come after it.
 
 - **What it serves.** Until packages exist, the unit is an open file and everything it imports. Text the editor holds and has not saved takes the place of the file on disk.
-- **Each check runs in a copy of the server** (`std.host.in_copy`). A compiled program frees nothing yet, and a check of the tool's own source takes 50 MB, so the server itself keeps only the text of the open files. The copy checks, answers the editor and ends, and the system takes its memory back. When the collector exists the server can keep what it checked and redo only what an edit changes.
+- **Every message is handled in a copy of the server** (`std.host.in_copy`). A compiled program frees nothing yet, and a check of the tool's own source takes 50 MB, so the server itself holds nothing that grows: its loop starts a copy, the copy reads one message, answers it and ends, and the system takes its memory back. A copy that a mistake in the server ends loses only its own message; after five in a row the server gives up.
+- **The text of the open files is kept on disk between messages,** under `ruka-lsp-` and the server's process number, in the user's own folder of temporary files, which no other user can read. A file is kept below `open/` by its full path. The folder is removed when the server ends. When the collector exists the server can keep what it checked in memory, and redo only what an edit changes.
+- **The editor sends a file's whole text** each time it changes, and the server answers with the errors of every open file and of the files those import. Each open file is checked as the start of a program, unless a program checked before it held it; the changed file goes last, since a file that imports it covers it.
+- **A name leads to its declaration** by the checker's table of references: the smallest stretch of the file that holds the cursor and refers to a declaration. A field of a record has no declaration of its own, so it leads nowhere yet.
+- **Hover shows the name with its type,** as source, and the doc comment above a declaration at the top of a file.
 - **Places are lines and UTF-16 columns** on the wire, which is what editors send, and bytes everywhere inside.
 - **A doc comment is read from the source text** above the declaration, since the scanner drops comments before the tree is made.
 
@@ -143,12 +147,12 @@ Its other parts, each a file of `src/lsp/`:
 | File | Holds |
 | --- | --- |
 | `protocol.ruka` | a message's `Content-Length` header and body, and the few messages the server uses |
-| `answer.ruka` | scans, parses and checks, then reads the checker's tables for errors, a definition or a hover |
-| `server.ruka` | the open files, and which request goes where |
+| `answer.ruka` | checks the program that starts in a file, then reads the checker's tables for its errors, where a name is declared, or what a name is. It knows nothing of the protocol. |
+| `server.ruka` | `handle`: one message in, the messages to send out, with the open files it knows. `run`: the loop `ruka lsp` starts, which keeps the open files between messages. |
 
-The server is tested by giving it whole messages as text. No test starts a process.
+The server is tested by giving `handle` whole messages as text. No test starts a process.
 
-**Built so far:** reading standard input (`std.console.input`) and running code in a copy of the program (`std.host.in_copy`), and `std.json`. `protocol.ruka`: reading a message from standard input by its header, what a message says once decoded (`id`, `method`, `parameters`), and writing an answer, a failure and a notification. `position.ruka`.
+**Built so far:** all of the basic server: errors, go to definition and hover, over `ruka lsp`. On the tool's own largest file it answers a hover in about a tenth of a second, and its own memory stays at a few megabytes. Not built: answering only the last of several changes that arrive together, so fast typing in a large program is answered one change at a time.
 
 ## Repository layout
 
