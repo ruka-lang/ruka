@@ -2719,8 +2719,8 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
         else => return types.void_type
     }
 
-    if (parts.receiver != none) {
-        self.not_handled(id)
+    if (some(receiver) = parts.receiver) {
+        self.check_local_member(id, parts.pattern, receiver, parts.value)
 
         return types.void_type
     }
@@ -2775,6 +2775,127 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
     self.visible.push(made)
 
     types.void_type
+}
+
+/**
+ * The type a bare `(self)` belongs to in a function: the one record or variant that
+ * is declared in the function, among the names in scope. With none or several to
+ * choose from, the type has to be written.
+ */
+const only_local_type (var self: checker) = (receiver: node_id): type_id {
+    var found: [..]declaration_id = {}
+
+    for (id in self.visible) {
+        let parts = match (self.tree.nodes[self.declarations[id].node]) {
+            declaration(written) => written,
+            else => continue
+        }
+
+        match (self.tree.nodes[parts.value]) {
+            record_type(fields) => found.push(id),
+            variant_type(tags) => found.push(id),
+            else => {}
+        }
+    }
+
+    if (found.len() != 1) {
+        let message =
+            if (found.len() == 0) "this function declares no type for self to be"
+            else "this function declares {found.len()} types, so the type of self must be written"
+
+        self.fail_with_help(receiver, message, "write it, as in (self: name)")
+
+        return types.unknown_type
+    }
+
+    match (self.store.kind_of(self.resolve(self.declarations[found[0]].declared_type))) {
+        meta(inner) => inner,
+        else => types.unknown_type
+    }
+}
+
+/**
+ * Checks a method or an associated function that is declared in a function, beside
+ * the type it belongs to. It is reached through the type or a value of it, so its
+ * name is not one in scope.
+ */
+const check_local_member (var self: checker) = (
+    id: node_id,
+    pattern: node_id,
+    receiver: node_id,
+    value: node_id
+) {
+    let name = match (self.tree.nodes[pattern]) {
+        bind_pattern(found) => found.name,
+        else => {
+            self.not_handled(pattern)
+
+            return
+        }
+    }
+
+    // Only a function is handled: a constant of a type made in a function is not yet.
+    match (self.tree.nodes[value]) {
+        function_literal(parts) => {},
+        else => {
+            self.not_handled(id)
+
+            return
+        }
+    }
+
+    var owner = types.unknown_type
+    var takes_self = false
+    var changes_self = false
+
+    match (self.tree.nodes[receiver]) {
+        self_receiver(written) => {
+            owner = match (written.declared_type) {
+                some(annotation) => self.type_from(annotation),
+                none => self.only_local_type(receiver)
+            }
+
+            takes_self = true
+
+            if (some(qualifier) = written.qualifier) {
+                changes_self = self.text_of(qualifier) == "var"
+            }
+        },
+        type_receiver(on_type) => {
+            owner = self.type_from(on_type)
+        },
+        else => {}
+    }
+
+    owner = self.resolve(owner)
+
+    let signature = self.signature(value)
+    let made = self.declare(id, pattern, name, signature, false, false)
+    let member_name = self.declarations[made].name
+
+    if (self.find_member(owner, member_name) != none and owner != types.unknown_type) {
+        self.fail(
+            pattern,
+            "{self.store.print(owner)} already has something named {self.text_of(name)}"
+        )
+
+        return
+    }
+
+    self.members.push({owner, name = member_name, declaration = made, takes_self, changes_self})
+
+    // The body sees the value the method was called on as `self`.
+    let outer_self = self.self_type
+    let outer_self_is_mutable = self.self_is_mutable
+
+    self.self_type = if (takes_self) some(owner) else none
+    self.self_is_mutable = changes_self
+
+    self.check_body(value, signature)
+    self.node_types[value] = signature
+
+    self.self_type = outer_self
+    self.self_is_mutable = outer_self_is_mutable
 }
 
 /**
@@ -4468,13 +4589,30 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
     }
 
     if (some(found) = self.find_member(owner, name)) {
-        // A method named through its type takes the value as its first argument.
-        if (found.takes_self) return self.not_handled(id)
         if (self.refuse_private_member(id, found)) return types.unknown_type
 
         self.references[id] = some(found.declaration)
 
-        return self.type_of_declaration(id, found.declaration)
+        let declared = self.type_of_declaration(id, found.declaration)
+
+        if (not found.takes_self) return declared
+
+        // A method that changes its value would need the value marked `var`.
+        if (found.changes_self) return self.not_handled(id)
+
+        // A method named through its type takes the value as its first argument.
+        let shape = match (self.store.kind_of(self.resolve(declared))) {
+            function(parts) => parts,
+            else => return types.unknown_type
+        }
+
+        var parameters: [..]type_id = {owner}
+
+        for (one in self.store.parameters_of(shape.parameters)) {
+            parameters.push(one)
+        }
+
+        return self.store.function(parameters, shape.result)
     }
 
     match (self.store.kind_of(owner)) {
@@ -7565,5 +7703,57 @@ test "deferred code may loop, and may hold a function that returns" {
         |"
 
     std.check.equal(messages(source), "")?
+}
+
+test "a member declared in a function belongs to a type declared there" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     const pair = record \{
+        |         left: int,
+        |         right: int
+        |     \}
+        |
+        |     const total (self) = (): int \{
+        |         self.left + self.right
+        |     \}
+        |
+        |     let made = pair \{left = 3, right = 4\}
+        |
+        |     made.total()
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = () \{\n    const total (self) = (): int \{\n        1\n    \}\n\}"),
+        "this function declares no type for self to be\n"
+    )?
+}
+
+test "a method named through its type takes its value first" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: int
+        | \}
+        |
+        | const sum (self: point) = (more: int): int \{
+        |     self.x + more
+        | \}
+        |
+        | const f = (place: point): int \{
+        |     point.sum(place, 1)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(source + "\nconst g = (): int \{\n    point.sum(1)\n\}"),
+        "this function takes 2 arguments, but 1 was given\n" +
+            "expected a point, found a number\n"
+    )?
 }
 
