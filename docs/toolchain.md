@@ -155,6 +155,8 @@ The tool is written in Ruka from the start. A small interpreter gets it running 
 
 The backend, the object writer and the runtime are therefore written once, in Ruka.
 
+**Built so far:** steps 3 and 4 are `bun run build` in `bootstrap/` (`bootstrap/build.ts`). The interpreter builds `src/main.ruka`, which takes about a minute; the program that gives is run from a toolchain folder of its own and builds `src/main.ruka` again, in under a second; and when the two programs are the same byte for byte, the second is written to `bin/ruka` at the top of the repository, beside `std/` and `runtime/`, which makes the repository itself a toolchain. When they differ, the build fails and `bin/ruka` is left as it was. `bin/` is not kept in git. The interpreter is still the first step of every build: building from the `bin/ruka` that is already there is not done yet.
+
 **The interpreter does not check types.** It runs the code dynamically, so the type checker is also written once, in Ruka. Two things follow:
 
 - The compiler's source keeps to a subset where running without types gives the same answer as running with them. The interpreter does honour a written integer width, so `u8` arithmetic wraps and traps as the spec says.
@@ -278,6 +280,8 @@ Those functions are the package `host`, which only the files of `std` may import
 The reason for a failure is the string `not_found`, `permission_denied` or `is_directory`, or else what the system said; `std.files` turns it into its `error` variant. `check_equal` is in `host` until generics and interfaces exist to write it in Ruka, and `write` takes a value of any type for the same reason: a parameter of `std` that is only passed to it, as the one of `std.console.stream.print` is, takes that type from it, which nothing written in Ruka can name.
 
 Nothing declares these functions in Ruka, so the checker knows each of them, and its type, by name. `@import("host")` anywhere but in a file of `std` is an error.
+
+**After the interpreter is gone, `host` becomes part of `std`.** It is a package of its own only because two things provide it, the interpreter and the runtime. Once only the runtime does, it is to be an ordinary file of `std`, `std.host`, written in Ruka over `raw` and declared like any other, and the checker's list of its functions goes away. It stays as it is until then.
 
 When this layer has been used enough to trust, it is added to the language reference.
 
