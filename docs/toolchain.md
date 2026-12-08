@@ -231,9 +231,11 @@ The tool is written in Ruka and is built by itself. `scripts/build.sh` does it, 
 
 Each program is run from a toolchain folder of its own, so a tool that turns out wrong never takes the place of one that works. `bin/` is not kept in git.
 
-**The seed.** A clone has no `bin/ruka`, so the first build fetches one: a `ruka` for aarch64 macOS published as a release of the repository, named in `scripts/build.sh`. Every `ruka` since is built by the one before it, starting from the seed.
+**The seed is a release.** A clone has no `bin/ruka`, so the first build fetches one: the `ruka` of a release of the repository, named in `scripts/build.sh`. The release's archive is checked against the SHA-256 published with it, and only its `ruka` is taken; `std` and the runtime are those of the source being built. `scripts/build.sh --from-seed` starts from the seed whatever is in `bin/`, which is how the pull request check and the release build.
 
-**The source keeps to what the seed compiles.** A language feature the compiler has just learned cannot be used in the tool's own source, in `std` or in the runtime until a seed that knows it is published. So a feature lands in two steps: the compiler learns it and a new seed is published, and only then does the tool's source use it. The seed is also renewed when the runtime and the compiler change together in a way the old seed's output cannot bridge. Renewing it is publishing the current `bin/ruka` under the next seed name and raising the name in the script.
+**Releases are the chain.** Each release is built from the one before it, so every `ruka` can be built again from the first seed forward. That first seed is the release `seed-1`, a lone `ruka` published before there were versions, which built 0.1.0. No release is ever deleted.
+
+**The source keeps to what the seed compiles.** A language feature the compiler has just learned cannot be used in the tool's own source, in `std` or in the runtime until a release that knows it is the seed. So a feature lands in two steps: the compiler learns it and is released, the seed in the script is raised to that release, and only then does the tool's source use it. A release is therefore always cut from a commit that builds from the seed before it, which the release's own build checks.
 
 **How it started.** The first `ruka` was made by an interpreter for a subset of Ruka, written in TypeScript, which ran the compiler on the compiler's own source. It was removed once the tool built itself from a seed. The last commit it can build is tagged `bootstrap-final`, and the folder `bootstrap/` is there in the history.
 
@@ -241,10 +243,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a new seed is published**, because the seed `seed-1` builds the first stage and does not compile these rightly:
-
-- `==` and `!=` on a value that is not a number, a boolean, a rune, a string or `none`, such as `known != some(true)`. The tool that the seed builds then crashes. The pull request check builds from the seed, so it finds such a use; a build that starts from a newer `bin/ruka` does not. `scripts/build.sh --from-seed` builds the same way on your own machine: it fetches the seed and starts from it, whatever is in `bin/`.
-- A function that never returns given where one that gives another type is wanted. The seed refuses it, so the build stops with an error.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. With 0.1.0 as the seed nothing is held back for this reason. When something is, it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not.
 
 **Not used until the compiler has them:**
 

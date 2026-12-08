@@ -9,8 +9,8 @@
 # the same byte for byte: a compiler that does not reproduce itself has a mistake
 # in it, and is not worth keeping.
 #
-# With no `bin/ruka`, the seed is fetched: a `ruka` published for this purpose,
-# which is the first link of the chain.
+# With no `bin/ruka`, the seed is fetched: the `ruka` of a release, named below.
+# Each release is built from the one before it, so the releases are the chain.
 #
 # With `--from-seed` the seed is fetched and builds the first program even when
 # there is a `bin/ruka`. That is how a fresh clone and the pull request check
@@ -24,10 +24,12 @@
 
 set -eu
 
-# The release the seed is published under. It is raised when the tool's source
-# starts to need a compiler newer than the seed.
-seed_release="seed-1"
-seed_address="https://github.com/ruka-lang/ruka/releases/download/$seed_release/ruka-aarch64-macos"
+# The release whose `ruka` is the seed. It is raised to a release once that
+# release is published, so the source may use what its compiler knows.
+seed_version="0.1.0"
+seed_release="v$seed_version"
+seed_archive="ruka-$seed_version-aarch64-macos.tar.gz"
+seed_address="https://github.com/ruka-lang/ruka/releases/download/$seed_release/$seed_archive"
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
 tool_source="$repository/src/main.ruka"
@@ -51,20 +53,36 @@ esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/ruka-build-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-# Fetches the seed to the path given, as a program that can be run.
-fetch_seed() {
-    target=$1
-
-    mkdir -p "$(dirname "$target")"
-
-    if ! curl --fail --silent --show-error --location --output "$target" "$seed_address"; then
-        rm -f "$target"
-        echo "the seed could not be fetched from $seed_address" >&2
+# Fetches a file of the seed's release to the path given.
+fetch() {
+    if ! curl --fail --silent --show-error --location --output "$2" "$1"; then
+        echo "the seed could not be fetched from $1" >&2
         echo "put a ruka that can build this source at bin/ruka, and build again" >&2
 
         exit 1
     fi
+}
 
+# Fetches the seed to the path given, as a program that can be run. The release
+# holds a toolchain, of which only the `ruka` is wanted: `std` and the runtime
+# are those of this source.
+fetch_seed() {
+    target=$1
+
+    mkdir -p "$work/fetched/toolchain" "$(dirname "$target")"
+
+    fetch "$seed_address" "$work/fetched/$seed_archive"
+    fetch "$seed_address.sha256" "$work/fetched/$seed_archive.sha256"
+
+    if ! (cd "$work/fetched" && shasum -a 256 -c "$seed_archive.sha256" > /dev/null); then
+        echo "the seed that was fetched is not the one that was published:" >&2
+        echo "$seed_archive does not match its SHA-256" >&2
+
+        exit 1
+    fi
+
+    tar -xzf "$work/fetched/$seed_archive" -C "$work/fetched/toolchain" bin/ruka
+    cp "$work/fetched/toolchain/bin/ruka" "$target"
     chmod +x "$target"
 }
 
