@@ -2,8 +2,7 @@
 # Installs Ruka: fetches `rukaup`, the toolchain manager, and has it install the
 # newest toolchain. Everything goes under `~/.ruka`, or the folder `RUKA_HOME` names.
 #
-#     curl --fail --silent --show-error --location \
-#         https://raw.githubusercontent.com/ruka-lang/ruka/main/install.sh | sh
+#     curl -fsSL https://raw.githubusercontent.com/ruka-lang/ruka/main/install.sh | sh
 #
 # Run it again to fetch a newer `rukaup`. To take Ruka off a machine, delete the
 # folder and the line that puts it on the PATH.

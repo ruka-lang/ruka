@@ -12,7 +12,25 @@ The command line tool for the `Ruka` programming language: compiling, testing, p
 
 # Installation
 
-When `Ruka` reaches a usable state, the instructions for installing and using the tools will live here
+Ruka is released for macOS on Apple silicon. This installs `rukaup`, the toolchain manager, which then installs the newest toolchain:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ruka-lang/ruka/main/install.sh | sh
+```
+
+Everything goes under `~/.ruka`, or the folder `RUKA_HOME` names. The installer prints the line that puts `ruka` on your `PATH`.
+
+| Command | Does |
+| --- | --- |
+| `rukaup install [version]` | installs a version, or the newest |
+| `rukaup update` | installs the newest version and uses it |
+| `rukaup default <version>` | makes an installed version the one in use |
+| `rukaup list` | shows the installed versions |
+| `rukaup remove <version>` | removes an installed version |
+
+To take Ruka off a machine, delete `~/.ruka` and the `PATH` line.
+
+To build from source instead, clone the repository and run `scripts/build.sh`, which writes `bin/ruka`.
 
 # Documentation
 
