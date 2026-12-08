@@ -130,7 +130,7 @@ Formatting is not a feature, since the tool has no formatter.
 ## Repository layout
 
 ```
-bootstrap/      the bootstrap interpreter, in TypeScript, run with Bun
+scripts/        the script that builds the tool from the tool
 src/            the tool, in Ruka
     main.ruka   the command line
     compiler/
@@ -140,46 +140,31 @@ src/            the tool, in Ruka
 std/            the standard library, in Ruka; installed beside the tool
 runtime/        what every compiled program includes, in Ruka; built into the tool
 tests/
-    language/   tests of the language itself, run by the interpreter and the compiler
+    language/   tests of the language itself
 docs/           the language spec and these documents
 ```
 
-## Bootstrap
+## Building the tool
 
-The tool is written in Ruka from the start. A small interpreter gets it running the first time.
+The tool is written in Ruka and is built by itself. `scripts/build.sh` does it, in about two seconds:
 
-1. `bootstrap/` is an interpreter for the part of Ruka that the compiler's own source uses. It is written in TypeScript and run with Bun. It only has to be correct: it is not the product and is not tuned.
-2. The compiler in `src/compiler/` is written in Ruka, with its own aarch64 backend.
-3. The interpreter runs the compiler on the compiler's source. The result is a native `ruka` binary.
-4. That binary compiles the source again. When the second binary is identical to the first, the tool is self-hosted, and the interpreter is no longer part of the build.
+1. The `ruka` in `bin/` builds `src/main.ruka`. This first program is the new compiler as the old one compiles it.
+2. The first program builds the same source, and the second program builds it once more. These two are the new compiler as the new compiler compiles it.
+3. When the second and third are the same byte for byte, the third is written to `bin/ruka`, beside `std/` and `runtime/`, which makes the repository itself a toolchain. The tool it replaces is kept as `bin/ruka.previous`. When they differ, or a step does not build, the build fails and `bin/ruka` is left as it was.
 
-The backend, the object writer and the runtime are therefore written once, in Ruka.
+Each program is run from a toolchain folder of its own, so a tool that turns out wrong never takes the place of one that works. `bin/` is not kept in git.
 
-**Built so far:** steps 3 and 4 are `bun run build` in `bootstrap/` (`bootstrap/build.ts`). The interpreter builds `src/main.ruka`, which takes about a minute; the program that gives is run from a toolchain folder of its own and builds `src/main.ruka` again, in under a second; and when the two programs are the same byte for byte, the second is written to `bin/ruka` at the top of the repository, beside `std/` and `runtime/`, which makes the repository itself a toolchain. When they differ, the build fails and `bin/ruka` is left as it was. `bin/` is not kept in git. The interpreter is still the first step of every build: building from the `bin/ruka` that is already there is not done yet.
+**The seed.** A clone has no `bin/ruka`, so the first build fetches one: a `ruka` for aarch64 macOS published as a release of the repository, named in `scripts/build.sh`. Every `ruka` since is built by the one before it, starting from the seed.
 
-**The interpreter does not check types.** It runs the code dynamically, so the type checker is also written once, in Ruka. Two things follow:
+**The source keeps to what the seed compiles.** A language feature the compiler has just learned cannot be used in the tool's own source, in `std` or in the runtime until a seed that knows it is published. So a feature lands in two steps: the compiler learns it and a new seed is published, and only then does the tool's source use it. The seed is also renewed when the runtime and the compiler change together in a way the old seed's output cannot bridge. Renewing it is publishing the current `bin/ruka` under the next seed name and raising the name in the script.
 
-- The compiler's source keeps to a subset where running without types gives the same answer as running with them. The interpreter does honour a written integer width, so `u8` arithmetic wraps and traps as the spec says.
-- A type error in the compiler's source is not reported by the interpreter. It is reported by the compiler itself, the first time it runs on the interpreter and checks its own source.
+**How it started.** The first `ruka` was made by an interpreter for a subset of Ruka, written in TypeScript, which ran the compiler on the compiler's own source. It was removed once the tool built itself from a seed. The last commit it can build is tagged `bootstrap-final`, and the folder `bootstrap/` is there in the history.
 
-TypeScript was chosen for the interpreter because its garbage collector, closures and promises stand in directly for Ruka's, and because the same interpreter can run the playground on the website.
+## What the tool's source uses
 
-## The bootstrap subset
+The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-The compiler's source, and the parts of `std` and the runtime it needs, use only this part of Ruka until the tool is self-hosted. Everything in it is implemented by the interpreter and by the first compiler; nothing outside it needs to be.
-
-**In:**
-
-- declarations (`const`, `let`, `var`), files and `@import`
-- numbers, booleans, strings, runes, and their operators
-- records, variants, fixed and dynamic arrays, ranges, `@fill`
-- functions, methods, closures
-- `if`, `while`, `for`, `match`, patterns, labels, `break`, `continue`, `return`
-- options and results, `?`, `catch`, `defer`, `errdefer`, panics
-- tests
-- the low-level layer, in the runtime only
-
-**Out until after self-hosting:**
+**Not used until the compiler has them:**
 
 - compile-time functions over types, so no generics written in Ruka and no `std.map`
 - interfaces
@@ -189,7 +174,7 @@ The compiler's source, and the parts of `std` and the runtime it needs, use only
 - comprehensions
 - the Bloom and Root extensions
 
-The types the prelude provides with a parameter, such as `[..]t`, `?t`, `t!e` and `ref(t)`, are known to the compiler directly and are in the subset.
+The types the prelude provides with a parameter, such as `[..]t`, `?t`, `t!e` and `ref(t)`, are known to the compiler directly.
 
 Without generics, the compiler writes the few tables it needs by hand, each for one key and value type. They are replaced by generic ones once generics exist.
 
@@ -261,9 +246,7 @@ A function that takes a varying number of arguments, as `printf` and `open` do, 
 
 **Built so far:** all of the layer. The checker knows `raw` and its members by name, as it knows `host`. Lower turns `value` into `load` and `store`, `offset` into `item_address`, `cast`, `address` and `from_address` into a copy, the addresses of data into `address_of` and `item_address`, and a call of a declared outside function into `call_outside`. A program has used it on the machine to print through `write` and to fill and read a block from `malloc`.
 
-**The interpreter does not implement this layer.** Only the runtime uses it, and the runtime is never interpreted: under the interpreter, allocation and system calls are the interpreter's own. So the bottom of `std` exists twice, once on the interpreter and once on the runtime, behind the same functions.
-
-Those functions are the package `host`, which only the files of `std` may import. `std` itself is written in Ruka on top of it, and is the same source under the interpreter and when compiled.
+The system calls `std` needs are functions of the runtime, written over this layer. They are the package `host`, which only the files of `std` may import. `std` itself is written in Ruka on top of it.
 
 | Function | Gives |
 | --- | --- |
@@ -275,7 +258,7 @@ Those functions are the package `host`, which only the files of `std` may import
 | `host.run_program(path, arguments)` | runs a program, waits for it to end, and gives its exit code, or 128 and the signal that ended it; or an `err` holding the reason. `std.process.run` is over it. |
 | `host.write(handle, value)` | prints a value of any type, as `@print` does, to standard output (1) or standard error (2) |
 | `host.arguments()` | the program's arguments |
-| `host.path()` | the full path of the program's own binary; under the interpreter, `bin/ruka` in the repository, so that the tool finds `std` beside it as it will when installed |
+| `host.path()` | the full path of the program's own binary, which is how the tool finds `std` beside it |
 | `host.exit(code)` | ends the program |
 | `host.check_equal(actual, expected)` | the check behind `std.check.equal` |
 
@@ -283,7 +266,7 @@ The reason for a failure is the string `not_found`, `permission_denied` or `is_d
 
 Nothing declares these functions in Ruka, so the checker knows each of them, and its type, by name. `@import("host")` anywhere but in a file of `std` is an error.
 
-**After the interpreter is gone, `host` becomes part of `std`.** It is a package of its own only because two things provide it, the interpreter and the runtime. Once only the runtime does, it is to be an ordinary file of `std`, `std.host`, written in Ruka over `raw` and declared like any other, and the checker's list of its functions goes away. It stays as it is until then.
+**`host` is to become part of `std`.** It was a package of its own because two things provided it, the interpreter and the runtime. Now that only the runtime does, it is to be an ordinary file of `std`, `std.host`, written in Ruka over `raw` and declared like any other, and the checker's list of its functions goes away. `write` and `check_equal` take a value of any type, so they stay known to the checker until generics and interfaces exist to write them in Ruka.
 
 When this layer has been used enough to trust, it is added to the language reference.
 
@@ -596,11 +579,11 @@ That needs raw memory access and declarations of functions that live outside the
 
 **A description is text the runtime reads** (`src/compiler/describe.ruka`). It describes a type and every type that one is made of, each once, in a numbered entry; entry 0 is the type itself. The text starts with where each entry is, six digits an entry, and the entries follow, a line each. An entry starts with a letter for the kind of type, and each number or name in it ends with a space: `t` a string; `i8` or `u2` a whole number with a sign or without and its size in bytes; `d8` or `d4` a number with a fraction and its size; `b`, `c`, `v` a `bool`, a rune, `void`; `rpoint 2 x 8 1 y 0 2 ` a record with its name, field count, and each field's name, offset and entry; `e1 8 2 circle 1 empty 3 ` a variant with its tag size, where what a tag holds is, its tag count, and each tag's name and entry; `o1 8 1 ` an option, whose tag size is 0 when zero stands for `none`; `x1 8 1 2 ` a result, with the entries of `ok` and `err`; `a8 1 ` and `w8 1 ` an array that grows and a view, with an item's size and entry; `f3 8 1 ` a fixed array with its count; `p` a pointer. Entries are numbered, not written inside each other, so that a type that holds itself can name its own entry. A description is kept with the program's strings. A number with a fraction, a function, a whole number of more than 64 bits and a part kept on the heap cannot be described yet, and printing one is reported when the program is built.
 
-**A `main` that can fail is run by a function Lower adds**, `runtime.run_main`: it calls `main` and gives the exit code 0, or, when `main` gives an error, has the runtime's `main_failed` print `error: ` and the error to standard error and end the program with the code 1, as the interpreter does. The program then starts there. A `main` that gives a number or nothing is started as it is.
+**A `main` that can fail is run by a function Lower adds**, `runtime.run_main`: it calls `main` and gives the exit code 0, or, when `main` gives an error, has the runtime's `main_failed` print `error: ` and the error to standard error and end the program with the code 1. The program then starts there. A `main` that gives a number or nothing is started as it is.
 
 **An array that grows is the runtime's record.** The one pointer a program holds is the address of a block with where the items are, how many there are, and how many there is room for, in that order, a word each. Emit reads the first two itself: a length is the second word, and the address of an item starts from the first, so reaching an item, a `for` loop, a view and a part of such an array need no call. `get` and `clear` are emitted in place too. `push` and `pop` are calls, and since the runtime cannot name the type of what an array holds, it is given where an item is and how many bytes it is: `push` copies the item from a temporary, and `pop` gives the address of the item it took off, or zero, from which Emit makes the option. Room doubles when it runs out, starting at four items, and the old room is not given back.
 
-**Built so far** (`runtime/root.ruka`): `allocate`, over `malloc`; `panic`, which writes `panic: ` and the message to standard error and ends the program with exit code 1; `join`, behind `+` on strings; and `string_equal`, behind `==` on strings and strings in patterns. A check that fails calls `panic` with what failed: `a number is too large or too small for its type`, `a number was divided by zero`, `a number was shifted by more bits than it has`, `a number does not fit the type it is cast to`, `an index is outside the array or string it is used on`, or `a range is outside the array or string it is taken from`. Each function has one place for each of those it can say. `text_of` turns what a box holds into text, for a string's braces; `print`, `space` and `end_line` are behind `@print` and `@println`; and `host_write` is `host.write`, which `std.console` prints through. A name Lower writes with a dot, as `host.write`, is declared with an underscore. A built program prints what the interpreter prints for the same file. `new_array`, `grow`, `push` and `pop` are the arrays that grow. `show` walks a description and a value together and writes the value as the interpreter shows it: a record as `point {x = 1, y = 2}`, a variant as its tag and what it holds, `some(…)` and `none`, `ok(…)` and `err(…)`, an array as `{1, 2}`, and a string or a rune inside any of these in quotes. The functions of `host` are over C's library in `libSystem`: `host_read_text` and `host_read_bytes` (`fopen`, `fread`), `host_write_text`, `host_write_bytes` and `host_write_program` (`fwrite`, then `chmod` for a program, which is written as a new file), `host_make_folder` (`mkdir`, for each folder on the way), `host_arguments` (`_NSGetArgv`, without the program's own name), `host_path` (`_NSGetExecutablePath`) and `host_exit`. A failure is `not_found`, `permission_denied` or `is_directory`, from the number the system gives, or else what `strerror` says. Programs built from the tool's own `tokens`, `tree` and `check` commands, over its scanner, its parser and its checker, print what the interpreted tool prints for the Ruka files in this repository; the built checker checks the whole tool in a fifth of a second. **The tool builds itself.** `ruka build src/main.ruka`, run by the interpreter, makes a native `ruka` in about a minute; that program, with `std` and `runtime` beside its `bin` folder, builds `src/main.ruka` again in under half a second, and the two programs are the same byte for byte. `host_list_folder` (`opendir`, `readdir`) and `host_run_program` (`posix_spawn`, `waitpid`) are behind `std.files.list` and `std.process.run`. `host_check_equal` and the functions of a run of tests, `tests_begin`, `test_line`, `test_start`, `test_passed`, `test_failed` and `tests_end`, are described under [Tests](#tests); the time is read with `clock_gettime_nsec_np`, and a test's copy of the program is made with `fork`, `pipe`, `dup2` and `waitpid`. `text_of_float` shows a number with a fraction as the interpreter does: the fewest digits that are that number and no other, found by asking `ecvt` for one digit more until `strtod` reads the same number back, then written with a point, with `.0` after a whole one, or with an exponent as `1e+21` and `1.5e-7`; `nan`, `inf` and `-inf` are the rest. An `f32` is shown as the `f64` it is. Not built yet: `start`, the stack trace of a panic, `@fill` of an array that grows, printing functions, and comparing records and variants.
+**Built so far** (`runtime/root.ruka`): `allocate`, over `malloc`; `panic`, which writes `panic: ` and the message to standard error and ends the program with exit code 1; `join`, behind `+` on strings; and `string_equal`, behind `==` on strings and strings in patterns. A check that fails calls `panic` with what failed: `a number is too large or too small for its type`, `a number was divided by zero`, `a number was shifted by more bits than it has`, `a number does not fit the type it is cast to`, `an index is outside the array or string it is used on`, or `a range is outside the array or string it is taken from`. Each function has one place for each of those it can say. `text_of` turns what a box holds into text, for a string's braces; `print`, `space` and `end_line` are behind `@print` and `@println`; and `host_write` is `host.write`, which `std.console` prints through. A name Lower writes with a dot, as `host.write`, is declared with an underscore. `new_array`, `grow`, `push` and `pop` are the arrays that grow. `show` walks a description and a value together and writes the value as it is shown: a record as `point {x = 1, y = 2}`, a variant as its tag and what it holds, `some(…)` and `none`, `ok(…)` and `err(…)`, an array as `{1, 2}`, and a string or a rune inside any of these in quotes. The functions of `host` are over C's library in `libSystem`: `host_read_text` and `host_read_bytes` (`fopen`, `fread`), `host_write_text`, `host_write_bytes` and `host_write_program` (`fwrite`, then `chmod` for a program, which is written as a new file), `host_make_folder` (`mkdir`, for each folder on the way), `host_arguments` (`_NSGetArgv`, without the program's own name), `host_path` (`_NSGetExecutablePath`) and `host_exit`. A failure is `not_found`, `permission_denied` or `is_directory`, from the number the system gives, or else what `strerror` says. Programs built from the tool's own `tokens`, `tree` and `check` commands, over its scanner, its parser and its checker, print what the interpreted tool prints for the Ruka files in this repository; the built checker checks the whole tool in a fifth of a second. **The tool builds itself.** `ruka build src/main.ruka` makes a native `ruka` in under a second; that program, with `std` and `runtime` beside its `bin` folder, builds `src/main.ruka` again, and the two programs are the same byte for byte. `host_list_folder` (`opendir`, `readdir`) and `host_run_program` (`posix_spawn`, `waitpid`) are behind `std.files.list` and `std.process.run`. `host_check_equal` and the functions of a run of tests, `tests_begin`, `test_line`, `test_start`, `test_passed`, `test_failed` and `tests_end`, are described under [Tests](#tests); the time is read with `clock_gettime_nsec_np`, and a test's copy of the program is made with `fork`, `pipe`, `dup2` and `waitpid`. `text_of_float` shows a number with a fraction as the fewest digits that are that number and no other, found by asking `ecvt` for one digit more until `strtod` reads the same number back, then written with a point, with `.0` after a whole one, or with an exponent as `1e+21` and `1.5e-7`; `nan`, `inf` and `-inf` are the rest. An `f32` is shown as the `f64` it is. Not built yet: `start`, the stack trace of a panic, `@fill` of an array that grows, printing functions, and comparing records and variants.
 
 **No collector at first.** Until the tool is self-hosted, compiled programs only allocate and never free. A compiler run is short, so this is enough to build the compiler. The collector, and the stack maps the backend must write for it, are the first work after self-hosting.
 
@@ -659,7 +642,7 @@ lsp
 
 Some tests check the language itself and belong to no file of the tool: that `250 +% 10` is 4 for a `u8`, that a `defer` runs on an early return. They live in `tests/language/`, in files that hold only tests, one file for each area of the reference (`integers.ruka`, `patterns.ruka`, `errors.ruka`). They are the `language` section.
 
-The interpreter and the compiler both run them. That is how the two are checked against each other, and how the compiler's output is tested without a program for each case.
+They are how the compiler's output is tested without a program for each case: each is built and run like any other test.
 
 ### Keeping test runs light
 
@@ -682,8 +665,4 @@ An earlier attempt at this tool started too many processes from its tests and ov
 
 Two values of one type are equal when they are shown the same, so `host_check_equal` compares what `show` writes for each, and two strings as they are. A check that fails gives `expected …, found …` and, on a second line, where the check is.
 
-What differs from the interpreter's run so far: what a test prints comes before its line, not after it behind a bar; and there is no limit on a test's steps or time, so a test that never ends holds up the run. Run on this repository, the built tests of the tool and of `std` all pass, in about a second, and the language tests show what the compiler does not handle yet.
-
-### Before self-hosting
-
-Until there is a `ruka` binary, the interpreter runs the tests: it executes `test` blocks in its own single process and prints the same report. The interpreter's own TypeScript code is tested with Bun's test runner, also in one process.
+What is still missing: what a test prints comes before its line, not after it behind a bar; and there is no limit on a test's steps or time, so a test that never ends holds up the run. Run on this repository, the built tests of the tool and of `std` all pass, in about a second, and the language tests show what the compiler does not handle yet.
