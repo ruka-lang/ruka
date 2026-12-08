@@ -30,22 +30,6 @@ const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memc
 const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
 const system_error: () -> raw.ptr(i32) = raw.extern("__error")
 const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
-const system_open: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("fopen")
-const system_read: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fread")
-const system_put: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fwrite")
-const system_failed: (raw.ptr(u8)) -> i32 = raw.extern("ferror")
-const system_close: (raw.ptr(u8)) -> i32 = raw.extern("fclose")
-const system_remove: (raw.ptr(u8)) -> i32 = raw.extern("remove")
-const system_set_mode: (raw.ptr(u8), u16) -> i32 = raw.extern("chmod")
-const system_make_folder: (raw.ptr(u8), u16) -> i32 = raw.extern("mkdir")
-const system_argument_count: () -> raw.ptr(i32) = raw.extern("_NSGetArgc")
-const system_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetArgv")
-const system_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 =
-    raw.extern("_NSGetExecutablePath")
-const system_open_folder: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("opendir")
-const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
-const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
-const system_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
 
 /**
@@ -69,19 +53,6 @@ const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
 /** Ends the program at once, without the work C's library does when a program ends. */
 const system_leave: (i32) -> never = raw.extern("_exit")
 const system_clock: (u32) -> uint = raw.extern("clock_gettime_nsec_np")
-
-/**
- * Starts a program: where to put its number, its path, two settings that are not
- * used, its arguments, and its environment. It gives 0, or the number of a failure.
- */
-const system_start: (
-    raw.ptr(i32),
-    raw.ptr(u8),
-    ?raw.ptr(u8),
-    ?raw.ptr(u8),
-    raw.ptr(raw.ptr(u8)),
-    raw.ptr(raw.ptr(u8))
-) -> i32 = raw.extern("posix_spawn")
 
 /** The handles the system gives every program for what it prints, and for when it fails. */
 const standard_output: i32 = 1
@@ -580,6 +551,17 @@ const show = (
         return
     }
 
+    // A `ref` is shown as what makes it: `ref(…)` around the value it is a handle to.
+    if (kind == 's') {
+        let held = number_at(description, place)
+
+        append(out, "ref(")
+        show(out, description, held.value, value.cast(raw.ptr(raw.ptr(u8))).value, true)
+        append(out, ")")
+
+        return
+    }
+
     if (kind == 'r') {
         let named = name_length(description, place)
 
@@ -785,6 +767,9 @@ const same = (
     if (kind == 'c') return first.cast(raw.ptr(u32)).value == second.cast(raw.ptr(u32)).value
     if (kind == 'v') return true
     if (kind == 'p') return unsigned_at(first, 8) == unsigned_at(second, 8)
+
+    // Two handles are the same when they are handles to one value.
+    if (kind == 's') return unsigned_at(first, 8) == unsigned_at(second, 8)
 
     if (kind == 'r') {
         let named = name_length(description, place)
@@ -1387,7 +1372,6 @@ const no_such_file: i32 = 2
 const not_permitted: i32 = 1
 const no_access: i32 = 13
 const is_a_folder: i32 = 21
-const is_there_already: i32 = 17
 
 /**
  * Why the last call of the system failed, as `host` says it: one of the three
@@ -1405,263 +1389,6 @@ const reason_of = (code: i32): string {
 
     text_from_c(system_error_text(code))
 }
-
-/** The bytes read from a file, and the room they are in. */
-const file_bytes = record {
-    bytes: raw.ptr(u8),
-    length: int,
-    capacity: int
-}
-
-/** How many bytes are asked of a file at first. The room doubles while it is filled. */
-const first_read: uint = 65536
-
-/** Reads every byte of a file. */
-const read_file = (path: string): file_bytes!string {
-    let file = system_open(c_text(path), c_text("r")) or return err(reason())
-    var capacity = first_read
-    var bytes = allocate(capacity)
-    var length: uint = 0
-
-    while (true) {
-        let place: int = @cast(length)
-
-        length = length + system_read(bytes.offset(place), 1, capacity - length, file)
-
-        // A read that does not fill the room reached the end, or failed.
-        if (length < capacity) break
-
-        let larger = allocate(capacity * 2)
-        let _ = system_copy(larger, bytes, length)
-
-        bytes = larger
-        capacity = capacity * 2
-    }
-
-    if (system_failed(file) != 0) {
-        let why = reason()
-        let _ = system_close(file)
-
-        return err(why)
-    }
-
-    let _ = system_close(file)
-
-    ok({bytes, length = @cast(length), capacity = @cast(capacity)})
-}
-
-/** Writes bytes as the whole of a file, which is made if it is not there. */
-const write_file = (path: string, bytes: raw.ptr(u8), count: uint): void!string {
-    let file = system_open(c_text(path), c_text("w")) or return err(reason())
-
-    if (system_put(bytes, 1, count, file) != count) {
-        let why = reason()
-        let _ = system_close(file)
-
-        return err(why)
-    }
-
-    if (system_close(file) != 0) return err(reason())
-
-    ok(void)
-}
-
-/** `host.read_text`: the text of a file. */
-const host_read_text = (path: string): string!string {
-    match (read_file(path)) {
-        ok(found) => ok(raw.text(found.bytes, found.length)),
-        err(why) => err(why)
-    }
-}
-
-/** `host.read_bytes`: the bytes of a file, in an array that grows. */
-const host_read_bytes = (path: string): [..]u8!string {
-    match (read_file(path)) {
-        ok(found) => {
-            var made: [..]u8 = {}
-
-            // The array is given the room the bytes were read into.
-            let kept = raw.address_of(var made).cast(raw.ptr(raw.ptr(array))).value
-
-            kept.value = {
-                items = some(found.bytes),
-                length = found.length,
-                capacity = found.capacity
-            }
-
-            ok(made)
-        },
-        err(why) => err(why)
-    }
-}
-
-/** `host.write_text`: makes a text the whole of a file. */
-const host_write_text = (path: string, text: string): void!string {
-    write_file(path, raw.bytes(text), @cast(text.len()))
-}
-
-/** `host.write_bytes`: makes bytes the whole of a file. */
-const host_write_bytes = (path: string, bytes: []u8): void!string {
-    write_file(path, raw.items(bytes), @cast(bytes.len()))
-}
-
-/** What may be done with a program's file: its owner anything, others read and run. */
-const program_mode: u16 = 493
-
-/**
- * `host.write_program`: writes bytes as a file that can be run. The system keeps
- * what it knows of a signed program with the file itself, so a program is written
- * as a new file, never over the old one.
- */
-const host_write_program = (path: string, bytes: []u8): void!string {
-    let _ = system_remove(c_text(path))
-
-    write_file(path, raw.items(bytes), @cast(bytes.len())) catch (why) {
-        return err(why)
-    }
-
-    if (system_set_mode(c_text(path), program_mode) != 0) return err(reason())
-
-    ok(void)
-}
-
-/** What may be done with a new folder, before the user's own limits are applied. */
-const folder_mode: u16 = 511
-
-/** Makes one folder. That it is there already is not a failure. */
-const make_one_folder = (path: string): void!string {
-    if (system_make_folder(c_text(path), folder_mode) == 0) return ok(void)
-    if (system_error().value == is_there_already) return ok(void)
-
-    err(reason())
-}
-
-/** `host.make_folder`: makes a folder, and each folder above it that is not there. */
-const host_make_folder = (path: string): void!string {
-    for (place in 1..path.len()) {
-        if (path[place] != '/') continue
-
-        make_one_folder(path[0..place]) catch (why) {
-            return err(why)
-        }
-    }
-
-    make_one_folder(path)
-}
-
-/** `host.arguments`: what the program was given on its command line, after its name. */
-const host_arguments = (): []string {
-    let count: int = system_argument_count().value
-    let given = system_arguments().value
-    var found: [..]string = {}
-
-    for (place in 1..count) {
-        found.push(text_from_c(given.offset(place).value))
-    }
-
-    found
-}
-
-/** The most bytes the path of a program is asked for. */
-const longest_path: u32 = 4096
-
-/** `host.path`: where the program that is running is kept. */
-const host_path = (): string {
-    let room: uint = longest_path
-    let block = allocate(room)
-    var size = longest_path
-
-    if (system_program_path(block, raw.address_of(var size)) != 0) return ""
-
-    text_from_c(block)
-}
-
-/** `host.exit`: ends the program with an exit code. Nothing deferred runs. */
-const host_exit = (code: int): never {
-    system_exit(@cast(code))
-}
-
-/**
- * Where the parts of an entry of a folder are, in what the system gives for one:
- * how long its name is, what kind of thing it is, and its name.
- */
-const entry_name_length = 18
-const entry_kind = 20
-const entry_name = 21
-
-/** The kind the system gives an entry that is a folder. */
-const kind_of_folder: u8 = 4
-
-/**
- * `host.list_folder`: the names of what a folder holds, in the order the system
- * gives them, without the folder itself and the one above it. The name of a
- * folder ends with `/`.
- */
-const host_list_folder = (path: string): [..]string!string {
-    let folder = system_open_folder(c_text(path)) or return err(reason())
-    var names: [..]string = {}
-
-    while (some(found) = system_next_entry(folder)) {
-        let length: int = found.offset(entry_name_length).cast(raw.ptr(u16)).value
-        let name = join(raw.text(found.offset(entry_name), length), "")
-
-        if (name == "." or name == "..") continue
-
-        if (found.offset(entry_kind).value == kind_of_folder) {
-            names.push(name + "/")
-        } else {
-            names.push(name)
-        }
-    }
-
-    let _ = system_close_folder(folder)
-
-    ok(names)
-}
-
-/** The exit code the shell gives a program that a signal ended: this, and the signal. */
-const ended_by_signal = 128
-
-/**
- * `host.run_program`: starts a program with arguments, waits for it to end, and
- * gives its exit code. The program is given this program's environment.
- */
-const host_run_program = (path: string, arguments: []string): int!string {
-    // What a program is given starts with its own path and ends with a zero.
-    let word: uint = @size_of(raw.ptr(u8))
-    let count: uint = @cast(arguments.len())
-    let given = allocate((count + 2) * word).cast(raw.ptr(raw.ptr(u8)))
-
-    given.value = c_text(path)
-
-    for (place in 0..arguments.len()) {
-        given.offset(place + 1).value = c_text(arguments[place])
-    }
-
-    given.offset(arguments.len() + 1).cast(raw.ptr(uint)).value = 0
-
-    var started: i32 = 0
-    let environment = system_environment().value
-    let failed =
-        system_start(raw.address_of(var started), given.value, none, none, given, environment)
-
-    if (failed != 0) return err(reason_of(failed))
-
-    var status: i32 = 0
-
-    if (system_wait(started, raw.address_of(var status), 0) < 0) return err(reason())
-
-    // The low seven bits say which signal ended the program, and are zero when it
-    // ended itself; its exit code is the byte above them.
-    let signal: int = status & 127
-
-    if (signal != 0) return ok(ended_by_signal + signal)
-
-    let code: int = (status >> 8) & 255
-
-    ok(code)
-}
-
 /**
  * `host.check_equal`, behind `std.check.equal`: `ok` when the two values are equal,
  * and otherwise an error that says what was expected, what was found, and on its

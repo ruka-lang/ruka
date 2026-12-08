@@ -782,8 +782,70 @@ const is_scalar (self: lowerer) = (found: type_id): bool {
         type_kind.boolean => true,
         type_kind.character => true,
         pointer(held) => true,
+        reference(held) => true,
         else => false
     }
+}
+
+/** Whether what is written at a node is a `ref`, a handle to a value that is shared. */
+const is_reference (self: lowerer) = (id: node_id): bool {
+    match (self.store.kind_of(self.node_types[id])) {
+        reference(held) => true,
+        else => false
+    }
+}
+
+/** The type a `ref` is a handle to, or the type itself when it is not one. */
+const behind (self: lowerer) = (found: type_id): type_id {
+    match (self.store.kind_of(found)) {
+        reference(held) => held,
+        else => found
+    }
+}
+
+/**
+ * The value a method is called on, as the method takes it: the address of it when
+ * the method changes it, and the value itself otherwise. A `ref` is the address
+ * already, and the value is read through it.
+ */
+const receiver_value (var self: lowerer) = (target: node_id, changes_self: bool): operand {
+    if (not self.is_reference(target)) {
+        return if (changes_self) self.lower_address(target) else self.lower(target)
+    }
+
+    let handle = self.lower(target)
+
+    if (changes_self) return handle
+
+    let read = self.new_temporary(self.behind(self.node_types[target]))
+
+    self.add(instruction.load({target = read, source = handle}))
+
+    operand.held(read)
+}
+
+/** Lowers `ref(value)`: the value in a block of its own, and the address of the block. */
+const lower_reference (var self: lowerer) = (id: node_id, arguments: node_range): operand {
+    let own = self.found_types[id]
+    let held_type = self.behind(own)
+    let given = self.tree.children(arguments)
+
+    if (given.len() != 1) return self.not_handled(id)
+
+    let value = match (self.tree.nodes[given[0]]) {
+        argument(parts) => parts.value,
+        else => given[0]
+    }
+
+    var layouts = layout.new(self.store)
+
+    let size = operand.whole({magnitude = layouts.of(held_type).size, is_negative = false})
+    let lowered = self.typed(self.lower(value), held_type)
+    let handle = self.call_runtime("allocate", {size}, own)
+
+    self.add(instruction.store({address = handle, value = lowered}))
+
+    handle
 }
 
 /** Whether a type is a float type. */
@@ -1837,6 +1899,31 @@ const lower_name (var self: lowerer) = (id: node_id): operand {
         none => return self.lower_bare_tag(id)
     }
 
+    let value = self.lower_named(id, found)
+    let own = self.found_types[id]
+    let declared_type = self.declarations[found].declared_type
+
+    // A constant with a fraction is worked out as an `f64`, and is narrowed where
+    // an `f32` is wanted of it.
+    if (self.declarations[found].is_fraction and self.is_float(own) and own != declared_type) {
+        return self.resized(self.typed(value, declared_type), linear.conversion.narrow, own)
+    }
+
+    value
+}
+
+/** What a name that is declared holds, as the type it was declared with. */
+const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): operand {
+
+    // A constant that is a whole number is that number, of the type it has here.
+    if (some(value) = self.declarations[found].folded) {
+        let own = self.found_types[id]
+
+        if (self.is_float(own)) return self.copied(operand.decimal("{value}"), own)
+
+        return whole_value(value)
+    }
+
     let holder = match (self.holder_of(found)) {
         some(held) => held,
         none => return self.lower_constant(id, self.aliased(found))
@@ -2717,7 +2804,10 @@ const is_through_address (self: lowerer) = (id: node_id): bool {
     match (self.tree.nodes[id]) {
         node.self_value => self.self_is_address,
         name(literal) => self.is_held_by_address(id),
-        field(parts) => self.is_pointer(parts.target) or self.is_through_address(parts.target),
+        field(parts) =>
+            self.is_pointer(parts.target) or
+            self.is_reference(parts.target) or
+            self.is_through_address(parts.target),
         // The items of a dynamic array or a view are shared, so one is changed
         // where it is. A fixed array holds its own.
         index(parts) => {
@@ -2820,7 +2910,7 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             // What a pointer points at is at the address the pointer holds.
             if (self.is_pointer(parts.target)) return self.lower(parts.target)
 
-            let owner = self.node_types[parts.target]
+            let owner = self.behind(self.node_types[parts.target])
 
             let place = match (self.field_place(owner, parts.name)) {
                 some(found) => found,
@@ -2833,7 +2923,10 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             // changing it where it is would change them all.
             if (self.is_boxed(owner, field_type)) return self.not_handled(id)
 
-            let source = self.lower_address(parts.target)
+            // A `ref` is the address of the record already.
+            let source =
+                if (self.is_reference(parts.target)) self.lower(parts.target)
+                else self.lower_address(parts.target)
             let target = self.new_temporary(self.store.add(type_kind.pointer(field_type)))
 
             self.add(instruction.field_address({target, source, owner, place}))
@@ -2948,7 +3041,8 @@ const lower_method_value (var self: lowerer) = (
         blocks = {{instructions = steps}}
     })
 
-    let captured = self.cell_of(self.typed(self.lower(target), own.owner), own.owner)
+    let kept = self.typed(self.receiver_value(target, false), own.owner)
+    let captured = self.cell_of(kept, own.owner)
     let held = self.new_temporary(made_type)
 
     self.add(instruction.function_value({target = held, callee = made, captured}))
@@ -2958,7 +3052,7 @@ const lower_method_value (var self: lowerer) = (
 
 /** Lowers `target.name` where it reads a field of a record. */
 const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: token_id): operand {
-    let owner = self.node_types[target]
+    let owner = self.behind(self.node_types[target])
 
     // A method that is read and not called is a function that keeps the value.
     if (some(found) = self.references[id]) {
@@ -3019,7 +3113,7 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
     let made = self.new_temporary(self.found_types[id])
 
     // Through an address, only the field is read, not the whole record it is in.
-    if (self.is_through_address(target)) {
+    if (self.is_through_address(target) or self.is_reference(target)) {
         let address = self.lower_address(id)
 
         self.add(instruction.load({target = made, source = address}))
@@ -3631,7 +3725,13 @@ const lower_call (var self: lowerer) = (
 
                     if (is_held) return self.lower_value_call(id, callee, arguments)
                 },
-                none => return self.lower_tag_call(id, self.tree.token_text(literal), arguments)
+                none => {
+                    let text = self.tree.token_text(literal)
+
+                    if (text == "ref") return self.lower_reference(id, arguments)
+
+                    return self.lower_tag_call(id, text, arguments)
+                }
             }
         },
         field(parts) => {
@@ -3721,9 +3821,7 @@ const lower_call (var self: lowerer) = (
             }
 
             if (not is_through_type) {
-                given.push(
-                    if (own.changes_self) self.lower_address(target) else self.lower(target)
-                )
+                given.push(self.receiver_value(target, own.changes_self))
             }
         }
     }
@@ -5743,14 +5841,11 @@ test "printing and the layer under std are calls of the runtime" {
         |     host.write(1, value)
         | \}
         |
-        | const leave = (code: u8) \{
-        |     host.exit(code)
-        | \}
         |"
 
     let main =
         |"
-        | const shown = @import("std:shown.ruka")
+        | const shown = @import("std:host.ruka")
         |
         | const f = (n: int) \{
         |     shown.show(n)
@@ -5762,7 +5857,7 @@ test "printing and the layer under std are calls of the runtime" {
 
     let made = program(check.program({
         {path = "main.ruka", tree = parse.file(main)},
-        {path = "std:shown.ruka", tree = parse.file(library)}
+        {path = "std:host.ruka", tree = parse.file(library)}
     }))
 
     var printed = made.program.print()
@@ -5790,12 +5885,6 @@ test "printing and the layer under std are calls of the runtime" {
             "function show(t0: any): void\n" +
             "block0:\n" +
             "    call runtime.host.write(1, t0)\n" +
-            "    return\n" +
-            "\n" +
-            "function leave(t0: u8): never\n" +
-            "block0:\n" +
-            "    t1 = widen t0\n" +
-            "    call runtime.host.exit(t1)\n" +
             "    return"
     )?
 }
@@ -5950,7 +6039,7 @@ test "std.check.equal is a call of the runtime" {
 
     let main =
         |"
-        | const check = @import("std:check.ruka")
+        | const check = @import("std:host.ruka")
         |
         | test "sums" \{
         |     check.equal(1 + 1, 2)?
@@ -5959,7 +6048,7 @@ test "std.check.equal is a call of the runtime" {
 
     let made = program(check.program({
         {path = "main.ruka", tree = parse.file(main)},
-        {path = "std:check.ruka", tree = parse.file(library)}
+        {path = "std:host.ruka", tree = parse.file(library)}
     }))
 
     var printed = made.program.print()
