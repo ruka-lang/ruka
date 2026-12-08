@@ -12,7 +12,12 @@
 # With no `bin/ruka`, the seed is fetched: a `ruka` published for this purpose,
 # which is the first link of the chain.
 #
-# Usage: scripts/build.sh
+# With `--from-seed` the seed is fetched and builds the first program even when
+# there is a `bin/ruka`. That is how a fresh clone and the pull request check
+# build, so it finds source the seed cannot compile rightly, which a build that
+# starts from a newer `bin/ruka` does not.
+#
+# Usage: scripts/build.sh [--from-seed]
 #
 # Author: Devon James Webb <clake.dw@gmail.com>
 # Created: 2026-12-08
@@ -31,24 +36,55 @@ installed="$repository/bin/ruka"
 # Where `ruka build` leaves the program it makes, under the folder it is run from.
 built_program=".ruka/build/main"
 
-if [ ! -x "$installed" ]; then
-    echo "there is no bin/ruka, so the seed $seed_release is fetched"
+from_seed=false
 
-    mkdir -p "$repository/bin"
+case "${1:-}" in
+    "") ;;
+    --from-seed) from_seed=true ;;
+    *)
+        echo "usage: scripts/build.sh [--from-seed]" >&2
 
-    if ! curl --fail --silent --show-error --location --output "$installed" "$seed_address"; then
-        rm -f "$installed"
+        exit 1
+        ;;
+esac
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/ruka-build-XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# Fetches the seed to the path given, as a program that can be run.
+fetch_seed() {
+    target=$1
+
+    mkdir -p "$(dirname "$target")"
+
+    if ! curl --fail --silent --show-error --location --output "$target" "$seed_address"; then
+        rm -f "$target"
         echo "the seed could not be fetched from $seed_address" >&2
         echo "put a ruka that can build this source at bin/ruka, and build again" >&2
 
         exit 1
     fi
 
-    chmod +x "$installed"
-fi
+    chmod +x "$target"
+}
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/ruka-build-XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# The compiler that builds the first program: the one in `bin/`, or the seed.
+starting="$installed"
+
+if [ "$from_seed" = true ]; then
+    echo "the seed $seed_release is fetched, and builds in place of bin/ruka"
+
+    # The seed looks for `std` and the runtime beside its own folder, as any does.
+    starting="$work/seed/bin/ruka"
+
+    fetch_seed "$starting"
+    ln -s "$repository/std" "$work/seed/std"
+    ln -s "$repository/runtime" "$work/seed/runtime"
+elif [ ! -x "$installed" ]; then
+    echo "there is no bin/ruka, so the seed $seed_release is fetched"
+
+    fetch_seed "$installed"
+fi
 
 # Builds the tool's source with the compiler given, in a folder of its own, and
 # leaves a toolchain folder there for the program it made: the program is run from
@@ -71,7 +107,7 @@ build_stage() {
     ln -s "$repository/runtime" "$work/$stage/toolchain/runtime"
 }
 
-build_stage "$installed" first
+build_stage "$starting" first
 build_stage "$work/first/toolchain/bin/ruka" second
 build_stage "$work/second/toolchain/bin/ruka" third
 
@@ -85,9 +121,13 @@ fi
 # The tool that worked is kept beside the new one, to go back to. The system keeps
 # what it knows of a signed program with the file itself, so each is written as a
 # new file, never over an old one.
-rm -f "$installed.previous"
-cp "$installed" "$installed.previous"
-rm -f "$installed"
+if [ -x "$installed" ]; then
+    rm -f "$installed.previous"
+    cp "$installed" "$installed.previous"
+    rm -f "$installed"
+fi
+
+mkdir -p "$repository/bin"
 cp "$work/third/toolchain/bin/ruka" "$installed"
 
 size=$(wc -c < "$installed" | tr -d ' ')

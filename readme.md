@@ -1,21 +1,25 @@
 # `Ruka`
+
 [![Test](https://github.com/ruka-lang/ruka/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ruka-lang/ruka/actions/workflows/test.yml) |
 [![License: APACHE](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) |
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Monorepo for the `Ruka` programming language
+The command line tool for the `Ruka` programming language: compiling, testing, package management, and a langauge server.
 
 # Brief Overview
+
 `Ruka` is a programming language with a focus on simplicity and ease of use while still providing type safety and performance. Compiled, statically typed, garbage collected.
 
 # Installation
+
 When `Ruka` reaches a usable state, the instructions for installing and using the tools will live here
 
 # Documentation
+
 - [Read the docs](https://www.ruka-lang.org)
 - [Language Reference](https://www.ruka-lang.org/reference) — Full reference covering all language features with examples
 - [Language Grammar](https://www.ruka-lang.org/grammar) — EBNF formal grammar describing Ruka syntax
-- [Playground](https://www.ruka-lang.org/playground) — Multi-file editor simulating the planned compiler
 
 # License
+
 `Ruka` is distributed under the terms of both the MIT license and the Apache License (Version 2.0). See license-apache and license-mit for details

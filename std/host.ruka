@@ -34,6 +34,11 @@ const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
 const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
 const system_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
+const system_fork: () -> i32 = raw.extern("fork")
+const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
+const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
+const system_write_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+const system_close_handle: (i32) -> i32 = raw.extern("close")
 /**
  * Starts a program: where to put its number, its path, two settings that are not
  * used, its arguments, and its environment. It gives 0, or the number of a failure.
@@ -369,6 +374,155 @@ const run_program = (path: string, arguments: []string): int!string {
     let code: int = (status >> 8) & 255
 
     ok(code)
+}
+
+/**
+ * Reads bytes from a handle, such as standard input (0), until `count` have been
+ * read or there are no more. Fewer than `count` means the end was reached.
+ */
+const read = (handle: int, count: int): [..]u8 {
+    var found: [..]u8 = {}
+
+    if (count <= 0) return found
+
+    let room: uint = @cast(count)
+    let block = allocate(room)
+    var length = 0
+
+    while (length < count) {
+        let wanted: uint = @cast(count - length)
+        let taken = system_read_handle(@cast(handle), block.offset(length), wanted)
+
+        // Nothing read is the end, and less than nothing is a failure: both end it.
+        if (taken <= 0) break
+
+        length = length + taken
+    }
+
+    // The array is given the room the bytes were read into.
+    let kept = raw.address_of(var found).cast(raw.ptr(raw.ptr(array))).value
+
+    kept.value = {items = some(block), length, capacity = count}
+
+    found
+}
+
+/** How many bytes the room for a line holds at first. It doubles while it is filled. */
+const first_line: uint = 128
+
+/**
+ * Reads one line from a handle, without the `\n` or `\r\n` that ends it, or gives
+ * `none` when there is nothing more to read. A last line with no end is still given.
+ * It reads one byte at a time, so that nothing after the line is taken from the
+ * handle: what follows may be for `read`, or for another program.
+ */
+const read_line = (handle: int): ?string {
+    var capacity = first_line
+    var block = allocate(capacity)
+    var length: uint = 0
+    var has_ended = false
+
+    while (true) {
+        let place: int = @cast(length)
+
+        if (system_read_handle(@cast(handle), block.offset(place), 1) <= 0) {
+            has_ended = true
+
+            break
+        }
+
+        if (block.offset(place).value == '\n') break
+
+        length = length + 1
+
+        if (length < capacity) continue
+
+        let larger = allocate(capacity * 2)
+        let _ = system_copy(larger, block, length)
+
+        block = larger
+        capacity = capacity * 2
+    }
+
+    if (has_ended and length == 0) return none
+
+    var count: int = @cast(length)
+
+    if (count > 0 and block.offset(count - 1).value == '\r') {
+        count = count - 1
+    }
+
+    some(raw.text(block, count))
+}
+
+/**
+ * Runs `work` in a copy of the program, waits for the copy to end, and gives its
+ * exit code: 0 when `work` returns, or what the copy gave `exit`, or 128 and the
+ * signal that ended it. The copy starts with everything the program holds, and
+ * nothing it changes is seen here; what it used is given back to the system when
+ * it ends, which is what makes it worth doing while programs free nothing.
+ */
+const in_copy = (work: () -> void): int!string {
+    let copy = system_fork()
+
+    if (copy < 0) return err(reason())
+
+    if (copy == 0) {
+        work()
+
+        system_exit(0)
+    }
+
+    var status: i32 = 0
+
+    if (system_wait(copy, raw.address_of(var status), 0) < 0) return err(reason())
+
+    let signal: int = status & 127
+
+    if (signal != 0) return ok(ended_by_signal + signal)
+
+    let code: int = (status >> 8) & 255
+
+    ok(code)
+}
+
+/** A pipe that holds `text` and nothing more: the handle it is read from. */
+const pipe_holding = (text: string): int {
+    var ends: [2]i32 = {0, 0}
+    let _ = system_pipe(raw.items(ends))
+    let written = system_write_handle(ends[1], raw.bytes(text), @cast(text.len()))
+    let closed = system_close_handle(ends[1])
+
+    ends[0]
+}
+
+test "lines are read one at a time, and bytes by count" {
+    let handle = pipe_holding("first\r\nsecond\n\nbytes and the rest")
+
+    provided.check_equal(read_line(handle), some("first"))?
+    provided.check_equal(read_line(handle), some("second"))?
+    provided.check_equal(read_line(handle), some(""))?
+    provided.check_equal(raw.text(raw.items(read(handle, 5)), 5), "bytes")?
+    provided.check_equal(read(handle, 0).len(), 0)?
+    provided.check_equal(read_line(handle), some(" and the rest"))?
+    provided.check_equal(read_line(handle), none)?
+    provided.check_equal(read(handle, 4).len(), 0)?
+}
+
+test "code run in a copy gives its exit code, and changes nothing here" {
+    var count = 1
+
+    let ended = in_copy(() {
+        count = 5
+    })
+
+    let left = in_copy(() {
+        if (count == 1) exit(7)
+    })
+
+    provided.check_equal(ended, ok(0))?
+    provided.check_equal(left, ok(7))?
+    provided.check_equal(count, 1)?
 }
 
 test "a file that is not there is not found" {
