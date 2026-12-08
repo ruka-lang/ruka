@@ -116,7 +116,7 @@ There is no registry. One can be added later as a way to find a package's reposi
 
 ## Language server
 
-`ruka lsp` serves one package, or one lone file, to an editor. It keeps the scanned, parsed and checked form of each file and redoes only what an edit changes. Its features, in the order the compiler's stages make them possible:
+`ruka lsp` serves an editor over standard input and output, in the Language Server Protocol. Its features, in the order the compiler's stages make them possible:
 
 | Feature | Needs |
 | --- | --- |
@@ -126,6 +126,27 @@ There is no registry. One can be added later as a way to find a package's reposi
 | Completion: names in scope, fields and methods after a dot, tags where a variant is expected, the fields of a record literal | Check, on a file that may not parse |
 
 Formatting is not a feature, since the tool has no formatter.
+
+**The basic server, for the first release, has the first two rows:** errors, go to definition and hover. References, rename and completion come after it.
+
+- **What it serves.** Until packages exist, the unit is an open file and everything it imports. Text the editor holds and has not saved takes the place of the file on disk.
+- **Each check runs in a copy of the server** (`std.host.in_copy`). A compiled program frees nothing yet, and a check of the tool's own source takes 50 MB, so the server itself keeps only the text of the open files. The copy checks, answers the editor and ends, and the system takes its memory back. When the collector exists the server can keep what it checked and redo only what an edit changes.
+- **Places are lines and UTF-16 columns** on the wire, which is what editors send, and bytes everywhere inside.
+- **A doc comment is read from the source text** above the declaration, since the scanner drops comments before the tree is made.
+
+Its parts, each a file of `src/lsp/`:
+
+| File | Holds |
+| --- | --- |
+| `json.ruka` | reading and writing JSON. An object is an array of names and values, as there is no `std.map` yet. |
+| `protocol.ruka` | a message's `Content-Length` header and body, and the few messages the server uses |
+| `position.ruka` | a byte in a file to its line and column, and back |
+| `answer.ruka` | scans, parses and checks, then reads the checker's tables for errors, a definition or a hover |
+| `server.ruka` | the open files, and which request goes where |
+
+The server is tested by giving it whole messages as text. No test starts a process.
+
+**Built so far:** reading standard input (`std.console.input`) and running code in a copy of the program (`std.host.in_copy`).
 
 ## Repository layout
 
@@ -166,7 +187,7 @@ The compiler's source, and the parts of `std` and the runtime it needs, are writ
 
 **Not used until a new seed is published**, because the seed `seed-1` builds the first stage and compiles these wrongly without saying so:
 
-- `==` and `!=` on a value that is not a number, a boolean, a rune, a string or `none`, such as `known != some(true)`. The tool that the seed builds then crashes. The pull request check builds from the seed, so it finds such a use; a build that starts from a newer `bin/ruka` does not.
+- `==` and `!=` on a value that is not a number, a boolean, a rune, a string or `none`, such as `known != some(true)`. The tool that the seed builds then crashes. The pull request check builds from the seed, so it finds such a use; a build that starts from a newer `bin/ruka` does not. `scripts/build.sh --from-seed` builds the same way on your own machine: it fetches the seed and starts from it, whatever is in `bin/`.
 
 **Not used until the compiler has them:**
 
@@ -261,6 +282,9 @@ The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordina
 | `host.list_folder(path)` | the names of what a folder holds, in the system's order, a folder's name ending with `/`; or an `err` holding the reason. `std.files.list` puts them in order and gives each as an `entry` with `name` and `is_folder`. |
 | `host.run_program(path, arguments)` | runs a program, waits for it to end, and gives its exit code, or 128 and the signal that ended it; or an `err` holding the reason. `std.process.run` is over it. |
 | `host.write(handle, value)` | prints a value of any type, as `@print` does, to standard output (1) or standard error (2) |
+| `host.read(handle, count)` | the next `count` bytes of a handle, such as standard input (0), as a `[..]u8`; fewer only when there are no more |
+| `host.read_line(handle)` | the next line of a handle without the `\n` or `\r\n` that ends it, or `none` at the end. It reads a byte at a time, so nothing after the line is taken. `std.console.input.read_line()` and `read_bytes(count)` are over these two. |
+| `host.in_copy(work)` | runs a function in a copy of the program (`fork`), waits for the copy, and gives its exit code, or 128 and the signal that ended it; or an `err` holding the reason. Nothing the copy changes is seen by the program, and what it used goes back to the system when it ends. |
 | `host.arguments()` | the program's arguments |
 | `host.path()` | the full path of the program's own binary, which is how the tool finds `std` beside it |
 | `host.exit(code)` | ends the program |
