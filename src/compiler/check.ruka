@@ -1519,6 +1519,10 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
 
     if (declared.is_mutable or not declared.is_file_level or declared.whole != none) return
     if (self.is_function(id) or self.may_refer_to_itself(id)) return
+
+    // A number with a fraction that is written out is already used as one written
+    // where it is used, which takes the size of float wanted there.
+    if (declared.is_fraction) return
     if (some(own) = self.member_for(id)) return
 
     let held_as = self.settled(declared.declared_type)
@@ -1531,18 +1535,25 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
         return
     }
 
-    match (evaluate.constant(self.checked_so_far(), id)) {
+    match (evaluate.constant(self.checked_so_far(), id, evaluate.step_limit)) {
         worked_out(found) => {
             self.declarations[id].value = some(found)
         },
-        failed(message) => {
+        failed(stopped) => {
             let name = self.store.names.text(declared.name)
+            var place = ""
 
-            self.fail_with_help(
-                value,
-                message,
-                "this happened as {name} was worked out, while the program was built"
-            )
+            for (index in 0..stopped.calls.len()) {
+                let link = if (index == 0) " in " else ", called from "
+
+                place = place + link + stopped.calls[index]
+            }
+
+            let help =
+                if (place == "") "this happened as {name} was worked out, while the program was built"
+                else "this happened{place}, as {name} was worked out while the program was built"
+
+            self.fail_with_help(value, stopped.message, help)
         },
         evaluate.outcome.left_out => {}
     }

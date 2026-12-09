@@ -14,6 +14,7 @@
 const std = @import("std")
 const raw = @import("raw")
 const check = @import("check.ruka")
+const float_bits = @import("float_bits.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
 const lower = @import("lower.ruka")
@@ -44,23 +45,32 @@ const value = record {
 }
 
 /**
+ * Why a run failed: the message, and the functions it was in when it did, the
+ * innermost first. The function that gives the constant its value is not among them.
+ */
+const failure = record {
+    message: string,
+    calls: [..]string
+}
+
+/**
  * What working out a constant gives.
  *
  * - `worked_out`: its value.
- * - `failed`: it stopped as the program would, with this message: a check that
- *   failed, or a panic.
+ * - `failed`: it stopped as the program would, with a check that failed or a panic,
+ *   or it did what compile-time code may not do.
  * - `left_out`: it needs something the interpreter does not do yet, so the program
  *   works it out where the constant is used.
  */
 const outcome = variant {
     worked_out: value,
-    failed: string,
+    failed: failure,
     left_out
 }
 
 /** Why a run stopped before it finished. */
 const stop = variant {
-    failed: string,
+    failed: failure,
     left_out
 }
 
@@ -86,14 +96,19 @@ const machine = record {
     /** How many bytes of memory are in use. */
     used: u64,
     steps: u64,
+    /** How many steps the run may take. */
+    limit: u64,
+    /** The functions being run, the outermost first. */
+    calls: [..]function_id,
     stopped: ?stop
 }
 
 /**
  * Works out the value of a constant at the top of a file, from what the checker has
- * found so far. Only integers, bools and runes are worked out yet.
+ * found so far, in at most `limit` steps. Only numbers, bools and runes are worked
+ * out yet.
  */
-const constant = (checked: []check.t, id: check.declaration_id): outcome {
+const constant = (checked: []check.t, id: check.declaration_id, limit: u64): outcome {
     let lowered = lower.for_constant(checked, id)
 
     if (lowered.errors.len() > 0) return outcome.left_out
@@ -104,7 +119,7 @@ const constant = (checked: []check.t, id: check.declaration_id): outcome {
 
     if (not is_scalar(lowered.program.types, result)) return outcome.left_out
 
-    var running = new_machine(lowered.program)
+    var running = new_machine(lowered.program, limit)
     let size = running.size_of(result)
     let target = running.allocate(size)
     let outside: frame = {function = entry, places = {}}
@@ -127,19 +142,28 @@ const constant = (checked: []check.t, id: check.declaration_id): outcome {
     outcome.worked_out({held_as = result, bytes})
 }
 
-/** Whether values of a type are worked out yet: integers, bools and runes. */
+/** Whether values of a type are worked out yet: numbers, bools and runes. */
 const is_scalar = (store: types.t, found: type_id): bool {
     match (store.kind_of(found)) {
         integer(parts) => parts.bits <= 64,
+        floating(bits) => true,
         boolean or character => true,
         else => false
     }
 }
 
-/** How many bits a scalar type has, and whether it has a sign. */
+const is_float = (store: types.t, found: type_id): bool {
+    match (store.kind_of(found)) {
+        floating(bits) => true,
+        else => false
+    }
+}
+
+/** How many bits a scalar type has. */
 const bits_of = (store: types.t, found: type_id): u16 {
     match (store.kind_of(found)) {
         integer(parts) => parts.bits,
+        floating(bits) => bits,
         boolean => 1,
         character => 32,
         else => 64
@@ -200,6 +224,7 @@ const print_value = (store: types.t, found: value): string {
     match (store.kind_of(found.held_as)) {
         boolean => if (word == 0) "false" else "true",
         character => "'{@cast(rune, @cast(u32, word))}'",
+        floating(bits) => "{float_of(word, bits)}",
         else => if (is_signed(store, found.held_as)) "{word.truncate(i64)}" else "{word}"
     }
 }
@@ -211,6 +236,21 @@ const operand_of = (store: types.t, found: value): ?operand {
     let word = word_of_value(store, found)
 
     if (store.kind_of(found.held_as) == type_kind.boolean) return some(operand.truth(word != 0))
+
+    // A number with a fraction is written as the fewest digits that are that number,
+    // which Emit reads back as it is. One that is not finite has no such digits.
+    if (is_float(store, found.held_as)) {
+        let number = float_of(word, bits_of(store, found.held_as))
+        let text = "{number}"
+
+        if (number != number or number - number != 0.0) return none
+
+        for (place in 0..text.len()) {
+            if (text[place] == 'e') return none
+        }
+
+        return some(operand.decimal(text))
+    }
 
     let is_negative = is_signed(store, found.held_as) and word.truncate(i64) < 0
     let magnitude = if (is_negative) 0 -% word else word
@@ -249,8 +289,43 @@ const fits = (word: u64, bits: u16, has_sign: bool): bool {
     word < @cast(u64, 1) << @cast(u64, bits)
 }
 
+/** The number with a fraction that `bits` bits hold: an `f32`'s low 32, or an `f64`'s 64. */
+const float_of = (word: u64, bits: u16): f64 {
+    if (bits == 32) {
+        var single = word.truncate(u32)
+
+        return raw.address_of(var single).cast(raw.ptr(f32)).value
+    }
+
+    var double = word
+
+    raw.address_of(var double).cast(raw.ptr(f64)).value
+}
+
+/** The bits of a number with a fraction, as a number of `bits` bits holds it. */
+const word_of_float = (number: f64, bits: u16): u64 {
+    if (bits == 32) {
+        var single: f32 = @cast(number)
+
+        return @cast(u64, raw.address_of(var single).cast(raw.ptr(u32)).value)
+    }
+
+    var double = number
+
+    raw.address_of(var double).cast(raw.ptr(u64)).value
+}
+
+/** The bits of the `f64` nearest a number written with a fraction, as `-2.5`. */
+const decimal_bits = (written: string): u64 {
+    if (written.len() > 0 and written[0] == '-') {
+        return float_bits.of(written[1..written.len()]) | 0x8000000000000000
+    }
+
+    float_bits.of(written)
+}
+
 /** A machine with nothing in its memory, that runs functions of `program`. */
-const new_machine = (program: linear.program): machine {
+const new_machine = (program: linear.program, limit: u64): machine {
     var memory: [..]u8 = {}
 
     for (0..8) {
@@ -263,6 +338,8 @@ const new_machine = (program: linear.program): machine {
         memory,
         used = 8,
         steps = 0,
+        limit,
+        calls = {},
         stopped = none
     }
 }
@@ -275,10 +352,19 @@ const is_stopped (self: machine) = (): bool {
     }
 }
 
+/** Stops the run as the program would stop, or as compile-time code may not go on. */
 const fail (var self: machine) = (message: string) {
-    if (not self.is_stopped()) {
-        self.stopped = some(stop.failed(message))
+    if (self.is_stopped()) return
+
+    var calls: [..]string = {}
+    var place = self.calls.len()
+
+    while (place > 1) {
+        place = place - 1
+        calls.push(self.program.functions[self.calls[place]].name)
     }
+
+    self.stopped = some(stop.failed({message, calls}))
 }
 
 /** Stops the run, which needs something the interpreter does not do yet. */
@@ -359,12 +445,23 @@ const word_of (var self: machine) = (running: frame, given: operand): u64 {
         },
         whole(written) => if (written.is_negative) 0 -% written.magnitude else written.magnitude,
         truth(written) => if (written) 1 else 0,
-        decimal(written) => {
-            self.leave_out()
-
-            0
-        },
+        decimal(written) => decimal_bits(written),
         operand.nothing => 0
+    }
+}
+
+/** What an operand holds, as a number with a fraction, where one of `held_as` is wanted. */
+const float_value (var self: machine) = (running: frame, given: operand, held_as: type_id): f64 {
+    let bits = bits_of(self.program.types, held_as)
+
+    match (given) {
+        held(number) => {
+            let own_bits = bits_of(self.program.types, self.type_of(running, number))
+
+            float_of(self.word_of(running, given), own_bits)
+        },
+        // A number written for an `f32` is the `f32` nearest the `f64` it reads as.
+        else => float_of(word_of_float(float_of(self.word_of(running, given), 64), bits), bits)
     }
 }
 
@@ -374,6 +471,12 @@ const put (var self: machine) = (running: frame, given: operand, address: u64, h
 
     match (given) {
         held(number) => self.copy_bytes(running.places[number], address, size),
+        decimal(written) => {
+            let bits = bits_of(self.program.types, held_as)
+            let nearest = float_of(decimal_bits(written), 64)
+
+            self.write_word(address, size, word_of_float(nearest, bits))
+        },
         else => self.write_word(address, size, self.word_of(running, given))
     }
 }
@@ -395,6 +498,8 @@ const call (var self: machine) = (
     let base = self.used
     var places: [..]u64 = {}
 
+    self.calls.push(callee)
+
     for (held_as in function.temporaries) {
         places.push(self.allocate(self.size_of(held_as)))
     }
@@ -414,8 +519,8 @@ const call (var self: machine) = (
         for (one in function.blocks[current].instructions) {
             self.steps = self.steps + 1
 
-            if (self.steps > step_limit) {
-                self.fail("working this out takes more than {step_limit} steps")
+            if (self.steps > self.limit) {
+                self.fail("working this out takes more than {self.limit} steps")
             }
 
             if (self.is_stopped()) break
@@ -439,6 +544,8 @@ const call (var self: machine) = (
         }
     }
 
+    self.calls.pop()
+
     // The memory of the frame is handed out again, unless something was put above it.
     if (self.used == frame_end) {
         self.used = base
@@ -454,6 +561,51 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
         unary(parts) => self.unary(running, parts.target, parts.operation, parts.mode, parts.source),
         convert(parts) => self.convert(running, parts.target, parts.operation, parts.source),
         text(parts) => self.text(running, parts.target, parts.value),
+        field(parts) => self.read_field(running, parts.target, parts.source, parts.owner, parts.place),
+        set_field(parts) => self.write_field(running, parts.target, parts.owner, parts.place, parts.value),
+        make_variant(parts) => self.make_variant(running, parts.target, parts.owner, parts.place, parts.payload),
+        tag(parts) => self.read_tag(running, parts.target, parts.source),
+        payload(parts) => self.read_payload(running, parts.target, parts.source, parts.owner, parts.place),
+        address_of(parts) => self.set_word(running, parts.target, running.places[parts.source]),
+        field_address(parts) => {
+            let part = self.layouts.field_at(parts.owner, parts.place)
+
+            if (part.is_boxed) {
+                self.leave_out()
+            } else {
+                self.set_word(running, parts.target, self.word_of(running, parts.source) + part.offset)
+            }
+        },
+        load(parts) => {
+            let size = self.size_of(self.type_of(running, parts.target))
+
+            self.copy_bytes(self.word_of(running, parts.source), running.places[parts.target], size)
+        },
+        store(parts) => {
+            let held_as = match (parts.address) {
+                held(number) => match (self.program.types.kind_of(self.type_of(running, number))) {
+                    pointer(inner) => inner,
+                    else => return self.stopped_with_left_out()
+                },
+                else => return self.stopped_with_left_out()
+            }
+
+            self.put(running, parts.value, self.word_of(running, parts.address), held_as)
+        },
+        call_outside(parts) => {
+            self.fail("compile-time code cannot call {parts.name}, a function from outside the program")
+
+            return exit.finished
+        },
+        call_runtime(parts) => {
+            if (is_output(parts.name)) {
+                self.fail("compile-time code cannot print, since it has no output")
+            } else {
+                self.leave_out()
+            }
+
+            return exit.finished
+        },
         call(parts) => {
             let result = match (parts.target) {
                 some(held) => some(running.places[held]),
@@ -488,6 +640,128 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
     }
 
     exit.carry_on
+}
+
+/** Stops the run, which needs something the interpreter does not do yet, and goes no further. */
+const stopped_with_left_out (var self: machine) = (): exit {
+    self.leave_out()
+
+    exit.finished
+}
+
+/** Whether a function of the runtime is one that writes to the program's output. */
+const is_output = (name: string): bool {
+    name == "print" or name == "println" or name == "host.write"
+}
+
+/** Reads a field of a record that a temporary holds. */
+const read_field (var self: machine) = (
+    running: frame,
+    target: temporary,
+    source: operand,
+    owner: type_id,
+    place: u32
+) {
+    let part = self.layouts.field_at(owner, place)
+
+    let from = match (source) {
+        held(number) => running.places[number],
+        else => return self.leave_out()
+    }
+
+    if (part.is_boxed) return self.leave_out()
+
+    let size = self.size_of(self.type_of(running, target))
+
+    self.copy_bytes(from + part.offset, running.places[target], size)
+}
+
+/** Changes a field of the record a temporary holds. */
+const write_field (var self: machine) = (
+    running: frame,
+    target: temporary,
+    owner: type_id,
+    place: u32,
+    given: operand
+) {
+    let part = self.layouts.field_at(owner, place)
+
+    if (part.is_boxed) return self.leave_out()
+
+    let held_as = self.program.types.fields_of(owner)[place].field_type
+
+    self.put(running, given, running.places[target] + part.offset, held_as)
+}
+
+/** Makes a value of a variant, an option or a result in a temporary, as Emit lays one out. */
+const make_variant (var self: machine) = (
+    running: frame,
+    target: temporary,
+    owner: type_id,
+    place: u32,
+    payload: operand
+) {
+    let shape = self.layouts.tagged_layout(owner)
+    let to = running.places[target]
+    let held_as = self.layouts.payloads_of(owner)[place]
+
+    if (self.layouts.part_of(owner, held_as).is_boxed) return self.leave_out()
+
+    for (offset in 0..self.size_of(self.type_of(running, target))) {
+        self.memory[to + offset] = 0
+    }
+
+    // An option with no flag is what it holds, or zero for `none`.
+    if (shape.tag_size == 0) {
+        if (place != 0) {
+            self.put(running, payload, to, held_as)
+        }
+
+        return
+    }
+
+    self.write_word(to, shape.tag_size, @cast(place))
+    self.put(running, payload, to + shape.payload_offset, held_as)
+}
+
+/** The number of the tag a value of a variant, an option or a result has. */
+const read_tag (var self: machine) = (running: frame, target: temporary, source: operand) {
+    let held = match (source) {
+        held(number) => number,
+        else => return self.leave_out()
+    }
+
+    let from = running.places[held]
+    let tag_size = self.layouts.tagged_layout(self.type_of(running, held)).tag_size
+
+    // An option with no flag is `some` when what it holds is not zero.
+    if (tag_size == 0) {
+        return self.set_word(running, target, truth(self.read_word(from, 8) != 0))
+    }
+
+    self.set_word(running, target, self.read_word(from, tag_size))
+}
+
+/** What a value of a variant holds under the tag at `place`. */
+const read_payload (var self: machine) = (
+    running: frame,
+    target: temporary,
+    source: operand,
+    owner: type_id,
+    place: u32
+) {
+    let part = self.layouts.payload_at(owner, place)
+
+    let from = match (source) {
+        held(number) => running.places[number],
+        else => return self.leave_out()
+    }
+
+    if (part.is_boxed) return self.leave_out()
+
+    let size = self.size_of(self.type_of(running, target))
+
+    self.copy_bytes(from + part.offset, running.places[target], size)
 }
 
 /** Puts what an operand holds in a temporary. */
@@ -525,6 +799,11 @@ const binary (var self: machine) = (
         else self.type_of(running, target)
 
     if (not is_scalar(store, worked_on)) return self.leave_out()
+
+    if (is_float(store, worked_on)) {
+        return self.float_binary(running, target, operation, left, right, worked_on)
+    }
+
     if (mode == linear.overflow.saturating) return self.leave_out()
 
     let bits = bits_of(store, worked_on)
@@ -590,6 +869,39 @@ const binary (var self: machine) = (
     if (is_checked and not fits(exact, bits, has_sign)) return self.fail(overflow_message)
 
     self.set_word(running, target, normalized(exact, bits, has_sign))
+}
+
+/**
+ * Runs an instruction with two numbers with a fraction. Such arithmetic never stops
+ * the program, and a comparison with what is not a number holds only for `!=`.
+ */
+const float_binary (var self: machine) = (
+    running: frame,
+    target: temporary,
+    operation: linear.binary_operation,
+    left: operand,
+    right: operand,
+    worked_on: type_id
+) {
+    let a = self.float_value(running, left, worked_on)
+    let b = self.float_value(running, right, worked_on)
+    let bits = bits_of(self.program.types, self.type_of(running, target))
+
+    let answer = match (operation) {
+        linear.binary_operation.add => word_of_float(a + b, bits),
+        linear.binary_operation.subtract => word_of_float(a - b, bits),
+        linear.binary_operation.multiply => word_of_float(a * b, bits),
+        linear.binary_operation.divide => word_of_float(a / b, bits),
+        linear.binary_operation.equal => truth(a == b),
+        linear.binary_operation.not_equal => truth(a != b),
+        linear.binary_operation.less => truth(a < b),
+        linear.binary_operation.less_equal => truth(a <= b),
+        linear.binary_operation.greater => truth(a > b),
+        linear.binary_operation.greater_equal => truth(a >= b),
+        else => return self.leave_out()
+    }
+
+    self.set_word(running, target, answer)
 }
 
 /** 1 for true and 0 for false. */
@@ -671,6 +983,15 @@ const unary (var self: machine) = (
     if (not is_scalar(store, worked_on)) return self.leave_out()
 
     let bits = bits_of(store, worked_on)
+
+    if (is_float(store, worked_on)) {
+        if (operation != linear.unary_operation.negate) return self.leave_out()
+
+        let negated = 0.0 - self.float_value(running, source, worked_on)
+
+        return self.set_word(running, target, word_of_float(negated, bits))
+    }
+
     let has_sign = is_signed(store, worked_on)
     let a = self.word_of(running, source)
 
@@ -715,6 +1036,10 @@ const convert (var self: machine) = (
 
     if (not is_scalar(store, to) or not is_scalar(store, from)) return self.leave_out()
 
+    if (is_float(store, to) or is_float(store, from)) {
+        return self.float_convert(running, target, source, from, to)
+    }
+
     let word = self.word_of(running, source)
     let to_bits = bits_of(store, to)
     let to_sign = is_signed(store, to)
@@ -739,6 +1064,64 @@ const convert (var self: machine) = (
         },
         else => self.leave_out()
     }
+}
+
+/**
+ * Runs a change to or from a number with a fraction, as Emit's code would: a whole
+ * number becomes the nearest number with a fraction, the sizes of those change by
+ * rounding, and a number with a fraction drops its fraction to become a whole one,
+ * which stops the program when what is left does not fit, or is not a number.
+ */
+const float_convert (var self: machine) = (
+    running: frame,
+    target: temporary,
+    source: operand,
+    from: type_id,
+    to: type_id
+) {
+    let store = self.program.types
+    let to_bits = bits_of(store, to)
+
+    if (not is_float(store, from)) {
+        let word = self.word_of(running, source)
+        let has_sign = is_signed(store, from)
+
+        // The nearest `f32` is found from the whole number itself, as the processor
+        // finds it, and not from the nearest `f64`, which could round a second time.
+        let answer =
+            if (to_bits == 32 and has_sign) single_bits(@cast(f32, word.truncate(i64)))
+            else if (to_bits == 32) single_bits(@cast(f32, word))
+            else if (has_sign) word_of_float(@cast(f64, word.truncate(i64)), 64)
+            else word_of_float(@cast(f64, word), 64)
+
+        return self.set_word(running, target, answer)
+    }
+
+    let number = self.float_value(running, source, from)
+
+    if (is_float(store, to)) return self.set_word(running, target, word_of_float(number, to_bits))
+
+    let has_sign = is_signed(store, to)
+
+    // What is not a number is not less than nor at least anything, so it fails both tests.
+    let has_room =
+        if (has_sign) number >= -9223372036854775808.0 and number < 9223372036854775808.0
+        else number > -1.0 and number < 18446744073709551616.0
+
+    if (not has_room) return self.fail(cast_message)
+
+    let word = if (has_sign) @cast(i64, number).truncate(u64) else @cast(u64, number)
+
+    if (not fits(word, to_bits, has_sign)) return self.fail(cast_message)
+
+    self.set_word(running, target, normalized(word, to_bits, has_sign))
+}
+
+/** The bits of an `f32`. */
+const single_bits = (number: f32): u64 {
+    var single = number
+
+    @cast(u64, raw.address_of(var single).cast(raw.ptr(u32)).value)
 }
 
 /**
@@ -798,6 +1181,39 @@ private worked_out = (source: string): string {
     }
 
     printed
+}
+
+/** The help of each error of a file, one to a line. */
+private helps = (source: string): string {
+    var printed = ""
+
+    for (problem in check.file(parse.file(source)).errors) {
+        if (some(help) = problem.help) {
+            printed = printed + help + "\n"
+        }
+    }
+
+    printed
+}
+
+/**
+ * What working out one constant of a file gives when a run may take at most `limit`
+ * steps: its value, or the message it stopped with.
+ */
+private limited = (source: string, name: string, limit: u64): string {
+    let checked = check.file(parse.file(source))
+
+    for (id in 0..checked.declarations.len()) {
+        if (checked.types.names.text(checked.declarations[id].name) != name) continue
+
+        return match (constant({checked}, @cast(id), limit)) {
+            worked_out(found) => print_value(checked.types, found),
+            failed(stopped) => stopped.message,
+            outcome.left_out => "left out"
+        }
+    }
+
+    "no constant named {name}"
 }
 
 test "a constant that calls a function is worked out when the program is built" {
@@ -957,4 +1373,216 @@ test "what cannot be worked out yet is left to the program" {
         |"
 
     std.check.equal(worked_out(source), "")?
+}
+
+test "numbers with a fraction are worked out as the program works them out" {
+    let source =
+        |"
+        | const average = (a: f64, b: f64): f64 \{
+        |     (a + b) / 2.0
+        | \}
+        |
+        | const shrunk = (n: f64): f32 \{
+        |     @cast(n)
+        | \}
+        |
+        | const whole = (n: f64): int \{
+        |     @cast(n)
+        | \}
+        |
+        | const widened = (n: i32): f64 \{
+        |     n
+        | \}
+        |
+        | const is_not_a_number = (n: f64): bool \{
+        |     n != n
+        | \}
+        |
+        | const middle = average(1.0, 2.0)
+        | const third = shrunk(1.0 / 3.0)
+        | const seven = whole(7.9)
+        | const tenth = widened(5) / 50.0
+        | const nothing = is_not_a_number(0.0 / 0.0)
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "middle = 1.5\nthird = 0.3333333432674408\nseven = 7\ntenth = 0.1\nnothing = true\n"
+    )?
+}
+
+test "a number with a fraction that does not fit a whole number is an error" {
+    let source =
+        |"
+        | const whole = (n: f64): int \{
+        |     @cast(n)
+        | \}
+        |
+        | const too_big = whole(100000000000000000000000.0)
+        |"
+
+    std.check.equal(worked_out(source), "error: a number does not fit the type it is cast to\n")?
+}
+
+test "records, variants, options and results are worked out" {
+    let source =
+        |"
+        | const point = record \{ x: int, y: int \}
+        |
+        | const shape = variant \{
+        |     circle: int,
+        |     square: int,
+        |     empty
+        | \}
+        |
+        | const moved = (p: point): point \{
+        |     \{x = p.x + 1, y = p.y\}
+        | \}
+        |
+        | const sum = (p: point): int \{
+        |     p.x + p.y
+        | \}
+        |
+        | const area = (s: shape): int \{
+        |     match (s) \{
+        |         circle(radius) => 3 * radius * radius,
+        |         square(side) => side * side,
+        |         empty => 0
+        |     \}
+        | \}
+        |
+        | const first_even = (limit: int): ?int \{
+        |     for (n in 1..limit) \{
+        |         if (n % 2 == 0) return n
+        |     \}
+        |
+        |     none
+        | \}
+        |
+        | const halve = (n: int): int!string \{
+        |     if (n % 2 == 0) ok(n / 2) else err("odd")
+        | \}
+        |
+        | const quarter = (n: int): int!string \{
+        |     let half = halve(n)?
+        |
+        |     halve(half)
+        | \}
+        |
+        | const quarter_or_zero = (n: int): int \{
+        |     match (quarter(n)) \{
+        |         ok(found) => found,
+        |         err(reason) => 0
+        |     \}
+        | \}
+        |
+        | const total = sum(moved(\{x = 1, y = 2\}))
+        | const sixteen = area(shape.square(4))
+        | const two = first_even(10) or 0
+        | const three = quarter_or_zero(12)
+        | const zero = quarter_or_zero(6)
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "total = 4\nsixteen = 16\ntwo = 2\nthree = 3\nzero = 0\n"
+    )?
+}
+
+test "a method changes the value it is called on through its address" {
+    let source =
+        |"
+        | const counter = record \{ count: int \}
+        |
+        | const bump (var self: counter) = () \{
+        |     self.count = self.count + 1
+        | \}
+        |
+        | const bumped = (): int \{
+        |     var tally: counter = \{count = 0\}
+        |
+        |     tally.bump()
+        |     tally.bump()
+        |
+        |     tally.count
+        | \}
+        |
+        | const twice = bumped()
+        |"
+
+    std.check.equal(worked_out(source), "twice = 2\n")?
+}
+
+test "a run that goes on too long is stopped" {
+    let source =
+        |"
+        | const count = (limit: int): int \{
+        |     var reached = 0
+        |
+        |     while (reached < limit) \{
+        |         reached = reached + 1
+        |     \}
+        |
+        |     reached
+        | \}
+        |
+        | const many = count(1000)
+        |"
+
+    std.check.equal(worked_out(source), "many = 1000\n")?
+    std.check.equal(limited(source, "many", 100), "working this out takes more than 100 steps")?
+}
+
+test "compile-time code has no output and calls nothing from outside" {
+    let source =
+        |"
+        | const raw = @import("raw")
+        |
+        | const system_exit: (i32) -> void = raw.extern("exit")
+        |
+        | const shout = (): int \{
+        |     @println("hello")
+        |
+        |     1
+        | \}
+        |
+        | const leave = (): int \{
+        |     system_exit(0)
+        |
+        |     1
+        | \}
+        |
+        | const loud = shout()
+        | const left = leave()
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "error: compile-time code cannot print, since it has no output\n" +
+            "error: compile-time code cannot call exit, a function from outside the program\n"
+    )?
+}
+
+test "an error says the calls that led to it" {
+    let source =
+        |"
+        | const add = (a: u8, b: u8): u8 \{
+        |     a + b
+        | \}
+        |
+        | const add_twice = (a: u8): u8 \{
+        |     add(add(a, a), a)
+        | \}
+        |
+        | const too_big = add_twice(100)
+        | const also_too_big = add(250, 10)
+        | const too_big_here: u8 = 200 + add(50, 10)
+        |"
+
+    std.check.equal(
+        helps(source),
+        "this happened in add, called from add_twice, as too_big was worked out while the program was built\n" +
+            "this happened in add, as also_too_big was worked out while the program was built\n" +
+            "this happened as too_big_here was worked out, while the program was built\n"
+    )?
 }
