@@ -18,6 +18,7 @@
 const std = @import("std")
 const check = @import("check.ruka")
 const error = @import("error.ruka")
+const evaluate = @import("evaluate.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
 const load = @import("load.ruka")
@@ -181,43 +182,7 @@ const program = (checked: []check.t): t {
     }
 
     var state = new_lowerer(checked)
-    var owners: [..]declaration_id = {}
-
-    // Every function has its place before any is lowered, so that each can call any.
-    for (id in 0..state.declarations.len()) {
-        state.outside_of[id] = state.outside_name(@cast(id))
-
-        // A variable of a file is held by its address, as a `var` parameter is.
-        if (state.is_variable(@cast(id))) {
-            state.variable_of[id] = some(@cast(state.variables.len()))
-            state.by_address[id] = true
-            state.variable_owners.push(@cast(id))
-
-            state.variables.push({
-                name = state.name_of(@cast(id)),
-                held_as = state.declarations[id].declared_type
-            })
-        }
-
-        if (not state.is_function(@cast(id))) continue
-
-        state.function_of[id] = some(@cast(state.functions.len()))
-        owners.push(@cast(id))
-        state.homes.push(state.declarations[id].file)
-
-        let home = state.files[state.declarations[id].file]
-
-        state.starts.push(home.tree.spans[state.declarations[id].node].start)
-
-        state.functions.push({
-            name = state.name_of(@cast(id)),
-            is_test = false,
-            parameter_count = 0,
-            temporaries = {},
-            result = types.void_type,
-            blocks = {}
-        })
-    }
+    let owners = state.place_functions()
 
     for (place in 0..owners.len()) {
         state.lower_function(owners[place], @cast(place))
@@ -254,6 +219,166 @@ const program = (checked: []check.t): t {
         starts = state.starts,
         tests = state.tests,
         sets_variables = state.sets_variables
+    }
+}
+
+/**
+ * Gives every function of the program its place, and every variable of a file its
+ * number, before any function is lowered, so that each can call any. Gives the
+ * declaration of each function, at the function's own place.
+ */
+const place_functions (var self: lowerer) = (): [..]declaration_id {
+    var owners: [..]declaration_id = {}
+
+    for (id in 0..self.declarations.len()) {
+        self.outside_of[id] = self.outside_name(@cast(id))
+
+        // A variable of a file is held by its address, as a `var` parameter is.
+        if (self.is_variable(@cast(id))) {
+            self.variable_of[id] = some(@cast(self.variables.len()))
+            self.by_address[id] = true
+            self.variable_owners.push(@cast(id))
+
+            self.variables.push({
+                name = self.name_of(@cast(id)),
+                held_as = self.declarations[id].declared_type
+            })
+        }
+
+        if (not self.is_function(@cast(id))) continue
+
+        self.function_of[id] = some(@cast(self.functions.len()))
+        owners.push(@cast(id))
+        self.homes.push(self.declarations[id].file)
+
+        let home = self.files[self.declarations[id].file]
+
+        self.starts.push(home.tree.spans[self.declarations[id].node].start)
+
+        self.functions.push({
+            name = self.name_of(@cast(id)),
+            is_test = false,
+            parameter_count = 0,
+            temporaries = {},
+            result = types.void_type,
+            blocks = {}
+        })
+    }
+
+    owners
+}
+
+/**
+ * Lowers what working out a constant needs while the program is built: the
+ * constant's value, as a function that takes nothing and is the last function, and
+ * every function that one reaches. The functions it does not reach keep their place
+ * and have no blocks.
+ *
+ * A function the checker has not finished cannot be lowered, as its types are not
+ * all known: reaching one is reported as something not handled.
+ */
+const for_constant = (checked: []check.t, constant: declaration_id): t {
+    var state = new_lowerer(checked)
+    let owners = state.place_functions()
+    let declared = state.declarations[constant]
+    let entry: function_id = @cast(state.functions.len())
+
+    state.enter(declared.file)
+
+    let value = match (state.tree.nodes[declared.node]) {
+        declaration(written) => written.value,
+        else => return state.finished()
+    }
+
+    let result = declared.declared_type
+
+    state.begin(result)
+    state.leave(instruction.give(state.lower(value)))
+    state.homes.push(declared.file)
+    state.starts.push(state.tree.spans[declared.node].start)
+
+    state.functions.push({
+        name = state.name_of(constant),
+        is_test = false,
+        parameter_count = 0,
+        temporaries = state.temporaries,
+        result,
+        blocks = state.blocks
+    })
+
+    var waiting: [..]function_id = {entry}
+    var is_lowered: [..]bool = {}
+
+    while (is_lowered.len() <= entry) {
+        is_lowered.push(false)
+    }
+
+    is_lowered[entry] = true
+
+    while (some(next) = waiting.pop()) {
+        for (callee in state.callees_of(next)) {
+            // A function written inside another was lowered with it, and comes
+            // after the functions that were given places.
+            while (is_lowered.len() <= callee) {
+                is_lowered.push(false)
+            }
+
+            if (is_lowered[callee]) continue
+
+            is_lowered[callee] = true
+
+            if (callee >= owners.len()) {
+                waiting.push(callee)
+
+                continue
+            }
+
+            let owner = owners[callee]
+
+            if (state.declarations[owner].state != check.progress.done) {
+                state.not_handled(state.declarations[owner].name_node)
+
+                continue
+            }
+
+            state.lower_function(owner, callee)
+            waiting.push(callee)
+        }
+    }
+
+    state.finished()
+}
+
+/** The functions a function calls, or makes a value of, by their places. */
+const callees_of (self: lowerer) = (caller: function_id): [..]function_id {
+    var found: [..]function_id = {}
+
+    for (part in self.functions[caller].blocks) {
+        for (step in part.instructions) {
+            match (step) {
+                call(parts) => found.push(parts.callee),
+                function_value(parts) => found.push(parts.callee),
+                else => {}
+            }
+        }
+    }
+
+    found
+}
+
+/** What lowering gives, as it stands. */
+const finished (self: lowerer) = (): t {
+    {
+        program = {
+            types = self.store,
+            functions = self.functions,
+            variables = self.variables
+        },
+        errors = self.errors,
+        homes = self.homes,
+        starts = self.starts,
+        tests = self.tests,
+        sets_variables = self.sets_variables
     }
 }
 
@@ -1932,6 +2057,11 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
         if (self.is_float(own)) return self.copied(operand.decimal("{value}"), own)
 
         return whole_value(value)
+    }
+
+    // A constant worked out when the program was built is its value.
+    if (some(known) = self.declarations[found].value) {
+        if (some(given) = evaluate.operand_of(self.store, known)) return given
     }
 
     let holder = match (self.holder_of(found)) {
@@ -6899,5 +7029,36 @@ test "a power is worked out by the runtime in 64 bits, then narrowed" {
             "    t1 = constant 0.5\n" +
             "    t2 = call runtime.power_float(t0, t1)\n" +
             "    return t2"
+    )?
+}
+
+test "a constant worked out when the program is built is lowered as its value" {
+    let source =
+        |"
+        | const square = (n: int): int \{
+        |     n * n
+        | \}
+        |
+        | const nine = square(3)
+        | const is_odd: bool = nine % 2 == 1
+        |
+        | const f = (): int \{
+        |     if (is_odd) nine else 0
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function f(): int\n" +
+            "block0:\n" +
+            "    branch true, block1, block2\n" +
+            "block1:\n" +
+            "    t0 = constant 9\n" +
+            "    jump block3\n" +
+            "block2:\n" +
+            "    t0 = constant 0\n" +
+            "    jump block3\n" +
+            "block3:\n" +
+            "    return t0"
     )?
 }
