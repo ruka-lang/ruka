@@ -1,0 +1,119 @@
+# Roadmap
+
+This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and the order they come in. The [reference](./reference.md) says what the language is and the [toolchain](./toolchain.md) how the tool is built; this says when each part of them arrives.
+
+## What 1.0.0 means
+
+1.0.0 is the release in which every feature of the reference is implemented, on two targets: aarch64 macOS and x86-64 Linux. Optimising the code the compiler makes, and the extensions (Bloom and Root), come after it.
+
+## How a release is made
+
+- **Each milestone is a minor release.** 0.2.0, 0.3.0 and so on, each named for the one thing it adds. Fixes between them are patch releases.
+- **A milestone is planned on its own branch before work starts.** The plan says what the milestone changes in the reference and the toolchain, and the order of its steps. The branch is merged, and the work is done on a branch of its own.
+- **Tests come first.** A feature starts as language tests in `tests/language/` that fail, and is done when they pass.
+- **A milestone is done when its tests pass and its documents say so:** the "built so far" notes in the toolchain, and the site's reference and tools page.
+- **The seed is raised after each release.** A feature the compiler has just learned cannot be used in the tool's own source until a release that has it is the seed (see [Building the tool](./toolchain.md#building-the-tool)). So the first work after a release is to raise the seed in `scripts/build.sh`, and then to use what the release added in the tool's own source.
+- **The order can change.** A milestone may be moved when the work shows a better order; this document is changed when it is.
+
+## The releases
+
+| Release | Adds |
+| --- | --- |
+| 0.1.0 | The first release: a basic but usable language, the basic language server and `rukaup` |
+| 0.2.0 | Compile-time evaluation and generics |
+| 0.3.0 | The x86-64 Linux target |
+| 0.4.0 | The garbage collector, `local` and `move` |
+| 0.5.0 | Interfaces, iteration and comprehensions |
+| 0.6.0 | Packages, and the rest of the language server |
+| 0.7.0 | Asynchronous code |
+| 0.8.0 | The remaining gaps |
+| 0.9.0 | A release to check that everything is there |
+| 1.0.0 | Every feature of the reference, on both targets |
+
+### 0.1.0: the first release
+
+Released on 2026-12-08. The tool builds itself from a seed, the basic language server gives errors, go to definition and hover, and `rukaup` installs toolchains. Built on aarch64 macOS only.
+
+### 0.2.0: compile-time evaluation and generics
+
+The rest of the language is built on this, so it comes first. The reference's [Compile-time evaluation](./reference.md#compile-time-evaluation) section, all of it:
+
+- **A compile-time interpreter**, which runs the linear form, as the toolchain plans. A `const` initialiser runs any code it reaches, with a step limit, and may read files of its package with `@read_file`, `@list_dir` and `@embed`.
+- **Generics.** A `const` parameter makes a function generic, and is inferred where its use decides it. Each distinct set of compile-time arguments is compiled once, and calls are cached by their arguments.
+- **Building types.** A function that returns `type` declares a type and its methods. The types the prelude gives with a parameter (`ref`, `range`, `task`) become such functions, and the checker stops knowing them by name.
+- **`const if` and `const for`.**
+- **Reflection:** `@type_of`, `@type_info`, `@type` and `@field`.
+- **`@error`** for compile errors from compile-time code, with the errors that help that the toolchain's goals ask for.
+- **`@target()`**, which the next milestone needs.
+- **`std.map` and `std.set`.**
+
+After the release and the seed's raise, the tables the compiler writes by hand for one key and value type become `std.map`, and `std.json` keeps its objects in one.
+
+### 0.3.0: the x86-64 Linux target
+
+A second target, while the backend is still small, so that the collector and tasks are built for both from the start.
+
+- **An x86-64 emitter** beside the aarch64 one, from the same linear form.
+- **An ELF writer** beside the Mach-O one.
+- **A Linux layer** under `std.host` and the runtime, picked with `const if` on `@target()`, so that code above them does not know which system it is on.
+- **Building for either target from either machine:** `ruka build --target`. How a program reaches the system on Linux, through C's library or by system calls alone, is settled in the milestone's plan.
+- **Releases for both targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on both. The first Linux toolchain is built by the macOS one for Linux, since there is no Linux seed before it.
+
+### 0.4.0: the garbage collector, `local` and `move`
+
+The [memory model](./reference.md#memory-model) as the reference has it.
+
+- **The collector,** with the stack maps both emitters write for it. Every heap block already starts with a header that names its type.
+- **`local`**, and the check that a local value does not escape.
+- **`move`**, and the checks on what has been moved.
+- **The language server keeps what it checked in memory,** and checks again only what an edit changes, in place of handling each message in a copy of itself.
+
+### 0.5.0: interfaces, iteration and comprehensions
+
+The reference's [Interfaces](./reference.md#interfaces) section, and what is built on it.
+
+- **Interfaces** and `@satisfies`, used statically and dynamically.
+- **The prelude's interfaces,** the operator interfaces among them, and `castable` behind `@cast`.
+- **Derived methods.**
+- **Iteration:** `for` over any type that can be iterated.
+- **Comprehensions.**
+- **Extending types:** the copies a file makes of a type, `override`, and casts between a type and its copies.
+
+### 0.6.0: packages, and the rest of the language server
+
+The [packages](./toolchain.md#packages) of the toolchain, and the server working on them.
+
+- **The manifest,** `package.ruka`, with its programs, library and dependencies.
+- **`ruka run`, `ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in.
+- **The lock file** and the shared folder of fetched packages.
+- **The language server works on a package,** and has the rows the first release left out: find references, rename and completion. It also answers only the last of several changes that arrive together.
+
+### 0.7.0: asynchronous code
+
+The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
+
+- **`async`, `task(t)` and `.await`.**
+- **The scheduler** in the runtime, with `main` as the first task.
+- **Lifetime and cancellation,** and awaiting several tasks.
+- **Waiting without blocking:** file and other waiting operations hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux).
+
+### 0.8.0: the remaining gaps
+
+What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release.
+
+- **The language:** a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, and comparing records and variants in every place.
+- **The prelude:** the methods of floats and the remaining methods of its types, and `@fill` of an array that grows.
+- **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic.
+- **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
+
+### 0.9.0: checking that everything is there
+
+No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.9 patch releases.
+
+### 1.0.0
+
+The release after 0.9.0 has nothing left to fix. From then on the language follows semantic versioning: a change that breaks a program waits for 2.0.0.
+
+## After 1.0.0
+
+Not planned yet, in no order: a register allocator and the other optimisations the toolchain puts off, running tasks on several threads, more targets, a registry of packages, and the Bloom and Root extensions.

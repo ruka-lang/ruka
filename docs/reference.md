@@ -572,7 +572,7 @@ for (n in numbers) {
 
 Without the braces, `for (n in numbers) total = total + n` is an error that asks for a block.
 
-This keeps assignment apart from the other uses of `=`: naming an argument or a field (`f(limit = 1)`, `point {x = 1}`) and a [pattern condition](#pattern-conditions) in the head of `if` or `while`. The target must be mutable: a `var`, or a field or element reached through one. There is no compound assignment; write `x = x + 1`.
+This keeps assignment apart from the other uses of `=`: naming a field (`point {x = 1}`) and a [pattern condition](#pattern-conditions) in the head of `if` or `while`. The target must be mutable: a `var`, or a field or element reached through one. There is no compound assignment; write `x = x + 1`.
 
 ## Casting
 
