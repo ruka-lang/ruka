@@ -40,7 +40,7 @@ The rest of the language is built on this, so it comes first. The reference's [C
 
 - **A compile-time interpreter**, which runs the linear form, as the toolchain plans. A `const` initialiser runs any code it reaches, with a step limit, and may read files of its package with `@read_file`, `@list_dir` and `@embed`.
 - **Generics.** A `const` parameter makes a function generic, and is inferred where its use decides it. Each distinct set of compile-time arguments is compiled once, and calls are cached by their arguments.
-- **Building types.** A function that returns `type` declares a type and its methods. The types the prelude gives with a parameter (`ref`, `range`, `task`) become such functions, and the checker stops knowing them by name.
+- **Building types.** A function that returns `type` declares a type and its methods. `ref` and `range` become such functions, and a shared reference is made with `@ref(value)`. `task` follows with asynchronous code.
 - **`const if` and `const for`.**
 - **Reflection:** `@type_of`, `@type_info`, `@type` and `@field`.
 - **`@error`** for compile errors from compile-time code, with the errors that help that the toolchain's goals ask for.
