@@ -128,11 +128,6 @@ const lowerer = record {
     tests: [..]test_place,
     /** The function each declaration is lowered to, at the declaration's own place. */
     function_of: [..]?function_id,
-    /**
-     * The name of the function from outside the program that each declaration
-     * stands for, when it is declared with `raw.extern`.
-     */
-    outside_of: [..]?string,
     /** The temporary that holds each parameter and local, at its declaration's place. */
     temporary_of: [..]?temporary,
     errors: [..]failure,
@@ -165,7 +160,21 @@ const lowerer = record {
     /** What the blocks around the place being lowered have put off, latest last. */
     deferred: [..]deferral,
     /** The block that is the body of the function being lowered, if it is a block. */
-    body: ?node_id
+    body: ?node_id,
+    /**
+     * The declaration of each function that was given a place, at the function's
+     * own place. A function written inside another, or one that gives a constant
+     * its value, has none.
+     */
+    owner_of: [..]?declaration_id = {},
+    /** For a lowerer kept for compile-time runs, how far it has caught up with the checker. */
+    members_seen: int = 0,
+    captures_seen: int = 0,
+    placed_up_to: int = 0,
+    /** Whether each function was lowered by a run, at the function's own place. */
+    is_lowered: [..]bool = {},
+    /** Whether lowering each function failed, so no run may use it, at its own place. */
+    is_broken: [..]bool = {}
 }
 
 /** Lowers every function of the files that were checked together. */
@@ -182,10 +191,13 @@ const program = (checked: []check.t): t {
     }
 
     var state = new_lowerer(checked)
-    let owners = state.place_functions()
 
-    for (place in 0..owners.len()) {
-        state.lower_function(owners[place], @cast(place))
+    state.place_from(0)
+
+    for (place in 0..state.owner_of.len()) {
+        if (some(owner) = state.owner_of[place]) {
+            state.lower_function(owner, @cast(place))
+        }
     }
 
     // The tests of every file come after the functions, in the order written.
@@ -223,16 +235,11 @@ const program = (checked: []check.t): t {
 }
 
 /**
- * Gives every function of the program its place, and every variable of a file its
- * number, before any function is lowered, so that each can call any. Gives the
- * declaration of each function, at the function's own place.
+ * Gives every function declared from `start` on its place, and every variable of a
+ * file its number, before any function is lowered, so that each can call any.
  */
-const place_functions (var self: lowerer) = (): [..]declaration_id {
-    var owners: [..]declaration_id = {}
-
-    for (id in 0..self.declarations.len()) {
-        self.outside_of[id] = self.outside_name(@cast(id))
-
+const place_from (var self: lowerer) = (start: int) {
+    for (id in start..self.declarations.len()) {
         // A variable of a file is held by its address, as a `var` parameter is.
         if (self.is_variable(@cast(id))) {
             self.variable_of[id] = some(@cast(self.variables.len()))
@@ -247,8 +254,15 @@ const place_functions (var self: lowerer) = (): [..]declaration_id {
 
         if (not self.is_function(@cast(id))) continue
 
-        self.function_of[id] = some(@cast(self.functions.len()))
-        owners.push(@cast(id))
+        let place = self.functions.len()
+
+        self.function_of[id] = some(@cast(place))
+
+        while (self.owner_of.len() <= place) {
+            self.owner_of.push(none)
+        }
+
+        self.owner_of[place] = some(@cast(id))
         self.homes.push(self.declarations[id].file)
 
         let home = self.files[self.declarations[id].file]
@@ -264,89 +278,146 @@ const place_functions (var self: lowerer) = (): [..]declaration_id {
             blocks = {}
         })
     }
+}
 
-    owners
+/**
+ * Catches a lowerer kept for compile-time runs up with the checker's tables, which
+ * have grown since its last run: what is new is given its place, and nothing that
+ * was lowered before is lowered again. Over a whole build this touches each
+ * declaration once, so a run costs what it reaches.
+ */
+const catch_up (var self: lowerer) = (checked: []check.t) {
+    let first = checked[0]
+
+    self.files = checked
+    self.declarations = first.declarations
+    self.members = first.members
+    self.captures = first.captures
+    self.store = first.types
+
+    while (self.function_of.len() < self.declarations.len()) {
+        self.variable_of.push(none)
+        self.function_of.push(none)
+        self.temporary_of.push(none)
+        self.member_of.push(none)
+        self.by_address.push(false)
+        self.is_captured.push(false)
+    }
+
+    for (place in self.members_seen..self.members.len()) {
+        self.member_of[self.members[place].declaration] = some(@cast(place))
+    }
+
+    for (place in self.captures_seen..self.captures.len()) {
+        self.is_captured[self.captures[place].declared] = true
+    }
+
+    self.members_seen = self.members.len()
+    self.captures_seen = self.captures.len()
+    self.place_from(self.placed_up_to)
+    self.placed_up_to = self.declarations.len()
 }
 
 /**
  * Lowers what working out a constant needs while the program is built: the
  * constant's value, as a function that takes nothing and is the last function, and
- * every function that one reaches. The functions it does not reach keep their place
- * and have no blocks.
+ * every function that one reaches and no run has lowered before. Gives the program
+ * so far, with the errors of this run alone.
  *
  * A function the checker has not finished cannot be lowered, as its types are not
  * all known: reaching one is reported as something not handled.
  */
-const for_constant = (checked: []check.t, constant: declaration_id): t {
-    var state = new_lowerer(checked)
-    let owners = state.place_functions()
-    let declared = state.declarations[constant]
-    let entry: function_id = @cast(state.functions.len())
+const for_constant (var self: lowerer) = (checked: []check.t, constant: declaration_id): t {
+    self.catch_up(checked)
 
-    state.enter(declared.file)
+    let errors_before = self.errors.len()
+    let declared = self.declarations[constant]
+    let entry: function_id = @cast(self.functions.len())
 
-    let value = match (state.tree.nodes[declared.node]) {
+    self.enter(declared.file)
+
+    let value = match (self.tree.nodes[declared.node]) {
         declaration(written) => written.value,
-        else => return state.finished()
+        else => return self.finished_since(errors_before)
     }
 
     let result = declared.declared_type
 
-    state.begin(result)
-    state.leave(instruction.give(state.lower(value)))
-    state.homes.push(declared.file)
-    state.starts.push(state.tree.spans[declared.node].start)
+    self.begin(result)
+    self.leave(instruction.give(self.lower(value)))
+    self.homes.push(declared.file)
+    self.starts.push(self.tree.spans[declared.node].start)
 
-    state.functions.push({
-        name = state.name_of(constant),
+    self.functions.push({
+        name = self.name_of(constant),
         is_test = false,
         parameter_count = 0,
-        temporaries = state.temporaries,
+        temporaries = self.temporaries,
         result,
-        blocks = state.blocks
+        blocks = self.blocks
     })
 
     var waiting: [..]function_id = {entry}
-    var is_lowered: [..]bool = {}
 
-    while (is_lowered.len() <= entry) {
-        is_lowered.push(false)
-    }
+    self.grow_marks()
 
-    is_lowered[entry] = true
+    self.is_lowered[entry] = true
 
     while (some(next) = waiting.pop()) {
-        for (callee in state.callees_of(next)) {
-            // A function written inside another was lowered with it, and comes
-            // after the functions that were given places.
-            while (is_lowered.len() <= callee) {
-                is_lowered.push(false)
-            }
+        for (callee in self.callees_of(next)) {
+            self.grow_marks()
 
-            if (is_lowered[callee]) continue
-
-            is_lowered[callee] = true
-
-            if (callee >= owners.len()) {
-                waiting.push(callee)
+            // A function an earlier run could not lower is still not lowered.
+            if (self.is_broken[callee]) {
+                self.not_handled(declared.name_node)
 
                 continue
             }
 
-            let owner = owners[callee]
+            if (self.is_lowered[callee]) continue
 
-            if (state.declarations[owner].state != check.progress.done) {
-                state.not_handled(state.declarations[owner].name_node)
+            // A function written inside another was lowered with it.
+
+            let owner = match (if (callee < self.owner_of.len()) self.owner_of[callee] else none) {
+                some(found) => found,
+                none => {
+                    self.is_lowered[callee] = true
+                    waiting.push(callee)
+
+                    continue
+                }
+            }
+
+            // One the checker has not finished is tried again by a later run.
+            if (self.declarations[owner].state != check.progress.done) {
+                self.not_handled(self.declarations[owner].name_node)
 
                 continue
             }
 
-            state.lower_function(owner, callee)
+            let errors_before_callee = self.errors.len()
+
+            self.is_lowered[callee] = true
+            self.lower_function(owner, callee)
+            self.grow_marks()
+
+            if (self.errors.len() > errors_before_callee) {
+                self.is_broken[callee] = true
+            }
+
             waiting.push(callee)
         }
     }
 
-    state.finished()
+    self.finished_since(errors_before)
+}
+
+/** Grows the marks of what runs lowered to cover every function there is. */
+const grow_marks (var self: lowerer) = () {
+    while (self.is_lowered.len() < self.functions.len()) {
+        self.is_lowered.push(false)
+        self.is_broken.push(false)
+    }
 }
 
 /** The functions a function calls, or makes a value of, by their places. */
@@ -366,15 +437,21 @@ const callees_of (self: lowerer) = (caller: function_id): [..]function_id {
     found
 }
 
-/** What lowering gives, as it stands. */
-const finished (self: lowerer) = (): t {
+/** What lowering gives, as it stands, with the errors from the `errors_before`th on. */
+const finished_since (self: lowerer) = (errors_before: int): t {
+    var errors: [..]failure = {}
+
+    for (place in errors_before..self.errors.len()) {
+        errors.push(self.errors[place])
+    }
+
     {
         program = {
             types = self.store,
             functions = self.functions,
             variables = self.variables
         },
-        errors = self.errors,
+        errors,
         homes = self.homes,
         starts = self.starts,
         tests = self.tests,
@@ -550,7 +627,6 @@ const push_run_main (var self: lowerer) = () {
 const new_lowerer = (checked: []check.t): lowerer {
     let first = checked[0]
     var function_of: [..]?function_id = {}
-    var outside_of: [..]?string = {}
     var temporary_of: [..]?temporary = {}
     var member_of: [..]?u32 = {}
     var by_address: [..]bool = {}
@@ -560,7 +636,6 @@ const new_lowerer = (checked: []check.t): lowerer {
     for (0..first.declarations.len()) {
         variable_of.push(none)
         function_of.push(none)
-        outside_of.push(none)
         temporary_of.push(none)
         member_of.push(none)
         by_address.push(false)
@@ -595,7 +670,6 @@ const new_lowerer = (checked: []check.t): lowerer {
         starts = {},
         tests = {},
         function_of,
-        outside_of,
         temporary_of,
         errors = {},
         file = 0,
@@ -612,7 +686,9 @@ const new_lowerer = (checked: []check.t): lowerer {
         is_reachable = false,
         loops = {},
         deferred = {},
-        body = none
+        body = none,
+        members_seen = first.members.len(),
+        captures_seen = first.captures.len()
     }
 }
 
@@ -3922,7 +3998,7 @@ const lower_call (var self: lowerer) = (
         none => return self.not_handled(callee)
     }
 
-    if (some(name) = self.outside_of[declared]) {
+    if (some(name) = self.outside_name(declared)) {
         var passed: [..]operand = {}
 
         self.lower_arguments(id, var passed)
@@ -7066,5 +7142,30 @@ test "a constant worked out when the program is built is lowered as its value" {
             "    jump block3\n" +
             "block3:\n" +
             "    return t0"
+    )?
+}
+
+test "a function done while one it calls is still being checked is lowered with that one's types" {
+    let source =
+        |"
+        | const first = (n: int) \{
+        |     if (n > 0) \{
+        |         second(n - 1)
+        |     \}
+        | \}
+        |
+        | const second = (n: int) \{
+        |     first(n)
+        |
+        |     return
+        | \}
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function second(t0: int): void\n" +
+            "block0:\n" +
+            "    call first(t0)\n" +
+            "    return"
     )?
 }
