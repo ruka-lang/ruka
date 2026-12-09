@@ -1073,7 +1073,10 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
         variable_address(parts) => {
             let name = self.program.variables[parts.variable].name
 
-            self.fail("a constant cannot read {name}, a variable of a file, which changes as the program runs")
+            self.fail(
+                "a value worked out when the program is built cannot read {name}, " +
+                    "a variable of a file, which changes as the program runs"
+            )
 
             return exit.finished
         },
@@ -2030,10 +2033,14 @@ private worked_out = (source: string): string {
     var printed = ""
 
     for (found in checked.declarations) {
-        if (some(known) = found.value) {
-            let name = checked.types.names.text(found.name)
+        let name = checked.types.names.text(found.name)
 
+        if (some(known) = found.value) {
             printed = printed + "{name} = {print_value(checked.types, known)}\n"
+        }
+
+        if (some(known) = found.first_value) {
+            printed = printed + "var {name} = {print_value(checked.types, known)}\n"
         }
     }
 
@@ -2465,8 +2472,11 @@ test "a constant cannot read a variable of a file" {
 
     std.check.equal(
         worked_out(source),
-        "error: a constant cannot read hits, a variable of a file, which changes as the program runs\n" +
-            "error: a constant cannot read hits, a variable of a file, which changes as the program runs\n"
+        "var hits = 0\n" +
+            "error: a value worked out when the program is built cannot read hits, a variable of a file, " +
+            "which changes as the program runs\n" +
+            "error: a value worked out when the program is built cannot read hits, a variable of a file, " +
+            "which changes as the program runs\n"
     )?
 }
 
@@ -2620,4 +2630,23 @@ test "a value worked out before is read by a later run" {
         |"
 
     std.check.equal(worked_out(source), "word = \"world\"\nlength = 5\nfirst = \"w\"\n")?
+}
+
+test "a variable of a file starts as a value worked out when the program is built" {
+    let source =
+        |"
+        | const double = (n: int): int \{
+        |     n * 2
+        | \}
+        |
+        | const label = (n: int): string \{
+        |     "abcdef"[0..n]
+        | \}
+        |
+        | var count = double(4)
+        | var name = label(3)
+        | var plain = 7
+        |"
+
+    std.check.equal(worked_out(source), "var count = 8\nvar name = \"abc\"\nvar plain = 7\n")?
 }

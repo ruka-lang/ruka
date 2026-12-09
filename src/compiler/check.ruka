@@ -96,7 +96,12 @@ const declaration = record {
      * the program was built, if it could be. Lower uses it in place of working the
      * initialiser out again where the constant is used.
      */
-    value: ?evaluate.value = none
+    value: ?evaluate.value = none,
+    /**
+     * For a `var` at the top of a file: the value its initialiser worked out when the
+     * program was built, if it could be, which the program starts it as.
+     */
+    first_value: ?evaluate.value = none
 }
 
 /**
@@ -1554,14 +1559,6 @@ const check_declaration (var self: checker) = (id: declaration_id) {
         self.declarations[id].is_fraction = self.is_written_fraction(parts.value)
     }
 
-    if (self.declarations[id].is_mutable and not self.is_known(parts.value)) {
-        self.fail_with_help(
-            parts.value,
-            "the first value of a variable of a file must be known when the program is built",
-            "give it a value written out here, and change it in a function"
-        )
-    }
-
     self.declarations[id].state = progress.done
 
     // What compile-time code runs is declared at the top of a file, and a local is
@@ -1584,15 +1581,18 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 }
 
 /**
- * Works out the value of a constant at the top of a file while the program is
- * built, when it holds a value of a type that is worked out yet. A whole number made
- * of numbers that are written out is folded, and needs no run.
+ * Works out the value of a constant at the top of a file, or the first value of a
+ * variable of a file, while the program is built, and keeps it with the
+ * declaration. What cannot be worked out yet is left to the program: a constant is
+ * worked out where it is used, and a variable is set as the program starts, when
+ * its initialiser is made only of values written out and constants.
  */
 const work_out (var self: checker) = (id: declaration_id, value: node_id) {
     let declared = self.declarations[id]
 
-    if (declared.is_mutable or not declared.is_file_level or declared.whole != none) return
-    if (self.is_function(id) or self.may_refer_to_itself(id)) return
+    if (not declared.is_file_level or declared.whole != none) return
+
+    if (self.is_function(id) or self.may_refer_to_itself(id)) return self.left_to_program(id, value)
 
     // A number with a fraction that is written out is already used as one written
     // where it is used, which takes the size of float wanted there.
@@ -1601,19 +1601,17 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
 
     let held_as = self.settled(declared.declared_type)
 
-    if (not evaluate.is_data(self.store, held_as)) return
+    if (not evaluate.is_data(self.store, held_as)) return self.left_to_program(id, value)
 
     // A string written out is already text in the program, which needs no run.
     match (self.tree.nodes[value]) {
-        string_literal(parts) => return,
+        string_literal(parts) => return self.left_to_program(id, value),
         else => {}
     }
 
     if (evaluate.is_scalar(self.store, held_as)) {
         if (some(number) = self.fold(value)) {
-            self.declarations[id].value = some(evaluate.from_whole(self.store, held_as, number))
-
-            return
+            return self.keep_value(id, evaluate.from_whole(self.store, held_as, number))
         }
     }
 
@@ -1631,9 +1629,7 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
     self.lowering = some(lowering)
 
     match (found_out) {
-        worked_out(found) => {
-            self.declarations[id].value = some(found)
-        },
+        worked_out(found) => self.keep_value(id, found),
         failed(stopped) => {
             let name = self.store.names.text(declared.name)
             var place = ""
@@ -1650,8 +1646,32 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
 
             self.fail_with_help(value, stopped.message, help)
         },
-        evaluate.outcome.left_out => {}
+        evaluate.outcome.left_out => self.left_to_program(id, value)
     }
+}
+
+/** Keeps the value a constant, or the first value a variable, was worked out to. */
+const keep_value (var self: checker) = (id: declaration_id, found: evaluate.value) {
+    if (self.declarations[id].is_mutable) {
+        self.declarations[id].first_value = some(found)
+    } else {
+        self.declarations[id].value = some(found)
+    }
+}
+
+/**
+ * Leaves a value that was not worked out to the program. A variable of a file is
+ * then set as the program starts, which only an initialiser made of values written
+ * out and constants may be, so that no code of a file runs before `main`.
+ */
+const left_to_program (var self: checker) = (id: declaration_id, value: node_id) {
+    if (not self.declarations[id].is_mutable or self.is_known(value)) return
+
+    self.fail_with_help(
+        value,
+        "the first value of a variable of a file must be known when the program is built",
+        "give it a value written out here, and change it in a function"
+    )
 }
 
 /**
@@ -8173,15 +8193,21 @@ test "the first value of a variable of a file is known when the program is built
         |     n * 2
         | \}
         |
+        | const described = (n: int): string \{
+        |     "\{n\}"
+        | \}
+        |
         | var most = limit * 2
         | var first: ?int = some(limit)
         | var made = double(limit)
         | var copied = most
+        | var shown = described(limit)
         |"
 
     std.check.equal(
         messages(source),
-        "the first value of a variable of a file must be known when the program is built\n" +
+        "a value worked out when the program is built cannot read most, a variable of a file, " +
+            "which changes as the program runs\n" +
             "the first value of a variable of a file must be known when the program is built\n"
     )?
 }
