@@ -23,6 +23,7 @@
 
 const std = @import("std")
 const error = @import("error.ruka")
+const evaluate = @import("evaluate.ruka")
 const load = @import("load.ruka")
 const names = @import("names.ruka")
 const parse = @import("parse.ruka")
@@ -88,7 +89,13 @@ const declaration = record {
      * fraction, made of numbers that are written out. A use of the name is then a
      * number with a fraction written there, and is an `f32` where one is wanted.
      */
-    is_fraction: bool = false
+    is_fraction: bool = false,
+    /**
+     * For a `const` at the top of a file: the value its initialiser worked out when
+     * the program was built, if it could be. Lower uses it in place of working the
+     * initialiser out again where the constant is used.
+     */
+    value: ?evaluate.value = none
 }
 
 /**
@@ -1399,6 +1406,8 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     self.declarations[id].state = progress.checking
 
+    let errors_before = self.errors.len()
+
     // The declaration sees the file's names, and none of the function that needed it.
     let outer_visible = self.visible
     let outer_return = self.return_type
@@ -1486,6 +1495,11 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     }
 
     self.declarations[id].state = progress.done
+
+    if (self.errors.len() == errors_before) {
+        self.work_out(id, parts.value)
+    }
+
     self.visible = outer_visible
     self.return_type = outer_return
     self.is_in_function = outer_in_function
@@ -1493,6 +1507,87 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     self.self_is_mutable = outer_self_is_mutable
     self.loop_depth = outer_loop_depth
     self.is_deferred = outer_deferred
+}
+
+/**
+ * Works out the value of a constant at the top of a file while the program is
+ * built, when it holds a value of a type that is worked out yet. A whole number made
+ * of numbers that are written out is folded, and needs no run.
+ */
+const work_out (var self: checker) = (id: declaration_id, value: node_id) {
+    let declared = self.declarations[id]
+
+    if (declared.is_mutable or not declared.is_file_level or declared.whole != none) return
+    if (self.is_function(id) or self.may_refer_to_itself(id)) return
+    if (some(own) = self.member_for(id)) return
+
+    let held_as = self.settled(declared.declared_type)
+
+    if (not evaluate.is_scalar(self.store, held_as)) return
+
+    if (some(number) = self.fold(value)) {
+        self.declarations[id].value = some(evaluate.from_whole(self.store, held_as, number))
+
+        return
+    }
+
+    match (evaluate.constant(self.checked_so_far(), id)) {
+        worked_out(found) => {
+            self.declarations[id].value = some(found)
+        },
+        failed(message) => {
+            let name = self.store.names.text(declared.name)
+
+            self.fail_with_help(
+                value,
+                message,
+                "this happened as {name} was worked out, while the program was built"
+            )
+        },
+        evaluate.outcome.left_out => {}
+    }
+}
+
+/**
+ * The tables the checker has filled so far, with every type that is decided in
+ * place, as `finish` gives them. The checker's own tables are copied, not changed,
+ * since checking carries on after.
+ */
+const checked_so_far (var self: checker) = (): [..]t {
+    var declarations = self.declarations.clone()
+
+    for (id in 0..declarations.len()) {
+        declarations[id].declared_type = self.settled(declarations[id].declared_type)
+    }
+
+    var checked: [..]t = {}
+
+    for (place in 0..self.units.len()) {
+        let found = self.units[place]
+        var node_types = found.node_types.clone()
+        var found_types = found.found_types.clone()
+
+        for (id in 0..node_types.len()) {
+            node_types[id] = self.settled(node_types[id])
+            found_types[id] = self.settled(found_types[id])
+        }
+
+        checked.push({
+            file = @cast(place),
+            path = found.path,
+            tree = found.tree,
+            types = self.store,
+            node_types,
+            found_types,
+            references = found.references,
+            declarations,
+            members = self.members,
+            captures = self.captures,
+            errors = found.errors
+        })
+    }
+
+    checked
 }
 
 /**
@@ -4063,7 +4158,9 @@ const fold (self: checker) = (id: node_id): ?i64 {
         name(literal) => {
             let found = self.references[id]?
 
-            self.declarations[found].folded
+            if (some(number) = self.declarations[found].folded) return some(number)
+
+            evaluate.whole_of(self.store, self.declarations[found].value?)
         },
         unary(parts) => {
             if (self.text_of(parts.operator) != "-") return none
@@ -8562,4 +8659,22 @@ test "const if and const for wait for compile-time evaluation" {
         messages(source),
         "const if is not built yet\nconst for is not built yet\n"
     )?
+}
+
+test "a number worked out when the program is built may be the width of an integer" {
+    let source =
+        |"
+        | const double = (n: int): int \{
+        |     n * 2
+        | \}
+        |
+        | const width = double(4)
+        |
+        | const f = (n: @uint(width)): u8 \{
+        |     n
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(checked(source), "double: (int) -> int\nn: int\nwidth: int\nf: (u8) -> u8\nn: u8")?
 }

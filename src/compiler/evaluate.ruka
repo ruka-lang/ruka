@@ -1,0 +1,960 @@
+/*!
+ * Compile-time evaluation: runs functions of the linear form while the program is
+ * being built, so that a `const` holds the value its initialiser works out.
+ *
+ * Memory is one array of bytes, and an address is a place in it, so values are
+ * laid out as the target lays them out and can be written into the program as
+ * they are. A value the interpreter cannot work out yet is left to the program,
+ * which works it out where it is used, as it did before there was an interpreter.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-09
+ */
+
+const std = @import("std")
+const raw = @import("raw")
+const check = @import("check.ruka")
+const layout = @import("layout.ruka")
+const linear = @import("linear.ruka")
+const lower = @import("lower.ruka")
+const parse = @import("parse.ruka")
+const types = @import("types.ruka")
+
+const block_id = linear.block_id
+const function_id = linear.function_id
+const instruction = linear.instruction
+const operand = linear.operand
+const temporary = linear.temporary
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** How many instructions working out one constant may run before it is stopped. */
+const step_limit: u64 = 10000000
+
+/** The messages of the checks a program makes as it runs, which stop a run here too. */
+const overflow_message = "a number is too large or too small for its type"
+const divisor_message = "a number was divided by zero"
+const shift_message = "a number was shifted by more bits than it has"
+const cast_message = "a number does not fit the type it is cast to"
+
+/** A value worked out when the program is built: its bytes, laid out as its type is. */
+const value = record {
+    held_as: type_id,
+    bytes: [..]u8
+}
+
+/**
+ * What working out a constant gives.
+ *
+ * - `worked_out`: its value.
+ * - `failed`: it stopped as the program would, with this message: a check that
+ *   failed, or a panic.
+ * - `left_out`: it needs something the interpreter does not do yet, so the program
+ *   works it out where the constant is used.
+ */
+const outcome = variant {
+    worked_out: value,
+    failed: string,
+    left_out
+}
+
+/** Why a run stopped before it finished. */
+const stop = variant {
+    failed: string,
+    left_out
+}
+
+/** Where a run goes after an instruction. */
+const exit = variant {
+    carry_on,
+    go_to: block_id,
+    finished
+}
+
+/** A function being run, and the address of each of its temporaries. */
+const frame = record {
+    function: function_id,
+    places: [..]u64
+}
+
+/** Everything a run changes as it goes. */
+const machine = record {
+    program: linear.program,
+    layouts: layout.t,
+    /** Memory: an address is a place in it. The first word is never handed out. */
+    memory: [..]u8,
+    /** How many bytes of memory are in use. */
+    used: u64,
+    steps: u64,
+    stopped: ?stop
+}
+
+/**
+ * Works out the value of a constant at the top of a file, from what the checker has
+ * found so far. Only integers, bools and runes are worked out yet.
+ */
+const constant = (checked: []check.t, id: check.declaration_id): outcome {
+    let lowered = lower.for_constant(checked, id)
+
+    if (lowered.errors.len() > 0) return outcome.left_out
+
+    let functions = lowered.program.functions
+    let entry: function_id = @cast(functions.len() - 1)
+    let result = functions[entry].result
+
+    if (not is_scalar(lowered.program.types, result)) return outcome.left_out
+
+    var running = new_machine(lowered.program)
+    let size = running.size_of(result)
+    let target = running.allocate(size)
+    let outside: frame = {function = entry, places = {}}
+
+    running.call(outside, entry, {}, some(target))
+
+    if (some(why) = running.stopped) {
+        return match (why) {
+            failed(message) => outcome.failed(message),
+            stop.left_out => outcome.left_out
+        }
+    }
+
+    var bytes: [..]u8 = {}
+
+    for (place in 0..size) {
+        bytes.push(running.memory[target + place])
+    }
+
+    outcome.worked_out({held_as = result, bytes})
+}
+
+/** Whether values of a type are worked out yet: integers, bools and runes. */
+const is_scalar = (store: types.t, found: type_id): bool {
+    match (store.kind_of(found)) {
+        integer(parts) => parts.bits <= 64,
+        boolean or character => true,
+        else => false
+    }
+}
+
+/** How many bits a scalar type has, and whether it has a sign. */
+const bits_of = (store: types.t, found: type_id): u16 {
+    match (store.kind_of(found)) {
+        integer(parts) => parts.bits,
+        boolean => 1,
+        character => 32,
+        else => 64
+    }
+}
+
+const is_signed = (store: types.t, found: type_id): bool {
+    match (store.kind_of(found)) {
+        integer(parts) => parts.is_signed,
+        else => false
+    }
+}
+
+/** The whole number a value holds, as its 64 bits, with its sign carried up. */
+const word_of_value = (store: types.t, found: value): u64 {
+    var word: u64 = 0
+
+    for (place in 0..found.bytes.len()) {
+        word = word | (@cast(u64, found.bytes[place]) << @cast(u64, 8 * place))
+    }
+
+    normalized(word, bits_of(store, found.held_as), is_signed(store, found.held_as))
+}
+
+/** The whole number a value holds, when it is an integer that fits in an `i64`. */
+const whole_of = (store: types.t, found: value): ?i64 {
+    match (store.kind_of(found.held_as)) {
+        integer(parts) => {},
+        else => return none
+    }
+
+    let word = word_of_value(store, found)
+
+    if (is_signed(store, found.held_as)) return some(word.truncate(i64))
+    if (word.truncate(i64) < 0) return none
+
+    some(word.truncate(i64))
+}
+
+/** A whole number as a value of a scalar type. */
+const from_whole = (store: types.t, held_as: type_id, number: i64): value {
+    var layouts = layout.new(store)
+    let size = layouts.of(held_as).size
+    let word = number.truncate(u64)
+    var bytes: [..]u8 = {}
+
+    for (place in 0..size) {
+        bytes.push((word >> (8 * place)).truncate(u8))
+    }
+
+    {held_as, bytes}
+}
+
+/** A value as it is written in source: `9`, `-3`, `true` or `'a'`. */
+const print_value = (store: types.t, found: value): string {
+    let word = word_of_value(store, found)
+
+    match (store.kind_of(found.held_as)) {
+        boolean => if (word == 0) "false" else "true",
+        character => "'{@cast(rune, @cast(u32, word))}'",
+        else => if (is_signed(store, found.held_as)) "{word.truncate(i64)}" else "{word}"
+    }
+}
+
+/** A value as an operand of the linear form, when it can be written in place. */
+const operand_of = (store: types.t, found: value): ?operand {
+    if (not is_scalar(store, found.held_as)) return none
+
+    let word = word_of_value(store, found)
+
+    if (store.kind_of(found.held_as) == type_kind.boolean) return some(operand.truth(word != 0))
+
+    let is_negative = is_signed(store, found.held_as) and word.truncate(i64) < 0
+    let magnitude = if (is_negative) 0 -% word else word
+
+    some(operand.whole({magnitude, is_negative}))
+}
+
+/**
+ * A whole number cut to `bits`, as 64 bits: the bits above are copies of its sign
+ * when it has one, and zeroes when it has none.
+ */
+const normalized = (word: u64, bits: u16, has_sign: bool): u64 {
+    if (bits >= 64) return word
+
+    let mask = (@cast(u64, 1) << @cast(u64, bits)) - 1
+    let low = word & mask
+    let sign = @cast(u64, 1) << @cast(u64, bits - 1)
+
+    if (has_sign and low & sign != 0) low | not mask else low
+}
+
+/**
+ * Whether a whole number, as 64 bits with its sign carried up, fits in `bits`.
+ * With a sign it is read as an `i64`, and without as a `u64`.
+ */
+const fits = (word: u64, bits: u16, has_sign: bool): bool {
+    if (bits >= 64) return true
+
+    if (has_sign) {
+        let number = word.truncate(i64)
+        let limit = @cast(i64, 1) << @cast(i64, bits - 1)
+
+        return number >= 0 - limit and number < limit
+    }
+
+    word < @cast(u64, 1) << @cast(u64, bits)
+}
+
+/** A machine with nothing in its memory, that runs functions of `program`. */
+const new_machine = (program: linear.program): machine {
+    var memory: [..]u8 = {}
+
+    for (0..8) {
+        memory.push(0)
+    }
+
+    {
+        program,
+        layouts = layout.new(program.types),
+        memory,
+        used = 8,
+        steps = 0,
+        stopped = none
+    }
+}
+
+/** Whether the run has stopped. */
+const is_stopped (self: machine) = (): bool {
+    match (self.stopped) {
+        some(why) => true,
+        none => false
+    }
+}
+
+const fail (var self: machine) = (message: string) {
+    if (not self.is_stopped()) {
+        self.stopped = some(stop.failed(message))
+    }
+}
+
+/** Stops the run, which needs something the interpreter does not do yet. */
+const leave_out (var self: machine) = () {
+    if (not self.is_stopped()) {
+        self.stopped = some(stop.left_out)
+    }
+}
+
+const size_of (var self: machine) = (found: type_id): u64 {
+    self.layouts.of(found).size
+}
+
+/** Hands out `size` bytes of memory, filled with zeroes, at an address that is a whole word. */
+const allocate (var self: machine) = (size: u64): u64 {
+    let address = self.used
+    let words = (size + 7) / 8
+
+    self.used = self.used + words * 8
+
+    while (@cast(u64, self.memory.len()) < self.used) {
+        self.memory.push(0)
+    }
+
+    for (place in address..self.used) {
+        self.memory[place] = 0
+    }
+
+    address
+}
+
+/** The whole number of `size` bytes at `address`, read with its lowest byte first. */
+const read_word (self: machine) = (address: u64, size: u64): u64 {
+    var word: u64 = 0
+
+    for (place in 0..size) {
+        word = word | (@cast(u64, self.memory[address + place]) << (8 * place))
+    }
+
+    word
+}
+
+/** Writes the lowest `size` bytes of `word` at `address`, the lowest byte first. */
+const write_word (var self: machine) = (address: u64, size: u64, word: u64) {
+    for (place in 0..size) {
+        self.memory[address + place] = (word >> (8 * place)).truncate(u8)
+    }
+}
+
+const copy_bytes (var self: machine) = (from: u64, to: u64, size: u64) {
+    for (place in 0..size) {
+        self.memory[to + place] = self.memory[from + place]
+    }
+}
+
+/** The type of a temporary of the function a frame runs. */
+const type_of (self: machine) = (running: frame, held: temporary): type_id {
+    self.program.functions[running.function].temporaries[held]
+}
+
+/** The type an operand has, or `otherwise` for one written in place. */
+const type_of_operand (self: machine) = (running: frame, given: operand, otherwise: type_id): type_id {
+    match (given) {
+        held(number) => self.type_of(running, number),
+        else => otherwise
+    }
+}
+
+/** What an operand holds, as a whole number of 64 bits with its sign carried up. */
+const word_of (var self: machine) = (running: frame, given: operand): u64 {
+    match (given) {
+        held(number) => {
+            let held_as = self.type_of(running, number)
+            let store = self.program.types
+            let word = self.read_word(running.places[number], self.size_of(held_as))
+
+            normalized(word, bits_of(store, held_as), is_signed(store, held_as))
+        },
+        whole(written) => if (written.is_negative) 0 -% written.magnitude else written.magnitude,
+        truth(written) => if (written) 1 else 0,
+        decimal(written) => {
+            self.leave_out()
+
+            0
+        },
+        operand.nothing => 0
+    }
+}
+
+/** Puts what an operand holds, as a value of `held_as`, at `address`. */
+const put (var self: machine) = (running: frame, given: operand, address: u64, held_as: type_id) {
+    let size = self.size_of(held_as)
+
+    match (given) {
+        held(number) => self.copy_bytes(running.places[number], address, size),
+        else => self.write_word(address, size, self.word_of(running, given))
+    }
+}
+
+/**
+ * Runs a function with the values of `arguments`, which are operands of the frame
+ * that calls it, and puts what it gives at `target`.
+ */
+const call (var self: machine) = (
+    caller: frame,
+    callee: function_id,
+    arguments: []operand,
+    target: ?u64
+) {
+    let function = self.program.functions[callee]
+
+    if (function.blocks.len() == 0) return self.leave_out()
+
+    let base = self.used
+    var places: [..]u64 = {}
+
+    for (held_as in function.temporaries) {
+        places.push(self.allocate(self.size_of(held_as)))
+    }
+
+    let running: frame = {function = callee, places}
+
+    for (place in 0..arguments.len()) {
+        self.put(caller, arguments[place], places[place], function.temporaries[place])
+    }
+
+    let frame_end = self.used
+    var current: block_id = 0
+
+    while (not self.is_stopped()) {
+        var next: ?block_id = none
+
+        for (one in function.blocks[current].instructions) {
+            self.steps = self.steps + 1
+
+            if (self.steps > step_limit) {
+                self.fail("working this out takes more than {step_limit} steps")
+            }
+
+            if (self.is_stopped()) break
+
+            match (self.run(running, one, target)) {
+                exit.carry_on => continue,
+                go_to(block) => {
+                    next = some(block)
+
+                    break
+                },
+                exit.finished => break
+            }
+        }
+
+        match (next) {
+            some(block) => {
+                current = block
+            },
+            none => break
+        }
+    }
+
+    // The memory of the frame is handed out again, unless something was put above it.
+    if (self.used == frame_end) {
+        self.used = base
+    }
+}
+
+/** Runs one instruction of a frame, whose result goes to `target` when it gives one. */
+const run (var self: machine) = (running: frame, one: instruction, target: ?u64): exit {
+    match (one) {
+        constant(parts) => self.put_in(running, parts.target, parts.value),
+        copy(parts) => self.put_in(running, parts.target, parts.source),
+        binary(parts) => self.binary(running, parts.target, parts.operation, parts.mode, parts.left, parts.right),
+        unary(parts) => self.unary(running, parts.target, parts.operation, parts.mode, parts.source),
+        convert(parts) => self.convert(running, parts.target, parts.operation, parts.source),
+        text(parts) => self.text(running, parts.target, parts.value),
+        call(parts) => {
+            let result = match (parts.target) {
+                some(held) => some(running.places[held]),
+                none => none
+            }
+
+            self.call(running, parts.callee, parts.arguments, result)
+        },
+        jump(block) => return exit.go_to(block),
+        branch(parts) => {
+            let block = if (self.word_of(running, parts.condition) != 0) parts.then else parts.otherwise
+
+            return exit.go_to(block)
+        },
+        give(given) => {
+            if (some(address) = target) {
+                self.put(running, given, address, self.program.functions[running.function].result)
+            }
+
+            return exit.finished
+        },
+        panic(message) => {
+            self.fail(self.read_text(running, message))
+
+            return exit.finished
+        },
+        else => {
+            self.leave_out()
+
+            return exit.finished
+        }
+    }
+
+    exit.carry_on
+}
+
+/** Puts what an operand holds in a temporary. */
+const put_in (var self: machine) = (running: frame, held: temporary, given: operand) {
+    self.put(running, given, running.places[held], self.type_of(running, held))
+}
+
+/** Writes a whole number to a temporary, cut to the temporary's type. */
+const set_word (var self: machine) = (running: frame, held: temporary, word: u64) {
+    let held_as = self.type_of(running, held)
+
+    self.write_word(running.places[held], self.size_of(held_as), word)
+}
+
+/** Runs an instruction with two operands, as Emit's code would. */
+const binary (var self: machine) = (
+    running: frame,
+    target: temporary,
+    operation: linear.binary_operation,
+    mode: linear.overflow,
+    left: operand,
+    right: operand
+) {
+    let store = self.program.types
+    let is_comparison = match (operation) {
+        linear.binary_operation.equal or linear.binary_operation.not_equal or
+        linear.binary_operation.less or linear.binary_operation.less_equal or
+        linear.binary_operation.greater or linear.binary_operation.greater_equal => true,
+        else => false
+    }
+
+    // A comparison gives a `bool`, so the type it works on is that of its values.
+    let worked_on =
+        if (is_comparison) self.type_of_operand(running, left, self.type_of_operand(running, right, types.int_type))
+        else self.type_of(running, target)
+
+    if (not is_scalar(store, worked_on)) return self.leave_out()
+    if (mode == linear.overflow.saturating) return self.leave_out()
+
+    let bits = bits_of(store, worked_on)
+    let has_sign = is_signed(store, worked_on)
+    let is_checked = mode == linear.overflow.checked
+    let a = self.word_of(running, left)
+    let b = self.word_of(running, right)
+
+    let answer: ?u64 = match (operation) {
+        linear.binary_operation.add =>
+            if (is_checked) checked_add(a, b, has_sign) else some(a +% b),
+        linear.binary_operation.subtract =>
+            if (is_checked) checked_subtract(a, b, has_sign) else some(a -% b),
+        linear.binary_operation.multiply =>
+            if (is_checked) checked_multiply(a, b, has_sign) else some(a *% b),
+        linear.binary_operation.divide => {
+            if (b == 0) return self.fail(divisor_message)
+
+            quotient(a, b, has_sign)
+        },
+        linear.binary_operation.remainder => {
+            if (b == 0) return self.fail(divisor_message)
+
+            some(remainder_of(a, b, has_sign))
+        },
+        linear.binary_operation.bit_and => some(a & b),
+        linear.binary_operation.bit_or => some(a | b),
+        linear.binary_operation.bit_xor => some(a ^ b),
+        linear.binary_operation.shift_left => {
+            if (is_checked and b >= @cast(u64, bits)) return self.fail(shift_message)
+
+            some(a << (b % 64))
+        },
+        linear.binary_operation.shift_right => {
+            if (is_checked and b >= @cast(u64, bits)) return self.fail(shift_message)
+
+            if (has_sign) some((a.truncate(i64) >> @cast(i64, b % 64)).truncate(u64))
+            else some(a >> (b % 64))
+        },
+        linear.binary_operation.equal => some(truth(a == b)),
+        linear.binary_operation.not_equal => some(truth(a != b)),
+        linear.binary_operation.less =>
+            some(truth(if (has_sign) a.truncate(i64) < b.truncate(i64) else a < b)),
+        linear.binary_operation.less_equal =>
+            some(truth(if (has_sign) a.truncate(i64) <= b.truncate(i64) else a <= b)),
+        linear.binary_operation.greater =>
+            some(truth(if (has_sign) a.truncate(i64) > b.truncate(i64) else a > b)),
+        linear.binary_operation.greater_equal =>
+            some(truth(if (has_sign) a.truncate(i64) >= b.truncate(i64) else a >= b))
+    }
+
+    if (is_comparison) {
+        if (some(found) = answer) self.set_word(running, target, found)
+
+        return
+    }
+
+    let exact = match (answer) {
+        some(found) => found,
+        none => return self.fail(overflow_message)
+    }
+
+    if (is_checked and not fits(exact, bits, has_sign)) return self.fail(overflow_message)
+
+    self.set_word(running, target, normalized(exact, bits, has_sign))
+}
+
+/** 1 for true and 0 for false. */
+const truth = (holds: bool): u64 {
+    if (holds) 1 else 0
+}
+
+/** The sum of two whole numbers, or none when it does not fit in 64 bits. */
+const checked_add = (a: u64, b: u64, has_sign: bool): ?u64 {
+    if (not has_sign) return a.checked_add(b)
+
+    match (a.truncate(i64).checked_add(b.truncate(i64))) {
+        some(sum) => some(sum.truncate(u64)),
+        none => none
+    }
+}
+
+const checked_subtract = (a: u64, b: u64, has_sign: bool): ?u64 {
+    if (not has_sign) return a.checked_sub(b)
+
+    match (a.truncate(i64).checked_sub(b.truncate(i64))) {
+        some(difference) => some(difference.truncate(u64)),
+        none => none
+    }
+}
+
+const checked_multiply = (a: u64, b: u64, has_sign: bool): ?u64 {
+    if (not has_sign) return a.checked_mul(b)
+
+    match (a.truncate(i64).checked_mul(b.truncate(i64))) {
+        some(product) => some(product.truncate(u64)),
+        none => none
+    }
+}
+
+/**
+ * A quotient that drops its fraction, toward zero, or none when it does not fit in
+ * 64 bits, which only the least `i64` divided by -1 does not.
+ */
+const quotient = (a: u64, b: u64, has_sign: bool): ?u64 {
+    if (not has_sign) return some(a / b)
+
+    let dividend = a.truncate(i64)
+    let divisor = b.truncate(i64)
+
+    if (divisor == -1) {
+        return match (@cast(i64, 0).checked_sub(dividend)) {
+            some(negated) => some(negated.truncate(u64)),
+            none => none
+        }
+    }
+
+    some((dividend / divisor).truncate(u64))
+}
+
+/** What is left over by a quotient, with the sign of the dividend. */
+const remainder_of = (a: u64, b: u64, has_sign: bool): u64 {
+    if (not has_sign) return a % b
+
+    let divisor = b.truncate(i64)
+
+    // Dividing by -1 leaves nothing over, and the least `i64` cannot be divided by it.
+    if (divisor == -1) return 0
+
+    (a.truncate(i64) % divisor).truncate(u64)
+}
+
+/** Runs an instruction with one operand, as Emit's code would. */
+const unary (var self: machine) = (
+    running: frame,
+    target: temporary,
+    operation: linear.unary_operation,
+    mode: linear.overflow,
+    source: operand
+) {
+    let store = self.program.types
+    let worked_on = self.type_of(running, target)
+
+    if (not is_scalar(store, worked_on)) return self.leave_out()
+
+    let bits = bits_of(store, worked_on)
+    let has_sign = is_signed(store, worked_on)
+    let a = self.word_of(running, source)
+
+    match (operation) {
+        linear.unary_operation.negate => {
+            if (not has_sign) return self.leave_out()
+
+            if (mode == linear.overflow.wrapping) {
+                return self.set_word(running, target, normalized(0 -% a, bits, has_sign))
+            }
+
+            let negated = match (checked_subtract(0, a, true)) {
+                some(found) => found,
+                none => return self.fail(overflow_message)
+            }
+
+            if (not fits(negated, bits, has_sign)) return self.fail(overflow_message)
+
+            self.set_word(running, target, negated)
+        },
+        linear.unary_operation.invert => {
+            // `not` on a `bool` is whether it is false; on a number, every bit turns.
+            if (worked_on == types.bool_type) {
+                self.set_word(running, target, truth(a == 0))
+            } else {
+                self.set_word(running, target, normalized(not a, bits, has_sign))
+            }
+        }
+    }
+}
+
+/** Runs a change of a whole number to another type, as Emit's code would. */
+const convert (var self: machine) = (
+    running: frame,
+    target: temporary,
+    operation: linear.conversion,
+    source: operand
+) {
+    let store = self.program.types
+    let to = self.type_of(running, target)
+    let from = self.type_of_operand(running, source, to)
+
+    if (not is_scalar(store, to) or not is_scalar(store, from)) return self.leave_out()
+
+    let word = self.word_of(running, source)
+    let to_bits = bits_of(store, to)
+    let to_sign = is_signed(store, to)
+
+    match (operation) {
+        linear.conversion.widen => self.set_word(running, target, word),
+        linear.conversion.wrap => self.set_word(running, target, normalized(word, to_bits, to_sign)),
+        linear.conversion.narrow => {
+            let from_sign = is_signed(store, from)
+            let is_negative = from_sign and word.truncate(i64) < 0
+
+            // A negative number fits no type without a sign, and a number without a
+            // sign too large for an `i64` fits no type with one.
+            let has_room =
+                if (is_negative) to_sign and fits(word, to_bits, true)
+                else if (not from_sign and word.truncate(i64) < 0) false
+                else fits(word, to_bits, to_sign)
+
+            if (not has_room) return self.fail(cast_message)
+
+            self.set_word(running, target, normalized(word, to_bits, to_sign))
+        },
+        else => self.leave_out()
+    }
+}
+
+/**
+ * Text that was written: its bytes are put in memory, and the temporary holds where
+ * they are and how many there are, as a string is held.
+ */
+const text (var self: machine) = (running: frame, target: temporary, written: string) {
+    let length: u64 = @cast(written.len())
+    let address = self.allocate(length)
+
+    for (place in 0..written.len()) {
+        self.memory[address + @cast(u64, place)] = written[place]
+    }
+
+    let held = running.places[target]
+
+    self.write_word(held, 8, address)
+    self.write_word(held + 8, 8, length)
+}
+
+/** The text a string operand holds. */
+const read_text (var self: machine) = (running: frame, given: operand): string {
+    let held = match (given) {
+        held(number) => running.places[number],
+        else => return ""
+    }
+
+    let address = self.read_word(held, 8)
+    let length = self.read_word(held + 8, 8)
+    var bytes: [..]u8 = {}
+
+    for (place in 0..length) {
+        bytes.push(self.memory[address + place])
+    }
+
+    raw.text(raw.items(bytes), bytes.len())
+}
+
+/**
+ * The constants of a file that were worked out, one to a line as `name = value`, in
+ * the order they are written, and then the errors of the file.
+ */
+private worked_out = (source: string): string {
+    let checked = check.file(parse.file(source))
+    var printed = ""
+
+    for (found in checked.declarations) {
+        if (some(known) = found.value) {
+            let name = checked.types.names.text(found.name)
+
+            printed = printed + "{name} = {print_value(checked.types, known)}\n"
+        }
+    }
+
+    for (problem in checked.errors) {
+        printed = printed + "error: {problem.message}\n"
+    }
+
+    printed
+}
+
+test "a constant that calls a function is worked out when the program is built" {
+    let source =
+        |"
+        | const square = (n: int): int \{
+        |     n * n
+        | \}
+        |
+        | const nine = square(3)
+        | const eighty_one = square(nine)
+        |"
+
+    std.check.equal(worked_out(source), "nine = 9\neighty_one = 81\n")?
+}
+
+test "branches, loops, locals and calls run as they do in the program" {
+    let source =
+        |"
+        | const factorial = (n: u64): u64 \{
+        |     if (n <= 1) 1 else n * factorial(n - 1)
+        | \}
+        |
+        | const sum_to = (last: int): int \{
+        |     var total = 0
+        |
+        |     for (next in 1..=last) \{
+        |         total = total + next
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const count_down = (from: int): int \{
+        |     var left = from
+        |     var steps = 0
+        |
+        |     while (left > 0) \{
+        |         left = left - 3
+        |         steps = steps + 1
+        |     \}
+        |
+        |     steps
+        | \}
+        |
+        | const twenty = factorial(20)
+        | const fifty_five = sum_to(10)
+        | const four = count_down(10)
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "twenty = 2432902008176640000\nfifty_five = 55\nfour = 4\n"
+    )?
+}
+
+test "integers keep to the rules of their type" {
+    let source =
+        |"
+        | const wrapped = (n: u8): u8 \{
+        |     n +% 200
+        | \}
+        |
+        | const halved = (n: int): int \{
+        |     n / 2
+        | \}
+        |
+        | const rest = (n: int, by: int): int \{
+        |     n % by
+        | \}
+        |
+        | const shifted = (n: i8): i8 \{
+        |     n >> 1
+        | \}
+        |
+        | const flipped = (n: u8): u8 \{
+        |     not n
+        | \}
+        |
+        | const widened = (n: i8): int \{
+        |     n
+        | \}
+        |
+        | const above = (a: u64, b: u64): bool \{
+        |     a > b
+        | \}
+        |
+        | const a = wrapped(100)
+        | const b = halved(-7)
+        | const c = rest(-7, 2)
+        | const d = shifted(-8)
+        | const e = flipped(1)
+        | const f = widened(-5)
+        | const g = above(18446744073709551615, 1)
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "a = 44\nb = -3\nc = -1\nd = -4\ne = 254\nf = -5\ng = true\n"
+    )?
+}
+
+test "bools and runes are worked out too" {
+    let source =
+        |"
+        | const is_even = (n: int): bool \{
+        |     n % 2 == 0
+        | \}
+        |
+        | const pick = (first: bool): rune \{
+        |     if (first) 'a' else 'b'
+        | \}
+        |
+        | const four_is_even = is_even(4)
+        | const letter = pick(false)
+        |"
+
+    std.check.equal(worked_out(source), "four_is_even = true\nletter = 'b'\n")?
+}
+
+test "a panic while the program is built is an error" {
+    let source =
+        |"
+        | const add = (a: u8, b: u8): u8 \{
+        |     a + b
+        | \}
+        |
+        | const divide = (a: int, b: int): int \{
+        |     a / b
+        | \}
+        |
+        | const stop = (): int \{
+        |     @panic("not this way")
+        | \}
+        |
+        | const too_big = add(200, 100)
+        | const by_zero = divide(1, 0)
+        | const stopped = stop()
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "error: a number is too large or too small for its type\n" +
+            "error: a number was divided by zero\n" +
+            "error: not this way\n"
+    )?
+}
+
+test "what cannot be worked out yet is left to the program" {
+    let source =
+        |"
+        | const greet = (name: string): string \{
+        |     "hello " + name
+        | \}
+        |
+        | const greeting = greet("you")
+        |"
+
+    std.check.equal(worked_out(source), "")?
+}
