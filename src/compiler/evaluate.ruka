@@ -17,6 +17,7 @@ const check = @import("check.ruka")
 const float_bits = @import("float_bits.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
+const names = @import("names.ruka")
 const lower = @import("lower.ruka")
 const parse = @import("parse.ruka")
 const types = @import("types.ruka")
@@ -37,6 +38,16 @@ const overflow_message = "a number is too large or too small for its type"
 const divisor_message = "a number was divided by zero"
 const shift_message = "a number was shifted by more bits than it has"
 const cast_message = "a number does not fit the type it is cast to"
+const index_message = "an index is outside the array or string it is used on"
+const range_message = "a range is outside the array or string it is taken from"
+
+/** Where the runtime keeps the items and the length of an array that grows, behind its pointer. */
+const array_items: u64 = 0
+const array_length: u64 = 8
+const array_capacity: u64 = 16
+
+/** How many items the first room of an array holds, as in the runtime. */
+const first_capacity: u64 = 4
 
 /** A value worked out when the program is built: its bytes, laid out as its type is. */
 const value = record {
@@ -100,7 +111,12 @@ const machine = record {
     limit: u64,
     /** The functions being run, the outermost first. */
     calls: [..]function_id,
-    stopped: ?stop
+    stopped: ?stop,
+    /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
+    runtime_names: names.t,
+    runtime_at: [..]function_id,
+    /** The runtime's `panic`, which a run does itself, since it prints. */
+    panic_function: ?function_id
 }
 
 /**
@@ -124,7 +140,7 @@ const constant = (
 
     if (not is_scalar(lowered.program.types, result)) return outcome.left_out
 
-    var running = new_machine(lowered.program, limit)
+    var running = new_machine(lowered.program, limit, lowering.runtime_names, lowering.runtime_at)
     let size = running.size_of(result)
     let target = running.allocate(size)
     let outside: frame = {function = entry, places = {}}
@@ -329,8 +345,21 @@ const decimal_bits = (written: string): u64 {
     float_bits.of(written)
 }
 
-/** A machine with nothing in its memory, that runs functions of `program`. */
-const new_machine = (program: linear.program, limit: u64): machine {
+/**
+ * A machine with nothing in its memory, that runs functions of `program`, whose
+ * runtime has the functions `runtime_names` names, at the places `runtime_at` gives.
+ */
+const new_machine = (
+    program: linear.program,
+    limit: u64,
+    runtime_names: names.t,
+    runtime_at: [..]function_id
+): machine {
+    let panic_function = match (runtime_names.find("runtime.panic")) {
+        some(found) => some(runtime_at[found]),
+        none => none
+    }
+
     var memory: [..]u8 = {}
 
     for (0..8) {
@@ -345,7 +374,10 @@ const new_machine = (program: linear.program, limit: u64): machine {
         steps = 0,
         limit,
         calls = {},
-        stopped = none
+        stopped = none,
+        runtime_names,
+        runtime_at,
+        panic_function
     }
 }
 
@@ -401,8 +433,26 @@ const allocate (var self: machine) = (size: u64): u64 {
     address
 }
 
+/**
+ * Whether `size` bytes at `address` are memory the run was given. When they are
+ * not, the run stops, as the program would stop there or do worse.
+ */
+const owns (var self: machine) = (address: u64, size: u64): bool {
+    if (size == 0) return true
+
+    if (address < 8 or address +% size > @cast(u64, self.memory.len()) or address +% size < address) {
+        self.fail("compile-time code reached memory at {address}, which it was not given")
+
+        return false
+    }
+
+    true
+}
+
 /** The whole number of `size` bytes at `address`, read with its lowest byte first. */
-const read_word (self: machine) = (address: u64, size: u64): u64 {
+const read_word (var self: machine) = (address: u64, size: u64): u64 {
+    if (not self.owns(address, size)) return 0
+
     var word: u64 = 0
 
     for (place in 0..size) {
@@ -414,12 +464,16 @@ const read_word (self: machine) = (address: u64, size: u64): u64 {
 
 /** Writes the lowest `size` bytes of `word` at `address`, the lowest byte first. */
 const write_word (var self: machine) = (address: u64, size: u64, word: u64) {
+    if (not self.owns(address, size)) return
+
     for (place in 0..size) {
         self.memory[address + place] = (word >> (8 * place)).truncate(u8)
     }
 }
 
 const copy_bytes (var self: machine) = (from: u64, to: u64, size: u64) {
+    if (not self.owns(from, size) or not self.owns(to, size)) return
+
     for (place in 0..size) {
         self.memory[to + place] = self.memory[from + place]
     }
@@ -604,27 +658,41 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
 
             return exit.finished
         },
-        call_outside(parts) => {
-            self.fail("compile-time code cannot call {parts.name}, a function from outside the program")
-
-            return exit.finished
-        },
-        call_runtime(parts) => {
-            if (is_output(parts.name)) {
-                self.fail("compile-time code cannot print, since it has no output")
-            } else {
-                self.leave_out()
+        length(parts) => self.set_word(running, parts.target, self.length_of(running, parts.source)),
+        // An index below zero is a very large number when it is read without a sign.
+        check_index(parts) => {
+            if (self.word_of(running, parts.index) >= self.word_of(running, parts.length)) {
+                self.fail(index_message)
             }
-
-            return exit.finished
         },
+        check_range(parts) => {
+            let from = self.word_of(running, parts.from)
+            let to = self.word_of(running, parts.to)
+
+            if (from > to or to > self.word_of(running, parts.length)) {
+                self.fail(range_message)
+            }
+        },
+        item_address(parts) => {
+            let held_as = self.pointed_at(self.type_of(running, parts.target))
+            let start = self.start_of(running, parts.source)
+            let step = self.word_of(running, parts.index) *% self.size_of(held_as)
+
+            self.set_word(running, parts.target, start +% step)
+        },
+        call_outside(parts) => self.call_outside(running, parts.target, parts.name, parts.arguments),
+        call_runtime(parts) => self.call_runtime(running, parts.target, parts.name, parts.arguments),
         call(parts) => {
-            let result = match (parts.target) {
-                some(held) => some(running.places[held]),
-                none => none
+            // The runtime's panic prints, so a run stops with its message itself.
+            if (some(callee) = self.panic_function) {
+                if (parts.callee == callee) {
+                    self.fail(self.read_text(running, parts.arguments[0]))
+
+                    return exit.finished
+                }
             }
 
-            self.call(running, parts.callee, parts.arguments, result)
+            self.call(running, parts.callee, parts.arguments, place_of(running, parts.target))
         },
         jump(block) => return exit.go_to(block),
         branch(parts) => {
@@ -652,6 +720,349 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
     }
 
     exit.carry_on
+}
+
+/** Where the value of a temporary is kept, if there is one. */
+const place_of = (running: frame, held: ?temporary): ?u64 {
+    match (held) {
+        some(number) => some(running.places[number]),
+        none => none
+    }
+}
+
+/** What a pointer type points at, or the type itself for any other. */
+const pointed_at (self: machine) = (found: type_id): type_id {
+    match (self.program.types.kind_of(found)) {
+        pointer(target) => target,
+        reference(target) => target,
+        else => found
+    }
+}
+
+/** The address of the first item of a string, a view or an array, as Emit finds it. */
+const start_of (var self: machine) = (running: frame, source: operand): u64 {
+    let held = match (source) {
+        held(number) => number,
+        else => {
+            self.leave_out()
+
+            return 0
+        }
+    }
+
+    let from = running.places[held]
+
+    match (self.program.types.kind_of(self.type_of(running, held))) {
+        // A fixed array holds its items itself.
+        fixed_array(parts) => from,
+        // The runtime keeps where the items of an array that grows are.
+        dynamic_array(element) => self.read_word(self.read_word(from, 8) + array_items, 8),
+        else => self.read_word(from, 8)
+    }
+}
+
+/** How many items a string, a view or an array holds. */
+const length_of (var self: machine) = (running: frame, source: operand): u64 {
+    let held = match (source) {
+        held(number) => number,
+        else => {
+            self.leave_out()
+
+            return 0
+        }
+    }
+
+    let from = running.places[held]
+
+    match (self.program.types.kind_of(self.type_of(running, held))) {
+        fixed_array(parts) => parts.length,
+        dynamic_array(element) => self.read_word(self.read_word(from, 8) + array_length, 8),
+        else => self.read_word(from + 8, 8)
+    }
+}
+
+/** How many bytes each item of a string, a view or an array takes. */
+const item_size (var self: machine) = (found: type_id): u64 {
+    match (self.program.types.kind_of(found)) {
+        fixed_array(parts) => self.size_of(parts.element),
+        view(element) => self.size_of(element),
+        dynamic_array(element) => self.size_of(element),
+        else => 1
+    }
+}
+
+/** Puts a whole number in a temporary, if there is one to put it in. */
+const give_word (var self: machine) = (running: frame, target: ?temporary, word: u64) {
+    if (some(held) = target) {
+        self.set_word(running, held, word)
+    }
+}
+
+/**
+ * Does one of the functions from C's library that the runtime calls, which a run
+ * does itself. Any other function from outside is an error.
+ */
+const call_outside (var self: machine) = (
+    running: frame,
+    target: ?temporary,
+    name: string,
+    arguments: []operand
+): exit {
+    if (name == "malloc") {
+        let size = self.word_of(running, arguments[0])
+
+        // Each block is a place of its own, even one of no bytes.
+        self.give_word(running, target, self.allocate(if (size == 0) 1 else size))
+
+        return exit.carry_on
+    }
+
+    if (name == "memcpy") {
+        let to = self.word_of(running, arguments[0])
+
+        self.copy_bytes(self.word_of(running, arguments[1]), to, self.word_of(running, arguments[2]))
+        self.give_word(running, target, to)
+
+        return exit.carry_on
+    }
+
+    if (name == "memcmp") {
+        let first = self.word_of(running, arguments[0])
+        let second = self.word_of(running, arguments[1])
+        let size = self.word_of(running, arguments[2])
+
+        if (not self.owns(first, size) or not self.owns(second, size)) return exit.finished
+
+        var order: u64 = 0
+
+        for (place in 0..size) {
+            let left = self.memory[first + place]
+            let right = self.memory[second + place]
+
+            if (left != right) {
+                order = if (left < right) 0 -% 1 else 1
+
+                break
+            }
+        }
+
+        self.give_word(running, target, order)
+
+        return exit.carry_on
+    }
+
+    if (name == "strlen") {
+        let start = self.word_of(running, arguments[0])
+        var length: u64 = 0
+
+        while (self.owns(start + length, 1) and self.memory[start + length] != 0) {
+            length = length + 1
+        }
+
+        self.give_word(running, target, length)
+
+        return exit.carry_on
+    }
+
+    self.fail("compile-time code cannot call {name}, a function from outside the program")
+
+    exit.finished
+}
+
+/**
+ * Does a call of the runtime: what Emit does in place, a run does itself, and
+ * anything else runs the runtime's function of that name.
+ */
+const call_runtime (var self: machine) = (
+    running: frame,
+    target: ?temporary,
+    name: string,
+    arguments: []operand
+): exit {
+    if (is_output(name)) {
+        self.fail("compile-time code cannot print, since it has no output")
+
+        return exit.finished
+    }
+
+    if (self.runs_in_place(running, target, name, arguments)) {
+        return if (self.is_stopped()) exit.finished else exit.carry_on
+    }
+
+    // A value in a box carries a description of its type, which a run does not make yet.
+    if (name == "box" or name == "text_of") return self.stopped_with_left_out()
+
+    match (self.runtime_names.find("runtime." + linear.declared_name(name))) {
+        some(found) => self.call(running, self.runtime_at[found], arguments, place_of(running, target)),
+        none => return self.stopped_with_left_out()
+    }
+
+    exit.carry_on
+}
+
+/** Does a call of the runtime that Emit makes in place, and says whether it was one. */
+const runs_in_place (var self: machine) = (
+    running: frame,
+    target: ?temporary,
+    name: string,
+    arguments: []operand
+): bool {
+    if (name == "clear" and arguments.len() == 1) {
+        let header = self.word_of(running, arguments[0])
+
+        self.write_word(header + array_length, 8, 0)
+
+        return true
+    }
+
+    if (name == "push" and arguments.len() == 2) {
+        self.push(running, arguments[0], arguments[1])
+
+        return true
+    }
+
+    let kept = match (target) {
+        some(found) => found,
+        none => return false
+    }
+
+    let place = running.places[kept]
+
+    if (name == "fill" and arguments.len() == 1) {
+        match (self.program.types.kind_of(self.type_of(running, kept))) {
+            fixed_array(shape) => {
+                let size = self.size_of(shape.element)
+
+                for (index in 0..shape.length) {
+                    self.put(running, arguments[0], place + index * size, shape.element)
+                }
+            },
+            else => self.leave_out()
+        }
+
+        return true
+    }
+
+    if (name == "view" and arguments.len() == 1) {
+        self.write_word(place, 8, self.start_of(running, arguments[0]))
+        self.write_word(place + 8, 8, self.length_of(running, arguments[0]))
+
+        return true
+    }
+
+    // `raw.text` and `raw.view`: the two words as they are given.
+    if (name == "pair" and arguments.len() == 2) {
+        self.write_word(place, 8, self.word_of(running, arguments[0]))
+        self.write_word(place + 8, 8, self.word_of(running, arguments[1]))
+
+        return true
+    }
+
+    // The part starts so many items in, and holds the items up to its end.
+    if (name == "slice" and arguments.len() == 3) {
+        let from = self.word_of(running, arguments[1])
+        let to = self.word_of(running, arguments[2])
+        let size = self.item_size(self.type_of(running, kept))
+
+        self.write_word(place, 8, self.start_of(running, arguments[0]) +% from *% size)
+        self.write_word(place + 8, 8, to -% from)
+
+        return true
+    }
+
+    if (name == "pop" and arguments.len() == 1) {
+        let header = self.word_of(running, arguments[0])
+        let length = self.read_word(header + array_length, 8)
+
+        if (length == 0) {
+            self.put_none(running, kept)
+        } else {
+            let size = self.item_size(self.type_of_operand(running, arguments[0], types.unknown_type))
+            let items = self.read_word(header + array_items, 8)
+
+            self.write_word(header + array_length, 8, length - 1)
+            self.put_some_from(running, kept, items + (length - 1) * size)
+        }
+
+        return true
+    }
+
+    // An index below zero is a very large number when it is read without a sign.
+    if (name == "get" and arguments.len() == 2) {
+        let index = self.word_of(running, arguments[1])
+
+        if (index >= self.length_of(running, arguments[0])) {
+            self.put_none(running, kept)
+        } else {
+            let size = self.item_size(self.type_of_operand(running, arguments[0], types.unknown_type))
+
+            self.put_some_from(running, kept, self.start_of(running, arguments[0]) + index * size)
+        }
+
+        return true
+    }
+
+    false
+}
+
+/**
+ * Adds an item to the end of an array that grows. When it is full, its items move
+ * to a block twice as large, as the runtime moves them.
+ */
+const push (var self: machine) = (running: frame, array: operand, item: operand) {
+    let element = match (self.program.types.kind_of(self.type_of_operand(running, array, types.unknown_type))) {
+        dynamic_array(found) => found,
+        else => return self.leave_out()
+    }
+
+    let size = self.size_of(element)
+    let header = self.word_of(running, array)
+    let length = self.read_word(header + array_length, 8)
+    let capacity = self.read_word(header + array_capacity, 8)
+
+    if (length == capacity) {
+        let room = if (capacity == 0) first_capacity else capacity * 2
+        let block = self.allocate(room * size)
+
+        self.copy_bytes(self.read_word(header + array_items, 8), block, length * size)
+        self.write_word(header + array_items, 8, block)
+        self.write_word(header + array_capacity, 8, room)
+    }
+
+    let items = self.read_word(header + array_items, 8)
+
+    self.put(running, item, items + length * size, element)
+    self.write_word(header + array_length, 8, length + 1)
+}
+
+/** Makes the option a temporary holds `none`. */
+const put_none (var self: machine) = (running: frame, target: temporary) {
+    let place = running.places[target]
+    let size = self.size_of(self.type_of(running, target))
+
+    // An option with no flag is zero, and any other has zero for its tag.
+    for (offset in 0..size) {
+        self.memory[place + offset] = 0
+    }
+}
+
+/** Makes the option a temporary holds `some` of a copy of the value at `from`. */
+const put_some_from (var self: machine) = (running: frame, target: temporary, from: u64) {
+    let owner = self.type_of(running, target)
+    let shape = self.layouts.tagged_layout(owner)
+    let part = self.layouts.payload_at(owner, 1)
+
+    if (part.is_boxed) return self.leave_out()
+
+    let place = running.places[target]
+
+    self.put_none(running, target)
+
+    if (shape.tag_size > 0) {
+        self.write_word(place, shape.tag_size, 1)
+    }
+
+    self.copy_bytes(from, place + part.offset, part.size)
 }
 
 /** Stops the run, which needs something the interpreter does not do yet, and goes no further. */
@@ -1619,4 +2030,102 @@ test "a constant cannot read a variable of a file" {
         "error: a constant cannot read hits, a variable of a file, which changes as the program runs\n" +
             "error: a constant cannot read hits, a variable of a file, which changes as the program runs\n"
     )?
+}
+
+test "strings and fixed arrays are measured, read, cut and filled" {
+    let source =
+        |"
+        | const count_of = (text: string, wanted: u8): int \{
+        |     var count = 0
+        |
+        |     for (place in 0..text.len()) \{
+        |         if (text[place] == wanted) \{
+        |             count = count + 1
+        |         \}
+        |     \}
+        |
+        |     count
+        | \}
+        |
+        | const sum_of_squares = (): int \{
+        |     var items: [4]int = \{1, 2, 3, 4\}
+        |
+        |     items[0] = 5
+        |
+        |     var total = 0
+        |
+        |     for (item in items) \{
+        |         total = total + item * item
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const middle_length = (): int \{
+        |     let text = "hello"
+        |     let part = text[1..4]
+        |
+        |     part.len() * 10 + count_of(part, 'l')
+        | \}
+        |
+        | const filled = (): int \{
+        |     let grid: [2][3]int = @fill(@fill(7))
+        |
+        |     grid[1][2] + grid.len()
+        | \}
+        |
+        | const a_count = count_of("banana", 'a')
+        | const squares = sum_of_squares()
+        | const middle = middle_length()
+        | const sevens = filled()
+        |"
+
+    std.check.equal(worked_out(source), "a_count = 3\nsquares = 54\nmiddle = 32\nsevens = 9\n")?
+}
+
+test "an index outside an array is an error while the program is built" {
+    let source =
+        |"
+        | const item_at = (place: int): int \{
+        |     let items: [3]int = \{1, 2, 3\}
+        |
+        |     items[place]
+        | \}
+        |
+        | const outside = item_at(3)
+        | const cut = "hello"[2..9].len()
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "error: an index is outside the array or string it is used on\n" +
+            "error: a range is outside the array or string it is taken from\n"
+    )?
+}
+
+test "the functions of C's library the runtime uses are done by the interpreter" {
+    let source =
+        |"
+        | const raw = @import("raw")
+        |
+        | const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
+        | const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+        | const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memcmp")
+        |
+        | const joined_length = (left: string, right: string): int \{
+        |     let total = left.len() + right.len()
+        |     let block = system_allocate(@cast(total)) or return 0
+        |
+        |     let _ = system_copy(block, raw.bytes(left), @cast(left.len()))
+        |     let _ = system_copy(block.offset(left.len()), raw.bytes(right), @cast(right.len()))
+        |
+        |     let joined = raw.text(block, total)
+        |
+        |     if (system_compare(raw.bytes(joined), raw.bytes("abcd"), 4) == 0) joined.len() else 0
+        | \}
+        |
+        | const four = joined_length("ab", "cd")
+        |"
+
+    std.check.equal(worked_out(source), "four = 4\n")?
 }

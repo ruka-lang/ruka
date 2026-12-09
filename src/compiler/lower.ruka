@@ -21,6 +21,7 @@ const error = @import("error.ruka")
 const evaluate = @import("evaluate.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
+const names = @import("names.ruka")
 const load = @import("load.ruka")
 const parse = @import("parse.ruka")
 const token = @import("token.ruka")
@@ -174,7 +175,10 @@ const lowerer = record {
     /** Whether each function was lowered by a run, at the function's own place. */
     is_lowered: [..]bool = {},
     /** Whether lowering each function failed, so no run may use it, at its own place. */
-    is_broken: [..]bool = {}
+    is_broken: [..]bool = {},
+    /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
+    runtime_names: names.t,
+    runtime_at: [..]function_id = {}
 }
 
 /** Lowers every function of the files that were checked together. */
@@ -265,12 +269,19 @@ const place_from (var self: lowerer) = (start: int) {
         self.owner_of[place] = some(@cast(id))
         self.homes.push(self.declarations[id].file)
 
+        let name = self.name_of(@cast(id))
+
+        if (name.len() > 8 and name[0..8] == "runtime.") {
+            self.runtime_names.intern(name)
+            self.runtime_at.push(@cast(place))
+        }
+
         let home = self.files[self.declarations[id].file]
 
         self.starts.push(home.tree.spans[self.declarations[id].node].start)
 
         self.functions.push({
-            name = self.name_of(@cast(id)),
+            name,
             is_test = false,
             parameter_count = 0,
             temporaries = {},
@@ -278,6 +289,13 @@ const place_from (var self: lowerer) = (start: int) {
             blocks = {}
         })
     }
+}
+
+/** The function of the runtime that a call of the runtime by `name` reaches, if there is one. */
+const runtime_function (self: lowerer) = (name: string): ?function_id {
+    let found = self.runtime_names.find("runtime." + linear.declared_name(name))?
+
+    some(self.runtime_at[found])
 }
 
 /**
@@ -369,7 +387,7 @@ const for_constant (var self: lowerer) = (checked: []check.t, constant: declarat
 
             // A function an earlier run could not lower is still not lowered.
             if (self.is_broken[callee]) {
-                self.not_handled(declared.name_node)
+                self.cannot_run(callee)
 
                 continue
             }
@@ -390,7 +408,7 @@ const for_constant (var self: lowerer) = (checked: []check.t, constant: declarat
 
             // One the checker has not finished is tried again by a later run.
             if (self.declarations[owner].state != check.progress.done) {
-                self.not_handled(self.declarations[owner].name_node)
+                self.cannot_run(callee)
 
                 continue
             }
@@ -412,6 +430,22 @@ const for_constant (var self: lowerer) = (checked: []check.t, constant: declarat
     self.finished_since(errors_before)
 }
 
+/**
+ * Says that a run reaches a function it cannot run, so the run is left out. The
+ * error is counted, not shown, so it needs no place in a file.
+ */
+const cannot_run (var self: lowerer) = (callee: function_id) {
+    self.errors.push({
+        file = self.file,
+        found = {
+            message = "{self.functions[callee].name} cannot be run while the program is built yet",
+            start = 0,
+            length = 0,
+            help = none
+        }
+    })
+}
+
 /** Grows the marks of what runs lowered to cover every function there is. */
 const grow_marks (var self: lowerer) = () {
     while (self.is_lowered.len() < self.functions.len()) {
@@ -429,6 +463,9 @@ const callees_of (self: lowerer) = (caller: function_id): [..]function_id {
             match (step) {
                 call(parts) => found.push(parts.callee),
                 function_value(parts) => found.push(parts.callee),
+                call_runtime(parts) => {
+                    if (some(callee) = self.runtime_function(parts.name)) found.push(callee)
+                },
                 else => {}
             }
         }
@@ -687,6 +724,7 @@ const new_lowerer = (checked: []check.t): lowerer {
         loops = {},
         deferred = {},
         body = none,
+        runtime_names = names.t.new(),
         members_seen = first.members.len(),
         captures_seen = first.captures.len()
     }

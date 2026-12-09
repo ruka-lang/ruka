@@ -284,7 +284,9 @@ const checker = record {
      * The lowerer compile-time runs share, made at the first run. It keeps what it
      * lowered, so each run lowers only the functions no run reached before.
      */
-    lowering: ?lower.lowerer = none
+    lowering: ?lower.lowerer = none,
+    /** Whether the runtime's declarations were checked for compile-time code to run. */
+    is_runtime_checked: bool = false
 }
 
 /** Checks the one file `parsed` is the tree of, on its own. */
@@ -1607,6 +1609,8 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
         return
     }
 
+    self.require_runtime()
+
     let checked = self.checked_so_far()
 
     var lowering = match (self.lowering) {
@@ -1639,6 +1643,32 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
             self.fail_with_help(value, stopped.message, help)
         },
         evaluate.outcome.left_out => {}
+    }
+}
+
+/**
+ * Checks every declaration of the runtime, the first time compile-time code runs.
+ * Lower reaches the runtime's functions by name, where a program joins strings or
+ * grows an array, so nothing the checker sees asks for them. They are checked in
+ * every build, so checking them first costs nothing more.
+ */
+const require_runtime (var self: checker) = () {
+    if (self.is_runtime_checked) return
+
+    self.is_runtime_checked = true
+
+    for (place in 0..self.units.len()) {
+        if (self.units[place].path != load.runtime_root) continue
+
+        let found = self.units[place]
+
+        for (id in found.file_level) {
+            self.require(id)
+        }
+
+        for (id in found.unattached) {
+            self.require(id)
+        }
     }
 }
 
