@@ -505,6 +505,21 @@ const not_handled (var self: checker) = (id: node_id): type_id {
     types.unknown_type
 }
 
+/**
+ * Reports a `const if` or a `const for`, which wait for compile-time evaluation.
+ * Checking one as a plain `if` or `for` would check branches it must leave out.
+ */
+const check_compile_time (var self: checker) = (id: node_id, inner: node_id): type_id {
+    let word = match (self.tree.nodes[inner]) {
+        if_expression(parts) => "if",
+        else => "for"
+    }
+
+    self.fail(id, "const {word} is not built yet")
+
+    types.unknown_type
+}
+
 /** A new type variable. `origin` is the name it is the type of, if it is one. */
 const fresh (var self: checker) = (known: binding, origin: ?node_id): type_id {
     let number: u32 = @cast(self.bindings.len())
@@ -1746,6 +1761,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         if_expression(parts) => self.check_if(parts.condition, parts.then, parts.otherwise, wanted),
         while_expression(parts) => self.check_while(parts.condition, parts.body),
         for_expression(parts) => self.check_for(parts.pattern, parts.iterable, parts.body),
+        compile_time(inner) => self.check_compile_time(id, inner),
         break_expression(parts) => self.check_jump(id, "break", parts.value),
         continue_expression(label) => self.check_jump(id, "continue", none),
         index(parts) => self.check_index(id, parts.target, parts.index),
@@ -8529,3 +8545,21 @@ test "a function that never returns goes where one that gives any type is wanted
     )?
 }
 
+
+test "const if and const for wait for compile-time evaluation" {
+    let source =
+        |"
+        | const f = (a: bool): int \{
+        |     const if (a) 1 else 2
+        | \}
+        |
+        | const g = (items: [..]int) \{
+        |     const for (item in items) \{\}
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "const if is not built yet\nconst for is not built yet\n"
+    )?
+}

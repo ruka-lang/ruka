@@ -142,7 +142,8 @@ const starts_expression = (found: kind): bool {
         kind.range_inclusive or kind.keyword_if or kind.keyword_match or
         kind.keyword_while or kind.keyword_for or kind.keyword_return or
         kind.keyword_break or kind.keyword_continue or kind.keyword_record or
-        kind.keyword_variant or kind.keyword_interface or kind.keyword_move => true,
+        kind.keyword_variant or kind.keyword_interface or kind.keyword_move or
+        kind.keyword_const => true,
         else => false
     }
 }
@@ -906,6 +907,7 @@ const parse_primary (var self: parser) = (): node_id {
         kind.keyword_interface => self.parse_interface(),
         kind.keyword_move => self.parse_move_function(),
         kind.keyword_if => self.parse_if(),
+        kind.keyword_const => self.parse_compile_time(),
         kind.keyword_match => self.parse_match(),
         kind.keyword_while => self.parse_while(none),
         kind.keyword_for => self.parse_for(none),
@@ -1517,12 +1519,7 @@ const parse_block (var self: parser) = (): node_id {
 
 /** Parses one statement of a block. */
 const parse_statement (var self: parser) = (): node_id {
-    let next = self.peek(1).kind
-
-    if (self.at(kind.keyword_const) and (next == kind.keyword_if or next == kind.keyword_for)) {
-        self.add_error("const if and const for are not built yet")
-        self.index = self.index + 1
-    }
+    if (self.at_compile_time()) return self.parse_expression_or_assignment()
 
     match (self.current().kind) {
         kind.keyword_local or kind.keyword_const or kind.keyword_let or
@@ -1774,12 +1771,41 @@ const parse_if (var self: parser) = (): node_id {
     )
 }
 
-/** Whether the parser is at a name that labels a loop, as in `outer: while`. */
+/** Whether the parser is at `const if` or `const for`. */
+const at_compile_time (self: parser) = (): bool {
+    let next = self.peek(1).kind
+
+    self.at(kind.keyword_const) and (next == kind.keyword_if or next == kind.keyword_for)
+}
+
+/** Parses `const if` or `const for`, which are worked out when the program is built. */
+const parse_compile_time (var self: parser) = (): node_id {
+    if (not self.at_compile_time()) {
+        let start = self.here()
+
+        self.add_error_with_help(
+            "expected if or for after const",
+            "a value worked out when the program is built is declared with const"
+        )
+
+        self.index = self.index + 1
+
+        return self.add(node.invalid, start, start)
+    }
+
+    let start = self.token_start(self.advance())
+    let inner = if (self.at(kind.keyword_if)) self.parse_if() else self.parse_for(none)
+
+    self.add(node.compile_time(inner), start, self.end_of(inner))
+}
+
+/** Whether the parser is at a name that labels a loop, as in `outer: while` or `outer: const for`. */
 const starts_labelled_loop (self: parser) = (): bool {
     let loop_word = self.peek(2).kind
     let is_loop = loop_word == kind.keyword_while or loop_word == kind.keyword_for
+    let is_compile_time_loop = loop_word == kind.keyword_const and self.peek(3).kind == kind.keyword_for
 
-    self.peek(1).kind == kind.colon and is_loop
+    self.peek(1).kind == kind.colon and (is_loop or is_compile_time_loop)
 }
 
 /** Parses a loop with a label in front of it. */
@@ -1789,8 +1815,12 @@ const parse_labelled_loop (var self: parser) = (): node_id {
     self.index = self.index + 1
 
     if (self.at(kind.keyword_while)) return self.parse_while(some(label))
+    if (not self.at(kind.keyword_const)) return self.parse_for(some(label))
 
-    self.parse_for(some(label))
+    let start = self.token_start(self.advance())
+    let inner = self.parse_for(some(label))
+
+    self.add(node.compile_time(inner), start, self.end_of(inner))
 }
 
 /** Parses the body of a loop, inside which the loop's label can be named. */
@@ -2423,6 +2453,47 @@ test "loops" {
         printed("for (\{index, item\} in pairs) item"),
         "(for (in \{index item\} pairs) item)"
     )?
+}
+
+test "const if and const for are worked out when the program is built" {
+    std.check.equal(printed("const if (a) 1 else 2"), "(const (if a 1 2))")?
+    std.check.equal(
+        printed("if (a) 1 else const if (b) 2 else 3"),
+        "(if a 1 (const (if b 2 3)))"
+    )?
+    std.check.equal(
+        printed("const for (field in fields) \{ field \}"),
+        "(const (for (in field fields) (block field)))"
+    )?
+    std.check.equal(
+        printed("outer: const for (a in b) \{ continue outer \}"),
+        "(const (for:outer (in a b) (block (continue :outer))))"
+    )?
+    std.check.equal(
+        printed("() \{ return const if (a) 1 else 2 \}"),
+        "(fn () (return (const (if a 1 2))))"
+    )?
+}
+
+test "a const if or const for starts a statement" {
+    std.check.equal(
+        printed_file("const f = () \{\n    const if (a) b\n    const for (c in d) e\n\}"),
+        "(const f (fn () (const (if a b)) (const (for (in c d) e))))"
+    )?
+    std.check.equal(file("const f = () \{\n    const if (a) b\n\}").errors.len(), 0)?
+}
+
+test "only if and for can be const" {
+    let expected: [..]error.t = {
+        {
+            message = "expected if or for after const",
+            start = 14,
+            length = 5,
+            help = some("a value worked out when the program is built is declared with const")
+        }
+    }
+
+    std.check.equal(file("const a = 1 + const while (b) c").errors, expected)?
 }
 
 test "labels, break and continue" {
