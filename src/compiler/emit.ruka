@@ -77,7 +77,10 @@ const t = record {
     texts: [..]string,
     /** How many bytes the variables of the program's files take. */
     data_size: u64,
-    errors: [..]failure
+    errors: [..]failure,
+    /** The values worked out while the program was built, one after another, as `constant` in an image. */
+    constant: [..]u8 = {},
+    constant_pointers: [..]u64 = {}
 }
 
 /** Where a function's code starts in an image, counted in instructions. */
@@ -140,7 +143,20 @@ const image = record {
      * The instructions that reach a variable of a file, which are finished as those
      * that reach a text are. `offset` is where the variable is among the variables.
      */
-    data_fixups: [..]text_fixup
+    data_fixups: [..]text_fixup,
+    /**
+     * The values worked out while the program was built, one after another, each at
+     * a place that is a whole word. Each place in `constant_pointers` holds a
+     * pointer, written as how far into `constant` it points, which Write moves on
+     * to where `constant` is when the program is loaded.
+     */
+    constant: [..]u8 = {},
+    constant_pointers: [..]u64 = {},
+    /**
+     * The instructions that reach a value in `constant`, which are finished as those
+     * that reach a text are. `offset` is where the value is in `constant`.
+     */
+    constant_fixups: [..]text_fixup = {}
 }
 
 /**
@@ -202,7 +218,11 @@ const emitter = record {
     problem: ?string,
     /** Where each variable of a file is among the program's variables, in bytes. */
     variable_places: [..]u64,
-    data_size: u64
+    data_size: u64,
+    /** The values worked out while the program was built, one after another, with where each starts. */
+    constant: [..]u8,
+    constant_pointers: [..]u64,
+    constant_starts: [..]u64
 }
 
 /** The registers an instruction works in. None holds a value between instructions. */
@@ -293,7 +313,43 @@ const new_emitter = (lowered: linear.program): emitter {
         called = {},
         problem = none,
         variable_places = {},
-        data_size = 0
+        data_size = 0,
+        constant = {},
+        constant_pointers = {},
+        constant_starts = {}
+    }
+
+    // The values worked out while the program was built are one after another, each
+    // on a whole word, with their pointers moved on to where each one starts.
+    for (block in lowered.data) {
+        while (state.constant.len() % 8 != 0) {
+            state.constant.push(0)
+        }
+
+        let start: u64 = @cast(state.constant.len())
+
+        state.constant_starts.push(start)
+
+        for (one in block.bytes) {
+            state.constant.push(one)
+        }
+
+        for (pointer in block.pointers) {
+            let place = start + pointer
+            var word: u64 = 0
+
+            for (index in 0..8) {
+                word = word | (@cast(u64, state.constant[place + index]) << (8 * index))
+            }
+
+            word = word + start
+
+            for (index in 0..8) {
+                state.constant[place + index] = (word >> (8 * index)).truncate(u8)
+            }
+
+            state.constant_pointers.push(place)
+        }
     }
 
     // Each variable of a file starts on a word, one after another.
@@ -337,7 +393,14 @@ const program = (lowered: linear.program): t {
         }
     }
 
-    {routines, texts = state.texts.texts, data_size = state.data_size, errors}
+    {
+        routines,
+        texts = state.texts.texts,
+        data_size = state.data_size,
+        errors,
+        constant = state.constant,
+        constant_pointers = state.constant_pointers
+    }
 }
 
 /**
@@ -379,7 +442,14 @@ const reached_from = (lowered: linear.program, entry: string): t {
         }
     }
 
-    {routines, texts = state.texts.texts, data_size = state.data_size, errors}
+    {
+        routines,
+        texts = state.texts.texts,
+        data_size = state.data_size,
+        errors,
+        constant = state.constant,
+        constant_pointers = state.constant_pointers
+    }
 }
 
 /**
@@ -2151,6 +2221,13 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.take_value(further(self.source_of(parts.source), part.offset), parts.target)
         },
+        constant_data(parts) => {
+            let offset = self.constant_starts[parts.data]
+
+            self.add(code.constant_page({target = first, offset}))
+            self.add(code.constant_in_page({target = first, offset}))
+            self.copy_bytes({base = first, offset = 0}, self.slot_of(parts.target), self.size_of(parts.target))
+        },
         variable_address(parts) => {
             let offset = self.variable_places[parts.variable]
 
@@ -2671,6 +2748,7 @@ const assemble (self: t) = (): image {
     var outside = names.t.new()
     var outside_fixups: [..]outside_fixup = {}
     var data_fixups: [..]text_fixup = {}
+    var constant_fixups: [..]text_fixup = {}
 
     for (found in self.texts) {
         text_starts.push(@cast(text.len()))
@@ -2788,6 +2866,24 @@ const assemble (self: t) = (): image {
 
                     0
                 },
+                constant_page(parts) => {
+                    constant_fixups.push({
+                        place = @cast(start + place),
+                        offset = @cast(parts.offset),
+                        is_page = true
+                    })
+
+                    0
+                },
+                constant_in_page(parts) => {
+                    constant_fixups.push({
+                        place = @cast(start + place),
+                        offset = @cast(parts.offset),
+                        is_page = false
+                    })
+
+                    0
+                },
                 else => 0
             }
 
@@ -2805,7 +2901,10 @@ const assemble (self: t) = (): image {
         outside = outside.texts,
         outside_fixups,
         data_size = self.data_size,
-        data_fixups
+        data_fixups,
+        constant = self.constant,
+        constant_pointers = self.constant_pointers,
+        constant_fixups
     }
 }
 

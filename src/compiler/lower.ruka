@@ -178,14 +178,18 @@ const lowerer = record {
     is_broken: [..]bool = {},
     /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
     runtime_names: names.t,
-    runtime_at: [..]function_id = {}
+    runtime_at: [..]function_id = {},
+    /** The values worked out while the program was built that its functions read. */
+    data: [..]linear.data_block = {},
+    /** The block of data each constant's value is, at the constant's own place, once it has one. */
+    data_of: [..]?u32 = {}
 }
 
 /** Lowers every function of the files that were checked together. */
 const program = (checked: []check.t): t {
     if (checked.len() == 0) {
         return {
-            program = {types = types.t.new(), functions = {}, variables = {}},
+            program = {types = types.t.new(), functions = {}, variables = {}, data = {}},
             errors = {},
             homes = {},
             starts = {},
@@ -228,7 +232,8 @@ const program = (checked: []check.t): t {
         program = {
             types = state.store,
             functions = state.functions,
-            variables = state.variables
+            variables = state.variables,
+            data = state.data
         },
         errors = state.errors,
         homes = state.homes,
@@ -486,7 +491,8 @@ const finished_since (self: lowerer) = (errors_before: int): t {
         program = {
             types = self.store,
             functions = self.functions,
-            variables = self.variables
+            variables = self.variables,
+            data = self.data
         },
         errors,
         homes = self.homes,
@@ -2161,6 +2167,108 @@ const lower_name (var self: lowerer) = (id: node_id): operand {
     value
 }
 
+/**
+ * A constant's value read from the program's data, which every use shares. A
+ * growing array in it is copied, so that what a use changes is its own, as a
+ * constant never changes. Gives nothing when the value holds a handle no copy is
+ * made of yet, so the constant is built again where it is used.
+ */
+const read_data (var self: lowerer) = (found: declaration_id, known: evaluate.value): ?operand {
+    if (not self.can_copy(known.held_as)) return none
+
+    while (self.data_of.len() <= found) {
+        self.data_of.push(none)
+    }
+
+    let block = match (self.data_of[found]) {
+        some(number) => number,
+        none => {
+            let number: u32 = @cast(self.data.len())
+
+            self.data.push({bytes = known.bytes, pointers = known.pointers})
+            self.data_of[found] = some(number)
+
+            number
+        }
+    }
+
+    let target = self.new_temporary(known.held_as)
+
+    self.add(instruction.constant_data({target, data = block}))
+
+    some(self.fresh_copy(operand.held(target), known.held_as))
+}
+
+/**
+ * Whether a value of a type read from the data can be given to a use as one of its
+ * own: it holds no handle, or one `fresh_copy` copies.
+ */
+const can_copy (self: lowerer) = (own: type_id): bool {
+    if (not evaluate.holds_handle(self.store, own)) return true
+
+    match (self.store.kind_of(own)) {
+        dynamic_array(element) => not evaluate.holds_handle(self.store, element),
+        record_of(place) => {
+            for (part in self.store.fields_of(own)) {
+                if (not self.can_copy(part.field_type)) return false
+            }
+
+            true
+        },
+        else => false
+    }
+}
+
+/** A value with each growing array in it copied, so that it shares nothing with `source`. */
+const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand {
+    if (not evaluate.holds_handle(self.store, own)) return source
+
+    match (self.store.kind_of(own)) {
+        dynamic_array(element) => {
+            let seen = self.call_runtime("view", {source}, self.store.add(type_kind.view(element)))
+
+            var layouts = layout.new(self.store)
+
+            let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
+
+            self.call_runtime("clone", {seen, size}, own)
+        },
+        record_of(place) => {
+            let target = self.new_temporary(own)
+            let fields = self.store.fields_of(own)
+
+            self.assign(target, source)
+
+            for (index in 0..fields.len()) {
+                let field_type = fields[index].field_type
+
+                if (not evaluate.holds_handle(self.store, field_type)) continue
+
+                let part = self.new_temporary(field_type)
+
+                self.add(instruction.field({
+                    target = part,
+                    source = operand.held(target),
+                    owner = own,
+                    place = @cast(index)
+                }))
+
+                let copied = self.fresh_copy(operand.held(part), field_type)
+
+                self.add(instruction.set_field({
+                    target,
+                    owner = own,
+                    place = @cast(index),
+                    value = copied
+                }))
+            }
+
+            operand.held(target)
+        },
+        else => source
+    }
+}
+
 /** What a name that is declared holds, as the type it was declared with. */
 const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): operand {
 
@@ -2182,6 +2290,8 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
 
             return given
         }
+
+        if (some(given) = self.read_data(found, known)) return given
     }
 
     let holder = match (self.holder_of(found)) {
@@ -5329,8 +5439,7 @@ test "a record is a temporary whose fields are read and set" {
             "    set_field t1, x, t2\n" +
             "    set_field t1, y, 100\n" +
             "    t3 = copy t1\n" +
-            "    set_field t5, x, 0\n" +
-            "    set_field t5, y, 0\n" +
+            "    t5 = data 0\n" +
             "    t4 = field t5, x\n" +
             "    set_field t3, x, t4\n" +
             "    set_field t6, from, t3\n" +
@@ -7206,4 +7315,38 @@ test "a function done while one it calls is still being checked is lowered with 
             "    call first(t0)\n" +
             "    return"
     )?
+}
+
+test "a value worked out when the program is built is read from the program's data" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: int,
+        |     label: string
+        | \}
+        |
+        | const make = (): point \{
+        |     \{x = 3, label = "abc"[0..2]\}
+        | \}
+        |
+        | const made = make()
+        |
+        | const read = (): string \{
+        |     made.label
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+
+    std.check.equal(
+        made.program.print_function(@cast(made.program.functions.len() - 1)),
+        "function read(): string\n" +
+            "block0:\n" +
+            "    t1 = data 0\n" +
+            "    t0 = field t1, label\n" +
+            "    return t0"
+    )?
+
+    std.check.equal(made.program.data.len(), 1)?
+    std.check.equal(made.program.data[0].pointers, {8})?
 }

@@ -52,7 +52,10 @@ const first_capacity: u64 = 4
 /** A value worked out when the program is built: its bytes, laid out as its type is. */
 const value = record {
     held_as: type_id,
-    bytes: [..]u8
+    /** The value's own bytes, then the blocks it reaches, as a data block of the linear form has them. */
+    bytes: [..]u8,
+    /** Where the pointers are in `bytes`, each written as how far into `bytes` it points. */
+    pointers: [..]u64 = {}
 }
 
 /**
@@ -138,7 +141,7 @@ const constant = (
     let entry: function_id = @cast(functions.len() - 1)
     let result = functions[entry].result
 
-    if (not is_scalar(lowered.program.types, result)) return outcome.left_out
+    if (not is_data(lowered.program.types, result)) return outcome.left_out
 
     var running = new_machine(lowered.program, limit, lowering.runtime_names, lowering.runtime_at)
     let size = running.size_of(result)
@@ -154,13 +157,280 @@ const constant = (
         }
     }
 
+    match (running.capture(result, target)) {
+        some(found) => outcome.worked_out(found),
+        none => outcome.left_out
+    }
+}
+
+/**
+ * Whether a value of a type holds a handle: a growing array or a view, at any depth,
+ * which every copy of the value shares.
+ */
+const holds_handle = (store: types.t, found: type_id): bool {
+    var seen: [..]type_id = {}
+
+    holds_handle_within(store, found, var seen)
+}
+
+/** Whether a type holds a handle, where `seen` holds the types already being asked about. */
+const holds_handle_within = (store: types.t, found: type_id, var seen: [..]type_id): bool {
+    for (one in seen) {
+        if (one == found) return false
+    }
+
+    seen.push(found)
+
+    match (store.kind_of(found)) {
+        dynamic_array(element) or view(element) => true,
+        option(inner) => holds_handle_within(store, inner, var seen),
+        result(parts) => holds_handle_within(store, parts.value, var seen) or holds_handle_within(store, parts.error, var seen),
+        fixed_array(parts) => holds_handle_within(store, parts.element, var seen),
+        record_of(place) => {
+            for (part in store.fields_of(found)) {
+                if (holds_handle_within(store, part.field_type, var seen)) return true
+            }
+
+            false
+        },
+        variant_of(place) => {
+            for (part in store.tags_of(found)) {
+                if (holds_handle_within(store, part.payload, var seen)) return true
+            }
+
+            false
+        },
+        else => false
+    }
+}
+
+/**
+ * Whether a value of a type can be kept once the run that made it is over: one
+ * made of numbers, bools, runes, strings, arrays, views, records and variants.
+ * A pointer, a function or a value in a box is not, as the program could not have
+ * what they point at.
+ */
+const is_data = (store: types.t, found: type_id): bool {
+    var seen: [..]type_id = {}
+
+    is_data_within(store, found, var seen)
+}
+
+/** Whether a type is data, where `seen` holds the types already being asked about. */
+const is_data_within = (store: types.t, found: type_id, var seen: [..]type_id): bool {
+    for (one in seen) {
+        if (one == found) return true
+    }
+
+    seen.push(found)
+
+    match (store.kind_of(found)) {
+        integer(parts) => parts.bits <= 64,
+        floating(bits) => true,
+        boolean or character or text or type_kind.nothing => true,
+        option(inner) => is_data_within(store, inner, var seen),
+        result(parts) => is_data_within(store, parts.value, var seen) and is_data_within(store, parts.error, var seen),
+        dynamic_array(element) => is_data_within(store, element, var seen),
+        view(element) => is_data_within(store, element, var seen),
+        fixed_array(parts) => is_data_within(store, parts.element, var seen),
+        record_of(place) => {
+            for (part in store.fields_of(found)) {
+                if (not is_data_within(store, part.field_type, var seen)) return false
+            }
+
+            true
+        },
+        variant_of(place) => {
+            for (part in store.tags_of(found)) {
+                if (not is_data_within(store, part.payload, var seen)) return false
+            }
+
+            true
+        },
+        else => false
+    }
+}
+
+/**
+ * A value as it is in a run's memory, copied out with the blocks its pointers lead
+ * to, so that it needs nothing of the run. Each block it reaches is copied once for
+ * each pointer that leads to it, which is all a string or an array needs, since
+ * nothing in such a value can lead back to itself.
+ */
+const capture (var self: machine) = (held_as: type_id, address: u64): ?value {
+    let size = self.size_of(held_as)
     var bytes: [..]u8 = {}
 
     for (place in 0..size) {
-        bytes.push(running.memory[target + place])
+        bytes.push(self.memory[address + place])
     }
 
-    outcome.worked_out({held_as = result, bytes})
+    var captured: value = {held_as, bytes, pointers = {}}
+
+    self.capture_parts(var captured, held_as, 0, address)
+
+    if (self.is_stopped()) return none
+
+    some(captured)
+}
+
+/**
+ * Copies into a captured value the blocks that the part of type `held_as`, at
+ * `place` in it and at `address` in memory, leads to, and turns its pointers into
+ * places in the value.
+ */
+const capture_parts (var self: machine) = (
+    var captured: value,
+    held_as: type_id,
+    place: u64,
+    address: u64
+) {
+    if (self.is_stopped()) return
+
+    let store = self.program.types
+
+    match (store.kind_of(held_as)) {
+        text => {
+            let _ = self.capture_block(var captured, place, self.read_word(address, 8), self.read_word(address + 8, 8))
+        },
+        view(element) => {
+            let size = self.size_of(element)
+            let length = self.read_word(address + 8, 8)
+            let from = self.read_word(address, 8)
+            let items = self.capture_block(var captured, place, from, length * size)
+
+            for (index in 0..length) {
+                self.capture_parts(var captured, element, items + index * size, from + index * size)
+            }
+        },
+        // The array's header is copied with room for its items alone, and the items after it.
+        dynamic_array(element) => {
+            let size = self.size_of(element)
+            let header = self.read_word(address, 8)
+            let length = self.read_word(header + array_length, 8)
+            let from = self.read_word(header + array_items, 8)
+            let copied = self.capture_block(var captured, place, header, 24)
+
+            set_bytes(var captured.bytes, copied + array_capacity, length)
+
+            if (length == 0) {
+                set_bytes(var captured.bytes, copied + array_items, 0)
+
+                return
+            }
+
+            let items = self.capture_block(var captured, copied + array_items, from, length * size)
+
+            for (index in 0..length) {
+                self.capture_parts(var captured, element, items + index * size, from + index * size)
+            }
+        },
+        fixed_array(parts) => {
+            let size = self.size_of(parts.element)
+
+            for (index in 0..parts.length) {
+                self.capture_parts(var captured, parts.element, place + index * size, address + index * size)
+            }
+        },
+        record_of(number) => {
+            let fields = store.fields_of(held_as)
+
+            for (index in 0..fields.len()) {
+                let part = self.layouts.field_at(held_as, @cast(index))
+
+                self.capture_part(var captured, fields[index].field_type, part, place, address)
+            }
+        },
+        option(inner) => self.capture_tagged(var captured, held_as, place, address),
+        result(parts) => self.capture_tagged(var captured, held_as, place, address),
+        variant_of(number) => self.capture_tagged(var captured, held_as, place, address),
+        else => {
+            if (not is_data(store, held_as)) self.leave_out()
+        }
+    }
+}
+
+/** Captures one part of a record or a variant, which may be in a block of its own. */
+const capture_part (var self: machine) = (
+    var captured: value,
+    held_as: type_id,
+    part: layout.placed,
+    place: u64,
+    address: u64
+) {
+    if (not part.is_boxed) {
+        return self.capture_parts(var captured, held_as, place + part.offset, address + part.offset)
+    }
+
+    let from = self.read_word(address + part.offset, 8)
+    let copied = self.capture_block(var captured, place + part.offset, from, self.size_of(held_as))
+
+    self.capture_parts(var captured, held_as, copied, from)
+}
+
+/** Captures what a value of a variant, an option or a result holds under its tag. */
+const capture_tagged (var self: machine) = (var captured: value, owner: type_id, place: u64, address: u64) {
+    let shape = self.layouts.tagged_layout(owner)
+    let payloads = self.layouts.payloads_of(owner)
+
+    // An option with no flag is what it holds, or zero for `none`.
+    if (shape.tag_size == 0) {
+        if (self.read_word(address, 8) != 0) {
+            self.capture_parts(var captured, payloads[1], place, address)
+        }
+
+        return
+    }
+
+    let tag = self.read_word(address, shape.tag_size)
+
+    if (tag >= @cast(u64, payloads.len())) return self.leave_out()
+
+    let part = self.layouts.payload_at(owner, @cast(tag))
+
+    self.capture_part(var captured, payloads[tag], part, place, address)
+}
+
+/**
+ * Copies `size` bytes at `from` to the end of a captured value, at a place that is
+ * a whole word, and makes the pointer at `pointer` in it lead there. Gives where
+ * the copy is.
+ */
+const capture_block (var self: machine) = (var captured: value, pointer: u64, from: u64, size: u64): u64 {
+    while (captured.bytes.len() % 8 != 0) {
+        captured.bytes.push(0)
+    }
+
+    let copied: u64 = @cast(captured.bytes.len())
+
+    if (not self.owns(from, size)) return copied
+
+    for (index in 0..size) {
+        captured.bytes.push(self.memory[from + index])
+    }
+
+    set_bytes(var captured.bytes, pointer, copied)
+    captured.pointers.push(pointer)
+
+    copied
+}
+
+/** Writes a word into bytes at `place`, the lowest byte first. */
+const set_bytes = (var bytes: [..]u8, place: u64, word: u64) {
+    for (index in 0..8) {
+        bytes[place + index] = (word >> (8 * index)).truncate(u8)
+    }
+}
+
+/** Reads a word from bytes at `place`, the lowest byte first. */
+const get_bytes = (bytes: []u8, place: u64, size: u64): u64 {
+    var word: u64 = 0
+
+    for (index in 0..size) {
+        word = word | (@cast(u64, bytes[place + index]) << (8 * index))
+    }
+
+    word
 }
 
 /** Whether values of a type are worked out yet: numbers, bools and runes. */
@@ -238,15 +508,163 @@ const from_whole = (store: types.t, held_as: type_id, number: i64): value {
     {held_as, bytes}
 }
 
-/** A value as it is written in source: `9`, `-3`, `true` or `'a'`. */
+/**
+ * A value as it is written in source: `9`, `'a'`, `"text"`, `\{1, 2\}`,
+ * `\{x = 1, y = 2\}` or `some(3)`.
+ */
 const print_value = (store: types.t, found: value): string {
-    let word = word_of_value(store, found)
+    var layouts = layout.new(store)
 
-    match (store.kind_of(found.held_as)) {
-        boolean => if (word == 0) "false" else "true",
-        character => "'{@cast(rune, @cast(u32, word))}'",
-        floating(bits) => "{float_of(word, bits)}",
-        else => if (is_signed(store, found.held_as)) "{word.truncate(i64)}" else "{word}"
+    print_part(store, var layouts, found.bytes, found.held_as, 0)
+}
+
+/** The part of type `held_as` at `place` in the bytes of a value, as it is written in source. */
+const print_part = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    held_as: type_id,
+    place: u64
+): string {
+    match (store.kind_of(held_as)) {
+        text => {
+            let from = get_bytes(bytes, place, 8)
+            let length = get_bytes(bytes, place + 8, 8)
+            var copied: [..]u8 = {}
+
+            for (index in 0..length) {
+                copied.push(bytes[from + index])
+            }
+
+            "\"" + raw.text(raw.items(copied), copied.len()) + "\""
+        },
+        dynamic_array(element) => {
+            let header = get_bytes(bytes, place, 8)
+            let items = get_bytes(bytes, header + array_items, 8)
+            let length = get_bytes(bytes, header + array_length, 8)
+
+            print_items(store, var layouts, bytes, element, items, length)
+        },
+        view(element) => {
+            let items = get_bytes(bytes, place, 8)
+            let length = get_bytes(bytes, place + 8, 8)
+
+            print_items(store, var layouts, bytes, element, items, length)
+        },
+        fixed_array(parts) => print_items(store, var layouts, bytes, parts.element, place, parts.length),
+        record_of(number) => {
+            let fields = store.fields_of(held_as)
+            var printed = "\{"
+
+            for (index in 0..fields.len()) {
+                let part = layouts.field_at(held_as, @cast(index))
+                let name = store.names.text(fields[index].name)
+                let shown = print_held(store, var layouts, bytes, fields[index].field_type, part, place)
+
+                if (index > 0) {
+                    printed = printed + ", "
+                }
+
+                printed = printed + "{name} = {shown}"
+            }
+
+            printed + "\}"
+        },
+        option(inner) => {
+            let shape = layouts.tagged_layout(held_as)
+
+            // An option with no flag is what it holds, or zero for `none`.
+            if (shape.tag_size == 0) {
+                if (get_bytes(bytes, place, 8) == 0) return "none"
+
+                return "some({print_part(store, var layouts, bytes, inner, place)})"
+            }
+
+            if (get_bytes(bytes, place, shape.tag_size) == 0) return "none"
+
+            "some({print_tagged(store, var layouts, bytes, held_as, 1, place)})"
+        },
+        result(parts) => {
+            let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
+            let shown = print_tagged(store, var layouts, bytes, held_as, @cast(tag), place)
+
+            if (tag == 0) "ok({shown})" else "err({shown})"
+        },
+        variant_of(number) => {
+            let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
+            let found = store.tags_of(held_as)[tag]
+            let name = store.names.text(found.name)
+
+            if (found.payload == types.void_type) return name
+
+            "{name}({print_tagged(store, var layouts, bytes, held_as, @cast(tag), place)})"
+        },
+        else => print_scalar(store, held_as, get_bytes(bytes, place, layouts.of(held_as).size))
+    }
+}
+
+/** The items of an array at `items` in the bytes of a value, as `\{1, 2\}`. */
+const print_items = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    element: type_id,
+    items: u64,
+    length: u64
+): string {
+    let size = layouts.of(element).size
+    var printed = "\{"
+
+    for (index in 0..length) {
+        if (index > 0) {
+            printed = printed + ", "
+        }
+
+        printed = printed + print_part(store, var layouts, bytes, element, items + index * size)
+    }
+
+    printed + "\}"
+}
+
+/** What a value of a variant, an option or a result holds under the tag at `tag`. */
+const print_tagged = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    owner: type_id,
+    tag: u32,
+    place: u64
+): string {
+    let part = layouts.payload_at(owner, tag)
+
+    print_held(store, var layouts, bytes, layouts.payloads_of(owner)[tag], part, place)
+}
+
+/** A part of a record or a variant, which may be in a block of its own. */
+const print_held = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    held_as: type_id,
+    part: layout.placed,
+    place: u64
+): string {
+    if (part.is_boxed) {
+        return print_part(store, var layouts, bytes, held_as, get_bytes(bytes, place + part.offset, 8))
+    }
+
+    print_part(store, var layouts, bytes, held_as, place + part.offset)
+}
+
+/** A number, a bool or a rune held as the whole number `word`, as it is written in source. */
+const print_scalar = (store: types.t, held_as: type_id, word: u64): string {
+    let number = normalized(word, bits_of(store, held_as), is_signed(store, held_as))
+
+    match (store.kind_of(held_as)) {
+        boolean => if (number == 0) "false" else "true",
+        character => "'{@cast(rune, @cast(u32, number))}'",
+        floating(bits) => "{float_of(number, bits)}",
+        else => if (is_signed(store, held_as)) "{number.truncate(i64)}" else "{number}"
     }
 }
 
@@ -620,6 +1038,7 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
         unary(parts) => self.unary(running, parts.target, parts.operation, parts.mode, parts.source),
         convert(parts) => self.convert(running, parts.target, parts.operation, parts.source),
         text(parts) => self.text(running, parts.target, parts.value),
+        constant_data(parts) => self.load_data(running, parts.target, self.program.data[parts.data]),
         field(parts) => self.read_field(running, parts.target, parts.source, parts.owner, parts.place),
         set_field(parts) => self.write_field(running, parts.target, parts.owner, parts.place, parts.value),
         make_variant(parts) => self.make_variant(running, parts.target, parts.owner, parts.place, parts.payload),
@@ -1565,6 +1984,25 @@ const text (var self: machine) = (running: frame, target: temporary, written: st
     self.write_word(held + 8, 8, length)
 }
 
+/**
+ * Puts a block of the program's data in memory, with its pointers moved on to where
+ * it is, and copies the value it begins with into a temporary.
+ */
+const load_data (var self: machine) = (running: frame, target: temporary, block: linear.data_block) {
+    let size: u64 = @cast(block.bytes.len())
+    let address = self.allocate(size)
+
+    for (place in 0..size) {
+        self.memory[address + place] = block.bytes[place]
+    }
+
+    for (pointer in block.pointers) {
+        self.write_word(address + pointer, 8, self.read_word(address + pointer, 8) + address)
+    }
+
+    self.copy_bytes(address, running.places[target], self.size_of(self.type_of(running, target)))
+}
+
 /** The text a string operand holds. */
 const read_text (var self: machine) = (running: frame, given: operand): string {
     let held = match (given) {
@@ -2128,4 +2566,58 @@ test "the functions of C's library the runtime uses are done by the interpreter"
         |"
 
     std.check.equal(worked_out(source), "four = 4\n")?
+}
+
+test "strings, records, fixed arrays and options are worked out with what they reach" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: int,
+        |     label: string
+        | \}
+        |
+        | const make = (n: int): point \{
+        |     \{x = n * 2, label = "abcdef"[1..n]\}
+        | \}
+        |
+        | const squares = (): [3]int \{
+        |     var items: [3]int = @fill(0)
+        |
+        |     for (place in 0..3) \{
+        |         items[place] = place * place
+        |     \}
+        |
+        |     items
+        | \}
+        |
+        | const pick = (wanted: bool): ?string \{
+        |     if (wanted) some("yes"[0..2]) else none
+        | \}
+        |
+        | const made = make(3)
+        | const word = "hello world"[6..11]
+        | const table = squares()
+        | const picked = pick(true)
+        | const missing = pick(false)
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "made = \{x = 6, label = \"bc\"\}\n" +
+            "word = \"world\"\n" +
+            "table = \{0, 1, 4\}\n" +
+            "picked = some(\"ye\")\n" +
+            "missing = none\n"
+    )?
+}
+
+test "a value worked out before is read by a later run" {
+    let source =
+        |"
+        | const word = "hello world"[6..11]
+        | const length = word.len()
+        | const first = word[0..1]
+        |"
+
+    std.check.equal(worked_out(source), "word = \"world\"\nlength = 5\nfirst = \"w\"\n")?
 }
