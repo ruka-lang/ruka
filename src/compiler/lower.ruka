@@ -551,8 +551,21 @@ const add_variable_setter (var self: lowerer) = () {
             else => continue
         }
 
-        let written = self.lower(value)
-        let given = self.fit(value, written, self.node_types[value], declared.declared_type)
+        // A variable starts as the value it was worked out to, in memory of its own.
+        let worked_out = match (declared.first_value) {
+            some(known) => self.known_operand(found, known),
+            none => none
+        }
+
+        let given = match (worked_out) {
+            some(operand) => operand,
+            none => {
+                let written = self.lower(value)
+
+                self.fit(value, written, self.node_types[value], declared.declared_type)
+            }
+        }
+
         let address = self.holder_of(found) or continue
 
         self.add(instruction.store({address = operand.held(address), value = given}))
@@ -2168,6 +2181,22 @@ const lower_name (var self: lowerer) = (id: node_id): operand {
 }
 
 /**
+ * A value worked out when the program was built, as an operand: a number, a bool or
+ * a rune in place, and anything else read from the program's data. A number with a
+ * fraction is put in a temporary of its own, whose type says its size, as one
+ * written out is. Gives nothing when the value is built again where it is used.
+ */
+const known_operand (var self: lowerer) = (found: declaration_id, known: evaluate.value): ?operand {
+    if (some(given) = evaluate.operand_of(self.store, known)) {
+        if (self.is_float(known.held_as)) return some(self.copied(given, known.held_as))
+
+        return some(given)
+    }
+
+    self.read_data(found, known)
+}
+
+/**
  * A constant's value read from the program's data, which every use shares. A
  * growing array in it is copied, so that what a use changes is its own, as a
  * constant never changes. Gives nothing when the value holds a handle no copy is
@@ -2281,17 +2310,9 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
         return whole_value(value)
     }
 
-    // A constant worked out when the program was built is its value. A number with
-    // a fraction is put in a temporary of its own, whose type says its size, as one
-    // written out is.
+    // A constant worked out when the program was built is its value.
     if (some(known) = self.declarations[found].value) {
-        if (some(given) = evaluate.operand_of(self.store, known)) {
-            if (self.is_float(known.held_as)) return self.copied(given, known.held_as)
-
-            return given
-        }
-
-        if (some(given) = self.read_data(found, known)) return given
+        if (some(given) = self.known_operand(found, known)) return given
     }
 
     let holder = match (self.holder_of(found)) {
@@ -7349,4 +7370,32 @@ test "a value worked out when the program is built is read from the program's da
 
     std.check.equal(made.program.data.len(), 1)?
     std.check.equal(made.program.data[0].pointers, {8})?
+}
+
+test "a variable of a file is set to the value it was worked out to when the program was built" {
+    let source =
+        |"
+        | const double = (n: int): int \{
+        |     n * 2
+        | \}
+        |
+        | const label = (n: int): string \{
+        |     "abcdef"[0..n]
+        | \}
+        |
+        | var count = double(4)
+        | var name = label(3)
+        |"
+
+    std.check.equal(
+        last_lowered(source),
+        "function runtime.set_variables(): void\n" +
+            "block0:\n" +
+            "    t0 = variable_address count\n" +
+            "    store t0, 8\n" +
+            "    t1 = data 0\n" +
+            "    t2 = variable_address name\n" +
+            "    store t2, t1\n" +
+            "    return"
+    )?
 }
