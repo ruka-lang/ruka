@@ -196,6 +196,19 @@ const code = variant {
         offset: u64
     },
     /**
+     * The start of the page that a value worked out while the program was built is
+     * in, as `text_page` is for a text. `offset` is where the value is in the data.
+     */
+    constant_page: record {
+        target: register,
+        offset: u64
+    },
+    /** Adds to a register how far into its page a value worked out while the program was built is. */
+    constant_in_page: record {
+        target: register,
+        offset: u64
+    },
+    /**
      * The start of the page that holds the address of a function from outside the
      * program. The loader writes that address in a slot of the program's own when
      * it starts, and this is encoded with how many pages on the slot's page is.
@@ -494,6 +507,9 @@ const print = (found: code): string {
         data_page(parts) => "adrp x{parts.target}, data+{parts.offset}@PAGE",
         data_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, data+{parts.offset}@PAGEOFF",
+        constant_page(parts) => "adrp x{parts.target}, constant+{parts.offset}@PAGE",
+        constant_in_page(parts) =>
+            "add x{parts.target}, x{parts.target}, constant+{parts.offset}@PAGEOFF",
         text_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, text{parts.text}@PAGEOFF",
         shift_by(parts) =>
@@ -734,6 +750,18 @@ const encode = (found: code, distance: int): u32 {
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
         },
         data_in_page(parts) => {
+            let target: u32 = parts.target
+            let within: u32 = @cast(distance)
+
+            0x91000000 | (within << 10) | (target << 5) | target
+        },
+        constant_page(parts) => {
+            let target: u32 = parts.target
+            let pages = distance_bits(distance, 21)
+
+            0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
+        },
+        constant_in_page(parts) => {
             let target: u32 = parts.target
             let within: u32 = @cast(distance)
 

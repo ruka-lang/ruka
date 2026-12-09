@@ -142,6 +142,14 @@ const instruction = variant {
         target: temporary,
         value: string
     },
+    /**
+     * A value worked out while the program was built, read from the program's data:
+     * the block at `data` among the program's blocks, which begins with the value.
+     */
+    constant_data: record {
+        target: temporary,
+        data: u32
+    },
     /** How many items an array holds, or how many bytes a string does. */
     length: record {
         target: temporary,
@@ -294,12 +302,25 @@ const function = record {
     blocks: [..]block
 }
 
+/**
+ * A value worked out while the program was built, with everything it reaches: its
+ * own bytes first, then the blocks its pointers lead to. Each place in `pointers`
+ * holds a pointer, written as how far into the block it points; where the block is
+ * put, each is moved on by the block's address.
+ */
+const data_block = record {
+    bytes: [..]u8,
+    pointers: [..]u64
+}
+
 /** Every function of a program, with the types they use. */
 const program = record {
     types: types.t,
     functions: [..]function,
     /** The variables of the program's files, which every function reaches by number. */
-    variables: [..]variable
+    variables: [..]variable,
+    /** The values worked out while the program was built that its functions read. */
+    data: [..]data_block
 }
 
 /** The name the runtime declares a function with: a dot is written as an underscore. */
@@ -439,6 +460,7 @@ const print_instruction (self: program) = (one: instruction): string {
             "set_field t{parts.target}, {self.field_name(parts.owner, parts.place)}, " +
                 print_operand(parts.value),
         text(parts) => "t{parts.target} = string \"{escaped(parts.value)}\"",
+        constant_data(parts) => "t{parts.target} = data {parts.data}",
         length(parts) => "t{parts.target} = length {print_operand(parts.source)}",
         check_index(parts) =>
             "check_index {print_operand(parts.index)}, {print_operand(parts.length)}",
@@ -613,6 +635,7 @@ test "a function is printed as its blocks of instructions" {
     let made: program = {
         types = table,
         variables = {},
+        data = {},
         functions = {
             {
                 name = "double",
