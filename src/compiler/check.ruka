@@ -3110,6 +3110,12 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
         return types.void_type
     }
 
+    if (self.declares_local_type(id)) {
+        self.check_local_type(id)
+
+        return types.void_type
+    }
+
     var declared_type = types.unknown_type
 
     if (some(annotation) = parts.declared_type) {
@@ -3165,6 +3171,65 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
     self.visible.push(made)
 
     types.void_type
+}
+
+/**
+ * Whether a declaration in a function names a record or a variant, which is then a
+ * type of its own, as one declared at the top of a file is.
+ */
+const declares_local_type (self: checker) = (id: node_id): bool {
+    let parts = match (self.tree.nodes[id]) {
+        declaration(found) => found,
+        else => return false
+    }
+
+    if (self.text_of(parts.keyword) != "const" or parts.declared_type != none) return false
+
+    match (self.tree.nodes[parts.pattern]) {
+        bind_pattern(found) => {},
+        else => return false
+    }
+
+    match (self.tree.nodes[parts.value]) {
+        record_type(fields) => true,
+        variant_type(tags) => true,
+        else => false
+    }
+}
+
+/**
+ * Declares a record or a variant in a function as a type of its own, named by its
+ * declaration. Two declared with the same fields are different types, and the
+ * methods declared beside one are its own. Its name is in scope before its fields
+ * are read, so that a field may hold it.
+ */
+const check_local_type (var self: checker) = (id: node_id) {
+    let parts = match (self.tree.nodes[id]) {
+        declaration(found) => found,
+        else => return
+    }
+
+    let name = match (self.tree.nodes[parts.pattern]) {
+        bind_pattern(found) => found.name,
+        else => return
+    }
+
+    let named = self.store.names.intern(self.text_of(name))
+
+    let made = match (self.tree.nodes[parts.value]) {
+        record_type(fields) => self.store.new_record(named),
+        else => self.store.new_variant(named)
+    }
+
+    let made_type = self.store.add(type_kind.meta(made))
+
+    self.homes.push({made, file = self.current})
+
+    let declared = self.declare(id, parts.pattern, name, made_type, false, false)
+
+    self.visible.push(declared)
+    self.define(parts.value, made)
+    self.node_types[parts.value] = made_type
 }
 
 /**
@@ -8861,4 +8926,93 @@ test "a number worked out when the program is built may be the width of an integ
 
     std.check.equal(messages(source), "")?
     std.check.equal(checked(source), "double: (int) -> int\nn: int\nwidth: int\nf: (u8) -> u8\nn: u8")?
+}
+
+test "a type declared in a function is its own type, named by its declaration" {
+    let source =
+        |"
+        | const f = () \{
+        |     const first = record \{
+        |         x: int
+        |     \}
+        |
+        |     const second = record \{
+        |         x: int
+        |     \}
+        |
+        |     const shape = variant \{
+        |         round,
+        |         square
+        |     \}
+        |
+        |     let a: first = \{x = 1\}
+        |     let b: second = a
+        |     let c: record \{x: int\} = a
+        |     let d: int = shape.round
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "expected a second, found a first\n" +
+            "expected record \{x: int\}, found a first\n" +
+            "expected an int, found a shape\n"
+    )?
+}
+
+test "the methods of a type declared in a function are its own" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     const pair = record \{
+        |         left: int,
+        |         right: int
+        |     \}
+        |
+        |     const total (self) = (): int \{
+        |         self.left + self.right
+        |     \}
+        |
+        |     pair \{left = 1, right = 2\}.total()
+        | \}
+        |
+        | const g = (): int \{
+        |     const pair = record \{
+        |         left: int,
+        |         right: int
+        |     \}
+        |
+        |     const total (self) = (): int \{
+        |         self.left * self.right
+        |     \}
+        |
+        |     let loose: record \{left: int, right: int\} = \{left = 1, right = 2\}
+        |
+        |     loose.total()
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "record \{left: int, right: int\} has no field or method named total\n"
+    )?
+}
+
+test "a type declared in a function may hold itself" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     const node = record \{
+        |         value: int,
+        |         children: [..]node
+        |     \}
+        |
+        |     let leaf = node \{value = 2, children = \{\}\}
+        |     let root = node \{value = 1, children = \{leaf\}\}
+        |
+        |     root.children[0].value
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
 }
