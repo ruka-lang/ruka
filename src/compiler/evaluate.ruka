@@ -108,8 +108,13 @@ const machine = record {
  * found so far, in at most `limit` steps. Only numbers, bools and runes are worked
  * out yet.
  */
-const constant = (checked: []check.t, id: check.declaration_id, limit: u64): outcome {
-    let lowered = lower.for_constant(checked, id)
+const constant = (
+    var lowering: lower.lowerer,
+    checked: []check.t,
+    id: check.declaration_id,
+    limit: u64
+): outcome {
+    let lowered = lowering.for_constant(checked, id)
 
     if (lowered.errors.len() > 0) return outcome.left_out
 
@@ -591,6 +596,13 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
             }
 
             self.put(running, parts.value, self.word_of(running, parts.address), held_as)
+        },
+        variable_address(parts) => {
+            let name = self.program.variables[parts.variable].name
+
+            self.fail("a constant cannot read {name}, a variable of a file, which changes as the program runs")
+
+            return exit.finished
         },
         call_outside(parts) => {
             self.fail("compile-time code cannot call {parts.name}, a function from outside the program")
@@ -1206,7 +1218,9 @@ private limited = (source: string, name: string, limit: u64): string {
     for (id in 0..checked.declarations.len()) {
         if (checked.types.names.text(checked.declarations[id].name) != name) continue
 
-        return match (constant({checked}, @cast(id), limit)) {
+        var lowering = lower.new_lowerer({checked})
+
+        return match (constant(var lowering, {checked}, @cast(id), limit)) {
             worked_out(found) => print_value(checked.types, found),
             failed(stopped) => stopped.message,
             outcome.left_out => "left out"
@@ -1584,5 +1598,25 @@ test "an error says the calls that led to it" {
         "this happened in add, called from add_twice, as too_big was worked out while the program was built\n" +
             "this happened in add, as also_too_big was worked out while the program was built\n" +
             "this happened as too_big_here was worked out, while the program was built\n"
+    )?
+}
+
+test "a constant cannot read a variable of a file" {
+    let source =
+        |"
+        | var hits = 0
+        |
+        | const read_hits = (): int \{
+        |     hits
+        | \}
+        |
+        | const seen = read_hits()
+        | const copied: int = hits + 0
+        |"
+
+    std.check.equal(
+        worked_out(source),
+        "error: a constant cannot read hits, a variable of a file, which changes as the program runs\n" +
+            "error: a constant cannot read hits, a variable of a file, which changes as the program runs\n"
     )?
 }

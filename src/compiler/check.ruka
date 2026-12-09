@@ -24,6 +24,7 @@
 const std = @import("std")
 const error = @import("error.ruka")
 const evaluate = @import("evaluate.ruka")
+const lower = @import("lower.ruka")
 const load = @import("load.ruka")
 const names = @import("names.ruka")
 const parse = @import("parse.ruka")
@@ -197,6 +198,12 @@ const unit = record {
     file_level: [..]declaration_id,
     tests: [..]node_id,
     unattached: [..]declaration_id,
+    /**
+     * The declarations and tests at the top of the file, as the nodes they are, in
+     * the order written. Nodes are numbered as they are read, so the nodes of one
+     * are those after the one before it, up to its own.
+     */
+    items: [..]node_id = {},
     errors: [..]error.t
 }
 
@@ -272,7 +279,12 @@ const checker = record {
      * is. Its body may end without one, which is `ok(void)`.
      */
     tail_may_end: bool,
-    errors: [..]error.t
+    errors: [..]error.t,
+    /**
+     * The lowerer compile-time runs share, made at the first run. It keeps what it
+     * lowered, so each run lowers only the functions no run reached before.
+     */
+    lowering: ?lower.lowerer = none
 }
 
 /** Checks the one file `parsed` is the tree of, on its own. */
@@ -563,40 +575,91 @@ const resolve (self: checker) = (id: type_id): type_id {
  * that nothing decided becomes `unknown`.
  */
 const settled (var self: checker) = (id: type_id): type_id {
+    self.settled_as(id, false)
+}
+
+/** A type with every variable that is decided put in its place, and the rest left open. */
+const settled_open (var self: checker) = (id: type_id): type_id {
+    self.settled_as(id, true)
+}
+
+/**
+ * A type with every variable that is decided put in its place. With `keeps_open`, a
+ * variable nothing has decided yet stays as it is; without, it becomes what it
+ * defaults to, or `unknown`.
+ */
+const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id {
     let top = self.resolve(id)
 
     match (self.store.kind_of(top)) {
         // A number nothing has pinned down yet is shown as what it will default to.
-        variable(number) => match (self.bindings[number]) {
+        // A variable still open may be decided by a declaration that is not done.
+        variable(number) => if (keeps_open) top else match (self.bindings[number]) {
             binding.any_number => types.int_type,
             binding.any_fraction => types.float_type,
             else => types.unknown_type
         },
-        option(inner) => self.store.add(type_kind.option(self.settled(inner))),
+        // A type whose parts settle as they are is itself, with no new type to make.
+        option(inner) => {
+            let settled_inner = self.settled_as(inner, keeps_open)
+
+            if (settled_inner == inner) top else self.store.add(type_kind.option(settled_inner))
+        },
         result(parts) => {
-            let value = self.settled(parts.value)
-            let failure = self.settled(parts.error)
+            let value = self.settled_as(parts.value, keeps_open)
+            let failure = self.settled_as(parts.error, keeps_open)
+
+            if (value == parts.value and failure == parts.error) return top
 
             self.store.add(type_kind.result({value, error = failure}))
         },
-        dynamic_array(element) => self.store.add(type_kind.dynamic_array(self.settled(element))),
+        dynamic_array(element) => {
+            let settled_element = self.settled_as(element, keeps_open)
+
+            if (settled_element == element) top else self.store.add(type_kind.dynamic_array(settled_element))
+        },
         fixed_array(parts) => {
-            let element = self.settled(parts.element)
+            let element = self.settled_as(parts.element, keeps_open)
+
+            if (element == parts.element) return top
 
             self.store.add(type_kind.fixed_array({length = parts.length, element}))
         },
-        view(element) => self.store.add(type_kind.view(self.settled(element))),
+        view(element) => {
+            let settled_element = self.settled_as(element, keeps_open)
+
+            if (settled_element == element) top else self.store.add(type_kind.view(settled_element))
+        },
         function(parts) => {
             var parameters: [..]type_id = {}
+            var is_same = true
 
             for (parameter in self.store.parameters_of(parts.parameters)) {
-                parameters.push(self.settled(parameter))
+                let settled_parameter = self.settled_as(parameter, keeps_open)
+
+                if (settled_parameter != parameter) {
+                    is_same = false
+                }
+
+                parameters.push(settled_parameter)
             }
 
-            self.store.function(parameters, self.settled(parts.result))
+            let result = self.settled_as(parts.result, keeps_open)
+
+            if (is_same and result == parts.result) return top
+
+            self.store.function(parameters, result)
         },
-        range_of(element) => self.store.add(type_kind.range_of(self.settled(element))),
-        meta(inner) => self.store.add(type_kind.meta(self.settled(inner))),
+        range_of(element) => {
+            let settled_element = self.settled_as(element, keeps_open)
+
+            if (settled_element == element) top else self.store.add(type_kind.range_of(settled_element))
+        },
+        meta(inner) => {
+            let settled_inner = self.settled_as(inner, keeps_open)
+
+            if (settled_inner == inner) top else self.store.add(type_kind.meta(settled_inner))
+        },
         else => top
     }
 }
@@ -1061,6 +1124,8 @@ const declare_file (var self: checker) = () {
     }
 
     for (id in self.tree.children(declarations)) {
+        self.units[self.current].items.push(id)
+
         let parts = match (self.tree.nodes[id]) {
             declaration(found) => found,
             test_block(found) => {
@@ -1407,6 +1472,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     self.declarations[id].state = progress.checking
 
     let errors_before = self.errors.len()
+    let declarations_before = self.declarations.len()
 
     // The declaration sees the file's names, and none of the function that needed it.
     let outer_visible = self.visible
@@ -1496,6 +1562,12 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     self.declarations[id].state = progress.done
 
+    // What compile-time code runs is declared at the top of a file, and a local is
+    // settled with the declaration it is in.
+    if (self.declarations[id].is_file_level) {
+        self.settle_in_place(id, declarations_before)
+    }
+
     if (self.errors.len() == errors_before) {
         self.work_out(id, parts.value)
     }
@@ -1535,7 +1607,18 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
         return
     }
 
-    match (evaluate.constant(self.checked_so_far(), id, evaluate.step_limit)) {
+    let checked = self.checked_so_far()
+
+    var lowering = match (self.lowering) {
+        some(found) => found,
+        none => lower.new_lowerer(checked)
+    }
+
+    let found_out = evaluate.constant(var lowering, checked, id, evaluate.step_limit)
+
+    self.lowering = some(lowering)
+
+    match (found_out) {
         worked_out(found) => {
             self.declarations[id].value = some(found)
         },
@@ -1560,38 +1643,64 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
 }
 
 /**
- * The tables the checker has filled so far, with every type that is decided in
- * place, as `finish` gives them. The checker's own tables are copied, not changed,
- * since checking carries on after.
+ * Settles in place the types of a declaration at the top of a file that is done:
+ * those of the nodes it is written with, and those of the declarations made while it
+ * was checked, which are its parameters and locals and those of the declarations it
+ * needed. Nothing changes them after, so compile-time code that runs one of its
+ * functions reads the checker's tables as they are, with nothing to copy.
  */
-const checked_so_far (var self: checker) = (): [..]t {
-    var declarations = self.declarations.clone()
+const settle_in_place (var self: checker) = (id: declaration_id, declarations_before: int) {
+    let last = self.declarations[id].node
+    let items = self.units[self.current].items
 
-    for (id in 0..declarations.len()) {
-        declarations[id].declared_type = self.settled(declarations[id].declared_type)
+    // The item before this one, found by halving, since the items are in order.
+    var low = 0
+    var high = items.len()
+
+    while (low < high) {
+        let middle = (low + high) / 2
+
+        if (items[middle] < last) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
     }
 
+    let first: node_id = if (low == 0) 0 else items[low - 1] + 1
+
+    for (node in first..=last) {
+        self.node_types[node] = self.settled_open(self.node_types[node])
+        self.found_types[node] = self.settled_open(self.found_types[node])
+    }
+
+    self.declarations[id].declared_type = self.settled_open(self.declarations[id].declared_type)
+
+    for (made in declarations_before..self.declarations.len()) {
+        self.declarations[made].declared_type = self.settled_open(self.declarations[made].declared_type)
+    }
+}
+
+/**
+ * The tables the checker has filled so far, as `finish` gives them. The types of
+ * each declaration that is done are settled in place already, and compile-time code
+ * runs only functions that are done.
+ */
+const checked_so_far (self: checker) = (): [..]t {
     var checked: [..]t = {}
 
     for (place in 0..self.units.len()) {
         let found = self.units[place]
-        var node_types = found.node_types.clone()
-        var found_types = found.found_types.clone()
-
-        for (id in 0..node_types.len()) {
-            node_types[id] = self.settled(node_types[id])
-            found_types[id] = self.settled(found_types[id])
-        }
 
         checked.push({
             file = @cast(place),
             path = found.path,
             tree = found.tree,
             types = self.store,
-            node_types,
-            found_types,
+            node_types = found.node_types,
+            found_types = found.found_types,
             references = found.references,
-            declarations,
+            declarations = self.declarations,
             members = self.members,
             captures = self.captures,
             errors = found.errors
