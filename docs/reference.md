@@ -12,6 +12,8 @@ Ruka is a statically typed, garbage-collected language. It aims to be simple to 
 
 Examples omit type annotations except where the annotation is the point of the example.
 
+This page gives the spellings of 0.3.0 and later. The 0.2.0 tool also takes the ones before them, and reads some differently: a prelude function may be written with `@` in place of `$`, `[..]T` is a dynamic array where this page has `[]T`, `[]T` is a view, as `[&]T` is, `[]` in front of a literal leaves its length to the literal, as `[_]` does, and a range's type is `range(T)`. `ref(T)` is taken as `&T`. 0.3.0 takes only the spellings on this page.
+
 ## Comments
 
 Line comments begin with `//` and run to the end of the line. Block comments are delimited by `/*` and `*/` and nest, so code that already contains block comments can be commented out as a whole. By convention a block comment of several lines puts `/*` and `*/` on their own lines and starts each line between with an aligned ` * `; the one-line form is for a comment in the middle of code.
@@ -58,16 +60,16 @@ The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u12
 
 The prelude is everything the compiler provides. It is available in every file without an import.
 
-- Prelude **types** are ordinary reserved names: `int`, `string`, `ref`, `task`. The constructors of options and results (`some`, `none`, `ok`, `err`) are tags of those types and are also written bare.
-- Prelude **functions and values** are written with a leading `@`: `@println`, `@import`, `@cast`. No user declaration can begin with `@`, so prelude functions never collide with user names.
+- Prelude **types** are ordinary reserved names, such as `int` and `string`. A type made from another type has its own syntax: `?T`, `!T`, `&T`, `async T`, and the arrays and ranges. So a type written as a call, such as `std.map(string, int)`, is always one a program or a package declares. The constructors of options and results (`some`, `none`, `ok`, `err`) are tags of those types and are also written bare.
+- Prelude **functions and values** are written with a leading `$`: `$println`, `$import`, `$cast`. No user declaration can begin with `$`, so prelude functions never collide with user names.
 
 Where it makes sense, a prelude function takes its type argument from the result location.
 
 ```ruka
-const math = @import("math.ruka")
-let small: u8 = @cast(300 / 2)
+const math = $import("math.ruka")
+let small: u8 = $cast(300 / 2)
 
-@println("loaded {small}")
+$println("loaded {small}")
 ```
 
 The full list is in [Prelude reference](#prelude-reference). The standard library is not part of the prelude; it is the package `std` (see [Prelude and std](#prelude-and-std)).
@@ -127,7 +129,7 @@ A `var` at file scope is a variable that belongs to the program, not to a call: 
 
 ```ruka
 var hits = 0
-private var seen: [..]string = {}
+private var seen: []string = {}
 
 const visit = (name: string) {
     hits = hits + 1
@@ -135,7 +137,7 @@ const visit = (name: string) {
 }
 ```
 
-- **Its initialiser is compile-time known**, as a `const`'s is, so no code of a file runs before `main` and the order files are loaded in changes nothing. An empty array literal counts: `var seen: [..]string = {}` starts as an array with no items.
+- **Its initialiser is compile-time known**, as a `const`'s is, so no code of a file runs before `main` and the order files are loaded in changes nothing. An empty array literal counts: `var seen: []string = {}` starts as an array with no items.
 - **It is declared by one name.** A pattern (`var {a, b} = pair`) and a receiver are not allowed. `let` is not allowed at file scope either, since a value that never changes is a `const`.
 - **`private var` hides it from other files.** Here `private` comes before `var` and does not stand in for it, as `var` comes before a parameter's name.
 - **Another file reads it and changes nothing through it.** Through an import a file-scope `var` is a field that is read as a `let` is: assigning to it, passing it as a `var` argument, and changing what it holds, as `push` on a dynamic array does, are errors. A file that lets others change its variable gives them a function that does.
@@ -145,6 +147,8 @@ const visit = (name: string) {
 ### Compile-time values in runtime code
 
 Values that exist only at compile time, such as types and imported files, must be declared with `const` inside runtime code. `let t = i32` in a runtime function is an error. Code that itself runs at compile time (a `const` initialiser or a compile-time function body) uses `let` and `var` normally, and those may hold types. See [Compile-time evaluation](#compile-time-evaluation).
+
+A type never exists while the program runs. A value of the type `type`, and any value that holds one at any depth, such as a `type_info`, exists only while the program is built, and running code that would hold one is an error. A function that takes or gives one runs only while the program is built. Runtime reflection is no use with static types: what a program needs to know of a type, such as how to print it, is worked out while it is built. A `const` declared in a function that names a type, `const item = t.item`, is a name for that type.
 
 ### Visibility
 
@@ -230,7 +234,7 @@ let report =
 Records and arrays are written with `{ … }`. Items are separated by commas, on one line or several; a trailing comma is allowed and never required.
 
 ```ruka
-// dynamic array [..]int
+// dynamic array []int
 let xs = {1, 2, 3}
 
 // record, typed by the result location
@@ -252,19 +256,19 @@ Braces also delimit [blocks](#blocks). Which one a `{` starts is decided by wher
 | Unsigned integers | `u8 u16 u32 u64 u128`, any width `uN`, `uint` (pointer-sized) |
 | Floats | `f32 f64`, `float` (always `f64`) |
 | Other primitives | `bool`, `rune`, `string`, `void`, `never`, `type` |
-| Arrays | `[..]T` (dynamic), `[N]T` (fixed), `[]T` (view) |
+| Arrays | `[]T` (dynamic), `[N]T` (fixed), `[&]T` (view) |
 | Options and results | `?T` (option), `!T` / `T!E` (result) |
-| Shared references | `ref(T)` |
-| Ranges | `range(T)` |
-| Tasks | `task(T)` |
+| Shared references | `&T` |
+| Ranges | `[..]T` |
+| Tasks | `async T` |
 
-Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time, from numbers that are written out and names declared with `const`, is written with the prelude functions `@uint(width)` and `@int(width)`: `@uint(8)` is `u8`, and `@int(n + 1)` is a signed integer one bit wider than `n`.
+Integer widths may be any size from 1 bit, such as `u3` or `i17`. A width computed at compile time, from numbers that are written out and names declared with `const`, is written with the prelude functions `$uint(width)` and `$int(width)`: `$uint(8)` is `u8`, and `$int(n + 1)` is a signed integer one bit wider than `n`.
 
 From the developer's point of view every prelude type is an ordinary record or variant with methods defined in the [prelude](#prelude-and-std). Operators, equality, interpolation, iteration, and casts on prelude types go through the same [interfaces](#interfaces) as user types.
 
 ### Numeric conversions
 
-Only lossless conversions happen implicitly: to a wider integer of the same signedness, from unsigned to a wider signed integer (`u8` to `i16`), to a wider float, and from an integer to a float that represents every value exactly (`i16` to `f32`, `i32` to `f64`). Every other conversion uses [`@cast`](#casting).
+Only lossless conversions happen implicitly: to a wider integer of the same signedness, from unsigned to a wider signed integer (`u8` to `i16`), to a wider float, and from an integer to a float that represents every value exactly (`i16` to `f32`, `i32` to `f64`). Every other conversion uses [`$cast`](#casting).
 
 ### Arrays
 
@@ -272,33 +276,33 @@ There are three array types.
 
 | Type | Kind | Semantics |
 | --- | --- | --- |
-| `[..]T` | dynamic | Growable (`push`, `pop`). A handle to GC memory; assignment shares it. |
+| `[]T` | dynamic | Growable (`push`, `pop`). A handle to GC memory; assignment shares it. |
 | `[N]T` | fixed | Exactly `N` elements. A value; assignment copies it. `N` is any compile-time expression. |
-| `[]T` | view | A window into another array's memory. Fixed length, no `push`. |
+| `[&]T` | view | A window into another array's memory. Fixed length, no `push`. |
 
 An array literal with no result location is dynamic. A prefix pins the type, and parts of the prefix may be left out to be inferred:
 
 ```ruka
-// [..]int
+// []int
 let xs = {1, 2, 3}
 
-// [..]u8
-let bytes = [..]u8 {1, 2}
+// []u8
+let bytes = []u8 {1, 2}
 
-// [..]int: element type inferred
-let inferred = [..] {1}
+// []int: element type inferred
+let inferred = [] {1}
 
 // [3]u8
 let rgb: [3]u8 = {255, 128, 0}
 
 // [2]int: length inferred
-let pair = [] {1, 2}
+let pair = [_] {1, 2}
 
 // [3]int
-let ints = []int {1, 2, 3}
+let ints = [_]int {1, 2, 3}
 
 // empty collections need a type
-let empty: [..]string = {}
+let empty: []string = {}
 
 // nested fixed arrays
 let grid: [4][4]f32 = ...
@@ -306,10 +310,10 @@ let grid: [4][4]f32 = ...
 
 `{1}` is a one-element array; `(1)` is just the number `1` in parentheses.
 
-Views come only from slicing. `xs[a..b]` produces a `[]T` sharing the original memory; writes through a `var` view are visible in the original. Fixed and dynamic arrays convert to a view automatically when passed, so functions that only read or write elements take `[]T`:
+Views come only from slicing. `xs[a..b]` produces a `[&]T` sharing the original memory; writes through a `var` view are visible in the original. Fixed and dynamic arrays convert to a view automatically when passed, so functions that only read or write elements take `[&]T`:
 
 ```ruka
-const sum = (values: []int): int {
+const sum = (values: [&]int): int {
     var total = 0
 
     for (v in values) {
@@ -340,22 +344,22 @@ let rows = {row for (ok(row) in results)}
 - A trailing `if (condition)` keeps only the items for which the condition holds. The condition is evaluated before the value.
 - The value is evaluated once for each item kept, in order.
 
-A comprehension is an array literal, so its type is decided the same way: dynamic with no result location, and pinned by a prefix or an annotation (`[..]u32 {f(x) for (x in source)}`). It may be a fixed array only when the number of items is known at compile time: the source is a range with compile-time bounds or a fixed array, and there is no `if` and no refutable pattern.
+A comprehension is an array literal, so its type is decided the same way: dynamic with no result location, and pinned by a prefix or an annotation (`[]u32 {f(x) for (x in source)}`). It may be a fixed array only when the number of items is known at compile time: the source is a range with compile-time bounds or a fixed array, and there is no `if` and no refutable pattern.
 
 A comprehension builds only arrays. Another collection is built by giving one to its constructor:
 
 ```ruka
-let lookup = std.map(string, int).from({{name, id} for ({name, id} in roster)})
+let lookup = std.map(string, int).from({{key = name, value = id} for ({name, id} in roster)})
 ```
 
 ### Filling a fixed array
 
-`@fill(value)` is a fixed array with every item equal to `value`. Its length comes from the result location:
+`$fill(value)` is a fixed array with every item equal to `value`. Its length comes from the result location:
 
 ```ruka
-let buffer: [4096]u8 = @fill(0)
+let buffer: [4096]u8 = $fill(0)
 
-var grid: [4][4]f32 = @fill(@fill(0.0))
+var grid: [4][4]f32 = $fill($fill(0.0))
 ```
 
 ### Strings
@@ -395,34 +399,50 @@ Three rules keep this unambiguous:
 
 ### Ranges
 
-`a..b` is half-open and `a..=b` is inclusive. Ranges are values of type `range(T)` and are iterable. Either end may be omitted in patterns and slices (`..5`, `3..`).
+`a..b` is half-open and `a..=b` is inclusive. Ranges are values of type `[..]T` and are iterable. Either end may be omitted in patterns and slices (`..5`, `3..`).
 
 ```ruka
-for (i in 0..10) @println("{i}")
-let r: range(int) = 1..=5
+for (i in 0..10) $println("{i}")
+let r: [..]int = 1..=5
 ```
 
 ### Maps and sets
 
-Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not special syntax. A map can be built from an array of key/value records, or from a record whose field names are the (string) keys. `m[k]` returns `?V`. Iteration order is unspecified.
+Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not special syntax. A map can be built from an array of records with the fields `key` and `value`, or, when its keys are strings, from a record whose field names are the keys. Like a dynamic array, a map or a set is a handle: every copy of it is the same map.
 
 ```ruka
-let ages = std.map(string, int).from({
+var ages = std.map(string, int).from({
     {key = "ana", value = 31},
     {key = "bo", value = 27}
 })
-let ana: ?int = ages["ana"]
+let ana: ?int = ages.get("ana")
+
+ages.set("cy", 40)
 
 let scores = std.map(string, int).from({dave = 35, george = 27})
 ```
 
 The record form works because `from` takes its argument's type as an inferred `const` parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)).
 
+| Map | Gives |
+| --- | --- |
+| `std.map(K, V).empty()` | a map with nothing in it |
+| `std.map(K, V).from(values)` | a map of an array of `{key, value}` records, or of a record's fields |
+| `m.get(key)` | `?V`: the value the key is set to, if it is set |
+| `m.set(key, value)` | sets the key, in place of any value it was set to |
+| `m.remove(key)` | `?V`: the value the key was set to, which it is no longer |
+| `m.has(key)`, `m.len()`, `m.is_empty()` | whether the key is set, how many keys are set, whether none are |
+| `m.keys()`, `m.values()`, `m.entries()` | arrays of the keys, the values, and the `{key, value}` records |
+
+A set has `empty`, `from` (an array of items), `add`, `remove` (gives whether it held the item), `has`, `len`, `is_empty` and `items`. The order of keys and items is unspecified.
+
+A key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those; any other key type is a compile error. Keys are compared with `==`. Until [interfaces](#interfaces) are built, a map is read and changed through its methods; `m[k]` and a `for` over a map come with them.
+
 ## Memory model
 
 ### Values and handles
 
-Records, variants, fixed arrays, and numbers are **values**: assignment and argument passing copy them. Strings are immutable values. Dynamic arrays, views, `ref(T)`, and standard-library collections are **handles** to garbage-collected memory: assignment shares the underlying data, and `.clone()` makes an independent copy.
+Records, variants, fixed arrays, and numbers are **values**: assignment and argument passing copy them. Strings are immutable values. Dynamic arrays, views, `&T`, and standard-library collections are **handles** to garbage-collected memory: assignment shares the underlying data, and `.clone()` makes an independent copy.
 
 ```ruka
 var a = point {x = 1.0, y = 2.0}
@@ -476,10 +496,10 @@ For a mutable local copy, shadow the parameter: `var p = p`.
 
 ### Shared references
 
-`ref(T)` is a garbage-collected, never-null handle to a shared value, created with `ref(value)`. Field access and method calls go through it automatically. Use it when two places must see the same mutable value. Changing the value through a handle needs the name that holds the handle to be a `var`, as changing anything through a name does. A `ref` is shown as `ref(…)` around its value, and two are `==` when they are handles to the same value.
+`&T` is a garbage-collected, never-null handle to a shared value, created with `$ref(value)`, which copies the value into a new place that every copy of the handle shares. `$ref(T, value)` names the type, where the value alone does not say it. There is no way to point at a local or a field: Ruka has values, and a handle is to a value of its own. Field access and method calls go through it automatically. Use it when two places must see the same mutable value. Changing the value through a handle needs the name that holds the handle to be a `var`, as changing anything through a name does. A shared reference is shown as `&` before its value, and two are `==` when they are handles to the same value.
 
 ```ruka
-var shared = ref(point {x = 0.0, y = 0.0})
+var shared = $ref(point {x = 0.0, y = 0.0})
 var alias = shared
 
 // shared.x is 5.0
@@ -503,7 +523,7 @@ A `move` parameter or receiver consumes its argument: the caller's variable cann
 
 ```ruka
 const close (move self) = () { ... }
-const consume = (move buf: [..]u8) { ... }
+const consume = (move buf: []u8) { ... }
 
 let f = std.files.open(path)!
 f.close()
@@ -576,15 +596,15 @@ This keeps assignment apart from the other uses of `=`: naming a field (`point {
 
 ## Casting
 
-`@cast(T, value)` converts `value` to `T`. The target may come from the result location instead: `let n: u8 = @cast(big)`. `@cast` calls the value's `cast` method from the `castable` interface. The prelude defines casts between numeric types; the compiler derives casts for structural conversions:
+`$cast(T, value)` converts `value` to `T`. The target may come from the result location instead: `let n: u8 = $cast(big)`. `$cast` calls the value's `cast` method from the `castable` interface. The prelude defines casts between numeric types; the compiler derives casts for structural conversions:
 
 - a [type copy](#extending-types) and its original
 - records whose public fields have the same names and types
 - a variant with tag values and its backing integer type
 
-Invalid casts are compile errors, reported through `@error`.
+Invalid casts are compile errors, reported through `$error`.
 
-A `rune` casts to and from any integer type. `@cast(u32, 'A')` is `65`, and panics when the number does not fit in the target, as any integer cast does. `@cast(rune, 0x41)` is `'A'`, and panics when the number is not a Unicode scalar value: above `0x10FFFF`, or a surrogate. A `rune` does not cast to or from a float.
+A `rune` casts to and from any integer type. `$cast(u32, 'A')` is `65`, and panics when the number does not fit in the target, as any integer cast does. `$cast(rune, 0x41)` is `'A'`, and panics when the number is not a Unicode scalar value: above `0x10FFFF`, or a surrogate. A `rune` does not cast to or from a float.
 
 A numeric cast keeps the value or panics; it never changes it quietly. Casting an integer to a type it does not fit in panics, as overflow does. Casting a float to an integer drops the fraction, toward zero, and panics when the result does not fit or the float is not a number. Cutting an integer down on purpose is the `truncate` method, which keeps the low bits:
 
@@ -592,7 +612,7 @@ A numeric cast keeps the value or panics; it never changes it quietly. Casting a
 let big = 300
 
 // panics: 300 does not fit in a u8
-let small: u8 = @cast(big)
+let small: u8 = $cast(big)
 
 // gives 44, the low 8 bits of 300
 let low = big.truncate(u8)
@@ -706,16 +726,16 @@ A single-expression branch extends as far as an expression can, so `if (a) b els
 ```ruka
 var i = 0
 while (i < 10) {
-    @println("{i}")
+    $println("{i}")
     i = i + 1
 }
 
 for (name in names) {
-    @println(name)
+    $println(name)
 }
 
 // no pattern: repeat
-for (0..3) @println("tick")
+for (0..3) $println("tick")
 ```
 
 `for` iterates anything [iterable](#iteration). The loop pattern is immutable unless written `var` (`for (var x in xs)`).
@@ -730,9 +750,9 @@ for (0..3) @println("tick")
 
 ```ruka
 if (some(name) = lookup(id)) {
-    @println("hello, {name}")
+    $println("hello, {name}")
 } else {
-    @println("unknown")
+    $println("unknown")
 }
 
 while (some(line) = stream.next()) {
@@ -790,7 +810,7 @@ Deferred code runs while its block is already being left, so it cannot leave it 
 ```ruka
 defer {
     file.close() catch (problem) {
-        @println("could not close: {problem}")
+        $println("could not close: {problem}")
     }
 }
 ```
@@ -869,7 +889,7 @@ match (command) {
         engine.save()
         engine.stop()
     },
-    else => @println("unknown command")
+    else => $println("unknown command")
 }
 ```
 
@@ -888,7 +908,7 @@ const add = (a: int, b: int): int {
 
 const greet = (name: string) {
     let message = "hello, {name}"
-    @println(message)
+    $println(message)
 }
 ```
 
@@ -900,7 +920,7 @@ A function with no written return type gives what its last expression gives. Whe
 // close: (bool) -> void
 const close = (is_done: bool) {
     if (is_done) {
-        @println("done")
+        $println("done")
     } else {
         pending.pop()
     }
@@ -943,7 +963,7 @@ A function given as the last argument may be written after the call's parenthese
 let doubled = xs.map() (x) { x * 2 }
 
 xs.each() (x) {
-    @println("{x}")
+    $println("{x}")
 }
 
 timed() () {
@@ -962,7 +982,7 @@ const apply = (f: (int) -> int, x: int) {
     f(x)
 }
 
-const join: ([]string, string) -> string = ...
+const join: ([&]string, string) -> string = ...
 ```
 
 Ruka has no overloading (one name, one function) and no variadic parameters (pass an array).
@@ -1030,7 +1050,7 @@ Another file may build a record literally only if every private field has a defa
 
 ### Inline records
 
-A record type may be written inline wherever a type is expected. Inline records with the same field names and types are the same type, which makes them suited to grouping values and to multiple returns. A named record is always its own type, distinct from any inline record; converting between them uses `@cast`. Methods are never attached to inline records.
+A record type may be written inline wherever a type is expected. Inline records with the same field names and types are the same type, which makes them suited to grouping values and to multiple returns. A named record is always its own type, distinct from any inline record; converting between them uses `$cast`. Methods are never attached to inline records.
 
 ```ruka
 const divmod = (a: int, b: int): record { quot: int, rem: int } {
@@ -1086,7 +1106,7 @@ const area = (s: shape): f64 {
 
 ### Tag values
 
-A variant whose tags have no payloads may declare a backing integer type and give each tag a value. A tag that is given none has the value after that of the tag before it, and the first has 0. Two tags cannot have the same value. `@cast` converts between the variant and the integer; casting an integer to the variant is checked, and panics when no tag has that value.
+A variant whose tags have no payloads may declare a backing integer type and give each tag a value. A tag that is given none has the value after that of the tag before it, and the first has 0. Two tags cannot have the same value. `$cast` converts between the variant and the integer; casting an integer to the variant is checked, and panics when no tag has that value.
 
 ```ruka
 const opcode = variant(u8) {
@@ -1095,7 +1115,7 @@ const opcode = variant(u8) {
     halt = 0xFF
 }
 
-let byte: u8 = @cast(opcode.halt)
+let byte: u8 = $cast(opcode.halt)
 ```
 
 ## Methods and associated functions
@@ -1140,13 +1160,13 @@ let lengths = points.map(point.length)
 
 ### Extending types
 
-A type from another file, or a prelude type, is extended by naming it in your file. `const meters = f64` is an alias, the same type as `f64`, until the file attaches a method or associated function to `meters`. Then `meters` becomes a distinct type (a *copy*) with the same data. A copy keeps every method, associated function, and operator of the original and adds its own. Converting between a copy and its original uses `@cast` and costs nothing at runtime.
+A type from another file, or a prelude type, is extended by naming it in your file. `const meters = f64` is an alias, the same type as `f64`, until the file attaches a method or associated function to `meters`. Then `meters` becomes a distinct type (a *copy*) with the same data. A copy keeps every method, associated function, and operator of the original and adds its own. Converting between a copy and its original uses `$cast` and costs nothing at runtime.
 
 ```ruka
 const meters = f64
 
 const to_feet (self) = (): f64 {
-    @cast(f64, self) * 3.28084
+    $cast(f64, self) * 3.28084
 }
 ```
 
@@ -1154,7 +1174,7 @@ Redefining something a copy inherited requires `override`, which stands in for `
 
 ```ruka
 override format (self) = (): string {
-    "{@cast(f64, self)} m"
+    "{$cast(f64, self)} m"
 }
 ```
 
@@ -1177,19 +1197,19 @@ const length (self) = (): f64 {
 
 ```ruka
 // main.ruka
-const vector = @import("vector.ruka")
+const vector = $import("vector.ruka")
 
 const origin: vector.t = {x = 0.0, y = 0.0}
 
 const main = () {
     let v = vector.t.new(3.0, 4.0)
-    @println("{v.length()}")
+    $println("{v.length()}")
 }
 ```
 
 ## Interfaces
 
-An interface lists method signatures, separated by commas. A type *satisfies* an interface when its methods match; no declaration is needed. `@satisfies(point, shape)` in a type's file checks it at the definition, which gives clearer errors.
+An interface lists method signatures, separated by commas. A type *satisfies* an interface when its methods match; no declaration is needed. `$satisfies(point, shape)` in a type's file checks it at the definition, which gives clearer errors.
 
 ```ruka
 const shape = interface {
@@ -1203,7 +1223,7 @@ Interfaces list only methods taking `self`. An interface may embed others by nam
 ```ruka
 const drawable = interface {
     shape,
-    draw(self): (ref(canvas)) -> void
+    draw(self): (&canvas) -> void
 }
 ```
 
@@ -1212,7 +1232,7 @@ const drawable = interface {
 An interface used as the type of a `const` type parameter is a **constraint**: the function is compiled separately for each type, with static dispatch.
 
 ```ruka
-const total_area = (const t: shape, items: []t): f64 {
+const total_area = (const t: shape, items: [&]t): f64 {
     var total = 0.0
 
     for (item in items) {
@@ -1226,13 +1246,13 @@ const total_area = (const t: shape, items: []t): f64 {
 An interface used as an ordinary type is a **runtime value** carrying a method table, so values of different types can be mixed:
 
 ```ruka
-const describe_all = (items: []shape) {
+const describe_all = (items: [&]shape) {
     for (item in items) {
-        @println("{item.area()}")
+        $println("{item.area()}")
     }
 }
 
-let shapes: [..]shape = {circle_a, square_b}
+let shapes: []shape = {circle_a, square_b}
 ```
 
 ### Prelude interfaces
@@ -1241,10 +1261,10 @@ The prelude defines the interfaces the language itself uses:
 
 | Interface | Method | Used by |
 | --- | --- | --- |
-| `printable` | `format(self): () -> string` | string interpolation, `@print`, `@println` |
+| `printable` | `format(self): () -> string` | string interpolation, `$print`, `$println` |
 | `equatable` | `eq(self): (other) -> bool` | `==`, `!=` |
 | `comparable` | `compare(self): (other) -> ordering` | `<`, `<=`, `>`, `>=` |
-| `castable` | `cast(self): (const t: type) -> t` | `@cast` |
+| `castable` | `cast(self): (const t: type) -> t` | `$cast` |
 | `iterable(item)` | `iter(self): () -> iterator(item)` | `for` |
 | `iterator(item)` | `next(var self): () -> ?item` | `for` |
 
@@ -1286,7 +1306,7 @@ const parse_port = (text: string): !u16 {
         return err("port out of range: {n}")
     }
 
-    ok(@cast(n))
+    ok($cast(n))
 }
 ```
 
@@ -1320,14 +1340,14 @@ let port = config.find("port") or 8080
 let retries = parse_int(text) catch 3
 
 let n = parse_port(text) catch (e) {
-    @println("bad port: {e}")
+    $println("bad port: {e}")
     8080
 }
 ```
 
 `catch (name)` followed by a fallback is always a binding. A fallback that itself begins with a parenthesized name needs another pair of parentheses: `res catch ((limit) + 1)`.
 
-`return`, `break`, `continue`, and `@panic(…)` are expressions of type `never`, which fits any type, so they can be used as fallbacks:
+`return`, `break`, `continue`, and `$panic(…)` are expressions of type `never`, which fits any type, so they can be used as fallbacks:
 
 ```ruka
 let line = lines.next() or return
@@ -1343,7 +1363,7 @@ const run = (work: () -> void) {
 
 // the function given is a () -> never
 run(() {
-    @panic("stop")
+    $panic("stop")
 })
 ```
 
@@ -1353,11 +1373,11 @@ Postfix `!` unwraps an option or result and panics on `none` or `err`: `opt!`, `
 
 ### Panics
 
-A panic (overflow, out-of-bounds index, failed `!`, division by zero, `@panic("…")`) prints its message and a stack trace and exits the program with a non-zero code. Panics cannot be caught and do not run `defer`s. Expected failures should be results; panics are for bugs.
+A panic (overflow, out-of-bounds index, failed `!`, division by zero, `$panic("…")`) prints its message and a stack trace and exits the program with a non-zero code. Panics cannot be caught and do not run `defer`s. Expected failures should be results; panics are for bugs.
 
 ## Asynchronous code
 
-Any call can run as a task. `async f(x)` starts the call and gives a `task(T)`, where `T` is the function's return type, and the caller carries on. Postfix `.await` waits for a task and gives its value. A plain call `f(x)` runs the call and waits for it. Functions are not marked as asynchronous, so every function can be called either way.
+Any call can run as a task. `async f(x)` starts the call and gives a task, of the type `async T`, where `T` is the function's return type, and the caller carries on. Postfix `.await` waits for a task and gives its value. A plain call `f(x)` runs the call and waits for it. Functions are not marked as asynchronous, so every function can be called either way.
 
 ```ruka
 const fetch_both = (a: string, b: string): !record { first: page, second: page } {
@@ -1381,7 +1401,7 @@ Tasks are structured: a task cannot outlive the block that started it. It cannot
 A cancelled task stops at the wait it is parked on and unwinds, running its `defer`s and `errdefer`s; a task that has not started yet never runs. The wait never returns, and the task cannot catch the cancellation. Unlike a [panic](#panics), cancellation runs cleanup, and it ends only the cancelled task, whatever that task's return type.
 
 ```ruka
-const warm_cache = (urls: []string) {
+const warm_cache = (urls: [&]string) {
     let first = async fetch_page(urls[0])
     let second = async fetch_page(urls[1])
 
@@ -1393,58 +1413,58 @@ const warm_cache = (urls: []string) {
 
 ### Awaiting several tasks
 
-Three prelude functions wait on more than one task. Each waits and returns its result directly, so it can be used in a condition or matched on; `async @all(…)` gives a task when one is wanted.
+Three prelude functions wait on more than one task. Each waits and returns its result directly, so it can be used in a condition or matched on; `async $all(…)` gives a task when one is wanted.
 
 | Function | Argument | Result |
 | --- | --- | --- |
-| `@all(tasks)` | an array of `task(T)` | an array of `T`, in the same order |
-| `@all(tasks)` | a record of tasks | a record with the same field names, each holding its task's result |
-| `@first(tasks)` | an array of `task(T)` | `T`, the result of the first task to finish |
-| `@first(tasks)` | a record of tasks | a variant with one tag per field, carrying that task's result |
-| `@timeout(task, milliseconds)` | a `task(T)` | `?T`: `some(result)` if the task finished in time, `none` otherwise |
+| `$all(tasks)` | an array of `async T` | an array of `T`, in the same order |
+| `$all(tasks)` | a record of tasks | a record with the same field names, each holding its task's result |
+| `$first(tasks)` | an array of `async T` | `T`, the result of the first task to finish |
+| `$first(tasks)` | a record of tasks | a variant with one tag per field, carrying that task's result |
+| `$timeout(task, milliseconds)` | a `async T` | `?T`: `some(result)` if the task finished in time, `none` otherwise |
 
 The record forms take tasks of different types. The record is written with `name = task` fields; `{a, b}` on its own is an array.
 
 ```ruka
-const fetch_all = (urls: []string) {
+const fetch_all = (urls: [&]string) {
     var requests = {}
 
     for (url in urls) {
         requests.push(async fetch_page(url))
     }
 
-    @all(requests)
+    $all(requests)
 }
 
 const load_profile = (id: int): !profile {
     let user_request = async fetch_user(id)
     let posts_request = async fetch_posts(id)
 
-    let loaded = @all({user = user_request, posts = posts_request})
+    let loaded = $all({user = user_request, posts = posts_request})
 
     ok({user = loaded.user?, posts = loaded.posts?})
 }
 ```
 
-`@first` with an array fits a pattern condition; with a record it gives a variant for `match`.
+`$first` with an array fits a pattern condition; with a record it gives a variant for `match`.
 
 ```ruka
 const fetch_mirrored = (url: string, mirror_url: string): !page {
     let primary = async fetch_page(url)
     let mirror = async fetch_page(mirror_url)
 
-    if (ok(page) = @first({primary, mirror})) {
+    if (ok(page) = $first({primary, mirror})) {
         return ok(page)
     }
 
     err("the fastest server failed")
 }
 
-const next_event = (socket: ref(connection), keyboard: ref(input)) {
+const next_event = (socket: &connection, keyboard: &input) {
     let incoming = async socket.receive()
     let typed = async keyboard.read_key()
 
-    match (@first({message = incoming, key = typed})) {
+    match ($first({message = incoming, key = typed})) {
         message(text) => handle_message(text),
         key(pressed) => handle_key(pressed)
     }
@@ -1453,7 +1473,7 @@ const next_event = (socket: ref(connection), keyboard: ref(input)) {
 const fetch_with_timeout = (url: string): !page {
     let request = async fetch_page(url)
 
-    @timeout(request, 5000) or err("timed out after five seconds")
+    $timeout(request, 5000) or err("timed out after five seconds")
 }
 ```
 
@@ -1464,7 +1484,7 @@ These functions do not cancel the tasks they are given. A task that was not firs
 Inference works from two directions: from how a value is used, and from its **result location**, the type expected where the value ends up (a declaration's annotation, a parameter's type, a field, a return type).
 
 - A literal, record literal, or variant tag takes its type from the result location.
-- A local's type may be determined by any later use in the same function: `var xs = {}` followed by `xs.push(1)` makes `xs` a `[..]int`.
+- A local's type may be determined by any later use in the same function: `var xs = {}` followed by `xs.push(1)` makes `xs` a `[]int`.
 - A parameter's type comes from the function's body, never from its call sites (see [Parameter inference](#parameter-inference)).
 - A record literal is never typed by searching scope for "some type with these fields". If nothing determines a literal's type, it is an error asking for an annotation, and the error says what to write.
 
@@ -1475,7 +1495,7 @@ const make = (): point {
 }
 
 // typed by the annotation
-let ys: [..]i32 = {}
+let ys: []i32 = {}
 ```
 
 ### Parameter inference
@@ -1516,7 +1536,7 @@ const max = (const t: comparable, a: t, b: t): t {
     if (a > b) a else b
 }
 
-const empty = (const t: type): [..]t {
+const empty = (const t: type): []t {
     {}
 }
 
@@ -1527,25 +1547,25 @@ max(4, 9)
 max(f64, 4, 9)
 
 // t = i32
-let xs: [..]i32 = empty()
+let xs: []i32 = empty()
 ```
 
 ### Record literals in generic arguments
 
 A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, there is no type to take, so the literal gets an inline record type built from its own fields: `{dave = 35, george = 27}` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
 
-This is how a function accepts records of any shape. It inspects the inferred type with `@type_info` and reads the fields with `@field`, and anything it cannot handle is a compile error:
+This is how a function accepts records of any shape. It inspects the inferred type with `$type_info` and reads the fields with `$field`, and anything it cannot handle is a compile error:
 
 ```ruka
 const from (map) = (const t: type, values: t): map {
     var result = map.empty()
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
-            result.set(field.name, @field(values, field.name))
+            result.set(field.name, $field(values, field.name))
         }
     } else {
-        @error("map.from expects a record, got {t}")
+        $error("map.from expects a record, got {t}")
     }
 
     result
@@ -1554,6 +1574,8 @@ const from (map) = (const t: type, values: t): map {
 // t inferred
 let scores = std.map(string, int).from({dave = 35, george = 27})
 ```
+
+An array of record literals given there is an array of the inline record the first one makes, and every other item must have the same fields: `{{key = "a", value = 1}}` becomes `[]record { key: string, value: int }`.
 
 Everywhere else a record literal with no result location is an error: `let p = {x = 1}` asks for an annotation or a type prefix.
 
@@ -1585,7 +1607,7 @@ const build_squares = () {
 const squares = build_squares()
 ```
 
-Compile-time code may run any Ruka code, and may read files and list directories within the package (`@read_file`, `@list_dir`, `@embed`). The compiler records every path read and rebuilds when they change. It may not write files, use the network, read clocks, or generate random numbers. A configurable step limit stops runaway evaluation.
+Compile-time code may run any Ruka code, and may read files and list directories within the package (`$read_file`, `$list_dir`, `$embed`). A path is relative to the file that reads it, and a path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. The limit is fixed; a package's manifest will be able to raise it.
 
 ### Generics
 
@@ -1608,7 +1630,7 @@ A function that returns `type` builds types. A type builder declares the type an
 ```ruka
 const list = (const t: type): type {
     const list = record {
-        items: [..]t,
+        items: []t,
         private count: uint = 0
     }
 
@@ -1627,19 +1649,23 @@ const list = (const t: type): type {
 let numbers: list(int) = list(int).empty()
 ```
 
-Compile-time calls are cached by their arguments, so `list(int)` is the same type everywhere. Type builders must be deterministic. A call returning a type may be used directly as an annotation.
+Compile-time calls are cached by their arguments, so `list(int)` is the same type everywhere. Type builders must be deterministic. A call returning a type may be used directly as an annotation, and a type the type it gives declares is read after it: `list(int).node`. A function that gives a type takes only `const` parameters, or none, since it runs while the program is built.
+
+A function declared in a type builder may have `const` parameters of its own, and is generic as any function is, seeing the names of the builder's body: `std.map(K, V).from` takes the type of what it is given.
 
 ### `const if` and `const for`
 
 Inside runtime code, `const if` evaluates its condition at compile time and compiles only the taken branch, and `const for` runs at compile time and copies its body once per item, so each iteration may work with a different type. A plain `if` or `for` is always runtime and type-checks every branch on every target.
 
+`const` covers the whole of an `if` chain: in `const if (a) … else if (b) …`, every condition is worked out at compile time, so a test that runs while the program runs goes inside a branch. The branches and the body are runtime code, put in once for the branch taken or once for each item. A label comes before `const`, as in `outer: const for`.
+
 ```ruka
 const to_text = (const t: type, value: t): string {
     var out = ""
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
-            out = out + "{field.name} = {@field(value, field.name)} "
+            out = out + "{field.name} = {$field(value, field.name)} "
         }
     } else {
         out = "{value}"
@@ -1651,19 +1677,81 @@ const to_text = (const t: type, value: t): string {
 
 ### Reflection
 
-`@type_of(e)` gives the type of an expression. `@type_info(t)` returns a variant describing a type (record, variant, interface, integer, array, …), and `@type(info)` builds a type from such a description. `@field(value, name)` reads or writes a field by a compile-time name. There is no runtime reflection.
+`$type_of(e)` gives the type of an expression, without running it. `$type_info(t)` gives a variant of the prelude describing a type, and `$type(info)` builds a type from one. There is no runtime reflection: these run while the program is built (see [Compile-time values in runtime code](#compile-time-values-in-runtime-code)).
+
+Every type is a record or a variant, the prelude's types too, so a description has two cases for generic code to handle:
+
+```ruka
+const type_info = variant {
+    record_info: record {
+        name: ?string,
+        fields: []field_info,
+        declarations: []declaration_info
+    },
+    variant_info: record {
+        name: ?string,
+        backing: ?type,
+        tags: []tag_info,
+        declarations: []declaration_info
+    }
+}
+
+const field_info = record { name: string, value: type, is_private: bool, has_default: bool }
+const tag_info = record { name: string, holds: ?type, number: ?i64 }
+const declaration_info = record { name: string, value: type, takes_self: bool }
+```
+
+- **`name`** is the type's name, and `none` for an inline record or variant.
+- **Fields and tags are in the order written,** not the order they are stored in.
+- **`declarations`** lists a type's methods, associated functions and associated values, by name and type. A value is read with `$field`, so a description never holds a value of any type.
+- **A private field or declaration is listed** only when `$type_info` is called in the type's own file, so generic code never lists a field it could not read.
+- **`has_default`** says whether a field has a default; its value cannot be read.
+
+A prelude type's parameters and properties are associated values that the prelude declares on it, read from the type as any associated value is: `i32.bits`, `t.item`.
+
+| Type | Is a | What can be seen of it |
+| --- | --- | --- |
+| `?T` | variant | the tags `some: T` and `none` |
+| `T!E` | variant | the tags `ok: T` and `err: E` |
+| `bool` | variant | the tags `false` and `true`, backed by `u1` |
+| `never` | variant | no tags |
+| `void`, `rune`, `string`, `type` | record | no fields |
+| integers | record | no fields; `bits`, `is_signed`, `min` and `max` |
+| floats | record | no fields; `bits` |
+| `[]T`, `[&]T` | record | no fields; `item` |
+| `[N]T` | record | no fields; `item` and `length` |
+| `&T` | record | no fields; `value`, the type it holds |
+| function types | record | no fields; `result` |
+
+What a prelude type holds inside, such as an array's pointer and length, is private to the prelude.
+
+`$type` builds only records and variants, each a type of its own named as `name` says; building from the same description twice gives the same type. A description with declarations, or with a field that has a default, is a compile error, since `$type` has no values for them. Every other type is written as it is: `[]t`, `?t`, `&t`.
+
+`$field(value, name)` reads or writes a field by a compile-time name, and on a type reads an associated value: `$field(t, "bits")` is `t.bits`. On a variant it reads a tag by its name, and gives `some` with what the tag holds when the value has that tag and `none` when it does not; a tag that holds nothing gives a `?void`. So generic code walks a variant's tags with `const for (tag in info.tags)`.
+
+`$target()` gives the target the program is built for, `record { os: os, arch: arch }`, with `os = variant { macos, linux }` and `arch = variant { aarch64, x86_64 }`, so that `const if ($target().os == linux)` reads as it should. `$location()` gives `record { file: string, line: u32 }` of where it is written.
 
 ### Compile errors
 
-`@error("message")` reports a compile error from compile-time code. Prelude functions such as `@cast` report their own checks the same way.
+`$error("message")` reports a compile error, at the call, with the calls that led to it. It reports when it is kept or reached: in a branch a `const if` takes or the body of a `const for`, when the program is checked, and elsewhere when compile-time code reaches it. A function that may reach `$error` in its other code runs only while the program is built, as one that takes a type does, and the running program calling it is an error. Prelude functions such as `$cast` report their own checks the same way.
+
+```ruka
+const half = (const t: type, value: t): t {
+    const if (t == f32 or t == f64) {
+        value / 2.0
+    } else {
+        $error("half takes a float, not a {t}")
+    }
+}
+```
 
 ## Files, imports, and packages
 
-A file is a record of its public declarations. `@import("path")` returns that record, relative to the importing file. A [file-scope variable](#file-scope-variables) is a field of it that can be read and not assigned to, and a destructured one is not allowed, since the name would be a copy that no longer follows the variable. Destructuring brings names into scope.
+A file is a record of its public declarations. `$import("path")` returns that record, relative to the importing file. A [file-scope variable](#file-scope-variables) is a field of it that can be read and not assigned to, and a destructured one is not allowed, since the name would be a copy that no longer follows the variable. Destructuring brings names into scope.
 
 ```ruka
-const math = @import("math.ruka")
-const {clamp, lerp} = @import("math.ruka")
+const math = $import("math.ruka")
+const {clamp, lerp} = $import("math.ruka")
 ```
 
 Files may import each other in cycles; only a definition that depends on itself is an error.
@@ -1685,7 +1773,7 @@ const dependencies = {
 }
 ```
 
-`program` is the file a program starts in, which declares `main`, and `library` is the file other packages see; a package has either or both, and no file name is special. Another package writes `@import("shapes")`, which returns the public declarations of the library file. Files within a package import each other by relative path.
+`program` is the file a program starts in, which declares `main`, and `library` is the file other packages see; a package has either or both, and no file name is special. Another package writes `$import("shapes")`, which returns the public declarations of the library file. Files within a package import each other by relative path.
 
 A dependency is a git repository at an exact version, or a folder by its path. The full rules for manifests, versions and the lock file are in the [toolchain document](toolchain.md#packages).
 
@@ -1700,7 +1788,7 @@ A test is a description and a block. Tests are compiled only in debug and test b
 A test's block is the body of a function that returns `!void`, with `ok` supplied at its end: the test passes when it returns `ok` and fails when it returns an `err`. The functions of `std.check` return results, so each check is followed by `?` and a test stops at its first failed check.
 
 ```ruka
-const std = @import("std")
+const std = $import("std")
 
 const add = (a: int, b: int) {
     a + b
@@ -1718,36 +1806,39 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 
 | Function | Purpose |
 | --- | --- |
-| `@import(path)` | Import a file or package. |
-| `@print(value)`, `@println(value)` | Write a value to standard output, without or with a newline. |
-| `@all(tasks)` | Wait for every task; gives all the results. |
-| `@first(tasks)` | Wait for the first task to finish; gives its result. |
-| `@timeout(task, milliseconds)` | Wait for a task for a limited time; gives `?T`. |
-| `@cast(T, value)` | Convert a value; `T` may come from the result location. |
-| `@fill(value)` | A fixed array with every item equal to `value`; its length comes from the result location. |
-| `@type_of(e)` | The type of an expression. |
-| `@type_info(t)` | A description of a type. |
-| `@type(info)` | Build a type from a description. |
-| `@field(value, name)` | Read or write a field by compile-time name. |
-| `@satisfies(t, interface)` | Check at compile time that a type satisfies an interface. |
-| `@error(message)` | Report a compile error. |
-| `@panic(message)` | Panic at runtime. |
-| `@embed(path)` | A file's contents as a compile-time string. |
-| `@read_file(path)` | Read a file at compile time. |
-| `@list_dir(path)` | List a directory at compile time. |
-| `@target()` | The target's operating system and architecture. |
-| `@size_of(t)`, `@align_of(t)` | Size and alignment of a type, in bytes, as a `uint`. |
-| `@uint(width)`, `@int(width)` | An unsigned or signed integer type with a compile-time width. |
-| `@location()` | The current file and line. |
+| `$import(path)` | Import a file or package. |
+| `$print(value)`, `$println(value)` | Write a value to standard output, without or with a newline. |
+| `$all(tasks)` | Wait for every task; gives all the results. |
+| `$first(tasks)` | Wait for the first task to finish; gives its result. |
+| `$timeout(task, milliseconds)` | Wait for a task for a limited time; gives `?T`. |
+| `$cast(T, value)` | Convert a value; `T` may come from the result location. |
+| `$ref(value)`, `$ref(T, value)` | A [shared reference](#shared-references) to a new copy of the value. |
+| `$fill(value)` | A fixed array with every item equal to `value`; its length comes from the result location. |
+| `$type_of(e)` | The type of an expression. |
+| `$type_info(t)` | A description of a type, a `type_info`. |
+| `$type(info)` | Build a type from a description. |
+| `$field(value, name)` | Read or write a field by compile-time name; on a variant, gives `?` what a tag holds. |
+| `$satisfies(t, interface)` | Check at compile time that a type satisfies an interface. |
+| `$error(message)` | Report a compile error. |
+| `$panic(message)` | Panic at runtime. |
+| `$embed(path)` | A file's contents as a compile-time string. |
+| `$read_file(path)` | Read a file at compile time; gives `string!file_error`. |
+| `$list_dir(path)` | List a directory at compile time; gives `[]string!file_error`, the names in byte order, a folder's ending in `/`. |
+| `$target()` | The target's operating system and architecture, `record { os: os, arch: arch }`. |
+| `$size_of(t)`, `$align_of(t)` | Size and alignment of a type, in bytes, as a `uint`. |
+| `$uint(width)`, `$int(width)` | An unsigned or signed integer type with a compile-time width. |
+| `$location()` | The current file and line. |
+
+`file_error` is a variant of the prelude, `variant { not_found, permission_denied, is_directory, other: string }`, with the tags of `std.files.error`. `type_info`, `field_info`, `tag_info` and `declaration_info` are described under [Reflection](#reflection), and `os` and `arch` with `$target()`.
 
 ## Prelude and std
 
-The **prelude** is everything the compiler provides, available in every file without importing. It contains the prelude types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `ref`, `range`, `task`, `ordering`, the [prelude interfaces](#prelude-interfaces), and the `@` functions in the [Prelude reference](#prelude-reference).
+The **prelude** is everything the compiler provides, available in every file without importing. It contains the prelude types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `&T`, the ranges, `async T`, `ordering`, the [prelude interfaces](#prelude-interfaces), and the `$` functions and the types they give in the [Prelude reference](#prelude-reference).
 
 The **standard library** is the package `std`. It is imported like any other package and is not in scope until it is:
 
 ```ruka
-const std = @import("std")
+const std = $import("std")
 ```
 
 It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.json`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
@@ -1759,20 +1850,20 @@ The parts of `std` that reach outside the program:
 | Written | Type | Meaning |
 | --- | --- | --- |
 | `std.files.read(path)` | `string!std.files.error` | the text of a file, which must be UTF-8 |
-| `std.files.read_bytes(path)` | `[..]u8!std.files.error` | the bytes of a file |
+| `std.files.read_bytes(path)` | `[]u8!std.files.error` | the bytes of a file |
 | `std.files.write(path, text)` | `void!std.files.error` | makes the file hold `text`, replacing what it held |
-| `std.files.write_bytes(path, bytes)` | `void!std.files.error` | the same, from a `[]u8` |
+| `std.files.write_bytes(path, bytes)` | `void!std.files.error` | the same, from a `[&]u8` |
 | `std.files.write_program(path, bytes)` | `void!std.files.error` | makes the file hold `bytes`, as a file that may be run as a program |
 | `std.files.make_folder(path)` | `void!std.files.error` | makes a folder, and the folders above it that are missing; one that is already there is left |
-| `std.files.list(path)` | `[..]std.files.entry!std.files.error` | what a folder holds, in the order of the names; an `entry` is a `name` and whether it `is_folder`. What its folders hold is not listed |
+| `std.files.list(path)` | `[]std.files.entry!std.files.error` | what a folder holds, in the order of the names; an `entry` is a `name` and whether it `is_folder`. What its folders hold is not listed |
 | `std.files.remove(path)` | `void!std.files.error` | removes a file or a link, or a folder that holds nothing |
 | `std.files.link(target, path)` | `void!std.files.error` | makes a link at `path` that stands for what is at `target`; a `target` that is not a full path is found from the link's folder |
 | `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
-| `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `@print` and `@println` do |
+| `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `$print` and `$println` do |
 | `std.console.input` | `std.console.source` | standard input |
 | `source.read_line()` | `?string` | the next line, without the `\n` or `\r\n` that ends it; `none` when there is nothing more to read |
-| `source.read_bytes(count)` | `[..]u8` | the next `count` bytes; fewer only when there are no more |
-| `std.process.arguments()` | `[]string` | what follows the program's name on the command line |
+| `source.read_bytes(count)` | `[]u8` | the next `count` bytes; fewer only when there are no more |
+| `std.process.arguments()` | `[&]string` | what follows the program's name on the command line |
 | `std.process.variable(name)` | `?string` | what a variable of the program's environment holds; `none` when it is not set |
 | `std.process.path()` | `string` | the full path of the file the running program was started from |
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
@@ -1802,7 +1893,7 @@ const main = (): !void {
 
     let text = std.files.read(arguments[0])?
 
-    @println("{text.len()} bytes")
+    $println("{text.len()} bytes")
 }
 ```
 
@@ -1824,8 +1915,8 @@ const value = variant {
     boolean: bool,
     number: float,
     text: string,
-    list: [..]value,
-    object: [..]member
+    list: []value,
+    object: []member
 }
 
 const member = record {

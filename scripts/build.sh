@@ -9,8 +9,11 @@
 # the same byte for byte: a compiler that does not reproduce itself has a mistake
 # in it, and is not worth keeping.
 #
-# With no `bin/ruka`, the seed is fetched: the `ruka` of a release, named below.
-# Each release is built from the one before it, so the releases are the chain.
+# With no `bin/ruka`, the seed is fetched: the toolchain of a release, named
+# below. Each release is built from the one before it, so the releases are the
+# chain. The seed builds the first program with the `std` and the runtime it was
+# released with, since this source's `std` may use what only a newer compiler
+# knows; the programs after it use this source's.
 #
 # With `--from-seed` the seed is fetched and builds the first program even when
 # there is a `bin/ruka`. That is how a fresh clone and the pull request check
@@ -63,13 +66,13 @@ fetch() {
     fi
 }
 
-# Fetches the seed to the path given, as a program that can be run. The release
-# holds a toolchain, of which only the `ruka` is wanted: `std` and the runtime
-# are those of this source.
+# Fetches the seed's toolchain into the folder given: its `ruka`, which looks for
+# `std` and the runtime beside its own folder, and the `std` and the runtime it
+# was released with.
 fetch_seed() {
     target=$1
 
-    mkdir -p "$work/fetched/toolchain" "$(dirname "$target")"
+    mkdir -p "$work/fetched" "$target"
 
     fetch "$seed_address" "$work/fetched/$seed_archive"
     fetch "$seed_address.sha256" "$work/fetched/$seed_archive.sha256"
@@ -81,9 +84,8 @@ fetch_seed() {
         exit 1
     fi
 
-    tar -xzf "$work/fetched/$seed_archive" -C "$work/fetched/toolchain" bin/ruka
-    cp "$work/fetched/toolchain/bin/ruka" "$target"
-    chmod +x "$target"
+    tar -xzf "$work/fetched/$seed_archive" -C "$target"
+    chmod +x "$target/bin/ruka"
 }
 
 # The compiler that builds the first program: the one in `bin/`, or the seed.
@@ -92,16 +94,13 @@ starting="$installed"
 if [ "$from_seed" = true ]; then
     echo "the seed $seed_release is fetched, and builds in place of bin/ruka"
 
-    # The seed looks for `std` and the runtime beside its own folder, as any does.
+    fetch_seed "$work/seed"
     starting="$work/seed/bin/ruka"
-
-    fetch_seed "$starting"
-    ln -s "$repository/std" "$work/seed/std"
-    ln -s "$repository/runtime" "$work/seed/runtime"
 elif [ ! -x "$installed" ]; then
     echo "there is no bin/ruka, so the seed $seed_release is fetched"
 
-    fetch_seed "$installed"
+    fetch_seed "$work/seed"
+    starting="$work/seed/bin/ruka"
 fi
 
 # Builds the tool's source with the compiler given, in a folder of its own, and

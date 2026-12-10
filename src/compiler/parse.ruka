@@ -1050,14 +1050,25 @@ const parse_array_literal (var self: parser) = (): node_id {
     prefix
 }
 
-/** Parses the brackets in front of an array literal, and the item type if written. */
+/**
+ * Parses the brackets in front of an array literal, and the item type if written.
+ * `[_]` leaves the length to the literal, as `[]` did before 0.2.0, and `[&]` is a
+ * view, which only an array type used as a value may be.
+ */
 const parse_array_prefix (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
     var is_dynamic = false
+    var is_view = false
+    var is_inferred = false
     var length: ?node_id = none
 
     if (self.accept(kind.range_exclusive)) {
         is_dynamic = true
+    } else if (self.accept(kind.ampersand)) {
+        is_view = true
+    } else if (self.at(kind.name) and self.text_of(@cast(self.index)) == "_" and self.peek(1).kind == kind.right_bracket) {
+        self.index = self.index + 1
+        is_inferred = true
     } else if (not self.at(kind.right_bracket)) {
         length = some(self.parse_expression())
     }
@@ -1069,6 +1080,14 @@ const parse_array_prefix (var self: parser) = (): node_id {
 
     if (not next.starts_line and starts_type(next.kind)) {
         element = some(self.parse_type_prefix())
+    }
+
+    if (is_view and self.at_same_line(kind.left_brace)) {
+        self.add_error("a view is not written as a literal: it comes from slicing an array")
+    }
+
+    if (is_inferred and not self.at_same_line(kind.left_brace)) {
+        self.add_error("[_] leaves the length to the literal after it, so it is written only in front of one")
     }
 
     self.add(node.array_prefix({is_dynamic, length, element}), start, self.previous_end())
@@ -2438,8 +2457,8 @@ test "data literals" {
 test "array literals and array types" {
     std.check.equal(printed("[..]u8 \{1, 2\}"), "(literal<[..]u8> 1 2)")?
     std.check.equal(printed("[3]int \{1, 2, 3\}"), "(literal<[3]int> 1 2 3)")?
-    std.check.equal(printed("[] \{1\}"), "(literal<[&]> 1)")?
-    std.check.equal(printed("[]u8 \{\}"), "(literal<[&]u8>)")?
+    std.check.equal(printed("[] \{1\}"), "(literal<[_]> 1)")?
+    std.check.equal(printed("[]u8 \{\}"), "(literal<[_]u8>)")?
     std.check.equal(printed("[3]int"), "[3]int")?
     std.check.equal(printed("[..]?string"), "[..]?string")?
     std.check.equal(printed("[]point"), "[&]point")?
@@ -3010,4 +3029,18 @@ test "a shared reference, a task and a view have their own syntax" {
 test "a prelude function may be written with $" {
     std.check.equal(printed_file("const a = $cast(u8, b)"), "(const a (call $cast u8 b))")?
     std.check.equal(printed_file("const a: $uint(8) = b"), "(const a: $uint(8) b)")?
+}
+
+test "a fixed array whose length is left out is written [_], and a view has no literal" {
+    std.check.equal(printed("[_] \{1, 2\}"), "(literal<[_]> 1 2)")?
+    std.check.equal(printed("[_]int \{1, 2, 3\}"), "(literal<[_]int> 1 2 3)")?
+    std.check.equal(
+        expression("[_]int").errors[0].message,
+        "[_] leaves the length to the literal after it, so it is written only in front of one"
+    )?
+    std.check.equal(printed("[&]int"), "[&]int")?
+    std.check.equal(
+        expression("[&]int \{1\}").errors[0].message,
+        "a view is not written as a literal: it comes from slicing an array"
+    )?
 }
