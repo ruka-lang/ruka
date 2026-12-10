@@ -347,7 +347,18 @@ const set_fields (var self: t) = (id: type_id, fields: [..]field) {
  * field names and types, in the same order, are the same type.
  */
 const inline_record (var self: t) = (fields: [..]field): type_id {
-    var key = "record \{"
+    self.built_record(none, fields)
+}
+
+/**
+ * The record with this name, or none for an inline one, and these fields, which is
+ * the same type each time it is asked for with the same ones.
+ */
+const built_record (var self: t) = (name: ?name_id, fields: [..]field): type_id {
+    var key = match (name) {
+        some(found) => "record {self.names.text(found)} \{",
+        none => "record \{"
+    }
 
     for (found in fields) {
         key = key + "{found.name}:{found.field_type},"
@@ -355,7 +366,7 @@ const inline_record (var self: t) = (fields: [..]field): type_id {
 
     if (some(known) = self.keys.find(key)) return self.by_key[known]
 
-    self.records.push({name = none, fields})
+    self.records.push({name, fields})
 
     self.add_with_key(key, kind.record_of(@cast(self.records.len() - 1)))
 }
@@ -380,10 +391,21 @@ const set_tags (var self: t) = (id: type_id, tags: [..]tag, backing: ?type_id) {
 
 /** The variant written inline with these tags. */
 const inline_variant (var self: t) = (tags: [..]tag, backing: ?type_id): type_id {
-    var key = "variant \{"
+    self.built_variant(none, tags, backing)
+}
+
+/**
+ * The variant with this name, or none for an inline one, and these tags, which is
+ * the same type each time it is asked for with the same ones.
+ */
+const built_variant (var self: t) = (name: ?name_id, tags: [..]tag, backing: ?type_id): type_id {
+    var key = match (name) {
+        some(found) => "variant {self.names.text(found)} \{",
+        none => "variant \{"
+    }
 
     for (found in tags) {
-        key = key + "{found.name}:{found.payload},"
+        key = key + "{found.name}:{found.payload}={found.value},"
     }
 
     if (some(stored) = backing) {
@@ -392,7 +414,7 @@ const inline_variant (var self: t) = (tags: [..]tag, backing: ?type_id): type_id
 
     if (some(known) = self.keys.find(key)) return self.by_key[known]
 
-    self.variants.push({name = none, tags, backing})
+    self.variants.push({name, tags, backing})
 
     self.add_with_key(key, kind.variant_of(@cast(self.variants.len() - 1)))
 }

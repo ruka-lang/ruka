@@ -376,7 +376,7 @@ const checker = record {
     /** Whether the runtime's declarations were checked for compile-time code to run. */
     is_runtime_checked: bool = false,
     /** The variant `@type_info` gives, made the first time it is needed. */
-    type_info: ?type_id = none,
+    reflection: ?reflection_types = none,
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: [..]instance = {},
     /** The calls that made the instances being checked, the latest last. */
@@ -1213,9 +1213,35 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
     }
 }
 
+/** The types of the prelude that describe a type: what `@type_info` gives and `@type` takes. */
+const reflection_types = record {
+    type_info: type_id,
+    field_info: type_id,
+    tag_info: type_id,
+    declaration_info: type_id
+}
+
+/** The variant `@type_info` gives. */
+const type_info_type (var self: checker) = (): type_id {
+    self.reflection_types_of().type_info
+}
+
+/** A type of the prelude by its name: one the store knows, or one that describes a type. */
+const prelude_type (var self: checker) = (text: string): ?type_id {
+    if (some(found) = self.store.prelude(text)) return some(found)
+
+    match (text) {
+        "type_info" => some(self.reflection_types_of().type_info),
+        "field_info" => some(self.reflection_types_of().field_info),
+        "tag_info" => some(self.reflection_types_of().tag_info),
+        "declaration_info" => some(self.reflection_types_of().declaration_info),
+        else => none
+    }
+}
+
 /**
  * The variant `@type_info` gives, with the records it holds, made the first time
- * it is needed:
+ * they are needed:
  *
  *     const type_info = variant \{
  *         record_info: record \{ name: ?string, fields: [..]field_info, declarations: [..]declaration_info \},
@@ -1226,8 +1252,8 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
  *     const tag_info = record \{ name: string, holds: ?type, number: ?i64 \}
  *     const declaration_info = record \{ name: string, value: type, takes_self: bool \}
  */
-const type_info_type (var self: checker) = (): type_id {
-    if (some(made) = self.type_info) return made
+const reflection_types_of (var self: checker) = (): reflection_types {
+    if (some(made) = self.reflection) return made
 
     let optional_text = self.store.add(type_kind.option(types.string_type))
     let optional_type = self.store.add(type_kind.option(types.type_type))
@@ -1274,9 +1300,11 @@ const type_info_type (var self: checker) = (): type_id {
         {name = self.store.names.intern("variant_info"), payload = variant_shape}
     }, none)
 
-    self.type_info = some(made)
+    let found: reflection_types = {type_info = made, field_info, tag_info, declaration_info}
 
-    made
+    self.reflection = some(found)
+
+    found
 }
 
 /** A record of the prelude with these fields. */
@@ -3431,7 +3459,7 @@ const check_name (var self: checker) = (
     // `void` is the empty type and also its only value.
     if (text == "void" and self.wants(wanted, types.void_type)) return types.void_type
 
-    if (some(found) = self.store.prelude(text)) {
+    if (some(found) = self.prelude_type(text)) {
         return self.store.add(type_kind.meta(found))
     }
 
@@ -4203,6 +4231,8 @@ const check_prelude_call (var self: checker) = (
 
         return self.store.add(type_kind.meta(self.settled(self.check(value, expectation.anything))))
     }
+
+    if (name == "@type") return self.store.add(type_kind.meta(self.check_type_from_info(id, given)))
     if (name == "@fill") return self.check_fill(id, given, wanted)
     if (name == "@import") return self.check_import(id, arguments)
     if (name == "@size_of" or name == "@align_of") return self.check_size(id, name, given)
@@ -4256,6 +4286,206 @@ const check_named_field (var self: checker) = (id: node_id, given: []node_id): t
     self.named_fields.push({node = id, name = text})
 
     self.check_field_named(id, target, text)
+}
+
+/**
+ * Checks `@type(info)`, which builds the record or the variant a `type_info` known
+ * when the program is built describes, and gives the type it builds.
+ */
+const check_type_from_info (var self: checker) = (id: node_id, given: []node_id): type_id {
+    let value = self.one_value(id, "@type", given) or return types.unknown_type
+    let info_type = self.type_info_type()
+
+    let errors_before = self.errors.len()
+
+    // A value of another type is reported where it is checked, and cannot be run as one.
+    if (self.resolve(self.check(value, expectation.exactly(info_type))) != info_type) return types.unknown_type
+    if (self.errors.len() > errors_before) return types.unknown_type
+    let known = match (self.known_value_of(value)) {
+        some(found) => some(found),
+        none => self.run_value(value, info_type)
+    }
+
+    let whole = match (known) {
+        some(found) => found,
+        none => {
+            if (self.errors.len() == errors_before) {
+                self.fail(value, "the type_info given to @type must be known when the program is built")
+            }
+
+            return types.unknown_type
+        }
+    }
+
+    let tagged = match (evaluate.decode(self.store, whole)) {
+        some(found) => match (found) {
+            tagged(parts) => parts,
+            else => return self.not_handled(value)
+        },
+        none => return self.not_handled(value)
+    }
+
+    let parts = match (tagged.payload) {
+        some(found) => match (found) {
+            parts(each) => each,
+            else => return self.not_handled(value)
+        },
+        none => return self.not_handled(value)
+    }
+
+    // A record's info is its name, fields and declarations; a variant's has its backing too.
+    let declarations = if (tagged.tag == 0) parts[2] else parts[3]
+
+    if (items_in(declarations).len() > 0) {
+        self.fail(value, "@type cannot build declarations, so the type_info's declarations must be empty")
+
+        return types.unknown_type
+    }
+
+    let name = match (option_in(parts[0])) {
+        some(written) => some(self.store.names.intern(text_in(written))),
+        none => none
+    }
+
+    if (tagged.tag == 0) return self.record_from_info(value, name, items_in(parts[1]))
+
+    self.variant_from_info(value, name, option_in(parts[1]), items_in(parts[2]))
+}
+
+/** Builds the record a `record_info` describes, from its name and its `field_info`s. */
+const record_from_info (var self: checker) = (
+    id: node_id,
+    name: ?name_id,
+    listed: [..]evaluate.known
+): type_id {
+    var fields: [..]types.field = {}
+
+    for (one in listed) {
+        let parts = parts_in(one)
+        let text = text_in(parts[0])
+
+        if (whole_in(parts[3]) != 0) {
+            self.fail(id, "@type cannot build a default, so the has_default of {text} must be false")
+
+            return types.unknown_type
+        }
+
+        let field_name = self.store.names.intern(text)
+
+        for (earlier in fields) {
+            if (earlier.name == field_name) {
+                self.fail(id, "{text} is listed twice")
+
+                return types.unknown_type
+            }
+        }
+
+        fields.push({
+            name = field_name,
+            field_type = @cast(whole_in(parts[1])),
+            is_private = whole_in(parts[2]) != 0,
+            initial = none,
+            home = self.current
+        })
+    }
+
+    self.store.built_record(name, fields)
+}
+
+/**
+ * Builds the variant a `variant_info` describes, from its name, its backing type and
+ * its `tag_info`s. A tag with no number in a variant with a backing type is one more
+ * than the tag before it, as a written one is.
+ */
+const variant_from_info (var self: checker) = (
+    id: node_id,
+    name: ?name_id,
+    backing_known: ?evaluate.known,
+    listed: [..]evaluate.known
+): type_id {
+    let backing: ?type_id = match (backing_known) {
+        some(found) => some(@cast(whole_in(found))),
+        none => none
+    }
+
+    var tags: [..]types.tag = {}
+    var next: i64 = 0
+
+    for (one in listed) {
+        let parts = parts_in(one)
+        let text = text_in(parts[0])
+        let tag_name = self.store.names.intern(text)
+
+        for (earlier in tags) {
+            if (earlier.name == tag_name) {
+                self.fail(id, "{text} is listed twice")
+
+                return types.unknown_type
+            }
+        }
+
+        let payload: type_id = match (option_in(parts[1])) {
+            some(held) => @cast(whole_in(held)),
+            none => types.void_type
+        }
+
+        var number = next
+
+        if (some(given) = option_in(parts[2])) {
+            if (backing == none) {
+                self.fail(id, "the tag {text} has a number, but the variant has no backing type")
+
+                return types.unknown_type
+            }
+
+            number = whole_in(given)
+        }
+
+        tags.push({name = tag_name, payload, value = number})
+        next = number + 1
+    }
+
+    self.store.built_variant(name, tags, backing)
+}
+
+/** What an option holds, as the known values a `type_info` is made of. */
+const option_in = (found: evaluate.known): ?evaluate.known {
+    match (found) {
+        tagged(parts) => parts.payload,
+        else => none
+    }
+}
+
+/** The items of a known array, or none for any other known value. */
+const items_in = (found: evaluate.known): [..]evaluate.known {
+    match (found) {
+        items(each) => each,
+        else => [..]evaluate.known {}
+    }
+}
+
+/** The parts of a known record, or none for any other known value. */
+const parts_in = (found: evaluate.known): [..]evaluate.known {
+    match (found) {
+        parts(each) => each,
+        else => [..]evaluate.known {}
+    }
+}
+
+/** The text of a known string, which is empty for any other known value. */
+const text_in = (found: evaluate.known): string {
+    match (found) {
+        text(held) => held,
+        else => ""
+    }
+}
+
+/** The number of a known whole number, which is 0 for any other known value. */
+const whole_in = (found: evaluate.known): i64 {
+    match (found) {
+        whole(number) => number,
+        else => 0
+    }
 }
 
 /** The value of an argument, which is the node inside it. */
@@ -4591,6 +4821,59 @@ const only_local_type (var self: checker) = (receiver: node_id): type_id {
     match (self.store.kind_of(self.resolve(self.declarations[found[0]].declared_type))) {
         meta(inner) => inner,
         else => types.unknown_type
+    }
+}
+
+/**
+ * Whether values of a type exist only while the program is built: a type, or a
+ * value that holds one at any depth, as `type_info` does. Running code never holds
+ * one, as types are not values when the program runs.
+ */
+const is_compile_time_only = (store: types.t, found: type_id): bool {
+    var seen: [..]type_id = {}
+
+    holds_type(store, found, var seen)
+}
+
+/** Whether a type holds a type, where `seen` holds the types already being asked about. */
+const holds_type = (store: types.t, found: type_id, var seen: [..]type_id): bool {
+    for (one in seen) {
+        if (one == found) return false
+    }
+
+    seen.push(found)
+
+    match (store.kind_of(found)) {
+        meta(inner) => true,
+        type_kind.type_value => true,
+        option(inner) => holds_type(store, inner, var seen),
+        result(parts) => holds_type(store, parts.value, var seen) or holds_type(store, parts.error, var seen),
+        dynamic_array(element) => holds_type(store, element, var seen),
+        view(element) => holds_type(store, element, var seen),
+        fixed_array(parts) => holds_type(store, parts.element, var seen),
+        // A function that takes or gives a type is run only while the program is built.
+        function(parts) => {
+            for (parameter in store.parameters_of(parts.parameters)) {
+                if (holds_type(store, parameter, var seen)) return true
+            }
+
+            holds_type(store, parts.result, var seen)
+        },
+        record_of(place) => {
+            for (part in store.fields_of(found)) {
+                if (holds_type(store, part.field_type, var seen)) return true
+            }
+
+            false
+        },
+        variant_of(place) => {
+            for (part in store.tags_of(found)) {
+                if (holds_type(store, part.payload, var seen)) return true
+            }
+
+            false
+        },
+        else => false
     }
 }
 
@@ -6033,6 +6316,8 @@ const built_type (var self: checker) = (
                 return self.settled(self.check(value, expectation.anything))
             }
 
+            if (text == "@type") return self.check_type_from_info(id, self.tree.children(arguments))
+
             return self.not_handled(id)
         },
         else => return self.not_handled(id)
@@ -6201,7 +6486,7 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
     if (some(found) = self.lookup(self.store.names.intern(text))) {
         self.references[id] = some(found)
         found_type = self.resolve(self.type_of_declaration(id, found))
-    } else if (some(found) = self.store.prelude(text)) {
+    } else if (some(found) = self.prelude_type(text)) {
         found_type = self.store.add(type_kind.meta(found))
     } else {
         self.fail(id, "there is no type named {text}")
@@ -10110,6 +10395,71 @@ private messages_of = (checked: t): string {
     listed
 }
 
+/**
+ * The part of the runtime that makes an array that grows, standing in for the whole
+ * of it where compile-time code a test checks makes one, which is cheaper to check.
+ */
+private array_runtime =
+    |"
+    | const raw = @import("raw")
+    |
+    | const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
+    | const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+    |
+    | const array = record \{
+    |     items: ?raw.ptr(u8),
+    |     length: int,
+    |     capacity: int
+    | \}
+    |
+    | const allocate = (size: uint): raw.ptr(u8) \{
+    |     system_allocate(size) or @panic("the program is out of memory")
+    | \}
+    |
+    | const new_array = (): raw.ptr(array) \{
+    |     let made = allocate(@size_of(array)).cast(raw.ptr(array))
+    |
+    |     made.value = \{items = none, length = 0, capacity = 0\}
+    |
+    |     made
+    | \}
+    |
+    | const grow = (found: raw.ptr(array), item_size: uint) \{
+    |     let held = found.value
+    |     let capacity = if (held.capacity == 0) 4 else held.capacity * 2
+    |     let room: uint = @cast(capacity)
+    |     let items = allocate(room * item_size)
+    |
+    |     if (some(old) = held.items) \{
+    |         let used: uint = @cast(held.length)
+    |         let _ = system_copy(items, old, used * item_size)
+    |     \}
+    |
+    |     found.value.items = some(items)
+    |     found.value.capacity = capacity
+    | \}
+    |
+    | const push = (found: raw.ptr(array), item: raw.ptr(u8), item_size: uint) \{
+    |     if (found.value.length == found.value.capacity) \{
+    |         grow(found, item_size)
+    |     \}
+    |
+    |     let held = found.value
+    |     let size: int = @cast(item_size)
+    |     let items = held.items or @panic("an array has no room after it grew")
+    |     let _ = system_copy(items.offset(held.length * size), item, item_size)
+    |
+    |     found.value.length = held.length + 1
+    | \}
+    |"
+
+/** The messages of the errors of a file whose compile-time code makes arrays that grow. */
+private messages_with_arrays = (source: string): string {
+    let checked = check_sources({"main.ruka", source, "runtime:root.ruka", array_runtime})
+
+    messages_of(checked[0]) + messages_of(checked[1])
+}
+
 /** A file of declarations that the tests below import. */
 private math_source =
     |"
@@ -12027,5 +12377,91 @@ test "each alternative of a pattern binds the same names, of the same types" {
         "number is an int in one alternative and a string in another\n" +
             "each alternative binds the same names, and other is not bound in every one\n" +
             "each alternative binds the same names, and number is not bound in every one\n"
+    )?
+}
+
+test "@type builds a record or a variant from a type_info" {
+    let source =
+        |"
+        | const pair = @type(record_info(\{
+        |     name = some("pair"),
+        |     fields = \{
+        |         \{name = "left", value = int, is_private = false, has_default = false\},
+        |         \{name = "right", value = string, is_private = false, has_default = false\}
+        |     \},
+        |     declarations = \{\}
+        | \}))
+        |
+        | const same_pair = @type(record_info(\{
+        |     name = some("pair"),
+        |     fields = \{
+        |         \{name = "left", value = int, is_private = false, has_default = false\},
+        |         \{name = "right", value = string, is_private = false, has_default = false\}
+        |     \},
+        |     declarations = \{\}
+        | \}))
+        |
+        | const level = @type(variant_info(\{
+        |     name = none,
+        |     backing = some(u8),
+        |     tags = \{\{name = "low", holds = none, number = some(1)\}, \{name = "high", holds = some(int), number = some(5)\}\},
+        |     declarations = \{\}
+        | \}))
+        |
+        | const f = (): int \{
+        |     let made: pair = \{left = 1, right = "a"\}
+        |     let again: same_pair = made
+        |     let plain: record \{left: int, right: string\} = made
+        |     let high: level = level.high(3)
+        |     let info: type_info = @type_info(pair)
+        |
+        |     again.left
+        | \}
+        |"
+
+    std.check.equal(messages_with_arrays(source), "expected record \{left: int, right: string\}, found a pair\n")?
+}
+
+test "the mistakes of @type" {
+    let source =
+        |"
+        | const point = record \{ x: int \}
+        |
+        | const area (self: point) = (): int \{ self.x \}
+        |
+        | const with_declarations = @type(@type_info(point))
+        |
+        | const with_default = @type(record_info(\{
+        |     name = none,
+        |     fields = \{\{name = "x", value = int, is_private = false, has_default = true\}\},
+        |     declarations = \{\}
+        | \}))
+        |
+        | const twice = @type(record_info(\{
+        |     name = none,
+        |     fields = \{
+        |         \{name = "x", value = int, is_private = false, has_default = false\},
+        |         \{name = "x", value = bool, is_private = false, has_default = false\}
+        |     \},
+        |     declarations = \{\}
+        | \}))
+        |
+        | const numbered = @type(variant_info(\{
+        |     name = none,
+        |     backing = none,
+        |     tags = \{\{name = "a", holds = none, number = some(1)\}\},
+        |     declarations = \{\}
+        | \}))
+        |
+        | const not_info = @type(3)
+        |"
+
+    std.check.equal(
+        messages_with_arrays(source),
+        "@type cannot build declarations, so the type_info's declarations must be empty\n" +
+            "@type cannot build a default, so the has_default of x must be false\n" +
+            "x is listed twice\n" +
+            "the tag a has a number, but the variant has no backing type\n" +
+            "expected a type_info, found a number\n"
     )?
 }

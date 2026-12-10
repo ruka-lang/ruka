@@ -180,6 +180,11 @@ const lowerer = record {
     is_lowered: [..]bool = {},
     /** Whether lowering each function failed, so no run may use it, at its own place. */
     is_broken: [..]bool = {},
+    /**
+     * Whether what is lowered is run while the program is built, and so may hold a
+     * type or a value that holds one, which the program itself never does.
+     */
+    is_for_runs: bool = false,
     /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
     runtime_names: names.t,
     runtime_at: [..]function_id = {},
@@ -378,6 +383,7 @@ const for_expression (var self: lowerer) = (
     result: type_id,
     name: string
 ): t {
+    self.is_for_runs = true
     self.catch_up(checked)
 
     let errors_before = self.errors.len()
@@ -791,6 +797,9 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     // for one that builds a type, which is used up when the program is built.
     if (declared.is_generic or declared.builds != none) return false
     if (not declared.is_file_level and not declared.is_built_member) return false
+
+    // One that takes or gives a type is lowered only for a run, which may hold one.
+    if (not self.is_for_runs and check.is_compile_time_only(self.store, declared.declared_type)) return false
     if (declared.whole != none) return false
 
     let home = self.files[declared.file].tree
@@ -860,6 +869,28 @@ const not_handled (var self: lowerer) = (id: node_id): operand {
         file = self.file,
         found = {
             message = "lowering does not handle this yet",
+            start = place.start,
+            length = place.end - place.start,
+            help = none
+        }
+    })
+
+    operand.nothing
+}
+
+/** Reports a value that exists only while the program is built, where the program would hold it. */
+const compile_time_only (var self: lowerer) = (id: node_id, found: type_id): operand {
+    let place = self.tree.spans[id]
+    let described = match (self.store.kind_of(found)) {
+        meta(inner) => "a type",
+        type_kind.type_value => "a type",
+        else => "a " + self.store.print(found)
+    }
+
+    self.errors.push({
+        file = self.file,
+        found = {
+            message = "{described} exists only while the program is built, so running code cannot hold one",
             start = place.start,
             length = place.end - place.start,
             help = none
@@ -1262,6 +1293,8 @@ const is_scalar (self: lowerer) = (found: type_id): bool {
         type_kind.character => true,
         pointer(held) => true,
         reference(held) => true,
+        // A type is held only by a run, as its number in the table of types.
+        type_kind.type_value => true,
         else => false
     }
 }
@@ -1924,6 +1957,16 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
 /** Lowers an expression or a statement, and gives its value as where it goes wants it. */
 const lower (var self: lowerer) = (id: node_id): operand {
     let wanted = self.node_types[id]
+
+    if (not self.is_for_runs and check.is_compile_time_only(self.store, self.found_types[id])) {
+        return self.compile_time_only(id, self.found_types[id])
+    }
+
+    // While the program is built, a type is held as its number in the table of types.
+    match (self.store.kind_of(self.found_types[id])) {
+        meta(inner) => return operand.whole({magnitude = @cast(inner), is_negative = false}),
+        else => {}
+    }
 
     if (not self.is_simple(wanted)) return self.not_handled(id)
 
@@ -5054,10 +5097,18 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
 
     let held_type = self.declarations[declared].declared_type
 
-    // A type is known only while compiling, so a name for one holds nothing.
-    match (self.store.kind_of(held_type)) {
-        meta(inner) => return operand.nothing,
-        else => {}
+    // A constant that names a type, or holds one, is known only while the program is
+    // built, so it holds nothing as the program runs. Anything else is a value of
+    // the program, which cannot be one.
+    if (check.is_compile_time_only(self.store, held_type)) {
+        let is_constant = match (self.tree.nodes[id]) {
+            declaration(parts) => self.tree.token_text(parts.keyword) == "const",
+            else => false
+        }
+
+        if (is_constant or self.is_for_runs) return operand.nothing
+
+        return self.compile_time_only(value, held_type)
     }
 
     if (not self.is_simple(held_type)) return self.not_handled(id)
@@ -7786,4 +7837,59 @@ test "a const if is lowered as the branch it takes, and a const for as a copy of
             "    t0 = copy t2\n" +
             "    return t0"
     )?
+}
+
+test "a type, or a value that holds one, is not held by running code" {
+    let source =
+        |"
+        | const f = (const t: type): int \{
+        |     const item = t
+        |     let kind = t
+        |     let info = @type_info(t)
+        |     let other: item = 1
+        |
+        |     other
+        | \}
+        |
+        | const g = (): int \{
+        |     f(int)
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+    var listed = ""
+
+    for (found in made.errors) {
+        listed = listed + found.found.message + "\n"
+    }
+
+    std.check.equal(
+        listed,
+        "a type exists only while the program is built, so running code cannot hold one\n" +
+            "a type_info exists only while the program is built, so running code cannot hold one\n"
+    )?
+}
+
+test "a function that takes or gives a type is run only while the program is built" {
+    let source =
+        |"
+        | const describe = (value: type): type \{
+        |     value
+        | \}
+        |
+        | const twice = (value: type): [2]type \{
+        |     \{value, value\}
+        | \}
+        |
+        | const f = (): int \{
+        |     3
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+
+    for (found in made.errors) std.check.equal(found.found.message, "")?
+
+    std.check.equal(made.program.functions.len(), 1)?
+    std.check.equal(made.program.functions[0].name, "f")?
 }
