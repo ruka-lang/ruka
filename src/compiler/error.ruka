@@ -18,7 +18,13 @@ const t = record {
     message: string,
     start: u32,
     length: u32,
-    help: ?string
+    help: ?string,
+    /**
+     * For an error in code that was checked for a call elsewhere, as the body of a
+     * function with a `const` parameter is for each set of `const` arguments: the
+     * calls that led to it.
+     */
+    trail: ?string = none
 }
 
 /** An error about the text from `start` up to `end`, with no fix to suggest. */
@@ -95,6 +101,10 @@ const show (self) = (path: string, source: position.lines): string {
 
     if (some(help) = self.help) {
         shown = shown + "{margin} |\nhelp: {help}\n"
+    }
+
+    if (some(trail) = self.trail) {
+        shown = shown + "{margin} |\nnote: {trail}\n"
     }
 
     shown
@@ -180,5 +190,27 @@ test "a stretch past its line, or with nothing in it, is still marked" {
             "    |\n" +
             " 10 | f(\n" +
             "    |   ^\n"
+    )?
+}
+
+test "an error with a trail shows it after the help" {
+    let source = position.of("const f = () \{\n    let level: u8 = 300\n\}\n")
+    let trailed: t = {
+        message = "300 does not fit in a u8",
+        start = 35,
+        length = 3,
+        help = none,
+        trail = some("this happened in f(int), made for the call at src/main.ruka:9:5")
+    }
+
+    std.check.equal(
+        trailed.show("src/main.ruka", source),
+        "error: 300 does not fit in a u8\n" +
+            "  --> src/main.ruka:2:21\n" +
+            "   |\n" +
+            " 2 |     let level: u8 = 300\n" +
+            "   |                     ^^^\n" +
+            "   |\n" +
+            "note: this happened in f(int), made for the call at src/main.ruka:9:5\n"
     )?
 }

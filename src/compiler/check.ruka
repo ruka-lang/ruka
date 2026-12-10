@@ -23,6 +23,7 @@
 
 const std = @import("std")
 const error = @import("error.ruka")
+const position = @import("position.ruka")
 const evaluate = @import("evaluate.ruka")
 const lower = @import("lower.ruka")
 const load = @import("load.ruka")
@@ -129,6 +130,19 @@ const instance = record {
     generic: declaration_id,
     arguments: [..]compile_time_argument,
     made: declaration_id
+}
+
+/**
+ * A call that made an instance, kept while the instance is checked: the instance's
+ * name, the file and node of the call, and where the copy the instance is checked
+ * as starts in its own file.
+ */
+const instance_call = record {
+    name: string,
+    file: file_id,
+    call: node_id,
+    home: file_id,
+    first_node: node_id
 }
 
 /** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
@@ -328,6 +342,8 @@ const checker = record {
     is_runtime_checked: bool = false,
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: [..]instance = {},
+    /** The calls that made the instances being checked, the latest last. */
+    making: [..]instance_call = {},
     parameter_arguments: [..]parameter_argument = {}
 }
 
@@ -545,7 +561,8 @@ const fail (var self: checker) = (id: node_id, message: string) {
         message,
         start = place.start,
         length = place.end - place.start,
-        help = none
+        help = none,
+        trail = self.trail_of(id)
     })
 }
 
@@ -557,8 +574,49 @@ const fail_with_help (var self: checker) = (id: node_id, message: string, help: 
         message,
         start = place.start,
         length = place.end - place.start,
-        help = some(help)
+        help = some(help),
+        trail = self.trail_of(id)
     })
+}
+
+/**
+ * For an error at a node of the copy an instance is checked as: the calls that made
+ * that instance, and the instances those calls are in, the nearest first. A copy is
+ * after every node its file had, so a node of the file at or after where a copy
+ * starts is in that copy, or in one made inside it, which is later in the list.
+ */
+const trail_of (self: checker) = (id: node_id): ?string {
+    var place = self.making.len()
+
+    while (place > 0) {
+        place = place - 1
+
+        let found = self.making[place]
+
+        if (found.home != self.current or id < found.first_node) continue
+
+        var trail = "this happened"
+
+        while (true) {
+            let made_by = self.making[place]
+            let unit = self.units[made_by.file]
+            let lines = position.of(unit.tree.source)
+            let start: int = unit.tree.spans[made_by.call].start
+            let line = lines.line_of(start) + 1
+            let column = lines.columns(start) + 1
+
+            trail = trail + (if (trail == "this happened") " in " else ", in ") +
+                "{made_by.name}, made for the call at {unit.path}:{line}:{column}"
+
+            if (place == 0) break
+
+            place = place - 1
+        }
+
+        return some(trail)
+    }
+
+    none
 }
 
 /** Reports something this part of the checker does not handle, and gives no type. */
@@ -3545,7 +3603,7 @@ const check_generic_call (var self: checker) = (
         return types.unknown_type
     }
 
-    let made = self.instance_of(generic, arguments)
+    let made = self.instance_of(generic, arguments, id)
     let signature = self.resolve(self.declarations[made].declared_type)
 
     self.references[callee] = some(made)
@@ -3678,7 +3736,7 @@ const check_inferred_call (var self: checker) = (
         return types.unknown_type
     }
 
-    let made = self.instance_of(generic, arguments)
+    let made = self.instance_of(generic, arguments, id)
     let signature = self.resolve(self.declarations[made].declared_type)
 
     self.references[callee] = some(made)
@@ -3964,13 +4022,14 @@ const argument_at_compile_time (var self: checker) = (
 /** The instance of a function for a set of `const` arguments, made and checked the first time. */
 const instance_of (var self: checker) = (
     generic: declaration_id,
-    arguments: [..]compile_time_argument
+    arguments: [..]compile_time_argument,
+    call: node_id
 ): declaration_id {
     for (found in self.instances) {
         if (found.generic == generic and same_arguments(found.arguments, arguments)) return found.made
     }
 
-    self.make_instance(generic, arguments)
+    self.make_instance(generic, arguments, call)
 }
 
 /** Whether two sets of `const` arguments are the same: types by their ids, values by their bytes. */
@@ -4003,7 +4062,8 @@ const same_arguments = (first: []compile_time_argument, second: []compile_time_a
  */
 const make_instance (var self: checker) = (
     generic: declaration_id,
-    arguments: [..]compile_time_argument
+    arguments: [..]compile_time_argument,
+    call: node_id
 ): declaration_id {
     let declared = self.declarations[generic]
     let asking = self.current
@@ -4059,7 +4119,19 @@ const make_instance (var self: checker) = (
         place = place + 1
     }
 
+    // An error in the instance is reported with the call that made it.
+    self.making.push({
+        name = self.store.names.text(self.declarations[made].name),
+        file = asking,
+        call,
+        home = self.current,
+        first_node
+    })
+
     self.require(made)
+
+    let _ = self.making.pop()
+
     self.enter(asking)
 
     made
@@ -10050,5 +10122,49 @@ test "a record literal passed where a const parameter's type is inferred is a re
         messages(source),
         "the field dave is given twice\n" +
             "nothing says what type this record is\n"
+    )?
+}
+
+test "an error in an instance gives the calls that made it" {
+    let source =
+        |"
+        | const double = (const t: type, value: t): t \{
+        |     value + value
+        | \}
+        |
+        | const twice = (const t: type, value: t): t \{
+        |     double(t, value)
+        | \}
+        |
+        | const f = (): bool \{
+        |     double(bool, true)
+        | \}
+        |
+        | const g = (): rune \{
+        |     twice(rune, 'a')
+        | \}
+        |
+        | const h = (): int \{
+        |     value + 1
+        | \}
+        |"
+
+    var listed = ""
+
+    for (found in file(parse.file(source)).errors) {
+        let trail = found.trail or "no trail"
+
+        listed = listed + found.message + "\n" + trail + "\n"
+    }
+
+    std.check.equal(
+        listed,
+        "+ cannot be used on a bool\n" +
+            "this happened in double(bool), made for the call at main.ruka:10:5\n" +
+            "+ cannot be used on a rune\n" +
+            "this happened in double(rune), made for the call at main.ruka:6:5, " +
+            "in twice(rune), made for the call at main.ruka:14:5\n" +
+            "nothing here is named value\n" +
+            "no trail\n"
     )?
 }
