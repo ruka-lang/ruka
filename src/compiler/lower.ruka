@@ -140,6 +140,8 @@ const lowerer = record {
     references: [..]?declaration_id,
     /** What each `const if` and `const for` of the file being lowered was worked out to. */
     chosen: [..]check.compile_time_choice = {},
+    /** The name each `@field` of the file being lowered reads. */
+    named_fields: [..]check.named_field = {},
     /** The function being built. */
     temporaries: [..]type_id,
     blocks: [..]linear.block,
@@ -353,28 +355,43 @@ const catch_up (var self: lowerer) = (checked: []check.t) {
  * all known: reaching one is reported as something not handled.
  */
 const for_constant (var self: lowerer) = (checked: []check.t, constant: declaration_id): t {
+    let declared = self.declarations[constant]
+    let home = self.files[declared.file].tree
+
+    let value = match (home.nodes[declared.node]) {
+        declaration(written) => written.value,
+        else => return self.finished_since(self.errors.len())
+    }
+
+    self.for_expression(checked, declared.file, value, declared.declared_type, self.name_of(constant))
+}
+
+/**
+ * Lowers what working out an expression of a file needs while the program is built,
+ * as `for_constant` does a constant's value: the expression as a function named
+ * `name` that takes nothing and gives a value of type `result`, and what it reaches.
+ */
+const for_expression (var self: lowerer) = (
+    checked: []check.t,
+    file: u32,
+    value: node_id,
+    result: type_id,
+    name: string
+): t {
     self.catch_up(checked)
 
     let errors_before = self.errors.len()
-    let declared = self.declarations[constant]
     let entry: function_id = @cast(self.functions.len())
 
-    self.enter(declared.file)
-
-    let value = match (self.tree.nodes[declared.node]) {
-        declaration(written) => written.value,
-        else => return self.finished_since(errors_before)
-    }
-
-    let result = declared.declared_type
+    self.enter(file)
 
     self.begin(result)
-    self.leave(instruction.give(self.lower(value)))
-    self.homes.push(declared.file)
-    self.starts.push(self.tree.spans[declared.node].start)
+    self.leave(instruction.give(self.typed(self.lower(value), result)))
+    self.homes.push(file)
+    self.starts.push(self.tree.spans[value].start)
 
     self.functions.push({
-        name = self.name_of(constant),
+        name,
         is_test = false,
         parameter_count = 0,
         temporaries = self.temporaries,
@@ -736,6 +753,7 @@ const new_lowerer = (checked: []check.t): lowerer {
         found_types = first.found_types,
         references = first.references,
         chosen = first.chosen,
+        named_fields = first.named_fields,
         temporaries = {},
         blocks = {},
         self_holder = none,
@@ -762,6 +780,7 @@ const enter (var self: lowerer) = (id: u32) {
     self.found_types = found.found_types
     self.references = found.references
     self.chosen = found.chosen
+    self.named_fields = found.named_fields
 }
 
 /** Whether a declaration is one at the top of a file whose value is a function. */
@@ -1002,6 +1021,128 @@ const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_ra
     if (flags.len() != arguments.length) return none_skipped
 
     flags
+}
+
+/**
+ * The field named `text` of a value worked out when the program was built, when
+ * `target` names a constant that holds a record.
+ */
+const known_part (var self: lowerer) = (target: node_id, text: string): ?evaluate.value {
+    let found = match (self.tree.nodes[target]) {
+        name(literal) => self.references[target]?,
+        else => return none
+    }
+
+    // A local or a parameter is held as the program runs, whatever it was given.
+    if (self.temporary_of[found] != none or self.variable_of[found] != none) return none
+
+    let whole = self.declarations[found].value?
+    let fields = self.store.fields_of(whole.held_as)
+    let wanted = self.store.names.intern(text)
+
+    let decoded = match (evaluate.decode(self.store, whole)?) {
+        parts(each) => each,
+        else => return none
+    }
+
+    for (index in 0..fields.len()) {
+        if (fields[index].name == wanted and index < decoded.len()) {
+            return some(evaluate.encode(self.store, fields[index].field_type, decoded[index]))
+        }
+    }
+
+    none
+}
+
+/**
+ * A value worked out when the program was built, as an operand: a number, a bool
+ * or a rune in place, and anything else read from a data block of its own.
+ */
+const value_operand (var self: lowerer) = (id: node_id, known: evaluate.value): operand {
+    if (some(given) = evaluate.operand_of(self.store, known)) {
+        if (self.is_float(known.held_as)) return self.copied(given, known.held_as)
+
+        return given
+    }
+
+    if (not self.can_copy(known.held_as)) return self.not_handled(id)
+
+    let number: u32 = @cast(self.data.len())
+
+    self.data.push({bytes = known.bytes, pointers = known.pointers})
+
+    let target = self.new_temporary(known.held_as)
+
+    self.add(instruction.constant_data({target, data = number}))
+
+    self.fresh_copy(operand.held(target), known.held_as)
+}
+
+/**
+ * Lowers a name written through a type that is not a declaration: a value the
+ * prelude's type declares, as `u8.max`, or a tag written through its variant.
+ */
+const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text: string): operand {
+    match (check.prelude_associated(self.store, owner, text)) {
+        some(found) => match (found) {
+            of_value(known) => {
+                let given = evaluate.operand_of(self.store, known) or return self.not_handled(id)
+
+                if (self.is_float(known.held_as)) return self.copied(given, known.held_as)
+
+                given
+            },
+            else => self.not_handled(id)
+        },
+        none => self.lower_bare_tag(id)
+    }
+}
+
+/**
+ * Lowers `@field(value, name)`: the field of a record the checker found the name
+ * of, or a value a type declares.
+ */
+const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_range): operand {
+    var text: ?string = none
+
+    for (found in self.named_fields) {
+        if (found.node == id) {
+            text = some(found.name)
+        }
+    }
+
+    let name = text or return self.not_handled(id)
+    let given = self.tree.children(arguments)
+
+    let target = match (self.tree.nodes[given[0]]) {
+        argument(parts) => parts.value,
+        else => given[0]
+    }
+
+    let owner = self.node_types[target]
+
+    match (self.store.kind_of(owner)) {
+        meta(inner) => return self.lower_type_member(id, inner, name),
+        record_of(place) => {},
+        else => return self.not_handled(id)
+    }
+
+    let wanted = self.store.names.intern(name)
+    let fields = self.store.fields_of(owner)
+    var place: ?u32 = none
+
+    for (index in 0..fields.len()) {
+        if (fields[index].name == wanted) {
+            place = some(@cast(index))
+        }
+    }
+
+    let found_place = place or return self.not_handled(id)
+    let made = self.new_temporary(self.found_types[id])
+
+    self.read_field(made, self.lower(target), owner, found_place)
+
+    operand.held(made)
 }
 
 /**
@@ -3540,6 +3681,11 @@ const lower_method_value (var self: lowerer) = (
 const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: token_id): operand {
     let owner = self.behind(self.node_types[target])
 
+    // A field of a value worked out when the program was built is that part alone.
+    if (some(part) = self.known_part(target, self.tree.token_text(name))) {
+        return self.value_operand(id, part)
+    }
+
     // A method that is read and not called is a function that keeps the value.
     if (some(found) = self.references[id]) {
         if (some(place) = self.member_of[found]) {
@@ -3576,7 +3722,7 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
         // A constant that belongs to a type, or a tag written through its type.
         meta(inner) => match (self.references[id]) {
             some(found) => return self.lower_constant(id, found),
-            none => return self.lower_bare_tag(id)
+            none => return self.lower_type_member(id, inner, self.tree.token_text(name))
         },
         // What a pointer points at is read from the address it holds.
         pointer(held) => {
@@ -4178,6 +4324,7 @@ const lower_call (var self: lowerer) = (
 
             if (text == "@cast") return self.lower_cast(id, arguments)
             if (text == "@ref") return self.lower_reference(id, arguments)
+            if (text == "@field") return self.lower_named_field(id, arguments)
             if (text == "@fill") return self.lower_fill(id, arguments)
             if (text == "@panic") return self.lower_panic(id, arguments)
 
@@ -5554,18 +5701,16 @@ test "a record is a temporary whose fields are read and set" {
             "    set_field t1, x, t2\n" +
             "    set_field t1, y, 100\n" +
             "    t3 = copy t1\n" +
-            "    t5 = data 0\n" +
-            "    t4 = field t5, x\n" +
-            "    set_field t3, x, t4\n" +
-            "    set_field t6, from, t3\n" +
-            "    set_field t6, to, t0\n" +
-            "    t7 = copy t6\n" +
-            "    t8 = field t7, to\n" +
-            "    set_field t8, y, 1\n" +
-            "    set_field t7, to, t8\n" +
-            "    t10 = field t7, to\n" +
-            "    t9 = field t10, y\n" +
-            "    return t9"
+            "    set_field t3, x, 0\n" +
+            "    set_field t4, from, t3\n" +
+            "    set_field t4, to, t0\n" +
+            "    t5 = copy t4\n" +
+            "    t6 = field t5, to\n" +
+            "    set_field t6, y, 1\n" +
+            "    set_field t5, to, t6\n" +
+            "    t8 = field t5, to\n" +
+            "    t7 = field t8, y\n" +
+            "    return t7"
     )?
 }
 
@@ -7457,13 +7602,13 @@ test "a value worked out when the program is built is read from the program's da
         made.program.print_function(@cast(made.program.functions.len() - 1)),
         "function read(): string\n" +
             "block0:\n" +
-            "    t1 = data 0\n" +
-            "    t0 = field t1, label\n" +
+            "    t0 = data 0\n" +
             "    return t0"
     )?
 
+    // Only the field read is in the data, and the pointer in it is its first word.
     std.check.equal(made.program.data.len(), 1)?
-    std.check.equal(made.program.data[0].pointers, {8})?
+    std.check.equal(made.program.data[0].pointers, {0})?
 }
 
 test "a variable of a file is set to the value it was worked out to when the program was built" {

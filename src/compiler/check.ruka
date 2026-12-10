@@ -163,6 +163,12 @@ const compile_time_choice = record {
     branches: [..]node_id
 }
 
+/** The name an `@field` reads, which is known when the program is built, by its node. */
+const named_field = record {
+    node: node_id,
+    name: string
+}
+
 /** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
 const parameter_argument = record {
     file: file_id,
@@ -258,6 +264,8 @@ const t = record {
     captures: [..]capture,
     /** What each `const if` and `const for` of the file was worked out to. */
     chosen: [..]compile_time_choice = {},
+    /** The name each `@field` of the file reads, by its node. */
+    named_fields: [..]named_field = {},
     errors: [..]error.t
 }
 
@@ -278,6 +286,7 @@ const unit = record {
      */
     items: [..]node_id = {},
     chosen: [..]compile_time_choice = {},
+    named_fields: [..]named_field = {},
     errors: [..]error.t
 }
 
@@ -336,6 +345,7 @@ const checker = record {
     compile_time_loop_at: int = -1,
     /** What each `const if` and `const for` of the file being checked was worked out to. */
     chosen: [..]compile_time_choice = {},
+    named_fields: [..]named_field = {},
     /**
      * Whether what is being checked is deferred code, outside any function written
      * in it. The loops counted are then only those of the deferred code.
@@ -365,6 +375,8 @@ const checker = record {
     lowering: ?lower.lowerer = none,
     /** Whether the runtime's declarations were checked for compile-time code to run. */
     is_runtime_checked: bool = false,
+    /** The variant `@type_info` gives, made the first time it is needed. */
+    type_info: ?type_id = none,
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: [..]instance = {},
     /** The calls that made the instances being checked, the latest last. */
@@ -428,6 +440,7 @@ const enter (var self: checker) = (id: file_id) {
     self.tests = found.tests
     self.unattached = found.unattached
     self.chosen = found.chosen
+    self.named_fields = found.named_fields
     self.errors = found.errors
 }
 
@@ -484,6 +497,7 @@ const new_checker = (files: []load.source_file): checker {
         members = {},
         unattached = first.unattached,
         chosen = first.chosen,
+        named_fields = first.named_fields,
         self_type = none,
         self_is_mutable = false,
         loop_depth = 0,
@@ -527,6 +541,7 @@ const finish (var self: checker) = (): [..]t {
             members = self.members,
             captures = self.captures,
             chosen = found.chosen,
+            named_fields = found.named_fields,
             errors = found.errors
         })
     }
@@ -694,6 +709,7 @@ const check_compile_if (var self: checker) = (id: node_id, first: node_id, wante
 
     var current = first
     var taken: ?node_id = none
+    var taken_depth = self.visible.len()
 
     while (true) {
         let parts = match (self.tree.nodes[current]) {
@@ -701,16 +717,26 @@ const check_compile_if (var self: checker) = (id: node_id, first: node_id, wante
             else => return self.not_handled(current)
         }
 
+        let depth = self.visible.len()
+
         let holds = match (self.known_condition(parts.condition)) {
             some(found) => found,
-            none => return types.unknown_type
+            none => {
+                self.leave(depth)
+
+                return types.unknown_type
+            }
         }
 
         if (holds) {
             taken = some(parts.then)
+            taken_depth = depth
 
             break
         }
+
+        // The names a pattern gives are in scope in its own branch only.
+        self.leave(depth)
 
         let other = parts.otherwise or break
 
@@ -732,7 +758,11 @@ const check_compile_if (var self: checker) = (id: node_id, first: node_id, wante
         some(branch) => {
             branches.push(branch)
 
-            self.check(branch, if (parts_otherwise_of(self.tree, first)) wanted else expectation.discarded)
+            let made = self.check(branch, if (parts_otherwise_of(self.tree, first)) wanted else expectation.discarded)
+
+            self.leave(taken_depth)
+
+            made
         },
         none => types.void_type
     }
@@ -852,8 +882,8 @@ const known_items (var self: checker) = (iterable: node_id): ?[..]compile_time_a
 
             let from = parts.from or return self.not_known(iterable, "for")
             let to = parts.to or return self.not_known(iterable, "for")
-            let low = self.fold(from) or return self.not_known(from, "for")
-            var high = self.fold(to) or return self.not_known(to, "for")
+            let low = self.known_whole(from) or return self.not_known(from, "for")
+            var high = self.known_whole(to) or return self.not_known(to, "for")
 
             if (parts.is_inclusive) {
                 high = high + 1
@@ -884,7 +914,37 @@ const known_items (var self: checker) = (iterable: node_id): ?[..]compile_time_a
         else => {
             self.check(iterable, expectation.anything)
 
-            self.not_known(iterable, "for")
+            let whole = self.known_value_of(iterable) or return self.not_known(iterable, "for")
+
+            let element = match (self.store.kind_of(self.resolve(whole.held_as))) {
+                dynamic_array(inner) => inner,
+                view(inner) => inner,
+                fixed_array(parts) => parts.element,
+                else => return self.not_known(iterable, "for")
+            }
+
+            let each = match (evaluate.decode(self.store, whole)) {
+                some(found) => match (found) {
+                    items(listed) => listed,
+                    else => return self.not_known(iterable, "for")
+                },
+                none => return self.not_known(iterable, "for")
+            }
+
+            for (one in each) {
+                let item = evaluate.encode(self.store, element, one)
+
+                if (element == types.type_type) {
+                    match (one) {
+                        whole(number) => items.push(compile_time_argument.of_type(@cast(number))),
+                        else => {}
+                    }
+                } else {
+                    items.push(compile_time_argument.of_value(item))
+                }
+            }
+
+            some(items)
         }
     }
 }
@@ -926,6 +986,17 @@ const unknown_name (self: checker) = (id: node_id): ?string {
                 else => some(self.text_of(literal))
             }
         },
+        field(parts) => match (self.store.kind_of(self.resolve(self.node_types[parts.target]))) {
+            meta(inner) => none,
+            else => self.unknown_name(parts.target)
+        },
+        call(parts) => {
+            for (argument in self.tree.children(parts.arguments)) {
+                if (some(found) = self.unknown_name(self.argument_value(argument))) return some(found)
+            }
+
+            none
+        },
         unary(parts) => self.unknown_name(parts.operand),
         binary(parts) => {
             if (some(found) = self.unknown_name(parts.left)) return some(found)
@@ -953,11 +1024,7 @@ const unknown_name (self: checker) = (id: node_id): ?string {
 const known_condition (var self: checker) = (id: node_id): ?bool {
     let value = match (self.tree.nodes[id]) {
         condition(parts) => {
-            if (parts.pattern != none) {
-                self.not_handled(id)
-
-                return none
-            }
+            if (some(pattern) = parts.pattern) return self.known_match(id, pattern, parts.value)
 
             parts.value
         },
@@ -966,13 +1033,584 @@ const known_condition (var self: checker) = (id: node_id): ?bool {
 
     self.node_types[id] = types.bool_type
 
-    match (self.known_bool(value)) {
-        some(found) => some(found),
-        none => {
-            let _ = self.not_known(value, "if")
+    let errors_before = self.errors.len()
+
+    if (some(found) = self.known_bool(value)) return some(found)
+
+    // What the checker cannot follow, such as a call, is run.
+    if (self.errors.len() == errors_before) {
+        if (some(found) = self.run_value(value, types.bool_type)) {
+            if (found.bytes.len() > 0) return some(found.bytes[0] != 0)
+        }
+    }
+
+    if (self.errors.len() == errors_before) {
+        let _ = self.not_known(value, "if")
+    }
+
+    none
+}
+
+/**
+ * Works out whether the value of a pattern condition of a `const if` matches its
+ * pattern, a tag and what it holds, as `record_info(info) = @type_info(t)`. A name
+ * the pattern gives what the tag holds is a constant that holds it, in the branch
+ * the condition leads to.
+ */
+const known_match (var self: checker) = (id: node_id, pattern: node_id, value: node_id): ?bool {
+    let subject_type = self.resolve(self.check(value, expectation.anything))
+
+    self.check_pattern(pattern, subject_type, false, false)
+    self.node_types[id] = types.bool_type
+
+    let errors_before = self.errors.len()
+
+    let found = match (self.known_value_of(value)) {
+        some(known) => known,
+        none => match (self.run_value(value, subject_type)) {
+            some(known) => known,
+            none => {
+                if (self.errors.len() == errors_before) {
+                    let _ = self.not_known(value, "if")
+                }
+
+                return none
+            }
+        }
+    }
+
+    let decoded = evaluate.decode(self.store, found) or return self.not_handled_known(value)
+
+    let parts = match (self.tree.nodes[pattern]) {
+        tag_pattern(written) => written,
+        else => return self.not_handled_known(pattern)
+    }
+
+    let shape = match (decoded) {
+        tagged(held) => held,
+        else => return self.not_handled_known(pattern)
+    }
+
+    let tag_text = self.text_of(parts.path.first + (parts.path.names - 1) * 2)
+    let names = self.tag_names_of(subject_type)
+
+    if (shape.tag >= names.len() or names[shape.tag] != tag_text) return some(false)
+
+    if (some(inner) = parts.payload) {
+        let bound = match (self.references[inner]) {
+            some(made) => made,
+            none => return some(true)
+        }
+
+        let held = shape.payload or return some(true)
+        let payload_type = self.payload_type_of(subject_type, shape.tag)
+
+        self.declarations[bound].value = some(evaluate.encode(self.store, payload_type, held))
+    }
+
+    some(true)
+}
+
+/** Reports what a `const if` cannot work out yet, and gives `none`. */
+const not_handled_known (var self: checker) = (id: node_id): ?bool {
+    self.not_handled(id)
+
+    none
+}
+
+/** The names of the tags of a variant, an option or a result, in the order they are numbered. */
+const tag_names_of (self: checker) = (owner: type_id): [..]string {
+    var names: [..]string = {}
+
+    match (self.store.kind_of(self.resolve(owner))) {
+        option(inner) => {
+            names.push("none")
+            names.push("some")
+        },
+        result(parts) => {
+            names.push("ok")
+            names.push("err")
+        },
+        variant_of(place) => {
+            for (one in self.store.tags_of(self.resolve(owner))) names.push(self.store.names.text(one.name))
+        },
+        else => {}
+    }
+
+    names
+}
+
+/** What the tag at `place` of a variant, an option or a result holds. */
+const payload_type_of (self: checker) = (owner: type_id, place: u32): type_id {
+    match (self.store.kind_of(self.resolve(owner))) {
+        option(inner) => if (place == 1) inner else types.void_type,
+        result(parts) => if (place == 0) parts.value else parts.error,
+        variant_of(number) => self.store.tags_of(self.resolve(owner))[place].payload,
+        else => types.unknown_type
+    }
+}
+
+/**
+ * The value an expression is when the program is built, as the checker can tell
+ * without running it: a constant, a part of one, a value a type of the prelude
+ * declares, or what `@type_info` gives.
+ */
+const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
+    match (self.tree.nodes[id]) {
+        name(literal) => {
+            let found = self.references[id]?
+
+            if (some(known) = self.declarations[found].value) return some(known)
+
+            let number = self.declarations[found].folded?
+
+            some(evaluate.from_whole(self.store, self.settled(self.node_types[id]), number))
+        },
+        field(parts) => {
+            if (some(known) = self.associated_value(parts.target, self.text_of(parts.name))) return some(known)
+
+            let whole = self.known_value_of(parts.target)?
+            let fields = self.store.fields_of(whole.held_as)
+            let wanted = self.store.names.intern(self.text_of(parts.name))
+
+            let decoded = match (evaluate.decode(self.store, whole)?) {
+                parts(each) => each,
+                else => return none
+            }
+
+            for (index in 0..fields.len()) {
+                if (fields[index].name == wanted and index < decoded.len()) {
+                    return some(evaluate.encode(self.store, fields[index].field_type, decoded[index]))
+                }
+            }
 
             none
+        },
+        call(parts) => {
+            let literal = match (self.tree.nodes[parts.callee]) {
+                prelude_name(found) => found,
+                else => return none
+            }
+
+            if (self.text_of(literal) != "@type_info") return none
+
+            let given = self.tree.children(parts.arguments)
+
+            if (given.len() != 1) return none
+
+            let described = match (self.store.kind_of(self.resolve(self.node_types[self.argument_value(given[0])]))) {
+                meta(inner) => self.settled(inner),
+                else => return none
+            }
+
+            // The types are made first, so that the table given to `encode` has them.
+            let info_type = self.type_info_type()
+            let info = self.type_info_of(described)
+
+            some(evaluate.encode(self.store, info_type, info))
+        },
+        else => none
+    }
+}
+
+/**
+ * The variant `@type_info` gives, with the records it holds, made the first time
+ * it is needed:
+ *
+ *     const type_info = variant \{
+ *         record_info: record \{ name: ?string, fields: [..]field_info, declarations: [..]declaration_info \},
+ *         variant_info: record \{ name: ?string, backing: ?type, tags: [..]tag_info, declarations: [..]declaration_info \}
+ *     \}
+ *
+ *     const field_info = record \{ name: string, value: type, is_private: bool, has_default: bool \}
+ *     const tag_info = record \{ name: string, holds: ?type, number: ?i64 \}
+ *     const declaration_info = record \{ name: string, value: type, takes_self: bool \}
+ */
+const type_info_type (var self: checker) = (): type_id {
+    if (some(made) = self.type_info) return made
+
+    let optional_text = self.store.add(type_kind.option(types.string_type))
+    let optional_type = self.store.add(type_kind.option(types.type_type))
+    let optional_number = self.store.add(type_kind.option(self.store.integer(64, true)))
+
+    let field_info = self.prelude_record("field_info", {
+        self.prelude_field("name", types.string_type),
+        self.prelude_field("value", types.type_type),
+        self.prelude_field("is_private", types.bool_type),
+        self.prelude_field("has_default", types.bool_type)
+    })
+
+    let tag_info = self.prelude_record("tag_info", {
+        self.prelude_field("name", types.string_type),
+        self.prelude_field("holds", optional_type),
+        self.prelude_field("number", optional_number)
+    })
+
+    let declaration_info = self.prelude_record("declaration_info", {
+        self.prelude_field("name", types.string_type),
+        self.prelude_field("value", types.type_type),
+        self.prelude_field("takes_self", types.bool_type)
+    })
+
+    let declarations = self.store.add(type_kind.dynamic_array(declaration_info))
+
+    let record_shape = self.store.inline_record({
+        self.prelude_field("name", optional_text),
+        self.prelude_field("fields", self.store.add(type_kind.dynamic_array(field_info))),
+        self.prelude_field("declarations", declarations)
+    })
+
+    let variant_shape = self.store.inline_record({
+        self.prelude_field("name", optional_text),
+        self.prelude_field("backing", optional_type),
+        self.prelude_field("tags", self.store.add(type_kind.dynamic_array(tag_info))),
+        self.prelude_field("declarations", declarations)
+    })
+
+    let made = self.store.new_variant(self.store.names.intern("type_info"))
+
+    self.store.set_tags(made, {
+        {name = self.store.names.intern("record_info"), payload = record_shape},
+        {name = self.store.names.intern("variant_info"), payload = variant_shape}
+    }, none)
+
+    self.type_info = some(made)
+
+    made
+}
+
+/** A record of the prelude with these fields. */
+const prelude_record (var self: checker) = (name: string, fields: [..]types.field): type_id {
+    let made = self.store.new_record(self.store.names.intern(name))
+
+    self.store.set_fields(made, fields)
+
+    made
+}
+
+/** A field of a record of the prelude, which has no default. */
+const prelude_field (var self: checker) = (name: string, field_type: type_id): types.field {
+    {name = self.store.names.intern(name), field_type, is_private = false, initial = none, home = 0}
+}
+
+/**
+ * What `@type_info` gives for a type, as its parts. Every type is a record or a
+ * variant: the prelude's types are as the reference shows them, and what they hold
+ * inside is not listed. A private field or declaration is listed only in its own file.
+ */
+const type_info_of (var self: checker) = (described: type_id): evaluate.known {
+    let owner = self.resolve(described)
+    let printed = self.store.print(owner)
+
+    let is_inline = match (self.store.kind_of(owner)) {
+        record_of(place) => self.store.records[place].name == none,
+        variant_of(place) => self.store.variants[place].name == none,
+        else => false
+    }
+
+    let name = if (is_inline) absent() else present(evaluate.known.text(printed))
+    let declarations = self.declarations_info(owner)
+
+    match (self.store.kind_of(owner)) {
+        record_of(place) => {
+            var fields: [..]evaluate.known = {}
+
+            for (one in self.store.fields_of(owner)) {
+                if (self.is_hidden_field(owner, one.is_private)) continue
+
+                fields.push(evaluate.known.parts({
+                    evaluate.known.text(self.store.names.text(one.name)),
+                    evaluate.known.whole(@cast(one.field_type)),
+                    flag(one.is_private),
+                    flag(one.initial != none)
+                }))
+            }
+
+            record_info(name, fields, declarations)
+        },
+        variant_of(place) => {
+            let backing = match (self.store.variants[place].backing) {
+                some(found) => present(evaluate.known.whole(@cast(found))),
+                none => absent()
+            }
+
+            var tags: [..]evaluate.known = {}
+
+            for (one in self.store.tags_of(owner)) {
+                let number = if (self.store.variants[place].backing != none) present(evaluate.known.whole(one.value)) else absent()
+
+                tags.push(tag_info(self.store.names.text(one.name), one.payload, number))
+            }
+
+            variant_info(name, backing, tags, declarations)
+        },
+        option(inner) => variant_info(name, absent(), {
+            tag_info("none", types.void_type, absent()),
+            tag_info("some", inner, absent())
+        }, declarations),
+        result(parts) => variant_info(name, absent(), {
+            tag_info("ok", parts.value, absent()),
+            tag_info("err", parts.error, absent())
+        }, declarations),
+        type_kind.boolean => {
+            let backing = present(evaluate.known.whole(@cast(self.store.integer(1, false))))
+
+            variant_info(name, backing, {
+                tag_info("false", types.void_type, present(evaluate.known.whole(0))),
+                tag_info("true", types.void_type, present(evaluate.known.whole(1)))
+            }, declarations)
+        },
+        type_kind.no_return => variant_info(name, absent(), {}, declarations),
+        else => record_info(name, {}, declarations)
+    }
+}
+
+/**
+ * The declarations of a type, as `type_info` lists them: its methods, associated
+ * functions and associated values, or those the prelude declares on its types.
+ */
+const declarations_info (var self: checker) = (owner: type_id): [..]evaluate.known {
+    var listed: [..]evaluate.known = {}
+
+    for (found in self.members) {
+        if (found.owner != owner) continue
+
+        let declared = self.declarations[found.declaration]
+
+        if (declared.is_private and declared.file != self.current) continue
+
+        listed.push(evaluate.known.parts({
+            evaluate.known.text(self.store.names.text(found.name)),
+            evaluate.known.whole(@cast(self.settled(declared.declared_type))),
+            flag(found.takes_self)
+        }))
+    }
+
+    let names: [..]string = match (self.store.kind_of(owner)) {
+        integer(parts) => [..]string {"bits", "is_signed", "min", "max"},
+        floating(bits) => [..]string {"bits"},
+        dynamic_array(element) => [..]string {"item"},
+        view(element) => [..]string {"item"},
+        fixed_array(parts) => [..]string {"item", "length"},
+        reference(held) => [..]string {"value"},
+        function(parts) => [..]string {"result"},
+        else => [..]string {}
+    }
+
+    for (text in names) {
+        let value_type = match (prelude_associated(self.store, owner, text)) {
+            some(found) => match (found) {
+                of_type(inner) => types.type_type,
+                of_value(known) => known.held_as
+            },
+            none => continue
         }
+
+        listed.push(evaluate.known.parts({
+            evaluate.known.text(text),
+            evaluate.known.whole(@cast(value_type)),
+            flag(false)
+        }))
+    }
+
+    listed
+}
+
+/** `none`, as an option of the known values `type_info` holds. */
+const absent = (): evaluate.known {
+    evaluate.known.tagged({tag = 0, payload = none})
+}
+
+/** `some(value)`, as an option of the known values `type_info` holds. */
+const present = (held: evaluate.known): evaluate.known {
+    evaluate.known.tagged({tag = 1, payload = some(held)})
+}
+
+/** A bool, as a known value. */
+const flag = (is_set: bool): evaluate.known {
+    evaluate.known.whole(if (is_set) 1 else 0)
+}
+
+/** The `record_info` tag of `type_info`. */
+const record_info = (name: evaluate.known, fields: [..]evaluate.known, declarations: [..]evaluate.known): evaluate.known {
+    evaluate.known.tagged({
+        tag = 0,
+        payload = some(evaluate.known.parts({name, evaluate.known.items(fields), evaluate.known.items(declarations)}))
+    })
+}
+
+/** The `variant_info` tag of `type_info`. */
+const variant_info = (
+    name: evaluate.known,
+    backing: evaluate.known,
+    tags: [..]evaluate.known,
+    declarations: [..]evaluate.known
+): evaluate.known {
+    evaluate.known.tagged({
+        tag = 1,
+        payload = some(evaluate.known.parts({
+            name,
+            backing,
+            evaluate.known.items(tags),
+            evaluate.known.items(declarations)
+        }))
+    })
+}
+
+/** One `tag_info`, of a tag that holds `payload`, which is nothing for `void`. */
+const tag_info = (name: string, payload: type_id, number: evaluate.known): evaluate.known {
+    let holds = if (payload == types.void_type) absent() else present(evaluate.known.whole(@cast(payload)))
+
+    evaluate.known.parts({evaluate.known.text(name), holds, number})
+}
+
+/**
+ * Runs an expression of the file being checked, whose types are known, to work out
+ * its value as one of type `held_as`. A run that fails is reported; one that cannot
+ * be made, as one that reads a local, gives `none` and nothing is reported.
+ */
+const run_value (var self: checker) = (id: node_id, held_as: type_id): ?evaluate.value {
+    self.settle_subtree(id)
+    self.require_runtime()
+
+    let checked = self.checked_so_far()
+
+    var lowering = match (self.lowering) {
+        some(found) => found,
+        none => lower.new_lowerer(checked)
+    }
+
+    let found_out = evaluate.expression(var lowering, checked, self.current, id, self.settled(held_as), evaluate.step_limit)
+
+    self.lowering = some(lowering)
+
+    match (found_out) {
+        worked_out(found) => some(found),
+        failed(stopped) => {
+            var place = ""
+
+            for (index in 0..stopped.calls.len()) {
+                if (index == 0) continue
+
+                let link = if (index == 1) " in " else ", called from "
+
+                place = place + link + stopped.calls[index]
+            }
+
+            self.fail_with_help(id, stopped.message, "this happened{place}, as this was worked out while the program was built")
+
+            none
+        },
+        evaluate.outcome.left_out => none
+    }
+}
+
+/**
+ * Settles in place the types of an expression's nodes, which come just before it,
+ * as the parser and a copy add them, and are within its stretch of source.
+ */
+const settle_subtree (var self: checker) = (id: node_id) {
+    let whole = self.tree.spans[id]
+    var node = id
+
+    while (true) {
+        let place = self.tree.spans[node]
+
+        if (place.start < whole.start or place.end > whole.end) break
+
+        self.node_types[node] = self.settled(self.node_types[node])
+        self.found_types[node] = self.settled(self.found_types[node])
+
+        if (node == 0) break
+
+        node = node - 1
+    }
+}
+
+/**
+ * The whole number an expression is when the program is built: one `fold` follows,
+ * or one worked out by running it. Gives `none` when it is not known.
+ */
+const known_whole (var self: checker) = (id: node_id): ?i64 {
+    self.check(id, expectation.anything)
+
+    if (some(found) = self.fold(id)) return some(found)
+
+    let found = self.run_value(id, self.node_types[id])?
+
+    evaluate.whole_of(self.store, found)
+}
+
+/**
+ * The value a type's associated value named `text` is, for a target that is a type
+ * of the prelude and a name it declares that is a value, as `u8.max` is.
+ */
+const associated_value (self: checker) = (target: node_id, text: string): ?evaluate.value {
+    let owner = match (self.store.kind_of(self.resolve(self.node_types[target]))) {
+        meta(inner) => self.resolve(inner),
+        else => return none
+    }
+
+    match (prelude_associated(self.store, owner, text)?) {
+        of_value(found) => some(found),
+        else => none
+    }
+}
+
+/**
+ * The values a type of the prelude declares, as `i32.bits`, `u8.max` or
+ * `[..]t.item`: its parameters and properties, each a type or a value.
+ */
+const prelude_associated = (store: types.t, owner: type_id, text: string): ?compile_time_argument {
+    match (store.kind_of(owner)) {
+        integer(parts) => {
+            let bits: i64 = @cast(parts.bits)
+
+            match (text) {
+                "bits" => some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, bits))),
+                "is_signed" => {
+                    let flag = if (parts.is_signed) 1 else 0
+
+                    some(compile_time_argument.of_value(evaluate.from_whole(store, types.bool_type, flag)))
+                },
+                "min" => {
+                    let lowest: i64 = if (not parts.is_signed) 0 else if (bits == 64) lowest_whole else 0 - (1 << (bits - 1))
+
+                    some(compile_time_argument.of_value(evaluate.from_whole(store, owner, lowest)))
+                },
+                "max" => {
+                    // The highest u64 is all ones, which is -1 as an `i64`.
+                    let highest: i64 =
+                        if (parts.is_signed) (if (bits == 64) highest_whole else (1 << (bits - 1)) - 1)
+                        else if (bits == 64) -1
+                        else (1 << bits) - 1
+
+                    some(compile_time_argument.of_value(evaluate.from_whole(store, owner, highest)))
+                },
+                else => none
+            }
+        },
+        floating(bits) => {
+            if (text != "bits") return none
+
+            let width: i64 = @cast(bits)
+
+            some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, width)))
+        },
+        dynamic_array(element) => if (text == "item") some(compile_time_argument.of_type(element)) else none,
+        view(element) => if (text == "item") some(compile_time_argument.of_type(element)) else none,
+        fixed_array(parts) => match (text) {
+            "item" => some(compile_time_argument.of_type(parts.element)),
+            "length" => {
+                let length: i64 = @cast(parts.length)
+
+                some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, length)))
+            },
+            else => none
+        },
+        reference(held) => if (text == "value") some(compile_time_argument.of_type(held)) else none,
+        function(parts) => if (text == "result") some(compile_time_argument.of_type(parts.result)) else none,
+        else => none
     }
 }
 
@@ -998,6 +1636,15 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
 
             some(known.bytes[0] != 0)
         },
+        field(parts) => {
+            self.check(id, expectation.exactly(types.bool_type))
+
+            let known = self.associated_value(parts.target, self.text_of(parts.name))?
+
+            if (known.held_as != types.bool_type or known.bytes.len() == 0) return none
+
+            some(known.bytes[0] != 0)
+        },
         unary(parts) => {
             if (self.text_of(parts.operator) != "not") {
                 self.check(id, expectation.exactly(types.bool_type))
@@ -1008,6 +1655,7 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
             let inner = self.known_bool(parts.operand)?
 
             self.node_types[id] = types.bool_type
+            self.found_types[id] = types.bool_type
 
             some(not inner)
         },
@@ -1019,6 +1667,7 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
                 let right = self.known_bool(parts.right)
 
                 self.node_types[id] = types.bool_type
+                self.found_types[id] = types.bool_type
 
                 let first = left?
                 let second = right?
@@ -1040,6 +1689,7 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
             let right_type = self.resolve(self.check(parts.right, expectation.anything))
 
             self.node_types[id] = types.bool_type
+            self.found_types[id] = types.bool_type
 
             // Two types are compared by whether they are the same type.
             match (self.store.kind_of(left_type)) {
@@ -2360,6 +3010,7 @@ const checked_so_far (self: checker) = (): [..]t {
             members = self.members,
             captures = self.captures,
             chosen = found.chosen,
+            named_fields = found.named_fields,
             errors = found.errors
         })
     }
@@ -3537,6 +4188,21 @@ const check_prelude_call (var self: checker) = (
 
     if (name == "@cast") return self.check_cast(id, given, wanted)
     if (name == "@ref") return self.check_reference(id, given, wanted)
+    if (name == "@field") return self.check_named_field(id, given)
+
+    if (name == "@type_info") {
+        let value = self.one_value(id, "@type_info", given) or return types.unknown_type
+
+        self.type_of_value(value)
+
+        return self.type_info_type()
+    }
+
+    if (name == "@type_of") {
+        let value = self.one_value(id, "@type_of", given) or return types.unknown_type
+
+        return self.store.add(type_kind.meta(self.settled(self.check(value, expectation.anything))))
+    }
     if (name == "@fill") return self.check_fill(id, given, wanted)
     if (name == "@import") return self.check_import(id, arguments)
     if (name == "@size_of" or name == "@align_of") return self.check_size(id, name, given)
@@ -3550,6 +4216,46 @@ const check_prelude_call (var self: checker) = (
     }
 
     self.not_handled(id)
+}
+
+/**
+ * Checks `@field(value, name)`, a field of a value or an associated value of a type
+ * read by a name that is known when the program is built.
+ */
+const check_named_field (var self: checker) = (id: node_id, given: []node_id): type_id {
+    if (given.len() != 2) {
+        self.fail(id, "@field takes a value and the name of one of its fields")
+
+        return types.unknown_type
+    }
+
+    let target = self.argument_value(given[0])
+    let name_node = self.argument_value(given[1])
+
+    self.check(name_node, expectation.exactly(types.string_type))
+
+    let errors_before = self.errors.len()
+    let known = match (self.known_value_of(name_node)) {
+        some(found) => some(found),
+        none => self.run_value(name_node, types.string_type)
+    }
+
+    let text = match (known) {
+        some(found) => evaluate.text_of_value(found),
+        none => {
+            if (self.errors.len() == errors_before) {
+                self.fail(name_node, "the name given to @field must be known when the program is built")
+            }
+
+            self.check(target, expectation.anything)
+
+            return types.unknown_type
+        }
+    }
+
+    self.named_fields.push({node = id, name = text})
+
+    self.check_field_named(id, target, text)
 }
 
 /** The value of an argument, which is the node inside it. */
@@ -4536,7 +5242,13 @@ const argument_at_compile_time (var self: checker) = (
         else => {}
     }
 
-    self.fail(value, "the argument for {name} must be known when the program is built")
+    let errors_before = self.errors.len()
+
+    if (some(found) = self.run_value(value, held_as)) return some(compile_time_argument.of_value(found))
+
+    if (self.errors.len() == errors_before) {
+        self.fail(value, "the argument for {name} must be known when the program is built")
+    }
 
     none
 }
@@ -5266,6 +5978,12 @@ const built_type (var self: checker) = (
 
             if (text == "@uint" or text == "@int") {
                 return self.sized_integer(id, text, self.tree.children(arguments))
+            }
+
+            if (text == "@type_of") {
+                let value = self.one_value(id, "@type_of", self.tree.children(arguments)) or return types.unknown_type
+
+                return self.settled(self.check(value, expectation.anything))
             }
 
             return self.not_handled(id)
@@ -6031,6 +6749,7 @@ const fold (self: checker) = (id: node_id): ?i64 {
 
             evaluate.whole_of(self.store, self.declarations[found].value?)
         },
+        field(parts) => evaluate.whole_of(self.store, self.associated_value(parts.target, self.text_of(parts.name))?),
         unary(parts) => {
             if (self.text_of(parts.operator) != "-") return none
 
@@ -7025,8 +7744,12 @@ const check_assignment (var self: checker) = (target: node_id, value: node_id): 
 
 /** Checks `target.name`: a field, a method, or something named through its type. */
 const check_field (var self: checker) = (id: node_id, target: node_id, name: token_id): type_id {
+    self.check_field_named(id, target, self.text_of(name))
+}
+
+/** Checks a field, or a member, of a value or a type, by its name. */
+const check_field_named (var self: checker) = (id: node_id, target: node_id, text: string): type_id {
     var target_type = self.resolve(self.check(target, expectation.anything))
-    let text = self.text_of(name)
     let field_name = self.store.names.intern(text)
 
     // A number that was written, with nothing yet to say its type, takes its
@@ -7169,6 +7892,13 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
         return self.store.function(parameters, shape.result)
     }
 
+    if (some(found) = prelude_associated(self.store, owner, text)) {
+        return match (found) {
+            of_type(inner) => self.store.add(type_kind.meta(inner)),
+            of_value(known) => known.held_as
+        }
+    }
+
     match (self.store.kind_of(owner)) {
         type_kind.unknown => {},
         variant_of(place) => self.fail_with_help(
@@ -7270,9 +8000,7 @@ const written_length (var self: checker) = (written: node_id): ?u64 {
         else => {}
     }
 
-    self.check(written, expectation.anything)
-
-    match (self.fold(written)) {
+    match (self.known_whole(written)) {
         some(found) => if (found >= 0) some(@cast(found)) else {
             self.not_handled(written)
 
@@ -11009,4 +11737,117 @@ test "the mistakes of a const if and a const for" {
             "the checker does not handle this yet\n" +
             "bool has nothing named missing\n"
     )?
+}
+
+test "a type's associated values, @type_of and @field" {
+    let source =
+        |"
+        | const point = record \{x: int, y: int\}
+        |
+        | const square = (n: int): int \{
+        |     n * n
+        | \}
+        |
+        | const is_even = (n: int): bool \{
+        |     n % 2 == 0
+        | \}
+        |
+        | const repeat = (const count: int, text: string): string \{
+        |     text
+        | \}
+        |
+        | const describe = (const t: type): string \{
+        |     const if (t.is_signed and t.bits > 8) "wide and signed" else "other"
+        | \}
+        |
+        | const wanted = "y"
+        |
+        | const f = (x: u16): int \{
+        |     let same: @type_of(x) = 3
+        |     let top: u8 = u8.max
+        |     let bottom: i8 = i8.min
+        |     let items: [4]string = @fill("a")
+        |     const item = @type_of(items).item
+        |     let one: item = "b"
+        |     let length: int = @type_of(items).length
+        |     let spot = point \{x = 1, y = 2\}
+        |
+        |     const if (is_even(square(4))) \{
+        |         let _ = describe(i32)
+        |         let _ = repeat(square(2), one)
+        |     \}
+        |
+        |     length + @field(spot, "x") + @field(spot, wanted) + @field(u16, "bits")
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of @type_of, @field and associated values" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const f = (name: string): int \{
+        |     let spot = point \{x = 1\}
+        |
+        |     let _ = @type_of()
+        |     let _ = @field(spot, name)
+        |     let _ = @field(spot, "z")
+        |     let _ = u8.length
+        |
+        |     0
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "@type_of holds one value, but 0 were given\n" +
+            "the name given to @field must be known when the program is built\n" +
+            "a point has no field or method named z\n" +
+            "u8 has nothing named length\n"
+    )?
+}
+
+test "@type_info gives a type's fields and tags, which a const if and a const for read" {
+    let source =
+        |"
+        | const point = record \{x: int, y: int\}
+        | const shade = variant \{light, dark: u8\}
+        |
+        | const sum_fields = (const t: type, values: t): int \{
+        |     var total = 0
+        |
+        |     const if (record_info(info) = @type_info(t)) \{
+        |         const for (field in info.fields) \{
+        |             total = total + @field(values, field.name)
+        |         \}
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const count_tags = (const t: type): int \{
+        |     var count = 0
+        |
+        |     const if (variant_info(info) = @type_info(t)) \{
+        |         const for (tag in info.tags) \{
+        |             count = count + 1
+        |         \}
+        |     \}
+        |
+        |     count
+        | \}
+        |
+        | const f = (): int \{
+        |     sum_fields(\{a = 1, b = 2\}) + sum_fields(point \{x = 3, y = 4\}) + count_tags(shade) + count_tags(bool)
+        | \}
+        |
+        | const g = (maybe: ?int): int \{
+        |     const if (some(found) = maybe) found else 0
+        | \}
+        |"
+
+    std.check.equal(messages(source), "maybe is not known when the program is built, so a const if cannot read it\n")?
 }
