@@ -1,0 +1,153 @@
+/*!
+ * Tests of `std.map` and `std.set`: their methods, keys of each kind a key may be,
+ * and that a map is a handle.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-10
+ */
+
+const std = @import("std")
+
+const point = record {
+    x: int,
+    y: int
+}
+
+const shape = variant {
+    dot,
+    line: int,
+    box: point
+}
+
+test "a map gives what was set for a key, and forgets what is removed" {
+    var ages = std.map(string, int).empty()
+
+    std.check.equal(ages.is_empty(), true)?
+
+    ages.set("ana", 31)
+    ages.set("bo", 27)
+    ages.set("ana", 32)
+
+    std.check.equal(ages.len(), 2)?
+    std.check.equal(ages.get("ana"), some(32))?
+    std.check.equal(ages.get("cy"), none)?
+    std.check.equal(ages.has("bo"), true)?
+    std.check.equal(ages.remove("bo"), some(27))?
+    std.check.equal(ages.remove("bo"), none)?
+    std.check.equal(ages.has("bo"), false)?
+    std.check.equal(ages.len(), 1)?
+}
+
+test "a map grows to hold many keys" {
+    var squares = std.map(int, int).empty()
+
+    for (number in 0..200) {
+        squares.set(number, number * number)
+    }
+
+    for (number in 0..100) {
+        let _ = squares.remove(number * 2)
+    }
+
+    std.check.equal(squares.len(), 100)?
+    std.check.equal(squares.get(7), some(49))?
+    std.check.equal(squares.get(8), none)?
+    std.check.equal(squares.get(-1), none)?
+}
+
+test "a map is built from key and value records, or from a record's fields" {
+    let ages = std.map(string, int).from({
+        {key = "ana", value = 31},
+        {key = "bo", value = 27}
+    })
+
+    let scores = std.map(string, int).from({dave = 35, george = 27})
+
+    std.check.equal(ages.get("bo"), some(27))?
+    std.check.equal(scores.get("dave"), some(35))?
+    std.check.equal(scores.len(), 2)?
+}
+
+test "a map gives its keys, values and entries" {
+    let scores = std.map(string, int).from({dave = 35, george = 27})
+
+    var total = 0
+
+    for (one in scores.values()) {
+        total = total + one
+    }
+
+    var names = 0
+
+    for (one in scores.keys()) {
+        names = names + one.len()
+    }
+
+    var checked = 0
+
+    for (one in scores.entries()) {
+        if (scores.get(one.key) == some(one.value)) {
+            checked = checked + 1
+        }
+    }
+
+    std.check.equal(total, 62)?
+    std.check.equal(names, 10)?
+    std.check.equal(checked, 2)?
+}
+
+test "a key may be a rune, a bool, a record, a variant or a fixed array" {
+    var letters = std.map(rune, int).empty()
+    var flags = std.map(bool, string).empty()
+    var places = std.map(point, string).empty()
+    var shapes = std.map(shape, int).empty()
+    var pairs = std.map([2]u8, int).empty()
+
+    letters.set('a', 1)
+    flags.set(true, "yes")
+    places.set({x = 1, y = 2}, "here")
+    shapes.set(shape.line(3), 3)
+    shapes.set(shape.box({x = 1, y = 1}), 4)
+    shapes.set(shape.dot, 5)
+    pairs.set({1, 2}, 12)
+
+    std.check.equal(letters.get('a'), some(1))?
+    std.check.equal(flags.get(true), some("yes"))?
+    std.check.equal(flags.get(false), none)?
+    std.check.equal(places.get({x = 1, y = 2}), some("here"))?
+    std.check.equal(places.get({x = 2, y = 1}), none)?
+    std.check.equal(shapes.get(shape.line(3)), some(3))?
+    std.check.equal(shapes.get(shape.line(4)), none)?
+    std.check.equal(shapes.get(shape.box({x = 1, y = 1})), some(4))?
+    std.check.equal(shapes.get(shape.dot), some(5))?
+    std.check.equal(pairs.get({1, 2}), some(12))?
+    std.check.equal(pairs.get({2, 1}), none)?
+}
+
+test "a map is a handle, which every copy of it shares" {
+    var first = std.map(string, int).empty()
+    var second = first
+
+    second.set("shared", 1)
+
+    std.check.equal(first.get("shared"), some(1))?
+}
+
+test "a set holds each item once" {
+    var seen = std.set(string).empty()
+
+    seen.add("a")
+    seen.add("b")
+    seen.add("a")
+
+    let numbers = std.set(int).from({1, 2, 2, 3})
+
+    std.check.equal(seen.len(), 2)?
+    std.check.equal(seen.has("a"), true)?
+    std.check.equal(seen.remove("a"), true)?
+    std.check.equal(seen.remove("a"), false)?
+    std.check.equal(seen.has("a"), false)?
+    std.check.equal(numbers.len(), 3)?
+    std.check.equal(numbers.items().len(), 3)?
+    std.check.equal(std.set(bool).empty().is_empty(), true)?
+}

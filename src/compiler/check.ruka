@@ -182,6 +182,16 @@ const worked_value = record {
     value: evaluate.value
 }
 
+/**
+ * A function with a `const` parameter declared in a function, beside the type it
+ * belongs to: the names that were in scope where it was written, which each of its
+ * instances is checked with.
+ */
+const local_generic = record {
+    declaration: declaration_id,
+    visible: [..]declaration_id
+}
+
 /** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
 const parameter_argument = record {
     file: file_id,
@@ -363,6 +373,10 @@ const checker = record {
     compile_time_loop_at: int = -1,
     /** How many branches of a `const if`, or bodies of a `const for`, are being checked. */
     kept_depth: int = 0,
+    /** The functions with a `const` parameter declared in functions, with what they see. */
+    local_generics: [..]local_generic = {},
+    /** The members declared in functions before their turn, with the others beside them. */
+    members_ahead: [..]declared_member = {},
     /** The function at the top of a file whose body is being checked. */
     checking: ?declaration_id = none,
     /** What each `const if` and `const for` of the file being checked was worked out to. */
@@ -4124,6 +4138,13 @@ const check_call (var self: checker) = (
 
     let callee_type = self.resolve(self.check(callee, expectation.anything))
 
+    // A function with a `const` parameter that belongs to a type, reached through it.
+    if (some(found) = self.references[callee]) {
+        if (self.local_generic_of(found) != none) {
+            return self.check_generic_call(id, callee, found, given, trailing, wanted)
+        }
+    }
+
     match (self.store.kind_of(callee_type)) {
         function(found) => self.type_given(id, self.check_function_call(id, callee, callee_type, given, trailing)),
         type_kind.equality_check => self.check_equality(id, given),
@@ -4617,7 +4638,26 @@ const check_named_field (var self: checker) = (id: node_id, given: []node_id): t
 
     self.named_fields.push({node = id, name = text})
 
-    self.check_field_named(id, target, text)
+    let target_type = self.resolve(self.check(target, expectation.anything))
+
+    // A variant's tag is read as what it holds, if the value has that tag.
+    let is_variant = match (self.store.kind_of(target_type)) {
+        variant_of(place) => true,
+        option(inner) => true,
+        result(parts) => true,
+        else => false
+    }
+
+    if (not is_variant) return self.field_of_type(id, target, target_type, text)
+
+    match (self.tag_payload(target_type, text)) {
+        some(payload) => self.store.add(type_kind.option(payload)),
+        none => {
+            self.fail(id, "{self.store.print(target_type)} has no tag named {text}")
+
+            types.unknown_type
+        }
+    }
 }
 
 /**
@@ -4966,6 +5006,17 @@ const check_block (var self: checker) = (statements: node_range, wanted: expecta
             self.is_tail = false
         }
 
+        // Members written one after another are declared together, so that the body
+        // of each may use any of them, as at the top of a file.
+        if (self.is_function_member(items[place]) and self.declared_ahead_of(items[place]) == none) {
+            var next = place + 1
+
+            while (next < items.len() and self.is_function_member(items[next])) {
+                self.declare_ahead(items[next])
+                next = next + 1
+            }
+        }
+
         found = self.check(items[place], statement_wanted)
         self.is_tail = outer_tail
 
@@ -5254,7 +5305,8 @@ const is_const_parameter = (home: tree.t, parameter: node_id): bool {
 const generic_literal (self: checker) = (found: declaration_id): ?node_id {
     let declared = self.declarations[found]
 
-    if (declared.generic_of != none or not declared.is_file_level or declared.whole != none) return none
+    if (declared.generic_of != none or declared.whole != none) return none
+    if (not declared.is_file_level and self.local_generic_of(found) == none) return none
 
     let home = self.units[declared.file].tree
 
@@ -5369,6 +5421,11 @@ const generic_member (var self: checker) = (id: node_id, home: file_id, text: st
 
     for (found in self.units[home].file_level) {
         if (self.declarations[found].name != name) continue
+
+        // A name taken out of another file stands for the function it names there.
+        self.require(found)
+
+        if (some(generic) = self.declarations[found].stands_for) return some(generic)
         if (self.generic_literal(found) == none) return none
 
         if (self.declarations[found].is_private and home != self.current) {
@@ -5663,6 +5720,57 @@ const takes_const_type = (home: tree.t, parameters: []node_id, parameter: node_i
 }
 
 /**
+ * Checks an array literal whose items are each a record literal with no type
+ * written, where the type of a `const` parameter goes, and gives its type: an array
+ * that grows, of the record the first item is. Each item must be the same record.
+ */
+const check_inline_records (var self: checker) = (value: node_id, items: []node_id): ?type_id {
+    if (items.len() == 0) return none
+
+    // Each item is looked at first, so that nothing is checked when this is not such an array.
+    for (one in items) {
+        let inner = match (self.tree.nodes[one]) {
+            item(parts) => if (parts.name == none) parts.value else return none,
+            else => return none
+        }
+
+        let is_record = match (self.tree.nodes[inner]) {
+            data_literal(parts) => parts.prefix == none and self.names_a_field(self.tree.children(parts.items)),
+            else => false
+        }
+
+        if (not is_record) return none
+    }
+
+    var element = types.unknown_type
+
+    for (place in 0..items.len()) {
+        let inner = match (self.tree.nodes[items[place]]) {
+            item(parts) => parts.value,
+            else => continue
+        }
+
+        let made = self.check_inline_record(inner) or continue
+
+        self.node_types[items[place]] = made
+        self.found_types[items[place]] = made
+
+        if (place == 0) {
+            element = made
+        } else if (made != element) {
+            self.fail(items[place], "each record in this array has the fields of the first, {self.store.print(element)}")
+        }
+    }
+
+    let made = self.store.add(type_kind.dynamic_array(element))
+
+    self.node_types[value] = made
+    self.found_types[value] = made
+
+    some(made)
+}
+
+/**
  * Checks an argument that is a record literal with no type written, where the type
  * of a `const` parameter goes, and gives its type: a record written inline, made of
  * its fields in the order they are written, each of the type its value has, a
@@ -5680,7 +5788,7 @@ const check_inline_record (var self: checker) = (argument: node_id): ?type_id {
         else => return none
     }
 
-    if (not self.names_a_field(items)) return none
+    if (not self.names_a_field(items)) return self.check_inline_records(value, items)
 
     var fields: [..]types.field = {}
 
@@ -5841,6 +5949,23 @@ const argument_at_compile_time (var self: checker) = (
 
         return match (self.store.kind_of(found)) {
             meta(inner) => some(compile_time_argument.of_type(self.settled(inner))),
+            // A value of type `type` that is known, as `field.value` in a `const for`,
+            // is the type it holds.
+            type_kind.type_value => {
+                let known = match (self.known_value_of(value)) {
+                    some(held) => some(held),
+                    none => self.run_value(value, types.type_type)
+                }
+
+                match (known) {
+                    some(held) => some(compile_time_argument.of_type(@cast(evaluate.word_of_value(self.store, held)))),
+                    none => {
+                        self.fail(value, "the argument for {name} must be known when the program is built")
+
+                        none
+                    }
+                }
+            },
             else => {
                 self.fail(value, "the argument for {name} must be a type")
 
@@ -5999,7 +6124,10 @@ const make_instance (var self: checker) = (
     let variants_before = self.store.variants.len()
     let declarations_before = self.declarations.len()
 
-    self.require(made)
+    match (self.local_generic_of(generic)) {
+        some(written_in) => self.check_local_instance(made, parts.value, written_in),
+        none => self.require(made)
+    }
 
     if (gives_type(self.tree, parts.value)) {
         self.declarations[made].builds = some(self.built_by(made, parts.value, records_before, variants_before))
@@ -6025,6 +6153,46 @@ const make_instance (var self: checker) = (
     self.enter(asking)
 
     made
+}
+
+/** What is kept of a function with a `const` parameter declared in a function, if it is one. */
+const local_generic_of (self: checker) = (found: declaration_id): ?local_generic {
+    for (one in self.local_generics) {
+        if (one.declaration == found) return some(one)
+    }
+
+    none
+}
+
+/**
+ * Checks an instance of a function with a `const` parameter declared in a function,
+ * with the names that were in scope where it was written. It is built as a member
+ * of a type built by an instance is.
+ */
+const check_local_instance (var self: checker) = (made: declaration_id, value: node_id, written_in: local_generic) {
+    let depth = self.visible.len()
+
+    for (one in written_in.visible) self.visible.push(one)
+
+    let signature = self.signature(value)
+
+    self.unify(self.declarations[made].declared_type, signature)
+    self.declarations[made].is_built_member = true
+
+    let outer_self = self.self_type
+    let outer_checking = self.checking
+    let outer_kept = self.kept_depth
+
+    self.self_type = none
+    self.checking = some(made)
+    self.kept_depth = 0
+    self.check_body(value, signature)
+    self.self_type = outer_self
+    self.checking = outer_checking
+    self.kept_depth = outer_kept
+    self.node_types[value] = signature
+
+    self.leave(depth)
 }
 
 /**
@@ -6134,10 +6302,26 @@ const grow_tables (var self: checker) = () {
     }
 }
 
+/** A method or an associated function declared in a function, before its body is checked. */
+const declared_member = record {
+    node: node_id,
+    declaration: declaration_id,
+    owner: type_id,
+    signature: type_id,
+    takes_self: bool,
+    changes_self: bool,
+    /**
+     * Whether its body is not checked here: it has a `const` parameter, and is
+     * checked as each instance, or it was refused when it was declared.
+     */
+    skips_body: bool
+}
+
 /**
  * Checks a method or an associated function that is declared in a function, beside
  * the type it belongs to. It is reached through the type or a value of it, so its
- * name is not one in scope.
+ * name is not one in scope. It may have been declared already, with the others
+ * written beside it, so that each body may use any of them.
  */
 const check_local_member (var self: checker) = (
     id: node_id,
@@ -6145,19 +6329,111 @@ const check_local_member (var self: checker) = (
     receiver: node_id,
     value: node_id
 ) {
+    // A constant that belongs to a type is reached through the type, as a function is.
+    match (self.tree.nodes[value]) {
+        function_literal(parts) => {},
+        else => {
+            let name = match (self.tree.nodes[pattern]) {
+                bind_pattern(found) => found.name,
+                else => {
+                    self.not_handled(pattern)
+
+                    return
+                }
+            }
+
+            return self.check_local_constant(id, pattern, name, receiver, value)
+        }
+    }
+
+    let found = match (self.declared_ahead_of(id)) {
+        some(ahead) => ahead,
+        none => self.declare_local_member(id, pattern, receiver, value) or return
+    }
+
+    if (found.skips_body) return
+
+    // The body sees the value the method was called on as `self`.
+    let outer_self = self.self_type
+    let outer_self_is_mutable = self.self_is_mutable
+
+    self.self_type = if (found.takes_self) some(found.owner) else none
+    self.self_is_mutable = found.changes_self
+
+    self.check_body(value, found.signature)
+    self.node_types[value] = found.signature
+
+    self.self_type = outer_self
+    self.self_is_mutable = outer_self_is_mutable
+}
+
+/** A member declared in a function that was declared before its turn, if this one was. */
+const declared_ahead_of (self: checker) = (id: node_id): ?declared_member {
+    for (one in self.members_ahead) {
+        if (one.node == id) return some(one)
+    }
+
+    none
+}
+
+/** Whether a statement declares a method or an associated function of a type. */
+const is_function_member (self: checker) = (id: node_id): bool {
+    let parts = match (self.tree.nodes[id]) {
+        declaration(found) => found,
+        else => return false
+    }
+
+    if (parts.receiver == none) return false
+
+    match (self.tree.nodes[parts.value]) {
+        function_literal(found) => true,
+        else => false
+    }
+}
+
+/** Declares a member written in a function before its turn, so that those before it may use it. */
+const declare_ahead (var self: checker) = (id: node_id) {
+    let parts = match (self.tree.nodes[id]) {
+        declaration(found) => found,
+        else => return
+    }
+
+    let receiver = parts.receiver or return
+
+    // One that is refused is marked too, so that it is not declared again on its turn.
+    let found = match (self.declare_local_member(id, parts.pattern, receiver, parts.value)) {
+        some(declared) => declared,
+        none => declared_member {
+            node = id,
+            declaration = 0,
+            owner = types.unknown_type,
+            signature = types.unknown_type,
+            takes_self = false,
+            changes_self = false,
+            skips_body = true
+        }
+    }
+
+    self.members_ahead.push(found)
+}
+
+/**
+ * Declares a method or an associated function written in a function: its type, from
+ * its first line, and which type it belongs to.
+ */
+const declare_local_member (var self: checker) = (
+    id: node_id,
+    pattern: node_id,
+    receiver: node_id,
+    value: node_id
+): ?declared_member {
     let name = match (self.tree.nodes[pattern]) {
         bind_pattern(found) => found.name,
         else => {
             self.not_handled(pattern)
 
-            return
+            return none
         }
-    }
-
-    // A constant that belongs to a type is reached through the type, as a function is.
-    match (self.tree.nodes[value]) {
-        function_literal(parts) => {},
-        else => return self.check_local_constant(id, pattern, name, receiver, value)
     }
 
     var owner = types.unknown_type
@@ -6185,6 +6461,44 @@ const check_local_member (var self: checker) = (
 
     owner = self.resolve(owner)
 
+    // One with a `const` parameter is checked as each instance it is called with,
+    // where the names in scope here are in scope again.
+    var is_generic = false
+
+    for (flag in const_parameters(self.tree, value)) {
+        if (flag) {
+            is_generic = true
+        }
+    }
+
+    if (is_generic) {
+        if (takes_self) {
+            self.fail(pattern, "a method that takes self and a const parameter is not handled yet")
+
+            return none
+        }
+
+        let made = self.declare(id, pattern, name, types.unknown_type, false, false)
+        let member_name = self.declarations[made].name
+        var seen: [..]declaration_id = {}
+
+        for (one in self.visible) seen.push(one)
+
+        self.declarations[made].is_generic = true
+        self.local_generics.push({declaration = made, visible = seen})
+        self.members.push({owner, name = member_name, declaration = made, takes_self = false, changes_self = false})
+
+        return some({
+            node = id,
+            declaration = made,
+            owner,
+            signature = types.unknown_type,
+            takes_self = false,
+            changes_self = false,
+            skips_body = true
+        })
+    }
+
     let signature = self.signature(value)
     let made = self.declare(id, pattern, name, signature, false, false)
     let member_name = self.declarations[made].name
@@ -6195,23 +6509,12 @@ const check_local_member (var self: checker) = (
             "{self.store.print(owner)} already has something named {self.text_of(name)}"
         )
 
-        return
+        return none
     }
 
     self.members.push({owner, name = member_name, declaration = made, takes_self, changes_self})
 
-    // The body sees the value the method was called on as `self`.
-    let outer_self = self.self_type
-    let outer_self_is_mutable = self.self_is_mutable
-
-    self.self_type = if (takes_self) some(owner) else none
-    self.self_is_mutable = changes_self
-
-    self.check_body(value, signature)
-    self.node_types[value] = signature
-
-    self.self_type = outer_self
-    self.self_is_mutable = outer_self_is_mutable
+    some({node = id, declaration = made, owner, signature, takes_self, changes_self, skips_body = false})
 }
 
 /**
@@ -8525,7 +8828,17 @@ const check_field (var self: checker) = (id: node_id, target: node_id, name: tok
 
 /** Checks a field, or a member, of a value or a type, by its name. */
 const check_field_named (var self: checker) = (id: node_id, target: node_id, text: string): type_id {
-    var target_type = self.resolve(self.check(target, expectation.anything))
+    self.field_of_type(id, target, self.resolve(self.check(target, expectation.anything)), text)
+}
+
+/** The field or method named `text` of `target`, which has been checked to be of `given_type`. */
+const field_of_type (var self: checker) = (
+    id: node_id,
+    target: node_id,
+    given_type: type_id,
+    text: string
+): type_id {
+    var target_type = given_type
     let field_name = self.store.names.intern(text)
 
     // A number that was written, with nothing yet to say its type, takes its
@@ -8645,6 +8958,9 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
         if (self.refuse_private_member(id, found)) return types.unknown_type
 
         self.references[id] = some(found.declaration)
+
+        // One with a `const` parameter is made an instance of by the call it is in.
+        if (self.local_generic_of(found.declaration) != none) return types.unknown_type
 
         let declared = self.type_of_declaration(id, found.declaration)
 
@@ -10765,9 +11081,9 @@ private messages_of = (checked: t): string {
 }
 
 /**
- * The parts of the runtime that make an array that grows and join two strings,
- * standing in for the whole of it where compile-time code a test checks does, which
- * is cheaper to check.
+ * The parts of the runtime that make an array that grows, and join and compare
+ * strings, standing in for the whole of it where compile-time code a test checks
+ * does, which is cheaper to check.
  */
 private small_runtime =
     |"
@@ -10775,6 +11091,13 @@ private small_runtime =
     |
     | const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
     | const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+    | const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memcmp")
+    |
+    | const string_equal = (left: string, right: string): bool \{
+    |     if (left.len() != right.len()) return false
+    |
+    |     system_compare(raw.bytes(left), raw.bytes(right), @cast(left.len())) == 0
+    | \}
     |
     | const array = record \{
     |     items: ?raw.ptr(u8),
@@ -12994,5 +13317,184 @@ test "@read_file, @list_dir and @embed read below the folder of the program's st
             "../outside.txt is outside the folder of the program, which is all compile-time code may read\n" +
             "no_such_file_for_ruka_tests.txt cannot be embedded: there is no file there\n" +
             "expected a string, found a number\n"
+    )?
+}
+
+test "@field on a variant gives what a tag holds, if the value has that tag" {
+    let source =
+        |"
+        | const shape = variant \{
+        |     dot,
+        |     line: int
+        | \}
+        |
+        | const f = (given: shape, maybe: ?string): int \{
+        |     let length: ?int = @field(given, "line")
+        |     let is_dot: ?void = @field(given, "dot")
+        |     let held: ?string = @field(maybe, "some")
+        |     let wrong = @field(given, "circle")
+        |
+        |     length or 0
+        | \}
+        |"
+
+    std.check.equal(messages(source), "shape has no tag named circle\n")?
+}
+
+test "a function with a const parameter may belong to a type a type builder builds" {
+    let source =
+        |"
+        | const bag = (const item: type): type \{
+        |     const t = record \{ count: int \}
+        |
+        |     const empty (t) = (): t \{
+        |         \{count = 0\}
+        |     \}
+        |
+        |     const from (t) = (const given: type, values: given): t \{
+        |         var made = t.empty()
+        |
+        |         const if (record_info(info) = @type_info(given)) \{
+        |             const for (field in info.fields) \{
+        |                 made.count = made.count + 1
+        |             \}
+        |         \} else \{
+        |             @error("from takes a record, not \{given\}")
+        |         \}
+        |
+        |         made
+        |     \}
+        |
+        |     const taking (self: t) = (const other: type): int \{
+        |         0
+        |     \}
+        |
+        |     t
+        | \}
+        |
+        | const f = (): int \{
+        |     let first = bag(int).from(\{a = 1, b = 2\})
+        |     let again = bag(int).from(\{a = 3, b = 4\})
+        |     let second = bag(string).from(true)
+        |
+        |     first.count + again.count
+        | \}
+        |"
+
+    std.check.equal(
+        messages_with_runtime(source),
+        "a method that takes self and a const parameter is not handled yet\n" +
+            "a method that takes self and a const parameter is not handled yet\n" +
+            "from takes a record, not bool\n"
+    )?
+}
+
+test "a function with a const parameter taken out of a file is reached through the file that takes it" {
+    let lists = "const list = (const t: type): type \{\n    record \{ items: [..]t \}\n\}"
+    let gathered = "const \{list\} = @import(\"lists.ruka\")"
+    let main = "const all = @import(\"all.ruka\")\n\nconst f = (): int \{\n    let numbers: all.list(int) = \{items = \{\}\}\n\n    numbers.items.len()\n\}"
+
+    let checked = check_sources({"main.ruka", main, "all.ruka", gathered, "lists.ruka", lists})
+
+    std.check.equal(messages_of(checked[0]) + messages_of(checked[1]) + messages_of(checked[2]), "")?
+}
+
+test "the methods written beside a type in a function may use each other, whatever their order" {
+    let source =
+        |"
+        | const counter = (const t: type): type \{
+        |     const made = record \{ count: int \}
+        |
+        |     const twice (self: made) = (): int \{
+        |         self.once() * 2
+        |     \}
+        |
+        |     const once (self: made) = (): int \{
+        |         self.count
+        |     \}
+        |
+        |     made
+        | \}
+        |
+        | const f = (given: counter(int)): int \{
+        |     given.twice()
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "an array of record literals given to an inferred const parameter is an array of an inline record" {
+    let source =
+        |"
+        | const count_of = (const t: type, values: t): int \{
+        |     values.len()
+        | \}
+        |
+        | const f = (): int \{
+        |     count_of(\{\{key = "a", value = 1\}, \{key = "b", value = 2\}\})
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a value of type type known when the program is built is the type it holds where a type is wanted" {
+    let source =
+        |"
+        | const size_of_each = (const t: type): uint \{
+        |     var total: uint = 0
+        |
+        |     const if (record_info(info) = @type_info(t)) \{
+        |         const for (field in info.fields) \{
+        |             total = total + size_of(field.value)
+        |         \}
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const size_of = (const t: type): uint \{
+        |     @size_of(t)
+        | \}
+        |
+        | const point = record \{ x: i32, y: u8 \}
+        |
+        | const f = (): uint \{
+        |     size_of_each(point)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a map refuses a key it cannot hash, and from refuses what it cannot take" {
+    // The tests run from the folder the tool is in, where `std` is.
+    let map_source = match (std.files.read("std/map.ruka")) {
+        ok(text) => text,
+        err(why) => ""
+    }
+
+    let main =
+        |"
+        | const maps = @import("map.ruka")
+        |
+        | const f = () \{
+        |     var floats = maps.map(float, int).empty()
+        |
+        |     floats.set(1.5, 1)
+        |
+        |     let numbers = maps.map(int, int).from(\{a = 1\})
+        |     let wrong = maps.map(string, int).from(\{1, 2\})
+        | \}
+        |"
+
+    let checked = check_sources({"main.ruka", main, "map.ruka", map_source, "runtime:root.ruka", small_runtime})
+
+    std.check.equal(
+        messages_of(checked[1]),
+        "f64 cannot be the key of a map: a key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those\n" +
+            "map.from takes a record's fields as keys only for a map whose keys are strings\n" +
+            "map.from takes an array of records with a key and a value, not of int\n"
     )?
 }
