@@ -253,8 +253,7 @@ const is_data_within = (store: types.t, found: type_id, var seen: [..]type_id): 
         type_kind.type_value => true,
         option(inner) => is_data_within(store, inner, var seen),
         result(parts) => is_data_within(store, parts.value, var seen) and is_data_within(store, parts.error, var seen),
-        dynamic_array(element) => is_data_within(store, element, var seen),
-        view(element) => is_data_within(store, element, var seen),
+        dynamic_array(element) or view(element) => is_data_within(store, element, var seen),
         fixed_array(parts) => is_data_within(store, parts.element, var seen),
         record_of(place) => {
             for (part in store.fields_of(found)) {
@@ -364,9 +363,7 @@ const capture_parts (var self: machine) = (
                 self.capture_part(var captured, fields[index].field_type, part, place, address)
             }
         },
-        option(inner) => self.capture_tagged(var captured, held_as, place, address),
-        result(parts) => self.capture_tagged(var captured, held_as, place, address),
-        variant_of(number) => self.capture_tagged(var captured, held_as, place, address),
+        option or result or variant_of => self.capture_tagged(var captured, held_as, place, address),
         else => {
             if (not is_data(store, held_as)) self.leave_out()
         }
@@ -801,9 +798,7 @@ const decode_part = (
 
             some(known.parts(each))
         },
-        option(inner) => decode_tagged(store, var layouts, bytes, held_as, place),
-        result(parts) => decode_tagged(store, var layouts, bytes, held_as, place),
-        variant_of(number) => decode_tagged(store, var layouts, bytes, held_as, place),
+        option or result or variant_of => decode_tagged(store, var layouts, bytes, held_as, place),
         else => none
     }
 }
@@ -1509,8 +1504,7 @@ const place_of = (running: frame, held: ?temporary): ?u64 {
 /** What a pointer type points at, or the type itself for any other. */
 const pointed_at (self: machine) = (found: type_id): type_id {
     match (self.program.types.kind_of(found)) {
-        pointer(target) => target,
-        reference(target) => target,
+        pointer(target) or reference(target) => target,
         else => found
     }
 }
@@ -1561,8 +1555,7 @@ const length_of (var self: machine) = (running: frame, source: operand): u64 {
 const item_size (var self: machine) = (found: type_id): u64 {
     match (self.program.types.kind_of(found)) {
         fixed_array(parts) => self.size_of(parts.element),
-        view(element) => self.size_of(element),
-        dynamic_array(element) => self.size_of(element),
+        view(element) or dynamic_array(element) => self.size_of(element),
         else => 1
     }
 }

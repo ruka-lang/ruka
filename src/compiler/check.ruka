@@ -1583,8 +1583,7 @@ const declarations_info (var self: checker) = (owner: type_id): [..]evaluate.kno
     let names: [..]string = match (self.store.kind_of(owner)) {
         integer(parts) => [..]string {"bits", "is_signed", "min", "max"},
         floating(bits) => [..]string {"bits"},
-        dynamic_array(element) => [..]string {"item"},
-        view(element) => [..]string {"item"},
+        dynamic_array or view => [..]string {"item"},
         fixed_array(parts) => [..]string {"item", "length"},
         reference(held) => [..]string {"value"},
         function(parts) => [..]string {"result"},
@@ -1791,8 +1790,7 @@ const prelude_associated = (store: types.t, owner: type_id, text: string): ?comp
 
             some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, width)))
         },
-        dynamic_array(element) => if (text == "item") some(compile_time_argument.of_type(element)) else none,
-        view(element) => if (text == "item") some(compile_time_argument.of_type(element)) else none,
+        dynamic_array(element) or view(element) => if (text == "item") some(compile_time_argument.of_type(element)) else none,
         fixed_array(parts) => match (text) {
             "item" => some(compile_time_argument.of_type(parts.element)),
             "length" => {
@@ -3522,15 +3520,8 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         defer_statement(body) => self.check_defer(body),
         errdefer_statement(parts) => self.check_errdefer(id, parts.binding, parts.body),
         match_expression(parts) => self.check_match(parts.subject, parts.arms, wanted),
-        record_type(fields) => self.store.add(type_kind.meta(self.type_from(id))),
-        variant_type(parts) => self.store.add(type_kind.meta(self.type_from(id))),
-        named_type(path) => self.store.add(type_kind.meta(self.type_from(id))),
-        option_type(inner) => self.store.add(type_kind.meta(self.type_from(id))),
-        reference_type(inner) => self.store.add(type_kind.meta(self.type_from(id))),
-        task_type(inner) => self.store.add(type_kind.meta(self.type_from(id))),
-        result_type(parts) => self.store.add(type_kind.meta(self.type_from(id))),
-        array_type(parts) => self.store.add(type_kind.meta(self.type_from(id))),
-        function_type(parts) => self.store.add(type_kind.meta(self.type_from(id))),
+        record_type or variant_type or named_type or option_type or reference_type or task_type or
+            result_type or array_type or function_type => self.store.add(type_kind.meta(self.type_from(id))),
         node.invalid => types.unknown_type,
         else => self.not_handled(id)
     }
@@ -3788,8 +3779,7 @@ const operand_expectation (self: checker) = (wanted: expectation): expectation {
     }
 
     match (self.store.kind_of(self.resolve(expected))) {
-        integer(parts) => wanted,
-        floating(bits) => wanted,
+        integer or floating => wanted,
         else => expectation.anything
     }
 }
@@ -5206,8 +5196,7 @@ const only_local_type (var self: checker) = (receiver: node_id): type_id {
         }
 
         match (self.tree.nodes[parts.value]) {
-            record_type(fields) => found.push(id),
-            variant_type(tags) => found.push(id),
+            record_type or variant_type => found.push(id),
             else => {}
         }
     }
@@ -5252,8 +5241,7 @@ const holds_type = (store: types.t, found: type_id, var seen: [..]type_id): bool
         type_kind.type_value => true,
         option(inner) => holds_type(store, inner, var seen),
         result(parts) => holds_type(store, parts.value, var seen) or holds_type(store, parts.error, var seen),
-        dynamic_array(element) => holds_type(store, element, var seen),
-        view(element) => holds_type(store, element, var seen),
+        dynamic_array(element) or view(element) => holds_type(store, element, var seen),
         fixed_array(parts) => holds_type(store, parts.element, var seen),
         // A function that takes or gives a type is run only while the program is built.
         function(parts) => {
@@ -8453,10 +8441,7 @@ const check_record_pattern (var self: checker) = (
 
             return self.check_array_pattern(id, qualifier, items, parts.element, length, is_mutable)
         },
-        dynamic_array(element) => {
-            return self.check_array_pattern(id, qualifier, items, element, none, is_mutable)
-        },
-        view(element) => {
+        dynamic_array(element) or view(element) => {
             return self.check_array_pattern(id, qualifier, items, element, none, is_mutable)
         },
         else => {
@@ -8612,8 +8597,7 @@ const only_type (var self: checker) = (receiver: node_id): type_id {
         }
 
         match (self.tree.nodes[parts.value]) {
-            record_type(fields) => found.push(id),
-            variant_type(tags) => found.push(id),
+            record_type or variant_type => found.push(id),
             else => {}
         }
     }
@@ -9562,8 +9546,7 @@ const check_for (var self: checker) = (
     let element = match (self.store.kind_of(iterable_type)) {
         dynamic_array(found) => found,
         fixed_array(parts) => parts.element,
-        view(found) => found,
-        range_of(found) => found,
+        view(found) or range_of(found) => found,
         type_kind.unknown => types.unknown_type,
         else => {
             self.fail_with_help(
@@ -9909,8 +9892,7 @@ const check_raw_call (var self: checker) = (
 
     // A string and a view are made from where they start and how long they are.
     let takes = match (which) {
-        types.raw_member.text => 2,
-        types.raw_member.view => 2,
+        types.raw_member.text or types.raw_member.view => 2,
         else => 1
     }
 
