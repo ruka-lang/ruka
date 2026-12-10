@@ -1,0 +1,170 @@
+/*!
+ * The files compile-time code reads, through `@read_file`, `@list_dir` and `@embed`.
+ * A path is from the folder of the file that reads it, and must be below a folder,
+ * the boundary: that of the program's start file until packages, or the folder the
+ * tool runs in for its tests. The checker reads what it knows the path of; a run
+ * reads the rest.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-10
+ */
+
+const std = @import("std")
+const evaluate = @import("evaluate.ruka")
+const load = @import("load.ruka")
+
+/** What reading a file for compile-time code gives. */
+const outcome = variant {
+    /** The value the prelude function gives, as its parts. */
+    worked_out: evaluate.known,
+    /** A mistake in the code that reads, as a message: a path outside the boundary. */
+    failed: string
+}
+
+/**
+ * The path `written` names, from the folder of the file at `reader`, when it is
+ * below the folder `boundary`; none when it is not.
+ */
+const target_of = (boundary: string, reader: string, written: string): ?string {
+    let target = load.normalize(load.folder_of(reader) + written)
+
+    if (within(boundary, target)) some(target) else none
+}
+
+/**
+ * Whether a path, with every `..` it can lose taken out, is below a folder. A path
+ * from the root, of the standard library, or that still climbs is not, unless the
+ * folder is one of those too.
+ */
+const within = (boundary: string, target: string): bool {
+    if (target.len() < boundary.len() or target[0..boundary.len()] != boundary) return false
+
+    let rest = target[boundary.len()..target.len()]
+
+    if (rest == ".." or rest == "" or (rest.len() >= 3 and rest[0..3] == "../")) return false
+
+    // Outside any folder, only a path from where the tool runs is below it.
+    if (boundary == "") {
+        if (rest[0] == '/') return false
+
+        for (place in 0..rest.len()) {
+            if (rest[place] == ':') return false
+        }
+    }
+
+    true
+}
+
+/** The message for a path that is outside the boundary. */
+const outside = (written: string): outcome {
+    outcome.failed("{written} is outside the folder of the program, which is all compile-time code may read")
+}
+
+/**
+ * What `@read_file(written)` gives, read from the file at `reader`: `ok` and the
+ * text, or `err` and why it cannot be read.
+ */
+const read_file = (boundary: string, reader: string, written: string): outcome {
+    let target = target_of(boundary, reader, written) or return outside(written)
+
+    match (std.files.read(target)) {
+        ok(text) => outcome.worked_out(evaluate.known.tagged({tag = 0, payload = some(evaluate.known.text(text))})),
+        err(why) => outcome.worked_out(evaluate.known.tagged({tag = 1, payload = some(file_error(why))}))
+    }
+}
+
+/**
+ * What `@list_dir(written)` gives: `ok` and the names the folder holds in byte order,
+ * a folder's name ending in `/`, or `err` and why it cannot be listed.
+ */
+const list_dir = (boundary: string, reader: string, written: string): outcome {
+    let target = target_of(boundary, reader, written) or return outside(written)
+
+    let entries = match (std.files.list(target)) {
+        ok(found) => found,
+        err(why) => return outcome.worked_out(evaluate.known.tagged({tag = 1, payload = some(file_error(why))}))
+    }
+
+    var names: [..]string = {}
+
+    for (entry in entries) {
+        names.push(if (entry.is_folder) entry.name + "/" else entry.name)
+    }
+
+    // The `/` after a folder's name can change the order, so the names are put in order again.
+    for (place in 1..names.len()) {
+        var at = place
+
+        while (at > 0 and comes_before(names[at], names[at - 1])) {
+            let moved = names[at]
+
+            names[at] = names[at - 1]
+            names[at - 1] = moved
+            at = at - 1
+        }
+    }
+
+    var items: [..]evaluate.known = {}
+
+    for (name in names) items.push(evaluate.known.text(name))
+
+    outcome.worked_out(evaluate.known.tagged({tag = 0, payload = some(evaluate.known.items(items))}))
+}
+
+/** What `@embed(written)` gives: the file's text. A file that cannot be read is a mistake. */
+const embed = (boundary: string, reader: string, written: string): outcome {
+    let target = target_of(boundary, reader, written) or return outside(written)
+
+    match (std.files.read(target)) {
+        ok(text) => outcome.worked_out(evaluate.known.text(text)),
+        err(why) => outcome.failed("{written} cannot be embedded: {reason(why)}")
+    }
+}
+
+/**
+ * Why a file cannot be read, as the prelude's `file_error`:
+ * `variant \{ not_found, permission_denied, is_directory, other: string \}`.
+ */
+const file_error = (why: std.files.error): evaluate.known {
+    match (why) {
+        not_found => evaluate.known.tagged({tag = 0, payload = none}),
+        permission_denied => evaluate.known.tagged({tag = 1, payload = none}),
+        is_directory => evaluate.known.tagged({tag = 2, payload = none}),
+        other(text) => evaluate.known.tagged({tag = 3, payload = some(evaluate.known.text(text))})
+    }
+}
+
+/** Why a file cannot be read, in words. */
+const reason = (why: std.files.error): string {
+    match (why) {
+        not_found => "there is no file there",
+        permission_denied => "it may not be read",
+        is_directory => "it is a folder",
+        other(text) => text
+    }
+}
+
+/** Whether one text comes before another when the two are put in order, byte by byte. */
+const comes_before = (left: string, right: string): bool {
+    var place = 0
+
+    while (place < left.len() and place < right.len()) {
+        if (left[place] != right[place]) return left[place] < right[place]
+
+        place = place + 1
+    }
+
+    left.len() < right.len()
+}
+
+test "a path is from the folder of the file that reads it, and below the boundary" {
+    std.check.equal(target_of("", "main.ruka", "notes.txt"), some("notes.txt"))?
+    std.check.equal(target_of("src/", "src/lib/a.ruka", "../data/b.txt"), some("src/data/b.txt"))?
+    std.check.equal(target_of("src/", "src/main.ruka", "./data"), some("src/data"))?
+    std.check.equal(target_of("src/", "src/main.ruka", "../secret.txt"), none)?
+    std.check.equal(target_of("src/", "src/main.ruka", "."), none)?
+    std.check.equal(target_of("", "main.ruka", "../secret.txt"), none)?
+    std.check.equal(target_of("", "main.ruka", "/etc/hosts"), none)?
+    std.check.equal(target_of("src/", "std:root.ruka", "files.ruka"), none)?
+    std.check.equal(target_of("/work/", "/work/main.ruka", "a.txt"), some("/work/a.txt"))?
+}
