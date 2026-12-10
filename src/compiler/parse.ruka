@@ -2916,3 +2916,39 @@ test "an argument given by name is reported, and its value is still read" {
     std.check.equal(made.errors[0].message, "an argument is passed by its place, not by a name")?
     std.check.equal(printed_file("const a = f(x = 1, 2)"), "(const a (call f 1 2))")?
 }
+
+test "a part of a tree is copied after every node there was, and is written the same" {
+    let source =
+        |"
+        | const swap = (const t: type, var a: t, var b: t): void \{
+        |     let held = a
+        |
+        |     a = b
+        |     b = held
+        |
+        |     match (\{a, b\}) \{
+        |         \{first, _\} if (first == held) => return,
+        |         else => for (place in 0..3) \{ print("\{place\}") \}
+        |     \}
+        | \}
+        |"
+
+    var made = file(source)
+    let before = made.nodes.len()
+
+    let first = match (made.nodes[made.root]) {
+        file(run) => made.children(run)[0],
+        else => return err("expected a file")
+    }
+
+    let value = match (made.nodes[first]) {
+        declaration(parts) => parts.value,
+        else => return err("expected a declaration")
+    }
+
+    let copied = made.copy(value)
+
+    std.check.equal(copied >= before, true)?
+    std.check.equal(made.print_node(copied), made.print_node(value))?
+    std.check.equal(made.spans[copied], made.spans[value])?
+}
