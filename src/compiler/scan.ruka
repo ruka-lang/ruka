@@ -181,7 +181,7 @@ const scan_code (var self: scanner) = () {
         self.scan_name()
     } else if (is_digit(byte)) {
         self.scan_number()
-    } else if (byte == '@') {
+    } else if (byte == '$' or byte == '@') {
         self.scan_prelude_name()
     } else if (byte == '\'') {
         self.scan_rune()
@@ -257,14 +257,14 @@ const scan_name (var self: scanner) = () {
     self.add_token(token.keyword(spelled) or name, start)
 }
 
-/** Reads a name of the prelude, which starts with `@`. */
+/** Reads a name of the prelude, which starts with `$`, or with `@` as before 0.2.0. */
 const scan_prelude_name (var self: scanner) = () {
     let start = self.position
 
     self.position = self.position + 1
 
     if (not is_letter(self.peek(0))) {
-        self.add_error("a name is expected after @", start, self.position)
+        self.add_error("a name is expected after {self.source[start..start + 1]}", start, self.position)
 
         return
     }
@@ -714,9 +714,11 @@ test "a keyword is its own kind" {
     std.check.equal(kinds("const let iffy if"), "keyword_const keyword_let name keyword_if")?
 }
 
-test "a prelude name starts with @" {
+test "a prelude name starts with $ or @" {
     std.check.equal(kinds("@println @cast"), "prelude_name prelude_name")?
+    std.check.equal(kinds("$println $cast"), "prelude_name prelude_name")?
     std.check.equal(messages("@ 1"), "a name is expected after @\n")?
+    std.check.equal(messages("$ 1"), "a name is expected after $\n")?
 }
 
 test "a token knows where it is and how long" {
