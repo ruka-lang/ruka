@@ -110,6 +110,14 @@ const declaration = record {
     is_generic: bool = false,
     /** For an instance of a function with a `const` parameter: that function. */
     generic_of: ?declaration_id = none,
+    /** For an instance of a function that gives a type: the type it built. */
+    builds: ?type_id = none,
+    /**
+     * Whether it is a method or an associated function declared in an instance that
+     * builds a type. The instance is not built into the program, and its members are
+     * built as those at the top of a file are.
+     */
+    is_built_member: bool = false,
     /**
      * For a name taken out of a file that is a function with a `const` parameter,
      * as `count_as` is in `const \{count_as\} = @import("counter.ruka")`: that function.
@@ -877,6 +885,10 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
             view(other) => self.unify(element, other),
             else => false
         },
+        range_of(element) => match (right_kind) {
+            range_of(other) => self.unify(element, other),
+            else => false
+        },
         function(parts) => match (right_kind) {
             function(other) => self.unify_functions(
                 parts.parameters,
@@ -942,6 +954,14 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
     match (self.store.kind_of(to)) {
         type_kind.anything => return true,
         else => {}
+    }
+
+    // Any type is a value of `type`.
+    if (to == types.type_type) {
+        match (self.store.kind_of(from)) {
+            meta(inner) => return true,
+            else => {}
+        }
     }
 
     match (self.store.kind_of(from)) {
@@ -1622,10 +1642,24 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     let name = self.declarations[id].name
 
-    if (self.generic_literal(id) != none) {
+    if (some(literal) = self.generic_literal(id)) {
         // A function with a `const` parameter is checked for each set of `const`
         // arguments it is called with, as an instance, since its types may depend on them.
         self.declarations[id].is_generic = true
+
+        // A type is built when the program is built, from what is known then.
+        if (gives_type(self.tree, literal)) {
+            let written = match (self.tree.nodes[literal]) {
+                function_literal(found) => self.tree.children(found.parameters),
+                else => self.tree.children({start = 0, length = 0})
+            }
+
+            for (parameter in written) {
+                if (not is_const_parameter(self.tree, parameter)) {
+                    self.fail(parameter, "a function that gives a type takes only const parameters")
+                }
+            }
+        }
     } else if (self.is_function(id)) {
         // A function's type is known from its first line, before its body is
         // checked, so that the body may call the function itself.
@@ -2787,7 +2821,7 @@ const check_call (var self: checker) = (
                     return self.check_constructor(id, text, given, wanted)
                 }
 
-                if (text == "ref") return self.check_reference(id, given, wanted)
+                if (text == "ref" or text == "range") return self.check_type_call(id, text, given)
 
                 if (some(made) = self.check_tag_call(id, text, given, wanted)) return made
             }
@@ -3060,6 +3094,7 @@ const check_prelude_call (var self: checker) = (
     }
 
     if (name == "@cast") return self.check_cast(id, given, wanted)
+    if (name == "@ref") return self.check_reference(id, given, wanted)
     if (name == "@fill") return self.check_fill(id, given, wanted)
     if (name == "@import") return self.check_import(id, arguments)
     if (name == "@size_of" or name == "@align_of") return self.check_size(id, name, given)
@@ -3457,11 +3492,26 @@ const generic_literal (self: checker) = (found: declaration_id): ?node_id {
         else => return none
     }
 
+    if (gives_type(home, value)) return some(value)
+
     for (flag in const_parameters(home, value)) {
         if (flag) return some(value)
     }
 
     none
+}
+
+/** Whether a function literal's result is written `type`, so that it builds a type. */
+const gives_type = (home: tree.t, literal: node_id): bool {
+    let written = match (home.nodes[literal]) {
+        function_literal(parts) => parts.return_type or return false,
+        else => return false
+    }
+
+    match (home.nodes[written]) {
+        named_type(path) => path.names == 1 and home.token_text(path.first) == "type",
+        else => false
+    }
 }
 
 /**
@@ -3502,6 +3552,28 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
             self.node_types[parts.target] = self.declarations[found].declared_type
 
             some(generic)
+        },
+        // Where a type is written, the callee is a path: `list` or `lists.list`.
+        named_type(path) => {
+            if (path.names == 0 or path.names > 2) return none
+
+            let found = self.lookup(self.store.names.intern(self.text_of(path.first)))?
+
+            self.require(found)
+
+            if (path.names == 1) {
+                if (some(generic) = self.declarations[found].stands_for) return some(generic)
+                if (self.generic_literal(found) == none) return none
+
+                return some(found)
+            }
+
+            let home = match (self.store.kind_of(self.resolve(self.declarations[found].declared_type))) {
+                module(place) => place,
+                else => return none
+            }
+
+            self.generic_member(callee, home, self.text_of(path.first + 2))
         },
         else => none
     }
@@ -3636,7 +3708,15 @@ const check_generic_call (var self: checker) = (
 
     self.check_markers(callee, passed)
 
-    parts.result
+    self.call_result(made, parts.result)
+}
+
+/** What a call of an instance gives: the type it built, for one that builds a type, as a value. */
+const call_result (var self: checker) = (made: declaration_id, result: type_id): type_id {
+    match (self.declarations[made].builds) {
+        some(built) => self.store.add(type_kind.meta(built)),
+        none => result
+    }
 }
 
 /**
@@ -3770,7 +3850,7 @@ const check_inferred_call (var self: checker) = (
 
     self.check_markers(callee, given)
 
-    function.result
+    self.call_result(made, function.result)
 }
 
 /** Whether a parameter's written type is just the name of a `const` parameter of its function. */
@@ -4128,13 +4208,116 @@ const make_instance (var self: checker) = (
         first_node
     })
 
+    let records_before = self.store.records.len()
+    let variants_before = self.store.variants.len()
+    let declarations_before = self.declarations.len()
+
     self.require(made)
+
+    if (gives_type(self.tree, parts.value)) {
+        self.declarations[made].builds = some(self.built_by(made, parts.value, records_before, variants_before))
+
+        for (place in declarations_before..self.declarations.len()) {
+            let member = self.declarations[place]
+
+            if (member.file != self.current or member.node < first_node or member.node > copied) continue
+
+            match (self.tree.nodes[member.node]) {
+                declaration(written) => {
+                    if (written.receiver != none) {
+                        self.declarations[place].is_built_member = true
+                    }
+                },
+                else => {}
+            }
+        }
+    }
 
     let _ = self.making.pop()
 
     self.enter(asking)
 
     made
+}
+
+/**
+ * The type an instance of a function that gives a type built: the type its body
+ * ends with. A record or a variant the instance made is the type built, named by
+ * the instance, as `list(int)` is, so that two functions that build types with the
+ * same fields build two types. One written inline is copied to be named. A type
+ * made elsewhere, or built by another instance, is given as it is.
+ */
+const built_by (var self: checker) = (
+    made: declaration_id,
+    literal: node_id,
+    records_before: int,
+    variants_before: int
+): type_id {
+    let body = match (self.tree.nodes[literal]) {
+        function_literal(parts) => parts.body,
+        else => return types.unknown_type
+    }
+
+    let last = match (self.tree.nodes[body]) {
+        block(run) => {
+            let statements = self.tree.children(run)
+
+            if (statements.len() == 0) return types.unknown_type
+
+            statements[statements.len() - 1]
+        },
+        else => body
+    }
+
+    // The value is a type where `type` is wanted, so its own type is the one it was found as.
+    let inner = match (self.store.kind_of(self.resolve(self.found_types[last]))) {
+        meta(found) => found,
+        else => return types.unknown_type
+    }
+
+    for (found in self.instances) {
+        if (self.declarations[found.made].builds == some(inner)) return inner
+    }
+
+    let name = self.declarations[made].name
+
+    match (self.store.kind_of(inner)) {
+        record_of(place) => {
+            if (self.store.records[place].name == none) {
+                let named = self.store.new_record(name)
+
+                self.store.set_fields(named, self.store.fields_of(inner))
+                self.homes.push({made = named, file = self.current})
+
+                return named
+            }
+
+            if (place >= records_before) {
+                self.store.records[place].name = some(name)
+            }
+
+            inner
+        },
+        variant_of(place) => {
+            let definition = self.store.variants[place]
+
+            if (definition.name == none) {
+                let named = self.store.new_variant(name)
+
+                self.store.set_tags(named, definition.tags, definition.backing)
+                self.homes.push({made = named, file = self.current})
+
+                return named
+            }
+
+            if (place >= variants_before) {
+                self.store.variants[place].name = some(name)
+            }
+
+            inner
+        },
+        else => inner
+    }
 }
 
 /** The name of an instance: its function's name, then its `const` arguments, as `swap(int)`. */
@@ -4599,24 +4782,39 @@ const built_type (var self: checker) = (
     callee: node_id,
     arguments: node_range
 ): type_id {
-    // `ref(t)` is a handle to a value of the type in its parentheses.
+    // `ref(t)` is a handle to a value of the type in its parentheses, and
+    // `range(t)` a range of values of it.
     match (self.tree.nodes[callee]) {
         named_type(path) => {
-            if (path.names == 1 and self.text_of(path.first) == "ref") {
-                let given = self.tree.children(arguments)
+            let text = self.text_of(path.first)
 
-                if (given.len() != 1) {
-                    self.fail(id, "ref takes one type, that of the value it is a handle to")
+            if (path.names == 1 and (text == "ref" or text == "range")) {
+                let found = self.check_type_call(id, text, self.tree.children(arguments))
 
-                    return types.unknown_type
+                return match (self.store.kind_of(found)) {
+                    meta(inner) => inner,
+                    else => types.unknown_type
                 }
-
-                let held = self.type_of_value(self.argument_value(given[0]))
-
-                return self.store.add(type_kind.reference(held))
             }
         },
         else => {}
+    }
+
+    if (some(generic) = self.generic_callee(callee)) {
+        let given = self.tree.children(arguments)
+        let made = self.resolve(self.check_generic_call(id, callee, generic, given, none, expectation.anything))
+
+        return match (self.store.kind_of(made)) {
+            meta(inner) => inner,
+            type_kind.unknown => types.unknown_type,
+            else => {
+                let name = self.store.names.text(self.declarations[generic].name)
+
+                self.fail(id, "{name} does not give a type, so it cannot be written where a type goes")
+
+                types.unknown_type
+            }
+        }
     }
 
     let found = match (self.tree.nodes[callee]) {
@@ -4655,15 +4853,58 @@ const built_type (var self: checker) = (
 }
 
 /**
- * Checks `ref(value)`, which makes a handle to a new copy of the value that every
- * copy of the handle shares.
+ * Checks `ref(t)` or `range(t)`, functions of the prelude that give a type: that of
+ * a shared reference to a value of `t`, or of a range of values of `t`.
+ */
+const check_type_call (var self: checker) = (id: node_id, text: string, given: []node_id): type_id {
+    let value = match (self.one_value(id, text, given)) {
+        some(found) => found,
+        none => return types.unknown_type
+    }
+
+    let found = self.resolve(self.check(value, expectation.anything))
+
+    let inner = match (self.store.kind_of(found)) {
+        meta(held) => held,
+        type_kind.unknown => return types.unknown_type,
+        else => {
+            if (text == "ref") {
+                self.fail_with_help(
+                    id,
+                    "ref gives the type of a shared reference, and does not make one",
+                    "make one with @ref(value)"
+                )
+            } else {
+                self.fail_with_help(id, "range gives the type of a range, and does not make one", "make one with a..b")
+            }
+
+            return types.unknown_type
+        }
+    }
+
+    let made = if (text == "ref") type_kind.reference(inner) else type_kind.range_of(inner)
+
+    self.store.add(type_kind.meta(self.store.add(made)))
+}
+
+/**
+ * Checks `@ref(value)`, which makes a handle to a new copy of the value that every
+ * copy of the handle shares, and `@ref(t, value)`, which names the value's type.
  */
 const check_reference (var self: checker) = (
     id: node_id,
     given: []node_id,
     wanted: expectation
 ): type_id {
-    let value = match (self.one_value(id, "ref", given)) {
+    if (given.len() == 2) {
+        let named = self.type_of_value(self.argument_value(given[0]))
+
+        self.check(self.argument_value(given[1]), expectation.exactly(named))
+
+        return self.store.add(type_kind.reference(named))
+    }
+
+    let value = match (self.one_value(id, "@ref", given)) {
         some(found) => found,
         none => return types.unknown_type
     }
@@ -9727,8 +9968,8 @@ test "a ref is a handle whose fields and methods are those of its value" {
         | \}
         |
         | const f = (given: ref(point)): int \{
-        |     var made = ref(point \{x = 1\})
-        |     let typed: ref(point) = ref(\{x = 2\})
+        |     var made = @ref(point \{x = 1\})
+        |     let typed: ref(point) = @ref(\{x = 2\})
         |
         |     made.x = given.x
         |
@@ -9746,7 +9987,7 @@ test "a ref is a handle whose fields and methods are those of its value" {
     std.check.equal(
         messages(
             source +
-                "\nconst g = (): int \{\n    let made = ref(point \{x = 1\})\n\n    made.y\n\}"
+                "\nconst g = (): int \{\n    let made = @ref(point \{x = 1\})\n\n    made.y\n\}"
         ),
         "a point has no field or method named y\n"
     )?
@@ -10166,5 +10407,74 @@ test "an error in an instance gives the calls that made it" {
             "in twice(rune), made for the call at main.ruka:14:5\n" +
             "nothing here is named value\n" +
             "no trail\n"
+    )?
+}
+
+test "a function that gives a type builds one, named by its call" {
+    let source =
+        |"
+        | const pair_of = (const t: type): type \{
+        |     record \{ first: t, second: t \}
+        | \}
+        |
+        | const twin_of = (const t: type): type \{
+        |     record \{ first: t, second: t \}
+        | \}
+        |
+        | const list = (const t: type): type \{
+        |     const node = record \{ items: [..]t, count: int \}
+        |
+        |     const size (self: node) = (): int \{
+        |         self.count
+        |     \}
+        |
+        |     node
+        | \}
+        |
+        | const numbers = pair_of(int)
+        |
+        | const f = (): int \{
+        |     let p: pair_of(int) = \{first = 1, second = 2\}
+        |     let r: numbers = p
+        |     let q: twin_of(int) = p
+        |     let deep: pair_of(pair_of(u8)) = \{first = \{first = 1, second = 2\}, second = \{first = 3, second = 4\}\}
+        |     let names: list(string) = \{items = \{\}, count = 0\}
+        |
+        |     names.size() + r.first + deep.first.first
+        | \}
+        |
+        | const bad = (const t: type, count: int): type \{
+        |     t
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "expected a twin_of(int), found a pair_of(int)\n" +
+            "a function that gives a type takes only const parameters\n"
+    )?
+}
+
+test "ref and range give types, and @ref makes a shared reference" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const handle = ref(point)
+        |
+        | const f = (given: handle, steps: range(int)): int \{
+        |     let named = @ref(point, \{x = 3\})
+        |     let counted: range(u8) = 1..4
+        |     let old = ref(point \{x = 4\})
+        |     let _ = @ref(int, "text")
+        |
+        |     given.x + named.x
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "ref gives the type of a shared reference, and does not make one\n" +
+            "expected an int, found a string\n"
     )?
 }
