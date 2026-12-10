@@ -101,7 +101,41 @@ const declaration = record {
      * For a `var` at the top of a file: the value its initialiser worked out when the
      * program was built, if it could be, which the program starts it as.
      */
-    first_value: ?evaluate.value = none
+    first_value: ?evaluate.value = none,
+    /**
+     * Whether it is a function with a `const` parameter, which is checked once for
+     * each set of `const` arguments it is called with, as an instance of its own.
+     */
+    is_generic: bool = false,
+    /** For an instance of a function with a `const` parameter: that function. */
+    generic_of: ?declaration_id = none,
+    /**
+     * For a name taken out of a file that is a function with a `const` parameter,
+     * as `count_as` is in `const \{count_as\} = @import("counter.ruka")`: that function.
+     */
+    stands_for: ?declaration_id = none,
+    /** For an instance: the first node of the copy of the tree it was checked as. */
+    first_node: ?node_id = none
+}
+
+/** What is given to a `const` parameter: a type, or a value worked out when the program is built. */
+const compile_time_argument = variant {
+    of_type: type_id,
+    of_value: evaluate.value
+}
+
+/** A function with a `const` parameter, checked for one set of `const` arguments. */
+const instance = record {
+    generic: declaration_id,
+    arguments: [..]compile_time_argument,
+    made: declaration_id
+}
+
+/** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
+const parameter_argument = record {
+    file: file_id,
+    parameter: node_id,
+    argument: compile_time_argument
 }
 
 /**
@@ -291,7 +325,10 @@ const checker = record {
      */
     lowering: ?lower.lowerer = none,
     /** Whether the runtime's declarations were checked for compile-time code to run. */
-    is_runtime_checked: bool = false
+    is_runtime_checked: bool = false,
+    /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
+    instances: [..]instance = {},
+    parameter_arguments: [..]parameter_argument = {}
 }
 
 /** Checks the one file `parsed` is the tree of, on its own. */
@@ -1370,6 +1407,14 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
 
     let found = match (self.store.kind_of(whole_type)) {
         module(place) => {
+            // A function with a `const` parameter is not a value, and the name stands for it.
+            if (some(generic) = self.generic_member(name_node, place, text)) {
+                self.declarations[id].stands_for = some(generic)
+                self.declarations[id].state = progress.done
+
+                return
+            }
+
             let member = self.module_member(name_node, place, text)
 
             // A name taken out of a file is a copy, which would not follow a variable.
@@ -1519,7 +1564,11 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     let name = self.declarations[id].name
 
-    if (self.is_function(id)) {
+    if (self.generic_literal(id) != none) {
+        // A function with a `const` parameter is checked for each set of `const`
+        // arguments it is called with, as an instance, since its types may depend on them.
+        self.declarations[id].is_generic = true
+    } else if (self.is_function(id)) {
         // A function's type is known from its first line, before its body is
         // checked, so that the body may call the function itself.
         let signature = self.signature(parts.value)
@@ -1710,6 +1759,22 @@ const require_runtime (var self: checker) = () {
 const settle_in_place (var self: checker) = (id: declaration_id, declarations_before: int) {
     let last = self.declarations[id].node
     let items = self.units[self.current].items
+
+    // An instance is a copy of a function, after every node of its file.
+    if (some(start) = self.declarations[id].first_node) {
+        for (node in start..=last) {
+            self.node_types[node] = self.settled_open(self.node_types[node])
+            self.found_types[node] = self.settled_open(self.found_types[node])
+        }
+
+        for (made in declarations_before..self.declarations.len()) {
+            self.declarations[made].declared_type = self.settled_open(self.declarations[made].declared_type)
+        }
+
+        self.declarations[id].declared_type = self.settled_open(self.declarations[id].declared_type)
+
+        return
+    }
 
     // The item before this one, found by halving, since the items are in order.
     var low = 0
@@ -2118,6 +2183,14 @@ const check_string (var self: checker) = (parts: node_range): type_id {
 /** The type of a declaration that is being used at `id`. */
 const type_of_declaration (var self: checker) = (id: node_id, found: declaration_id): type_id {
     self.require(found)
+
+    if (self.declarations[found].is_generic or self.declarations[found].stands_for != none) {
+        let name = self.store.names.text(self.declarations[found].name)
+
+        self.fail(id, "{name} has a const parameter, so it is called with its const arguments, and is not a value")
+
+        return types.unknown_type
+    }
 
     let is_circular =
         self.declarations[found].state == progress.checking and
@@ -2664,6 +2737,10 @@ const check_call (var self: checker) = (
         else => {}
     }
 
+    if (some(generic) = self.generic_callee(callee)) {
+        return self.check_generic_call(id, callee, generic, given, trailing)
+    }
+
     let callee_type = self.resolve(self.check(callee, expectation.anything))
 
     let parts = match (self.store.kind_of(callee_type)) {
@@ -2740,9 +2817,16 @@ const check_markers (var self: checker) = (callee: node_id, given: []node_id) {
         else => return
     }
 
-    let parameters = match (home.nodes[value]) {
-        function_literal(written) => home.children(written.parameters),
+    let written = match (home.nodes[value]) {
+        function_literal(found) => home.children(found.parameters),
         else => return
+    }
+
+    // A `const` parameter is not passed, and is given no argument here.
+    var parameters: [..]node_id = {}
+
+    for (parameter in written) {
+        if (not is_const_parameter(home, parameter)) parameters.push(parameter)
     }
 
     let name = self.store.names.text(declared.name)
@@ -3269,6 +3353,433 @@ const only_local_type (var self: checker) = (receiver: node_id): type_id {
     }
 }
 
+/** Which parameters of a function literal are `const`, in order. */
+const const_parameters = (home: tree.t, literal: node_id): [..]bool {
+    var found: [..]bool = {}
+
+    let parts = match (home.nodes[literal]) {
+        function_literal(written) => written,
+        else => return found
+    }
+
+    for (parameter in home.children(parts.parameters)) {
+        found.push(is_const_parameter(home, parameter))
+    }
+
+    found
+}
+
+/** Whether a parameter is written `const`, so that its argument is given when the program is built. */
+const is_const_parameter = (home: tree.t, parameter: node_id): bool {
+    let parts = match (home.nodes[parameter]) {
+        parameter(found) => found,
+        else => return false
+    }
+
+    for (place in 0..parts.qualifiers) {
+        if (home.token_text(parts.name - parts.qualifiers + place) == "const") return true
+    }
+
+    false
+}
+
+/**
+ * The function a declaration at the top of a file is, when it has a `const`
+ * parameter: its literal, in the declaration's own file. An instance is not one.
+ */
+const generic_literal (self: checker) = (found: declaration_id): ?node_id {
+    let declared = self.declarations[found]
+
+    if (declared.generic_of != none or not declared.is_file_level or declared.whole != none) return none
+
+    let home = self.units[declared.file].tree
+
+    let value = match (home.nodes[declared.node]) {
+        declaration(written) => written.value,
+        else => return none
+    }
+
+    for (flag in const_parameters(home, value)) {
+        if (flag) return some(value)
+    }
+
+    none
+}
+
+/**
+ * The function with a `const` parameter that a call's callee names, if it names
+ * one: by its name, by a name taken out of its file, or through its file, as
+ * `counter.count_as` names it.
+ */
+const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
+    match (self.tree.nodes[callee]) {
+        name(literal) => {
+            let found = self.lookup(self.store.names.intern(self.text_of(literal)))?
+
+            self.require(found)
+
+            if (some(generic) = self.declarations[found].stands_for) return some(generic)
+            if (self.generic_literal(found) == none) return none
+
+            some(found)
+        },
+        field(parts) => {
+            let literal = match (self.tree.nodes[parts.target]) {
+                name(found) => found,
+                else => return none
+            }
+
+            let found = self.lookup(self.store.names.intern(self.text_of(literal)))?
+
+            self.require(found)
+
+            let home = match (self.store.kind_of(self.resolve(self.declarations[found].declared_type))) {
+                module(place) => place,
+                else => return none
+            }
+
+            let generic = self.generic_member(callee, home, self.text_of(parts.name))?
+
+            self.references[parts.target] = some(found)
+            self.node_types[parts.target] = self.declarations[found].declared_type
+
+            some(generic)
+        },
+        else => none
+    }
+}
+
+/**
+ * The function with a `const` parameter that the file `home` declares by this
+ * name, if it declares one that may be named here.
+ */
+const generic_member (var self: checker) = (id: node_id, home: file_id, text: string): ?declaration_id {
+    let name = self.store.names.intern(text)
+
+    for (found in self.units[home].file_level) {
+        if (self.declarations[found].name != name) continue
+        if (self.generic_literal(found) == none) return none
+
+        if (self.declarations[found].is_private and home != self.current) {
+            self.fail(id, "{text} is private to {self.units[home].path}")
+        }
+
+        return some(found)
+    }
+
+    none
+}
+
+/**
+ * Checks a call of a function with a `const` parameter. Its `const` arguments are
+ * worked out, and the instance for them is found, or made and checked, then the
+ * other arguments are checked against the instance's parameters.
+ */
+const check_generic_call (var self: checker) = (
+    id: node_id,
+    callee: node_id,
+    generic: declaration_id,
+    given: []node_id,
+    trailing: ?node_id
+): type_id {
+    let declared = self.declarations[generic]
+    let home = self.units[declared.file].tree
+    let literal = self.generic_literal(generic) or return types.unknown_type
+
+    let parameters = match (home.nodes[literal]) {
+        function_literal(written) => home.children(written.parameters),
+        else => return types.unknown_type
+    }
+
+    let flags = const_parameters(home, literal)
+    let count = given.len() + (if (trailing == none) 0 else 1)
+
+    if (count != flags.len()) {
+        let were = if (count == 1) "was" else "were"
+
+        self.fail(id, "this function takes {counted(flags.len(), "argument")}, but {count} {were} given")
+
+        for (argument in given) self.check_argument(argument, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    var arguments: [..]compile_time_argument = {}
+    var passed: [..]node_id = {}
+    var is_known = true
+
+    for (place in 0..given.len()) {
+        if (not flags[place]) {
+            passed.push(given[place])
+
+            continue
+        }
+
+        match (self.argument_at_compile_time(given[place], declared.file, parameters[place])) {
+            some(found) => arguments.push(found),
+            none => {
+                is_known = false
+            }
+        }
+    }
+
+    if (not is_known) {
+        for (argument in passed) self.check_argument(argument, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    let made = self.instance_of(generic, arguments)
+    let signature = self.resolve(self.declarations[made].declared_type)
+
+    self.references[callee] = some(made)
+    self.node_types[callee] = signature
+
+    let parts = match (self.store.kind_of(signature)) {
+        function(found) => found,
+        else => {
+            for (argument in passed) self.check_argument(argument, expectation.anything)
+
+            return types.unknown_type
+        }
+    }
+
+    let taken = self.store.parameters_of(parts.parameters)
+
+    for (place in 0..passed.len()) {
+        let wanted = if (place < taken.len()) expectation.exactly(taken[place]) else expectation.anything
+
+        self.check_argument(passed[place], wanted)
+    }
+
+    if (some(function) = trailing) {
+        if (taken.len() > 0) {
+            self.check(function, expectation.exactly(taken[taken.len() - 1]))
+        } else {
+            self.check(function, expectation.anything)
+        }
+    }
+
+    self.check_markers(callee, passed)
+
+    parts.result
+}
+
+/**
+ * Works out what is given to a `const` parameter of a function in the file `home`:
+ * a type for one written `const t: type`, or a value of the parameter's type that
+ * is known when the program is built.
+ */
+const argument_at_compile_time (var self: checker) = (
+    given: node_id,
+    home: file_id,
+    parameter: node_id
+): ?compile_time_argument {
+    let value = match (self.tree.nodes[given]) {
+        argument(parts) => parts.value,
+        else => given
+    }
+
+    let home_tree = self.units[home].tree
+
+    let parts = match (home_tree.nodes[parameter]) {
+        parameter(found) => found,
+        else => return none
+    }
+
+    let name = home_tree.token_text(parts.name)
+
+    // The parameter's type is written in its own file.
+    let wanted = match (parts.declared_type) {
+        some(annotation) => {
+            let asking = self.current
+
+            self.enter(home)
+
+            let found = self.type_from(annotation)
+
+            self.enter(asking)
+
+            found
+        },
+        none => types.type_type
+    }
+
+    if (wanted == types.type_type) {
+        let found = self.resolve(self.check(value, expectation.anything))
+
+        return match (self.store.kind_of(found)) {
+            meta(inner) => some(compile_time_argument.of_type(self.settled(inner))),
+            else => {
+                self.fail(value, "the argument for {name} must be a type")
+
+                none
+            }
+        }
+    }
+
+    self.check(value, expectation.exactly(wanted))
+
+    let held_as = self.settled(wanted)
+
+    if (evaluate.is_scalar(self.store, held_as)) {
+        if (some(number) = self.fold(value)) {
+            return some(compile_time_argument.of_value(evaluate.from_whole(self.store, held_as, number)))
+        }
+    }
+
+    match (self.tree.nodes[value]) {
+        boolean_literal(written) => {
+            let number = if (written) 1 else 0
+
+            return some(compile_time_argument.of_value(evaluate.from_whole(self.store, held_as, number)))
+        },
+        name(literal) => {
+            if (some(found) = self.references[value]) {
+                if (some(known) = self.declarations[found].value) {
+                    return some(compile_time_argument.of_value(known))
+                }
+            }
+        },
+        else => {}
+    }
+
+    self.fail(value, "the argument for {name} must be known when the program is built")
+
+    none
+}
+
+/** The instance of a function for a set of `const` arguments, made and checked the first time. */
+const instance_of (var self: checker) = (
+    generic: declaration_id,
+    arguments: [..]compile_time_argument
+): declaration_id {
+    for (found in self.instances) {
+        if (found.generic == generic and same_arguments(found.arguments, arguments)) return found.made
+    }
+
+    self.make_instance(generic, arguments)
+}
+
+/** Whether two sets of `const` arguments are the same: types by their ids, values by their bytes. */
+const same_arguments = (first: []compile_time_argument, second: []compile_time_argument): bool {
+    if (first.len() != second.len()) return false
+
+    for (place in 0..first.len()) {
+        let is_same = match (first[place]) {
+            of_type(left) => match (second[place]) {
+                of_type(right) => left == right,
+                else => false
+            },
+            of_value(left) => match (second[place]) {
+                of_value(right) => left.held_as == right.held_as and left.bytes == right.bytes,
+                else => false
+            }
+        }
+
+        if (not is_same) return false
+    }
+
+    true
+}
+
+/**
+ * Makes the instance of a function for a set of `const` arguments: a copy of the
+ * function's declaration, after every node of its file, in which each `const`
+ * parameter is a constant that holds its argument. It is checked as a declaration
+ * of its own, named by the function and its arguments, as `swap(int)`.
+ */
+const make_instance (var self: checker) = (
+    generic: declaration_id,
+    arguments: [..]compile_time_argument
+): declaration_id {
+    let declared = self.declarations[generic]
+    let asking = self.current
+
+    self.enter(declared.file)
+
+    let first_node: node_id = @cast(self.tree.nodes.len())
+    let copied = self.tree.copy(declared.node)
+
+    self.grow_tables()
+
+    let parts = match (self.tree.nodes[copied]) {
+        declaration(written) => written,
+        else => {
+            self.enter(asking)
+
+            return generic
+        }
+    }
+
+    let name = match (self.tree.nodes[parts.pattern]) {
+        bind_pattern(found) => found.name,
+        else => {
+            self.enter(asking)
+
+            return generic
+        }
+    }
+
+    let made = self.declare(copied, parts.pattern, name, self.fresh(binding.free, none), false, true)
+
+    self.declarations[made].name = self.store.names.intern(self.instance_name(declared.name, arguments))
+    self.declarations[made].generic_of = some(generic)
+    self.declarations[made].first_node = some(first_node)
+    self.declarations[made].is_private = declared.is_private
+    self.instances.push({generic, arguments, made})
+
+    let parameters = match (self.tree.nodes[parts.value]) {
+        function_literal(written) => self.tree.children(written.parameters),
+        else => {
+            self.enter(asking)
+
+            return made
+        }
+    }
+
+    var place = 0
+
+    for (parameter in parameters) {
+        if (not is_const_parameter(self.tree, parameter)) continue
+
+        self.parameter_arguments.push({file = self.current, parameter, argument = arguments[place]})
+        place = place + 1
+    }
+
+    self.require(made)
+    self.enter(asking)
+
+    made
+}
+
+/** The name of an instance: its function's name, then its `const` arguments, as `swap(int)`. */
+const instance_name (self: checker) = (name: name_id, arguments: []compile_time_argument): string {
+    var printed = self.store.names.text(name) + "("
+
+    for (place in 0..arguments.len()) {
+        if (place > 0) {
+            printed = printed + ", "
+        }
+
+        printed = printed + match (arguments[place]) {
+            of_type(found) => self.store.print(found),
+            of_value(found) => evaluate.print_value(self.store, found)
+        }
+    }
+
+    printed + ")"
+}
+
+/** Grows the tables of the file being checked to hold a type for each of its nodes. */
+const grow_tables (var self: checker) = () {
+    while (self.node_types.len() < self.tree.nodes.len()) {
+        self.node_types.push(types.unknown_type)
+        self.found_types.push(types.unknown_type)
+        self.references.push(none)
+    }
+}
+
 /**
  * Checks a method or an associated function that is declared in a function, beside
  * the type it belongs to. It is reached through the type or a value of it, so its
@@ -3505,6 +4016,13 @@ const signature (var self: checker) = (id: node_id): type_id {
     var parameters: [..]type_id = {}
 
     for (parameter in self.tree.children(parts.parameters)) {
+        // A `const` parameter of an instance is a constant, and the program does not pass it.
+        if (is_const_parameter(self.tree, parameter)) {
+            self.declare_const_parameter(parameter)
+
+            continue
+        }
+
         parameters.push(self.declare_parameter(parameter))
     }
 
@@ -3514,6 +4032,47 @@ const signature (var self: checker) = (id: node_id): type_id {
     }
 
     self.store.function(parameters, result)
+}
+
+/**
+ * Declares a `const` parameter of an instance as a constant: the type it was given,
+ * or the value, which a use of the name is.
+ */
+const declare_const_parameter (var self: checker) = (id: node_id) {
+    let parts = match (self.tree.nodes[id]) {
+        parameter(found) => found,
+        else => return
+    }
+
+    var given: ?compile_time_argument = none
+
+    for (found in self.parameter_arguments) {
+        if (found.file == self.current and found.parameter == id) {
+            given = some(found.argument)
+        }
+    }
+
+    let held_as = match (given) {
+        some(argument) => match (argument) {
+            of_type(found) => self.store.add(type_kind.meta(found)),
+            of_value(found) => found.held_as
+        },
+        none => types.unknown_type
+    }
+
+    let made = self.declare(id, id, parts.name, held_as, false, false)
+
+    if (some(argument) = given) {
+        match (argument) {
+            of_value(found) => {
+                self.declarations[made].value = some(found)
+            },
+            else => {}
+        }
+    }
+
+    // The parameters after it may be of its type, so its name is in scope at once.
+    self.visible.push(made)
 }
 
 /** Declares a parameter, and gives its type. */
@@ -9015,4 +9574,75 @@ test "a type declared in a function may hold itself" {
         |"
 
     std.check.equal(messages(source), "")?
+}
+
+test "a function with a const parameter is checked for each set of const arguments it is called with" {
+    let source =
+        |"
+        | const swap = (const t: type, var a: t, var b: t) \{
+        |     let held = a
+        |
+        |     a = b
+        |     b = held
+        | \}
+        |
+        | const repeat = (const count: int, text: string): string \{
+        |     var out = ""
+        |
+        |     for (0..count) \{
+        |         out = out + text
+        |     \}
+        |
+        |     out
+        | \}
+        |
+        | const f = (): string \{
+        |     var x = 1
+        |     var y = 2
+        |
+        |     swap(int, var x, var y)
+        |
+        |     var p = "a"
+        |     var q = "b"
+        |
+        |     swap(string, var p, var q)
+        |     repeat(3, p)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of calling a function with a const parameter" {
+    let source =
+        |"
+        | const swap = (const t: type, var a: t, var b: t) \{
+        |     let held = a
+        |
+        |     a = b
+        |     b = held
+        | \}
+        |
+        | const repeat = (const count: int, text: string): string \{
+        |     text
+        | \}
+        |
+        | const f = (times: int) \{
+        |     var p = "a"
+        |     var q = "b"
+        |
+        |     swap(int, var p, var q)
+        |
+        |     let _ = repeat(times, p)
+        |     let g = swap
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "expected an int, found a string\n" +
+            "expected an int, found a string\n" +
+            "the argument for count must be known when the program is built\n" +
+            "swap has a const parameter, so it is called with its const arguments, and is not a value\n"
+    )?
 }

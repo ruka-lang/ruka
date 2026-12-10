@@ -283,6 +283,252 @@ const t = record {
     errors: [..]error.t
 }
 
+/**
+ * Copies the node at `id` and every node under it to the end of the tree, and gives
+ * the copy. A node's children are copied before it, and a run of children is added
+ * to `lists` after them, as the parser adds them, so the nodes of a copy are in the
+ * order the parser would have made them. A copy has the spans and the tokens of
+ * what it was copied from, so an error in it points at the same source.
+ */
+const copy (var self: t) = (id: node_id): node_id {
+    let made = match (self.nodes[id]) {
+        string_literal(run) => node.string_literal(self.copy_run(run)),
+        unary(parts) => node.unary({operator = parts.operator, operand = self.copy(parts.operand)}),
+        binary(parts) => {
+            let left = self.copy(parts.left)
+            let right = self.copy(parts.right)
+
+            node.binary({operator = parts.operator, left, right})
+        },
+        range_expression(parts) => {
+            let from = self.copy_optional(parts.from)
+            let to = self.copy_optional(parts.to)
+
+            node.range_expression({from, to, is_inclusive = parts.is_inclusive})
+        },
+        catch_expression(parts) => {
+            let operand = self.copy(parts.operand)
+            let body = self.copy(parts.body)
+
+            node.catch_expression({operand, binding = parts.binding, body})
+        },
+        call(parts) => {
+            let callee = self.copy(parts.callee)
+            let arguments = self.copy_run(parts.arguments)
+            let trailing = self.copy_optional(parts.trailing)
+
+            node.call({callee, arguments, trailing})
+        },
+        argument(parts) => node.argument({mode = parts.mode, value = self.copy(parts.value)}),
+        field(parts) => node.field({target = self.copy(parts.target), name = parts.name}),
+        index(parts) => {
+            let target = self.copy(parts.target)
+            let place = self.copy(parts.index)
+
+            node.index({target, index = place})
+        },
+        propagate(inner) => node.propagate(self.copy(inner)),
+        unwrap(inner) => node.unwrap(self.copy(inner)),
+        data_literal(parts) => {
+            let prefix = self.copy_optional(parts.prefix)
+            let items = self.copy_run(parts.items)
+
+            node.data_literal({prefix, items})
+        },
+        item(parts) => node.item({name = parts.name, value = self.copy(parts.value)}),
+        array_prefix(parts) => {
+            let length = self.copy_optional(parts.length)
+            let element = self.copy_optional(parts.element)
+
+            node.array_prefix({is_dynamic = parts.is_dynamic, length, element})
+        },
+        function_literal(parts) => {
+            let parameters = self.copy_run(parts.parameters)
+            let return_type = self.copy_optional(parts.return_type)
+            let body = self.copy(parts.body)
+
+            node.function_literal({parameters, return_type, body})
+        },
+        parameter(parts) => node.parameter({
+            name = parts.name,
+            declared_type = self.copy_optional(parts.declared_type),
+            qualifiers = parts.qualifiers
+        }),
+        block(run) => node.block(self.copy_run(run)),
+        declaration(parts) => {
+            let pattern = self.copy(parts.pattern)
+            let receiver = self.copy_optional(parts.receiver)
+            let declared_type = self.copy_optional(parts.declared_type)
+            let value = self.copy(parts.value)
+
+            node.declaration({
+                keyword = parts.keyword,
+                is_local = parts.is_local,
+                pattern,
+                receiver,
+                declared_type,
+                value
+            })
+        },
+        self_receiver(parts) => node.self_receiver({
+            qualifier = parts.qualifier,
+            declared_type = self.copy_optional(parts.declared_type)
+        }),
+        type_receiver(inner) => node.type_receiver(self.copy(inner)),
+        assignment(parts) => {
+            let target = self.copy(parts.target)
+            let value = self.copy(parts.value)
+
+            node.assignment({target, value})
+        },
+        defer_statement(inner) => node.defer_statement(self.copy(inner)),
+        errdefer_statement(parts) => node.errdefer_statement({binding = parts.binding, body = self.copy(parts.body)}),
+        if_expression(parts) => {
+            let condition = self.copy(parts.condition)
+            let then = self.copy(parts.then)
+            let otherwise = self.copy_optional(parts.otherwise)
+
+            node.if_expression({condition, then, otherwise})
+        },
+        condition(parts) => {
+            let pattern = self.copy_optional(parts.pattern)
+            let value = self.copy(parts.value)
+
+            node.condition({pattern, value})
+        },
+        while_expression(parts) => {
+            let condition = self.copy(parts.condition)
+            let body = self.copy(parts.body)
+
+            node.while_expression({label = parts.label, condition, body})
+        },
+        for_expression(parts) => {
+            let pattern = self.copy_optional(parts.pattern)
+            let iterable = self.copy(parts.iterable)
+            let body = self.copy(parts.body)
+
+            node.for_expression({label = parts.label, pattern, iterable, body})
+        },
+        compile_time(inner) => node.compile_time(self.copy(inner)),
+        return_expression(inner) => node.return_expression(self.copy_optional(inner)),
+        break_expression(parts) => node.break_expression({label = parts.label, value = self.copy_optional(parts.value)}),
+        match_expression(parts) => {
+            let subject = self.copy(parts.subject)
+            let arms = self.copy_run(parts.arms)
+
+            node.match_expression({subject, arms})
+        },
+        arm(parts) => {
+            let pattern = self.copy_optional(parts.pattern)
+            let guard = self.copy_optional(parts.guard)
+            let body = self.copy(parts.body)
+
+            node.arm({pattern, guard, body})
+        },
+        test_block(parts) => {
+            let description = self.copy(parts.description)
+            let body = self.copy(parts.body)
+
+            node.test_block({description, body})
+        },
+        file(run) => node.file(self.copy_run(run)),
+        call_type(parts) => {
+            let callee = self.copy(parts.callee)
+            let arguments = self.copy_run(parts.arguments)
+
+            node.call_type({callee, arguments})
+        },
+        option_type(inner) => node.option_type(self.copy(inner)),
+        result_type(parts) => {
+            let value = self.copy(parts.value)
+            let failure = self.copy_optional(parts.error)
+
+            node.result_type({value, error = failure})
+        },
+        array_type(parts) => {
+            let length = self.copy_optional(parts.length)
+            let element = self.copy(parts.element)
+
+            node.array_type({is_dynamic = parts.is_dynamic, length, element})
+        },
+        function_type(parts) => {
+            let parameters = self.copy_run(parts.parameters)
+            let result = self.copy(parts.result)
+
+            node.function_type({parameters, result})
+        },
+        record_type(run) => node.record_type(self.copy_run(run)),
+        field_definition(parts) => {
+            let declared_type = self.copy(parts.declared_type)
+            let initial = self.copy_optional(parts.initial)
+
+            node.field_definition({name = parts.name, is_private = parts.is_private, declared_type, initial})
+        },
+        variant_type(parts) => {
+            let backing = self.copy_optional(parts.backing)
+            let tags = self.copy_run(parts.tags)
+
+            node.variant_type({backing, tags})
+        },
+        tag_definition(parts) => {
+            let declared_type = self.copy_optional(parts.declared_type)
+            let value = self.copy_optional(parts.value)
+
+            node.tag_definition({name = parts.name, declared_type, value})
+        },
+        value_pattern(inner) => node.value_pattern(self.copy(inner)),
+        range_pattern(parts) => {
+            let from = self.copy_optional(parts.from)
+            let to = self.copy_optional(parts.to)
+
+            node.range_pattern({from, to, is_inclusive = parts.is_inclusive})
+        },
+        collection_pattern(parts) => node.collection_pattern({qualifier = parts.qualifier, items = self.copy_run(parts.items)}),
+        tag_pattern(parts) => node.tag_pattern({path = parts.path, payload = self.copy_optional(parts.payload)}),
+        as_pattern(parts) => {
+            let left = self.copy(parts.left)
+            let right = self.copy(parts.right)
+
+            node.as_pattern({left, right})
+        },
+        alternatives_pattern(run) => node.alternatives_pattern(self.copy_run(run)),
+        // A node with no children is copied as it is.
+        else => self.nodes[id]
+    }
+
+    let place: node_id = @cast(self.nodes.len())
+
+    self.nodes.push(made)
+    self.spans.push(self.spans[id])
+
+    place
+}
+
+/** Copies a node that may be left out. */
+const copy_optional (var self: t) = (id: ?node_id): ?node_id {
+    match (id) {
+        some(found) => some(self.copy(found)),
+        none => none
+    }
+}
+
+/** Copies a run of children, then adds the run of their copies to `lists`. */
+const copy_run (var self: t) = (run: node_range): node_range {
+    var copies: [..]node_id = {}
+
+    for (child in self.children(run)) {
+        copies.push(self.copy(child))
+    }
+
+    let start: u32 = @cast(self.lists.len())
+
+    for (child in copies) {
+        self.lists.push(child)
+    }
+
+    {start, length = run.length}
+}
+
 /** One escape in source text: how many bytes it takes up, and the text it stands for. */
 const escape = record {
     length: int,

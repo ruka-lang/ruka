@@ -764,6 +764,8 @@ const enter (var self: lowerer) = (id: u32) {
 const is_function (self: lowerer) = (id: declaration_id): bool {
     let declared = self.declarations[id]
 
+    // A function with a `const` parameter is lowered as each of its instances.
+    if (declared.is_generic) return false
     if (not declared.is_file_level or declared.whole != none) return false
 
     let home = self.files[declared.file].tree
@@ -930,7 +932,14 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: [..]operand
         else => return
     }
 
-    for (one in self.tree.children(parts.arguments)) {
+    let skipped = self.compile_time_places(parts.callee, parts.arguments)
+    let written = self.tree.children(parts.arguments)
+
+    for (place in 0..written.len()) {
+        let one = written[place]
+
+        if (place < skipped.len() and skipped[place]) continue
+
         match (self.tree.nodes[one]) {
             argument(written) => {
                 // An argument passed to be changed is passed as its address. `move`
@@ -955,6 +964,38 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: [..]operand
     if (some(function) = parts.trailing) {
         given.push(self.lower(function))
     }
+}
+
+/**
+ * Which arguments of a call are given to `const` parameters, which the program does
+ * not pass: those of an instance's function, when every argument is written.
+ */
+const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_range): [..]bool {
+    let none_skipped: [..]bool = {}
+
+    let found = match (self.references[callee]) {
+        some(declared) => declared,
+        none => return none_skipped
+    }
+
+    let generic = match (self.declarations[found].generic_of) {
+        some(declared) => declared,
+        none => return none_skipped
+    }
+
+    let declared = self.declarations[generic]
+    let home = self.files[declared.file].tree
+
+    let literal = match (home.nodes[declared.node]) {
+        declaration(written) => written.value,
+        else => return none_skipped
+    }
+
+    let flags = check.const_parameters(home, literal)
+
+    if (flags.len() != arguments.length) return none_skipped
+
+    flags
 }
 
 /** A `bool` turned round: `true` for `false`. */
@@ -1333,6 +1374,9 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
     var is_handled = true
 
     for (parameter in self.tree.children(parameters)) {
+        // A `const` parameter is a constant of the instance, which the program does not pass.
+        if (check.is_const_parameter(self.tree, parameter)) continue
+
         let found = match (self.references[parameter]) {
             some(made) => made,
             none => continue
@@ -1659,7 +1703,13 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
         is_handled = false
     }
 
-    let written_count: u32 = @cast(self.tree.children(parts.parameters).len())
+    var written_count: u32 = 0
+
+    for (parameter in self.tree.children(parts.parameters)) {
+        if (not check.is_const_parameter(self.tree, parameter)) {
+            written_count = written_count + 1
+        }
+    }
 
     parameter_count = parameter_count + written_count
 
@@ -7397,5 +7447,42 @@ test "a variable of a file is set to the value it was worked out to when the pro
             "    t2 = variable_address name\n" +
             "    store t2, t1\n" +
             "    return"
+    )?
+}
+
+test "each set of const arguments a function is called with is a function of its own" {
+    let source =
+        |"
+        | const pick = (const first: bool, a: int, b: int): int \{
+        |     if (first) a else b
+        | \}
+        |
+        | const g = (): int \{
+        |     pick(true, 1, 2) + pick(false, 1, 2) + pick(true, 3, 4)
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+    var names = ""
+
+    for (found in made.program.functions) {
+        names = names + found.name + "\n"
+    }
+
+    std.check.equal(names, "g\npick(true)\npick(false)\n")?
+
+    std.check.equal(
+        made.program.print_function(1),
+        "function pick(true)(t0: int, t1: int): int\n" +
+            "block0:\n" +
+            "    branch true, block1, block2\n" +
+            "block1:\n" +
+            "    t2 = copy t0\n" +
+            "    jump block3\n" +
+            "block2:\n" +
+            "    t2 = copy t1\n" +
+            "    jump block3\n" +
+            "block3:\n" +
+            "    return t2"
     )?
 }
