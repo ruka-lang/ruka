@@ -29,7 +29,7 @@ set -eu
 
 # The release whose `ruka` is the seed. It is raised to a release once that
 # release is published, so the source may use what its compiler knows.
-seed_version="0.1.0"
+seed_version="0.2.0"
 seed_release="v$seed_version"
 seed_archive="ruka-$seed_version-aarch64-macos.tar.gz"
 seed_address="https://github.com/ruka-lang/ruka/releases/download/$seed_release/$seed_archive"

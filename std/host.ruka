@@ -8,8 +8,8 @@
  * Created: 2026-12-08
  */
 
-const raw = @import("raw")
-const provided = @import("host")
+const raw = $import("raw")
+const provided = $import("host")
 
 const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const system_exit: (i32) -> never = raw.extern("exit")
@@ -67,12 +67,12 @@ const array = record {
 
 /** A new block of memory of `size` bytes, which the program keeps until it ends. */
 const allocate = (size: uint): raw.ptr(u8) {
-    system_allocate(size) or @panic("the program is out of memory")
+    system_allocate(size) or $panic("the program is out of memory")
 }
 
 /**
  * Prints a value of any type to standard output (1) or standard error (2), as
- * `@print` does. The runtime shows the value, since nothing written here can name
+ * `$print` does. The runtime shows the value, since nothing written here can name
  * the type of a value of any type.
  */
 const write = (handle: int, value) {
@@ -84,7 +84,7 @@ const check_equal = provided.check_equal
 
 /** A text as C takes one: its bytes in a new block, with a zero byte after them. */
 const c_text = (text: string): raw.ptr(u8) {
-    let size: uint = @cast(text.len())
+    let size: uint = $cast(text.len())
     let block = allocate(size + 1)
     let _ = system_copy(block, raw.bytes(text), size)
 
@@ -95,7 +95,7 @@ const c_text = (text: string): raw.ptr(u8) {
 
 /** A text that C gave, which ends at its first zero byte. */
 const text_from_c = (bytes: raw.ptr(u8)): string {
-    raw.text(bytes, @cast(system_length(bytes)))
+    raw.text(bytes, $cast(system_length(bytes)))
 }
 
 /** The numbers the system gives for the failures that `std.files` names. */
@@ -140,7 +140,7 @@ const read_file = (path: string): file_bytes!string {
     var length: uint = 0
 
     while (true) {
-        let place: int = @cast(length)
+        let place: int = $cast(length)
 
         length = length + system_read(bytes.offset(place), 1, capacity - length, file)
 
@@ -163,7 +163,7 @@ const read_file = (path: string): file_bytes!string {
 
     let _ = system_close(file)
 
-    ok({bytes, length = @cast(length), capacity = @cast(capacity)})
+    ok({bytes, length = $cast(length), capacity = $cast(capacity)})
 }
 
 /** Writes bytes as the whole of a file, which is made if it is not there. */
@@ -213,12 +213,12 @@ const read_bytes = (path: string): [..]u8!string {
 
 /** Makes a text the whole of a file. */
 const write_text = (path: string, text: string): void!string {
-    write_file(path, raw.bytes(text), @cast(text.len()))
+    write_file(path, raw.bytes(text), $cast(text.len()))
 }
 
 /** Makes bytes the whole of a file. */
-const write_bytes = (path: string, bytes: []u8): void!string {
-    write_file(path, raw.items(bytes), @cast(bytes.len()))
+const write_bytes = (path: string, bytes: [&]u8): void!string {
+    write_file(path, raw.items(bytes), $cast(bytes.len()))
 }
 
 /** What may be done with a program's file: its owner anything, others read and run. */
@@ -229,10 +229,10 @@ const program_mode: u16 = 493
  * what it knows of a signed program with the file itself, so a program is written
  * as a new file, never over the old one.
  */
-const write_program = (path: string, bytes: []u8): void!string {
+const write_program = (path: string, bytes: [&]u8): void!string {
     let _ = system_remove(c_text(path))
 
-    write_file(path, raw.items(bytes), @cast(bytes.len())) catch (why) {
+    write_file(path, raw.items(bytes), $cast(bytes.len())) catch (why) {
         return err(why)
     }
 
@@ -266,7 +266,7 @@ const make_folder = (path: string): void!string {
 }
 
 /** What the program was given on its command line, after its name. */
-const arguments = (): []string {
+const arguments = (): [&]string {
     let count: int = system_argument_count().value
     let given = system_arguments().value
     var found: [..]string = {}
@@ -294,7 +294,7 @@ const path = (): string {
 
 /** Ends the program with an exit code. Nothing deferred runs. */
 const exit = (code: int): never {
-    system_exit(@cast(code))
+    system_exit($cast(code))
 }
 
 /**
@@ -342,10 +342,10 @@ const ended_by_signal = 128
  * Starts a program with arguments, waits for it to end, and
  * gives its exit code. The program is given this program's environment.
  */
-const run_program = (path: string, arguments: []string): int!string {
+const run_program = (path: string, arguments: [&]string): int!string {
     // What a program is given starts with its own path and ends with a zero.
-    let word: uint = @size_of(raw.ptr(u8))
-    let count: uint = @cast(arguments.len())
+    let word: uint = $size_of(raw.ptr(u8))
+    let count: uint = $cast(arguments.len())
     let given = allocate((count + 2) * word).cast(raw.ptr(raw.ptr(u8)))
 
     given.value = c_text(path)
@@ -387,13 +387,13 @@ const read = (handle: int, count: int): [..]u8 {
 
     if (count <= 0) return found
 
-    let room: uint = @cast(count)
+    let room: uint = $cast(count)
     let block = allocate(room)
     var length = 0
 
     while (length < count) {
-        let wanted: uint = @cast(count - length)
-        let taken = system_read_handle(@cast(handle), block.offset(length), wanted)
+        let wanted: uint = $cast(count - length)
+        let taken = system_read_handle($cast(handle), block.offset(length), wanted)
 
         // Nothing read is the end, and less than nothing is a failure: both end it.
         if (taken <= 0) break
@@ -425,9 +425,9 @@ const read_line = (handle: int): ?string {
     var has_ended = false
 
     while (true) {
-        let place: int = @cast(length)
+        let place: int = $cast(length)
 
-        if (system_read_handle(@cast(handle), block.offset(place), 1) <= 0) {
+        if (system_read_handle($cast(handle), block.offset(place), 1) <= 0) {
             has_ended = true
 
             break
@@ -448,7 +448,7 @@ const read_line = (handle: int): ?string {
 
     if (has_ended and length == 0) return none
 
-    var count: int = @cast(length)
+    var count: int = $cast(length)
 
     if (count > 0 and block.offset(count - 1).value == '\r') {
         count = count - 1
@@ -516,7 +516,7 @@ const variable = (name: string): ?string {
 const pipe_holding = (text: string): int {
     var ends: [2]i32 = {0, 0}
     let _ = system_pipe(raw.items(ends))
-    let written = system_write_handle(ends[1], raw.bytes(text), @cast(text.len()))
+    let written = system_write_handle(ends[1], raw.bytes(text), $cast(text.len()))
     let closed = system_close_handle(ends[1])
 
     ends[0]

@@ -15,18 +15,18 @@
  * Created: 2026-12-07
  */
 
-const std = @import("std")
-const check = @import("check.ruka")
-const error = @import("error.ruka")
-const evaluate = @import("evaluate.ruka")
-const layout = @import("layout.ruka")
-const linear = @import("linear.ruka")
-const names = @import("names.ruka")
-const load = @import("load.ruka")
-const parse = @import("parse.ruka")
-const token = @import("token.ruka")
-const tree = @import("tree.ruka")
-const types = @import("types.ruka")
+const std = $import("std")
+const check = $import("check.ruka")
+const error = $import("error.ruka")
+const evaluate = $import("evaluate.ruka")
+const layout = $import("layout.ruka")
+const linear = $import("linear.ruka")
+const names = $import("names.ruka")
+const load = $import("load.ruka")
+const parse = $import("parse.ruka")
+const token = $import("token.ruka")
+const tree = $import("tree.ruka")
+const types = $import("types.ruka")
 
 const binary_operation = linear.binary_operation
 const block_id = linear.block_id
@@ -95,7 +95,7 @@ const deferral = record {
 
 /** Everything lowering changes as it goes. */
 const lowerer = record {
-    files: []check.t,
+    files: [&]check.t,
     declarations: [..]check.declaration,
     members: [..]check.member,
     /** The member each declaration with a receiver declares, as a place in `members`. */
@@ -140,9 +140,9 @@ const lowerer = record {
     references: [..]?declaration_id,
     /** What each `const if` and `const for` of the file being lowered was worked out to. */
     chosen: [..]check.compile_time_choice = {},
-    /** The name each `@field` of the file being lowered reads. */
+    /** The name each `$field` of the file being lowered reads. */
     named_fields: [..]check.named_field = {},
-    /** What each `@read_file`, `@list_dir` and `@embed` of the file being lowered gave. */
+    /** What each `$read_file`, `$list_dir` and `$embed` of the file being lowered gave. */
     worked_out: [..]check.worked_value = {},
     /** The function being built. */
     temporaries: [..]type_id,
@@ -197,7 +197,7 @@ const lowerer = record {
 }
 
 /** Lowers every function of the files that were checked together. */
-const program = (checked: []check.t): t {
+const program = (checked: [&]check.t): t {
     if (checked.len() == 0) {
         return {
             program = {types = types.t.new(), functions = {}, variables = {}, data = {}},
@@ -215,13 +215,13 @@ const program = (checked: []check.t): t {
 
     for (place in 0..state.owner_of.len()) {
         if (some(owner) = state.owner_of[place]) {
-            state.lower_function(owner, @cast(place))
+            state.lower_function(owner, $cast(place))
         }
     }
 
     // The tests of every file come after the functions, in the order written.
     for (file in 0..checked.len()) {
-        state.enter(@cast(file))
+        state.enter($cast(file))
 
         let top = match (state.tree.nodes[state.tree.root]) {
             file(found) => state.tree.children(found),
@@ -261,35 +261,35 @@ const program = (checked: []check.t): t {
 const place_from (var self: lowerer) = (start: int) {
     for (id in start..self.declarations.len()) {
         // A variable of a file is held by its address, as a `var` parameter is.
-        if (self.is_variable(@cast(id))) {
-            self.variable_of[id] = some(@cast(self.variables.len()))
+        if (self.is_variable($cast(id))) {
+            self.variable_of[id] = some($cast(self.variables.len()))
             self.by_address[id] = true
-            self.variable_owners.push(@cast(id))
+            self.variable_owners.push($cast(id))
 
             self.variables.push({
-                name = self.name_of(@cast(id)),
+                name = self.name_of($cast(id)),
                 held_as = self.declarations[id].declared_type
             })
         }
 
-        if (not self.is_function(@cast(id))) continue
+        if (not self.is_function($cast(id))) continue
 
         let place = self.functions.len()
 
-        self.function_of[id] = some(@cast(place))
+        self.function_of[id] = some($cast(place))
 
         while (self.owner_of.len() <= place) {
             self.owner_of.push(none)
         }
 
-        self.owner_of[place] = some(@cast(id))
+        self.owner_of[place] = some($cast(id))
         self.homes.push(self.declarations[id].file)
 
-        let name = self.name_of(@cast(id))
+        let name = self.name_of($cast(id))
 
         if (name.len() > 8 and name[0..8] == "runtime.") {
             self.runtime_names.intern(name)
-            self.runtime_at.push(@cast(place))
+            self.runtime_at.push($cast(place))
         }
 
         let home = self.files[self.declarations[id].file]
@@ -320,7 +320,7 @@ const runtime_function (self: lowerer) = (name: string): ?function_id {
  * was lowered before is lowered again. Over a whole build this touches each
  * declaration once, so a run costs what it reaches.
  */
-const catch_up (var self: lowerer) = (checked: []check.t) {
+const catch_up (var self: lowerer) = (checked: [&]check.t) {
     let first = checked[0]
 
     self.files = checked
@@ -339,7 +339,7 @@ const catch_up (var self: lowerer) = (checked: []check.t) {
     }
 
     for (place in self.members_seen..self.members.len()) {
-        self.member_of[self.members[place].declaration] = some(@cast(place))
+        self.member_of[self.members[place].declaration] = some($cast(place))
     }
 
     for (place in self.captures_seen..self.captures.len()) {
@@ -361,7 +361,7 @@ const catch_up (var self: lowerer) = (checked: []check.t) {
  * A function the checker has not finished cannot be lowered, as its types are not
  * all known: reaching one is reported as something not handled.
  */
-const for_constant (var self: lowerer) = (checked: []check.t, constant: declaration_id): t {
+const for_constant (var self: lowerer) = (checked: [&]check.t, constant: declaration_id): t {
     let declared = self.declarations[constant]
     let home = self.files[declared.file].tree
 
@@ -379,7 +379,7 @@ const for_constant (var self: lowerer) = (checked: []check.t, constant: declarat
  * `name` that takes nothing and gives a value of type `result`, and what it reaches.
  */
 const for_expression (var self: lowerer) = (
-    checked: []check.t,
+    checked: [&]check.t,
     file: u32,
     value: node_id,
     result: type_id,
@@ -389,7 +389,7 @@ const for_expression (var self: lowerer) = (
     self.catch_up(checked)
 
     let errors_before = self.errors.len()
-    let entry: function_id = @cast(self.functions.len())
+    let entry: function_id = $cast(self.functions.len())
 
     self.enter(file)
 
@@ -599,7 +599,7 @@ const add_variable_setter (var self: lowerer) = () {
     }
 
     self.leave(instruction.give(operand.nothing))
-    self.sets_variables = some(@cast(self.functions.len()))
+    self.sets_variables = some($cast(self.functions.len()))
     self.homes.push(self.file)
     self.starts.push(0)
 
@@ -625,7 +625,7 @@ const add_run_main (var self: lowerer) = () {
 
     for (place in 0..self.functions.len()) {
         if (self.functions[place].name == "main" and not self.functions[place].is_test) {
-            found = some(@cast(place))
+            found = some($cast(place))
 
             break
         }
@@ -707,7 +707,7 @@ const push_run_main (var self: lowerer) = () {
 }
 
 /** A lowerer at the start of the first file. */
-const new_lowerer = (checked: []check.t): lowerer {
+const new_lowerer = (checked: [&]check.t): lowerer {
     let first = checked[0]
     var function_of: [..]?function_id = {}
     var temporary_of: [..]?temporary = {}
@@ -730,7 +730,7 @@ const new_lowerer = (checked: []check.t): lowerer {
     }
 
     for (place in 0..first.members.len()) {
-        member_of[first.members[place].declaration] = some(@cast(place))
+        member_of[first.members[place].declaration] = some($cast(place))
     }
 
     {
@@ -802,7 +802,7 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     if (declared.is_generic or declared.builds != none) return false
     if (not declared.is_file_level and not declared.is_built_member) return false
 
-    // One that takes or gives a type, or may reach `@error`, is lowered only for a run.
+    // One that takes or gives a type, or may reach `$error`, is lowered only for a run.
     if (not self.is_for_runs and check.is_compile_time_only(self.store, declared.declared_type)) return false
     if (not self.is_for_runs and declared.runs_when_built) return false
     if (declared.whole != none) return false
@@ -921,14 +921,14 @@ const compile_time_only (var self: lowerer) = (id: node_id, found: type_id): ope
 const new_temporary (var self: lowerer) = (held_type: type_id): temporary {
     self.temporaries.push(held_type)
 
-    @cast(self.temporaries.len() - 1)
+    $cast(self.temporaries.len() - 1)
 }
 
 /** A new, empty block of the function being built. */
 const new_block (var self: lowerer) = (): block_id {
     self.blocks.push({instructions = {}})
 
-    @cast(self.blocks.len() - 1)
+    $cast(self.blocks.len() - 1)
 }
 
 /** Makes `id` the block instructions are added to. */
@@ -1128,7 +1128,7 @@ const value_operand (var self: lowerer) = (id: node_id, known: evaluate.value): 
 
     if (not self.can_copy(known.held_as)) return self.not_handled(id)
 
-    let number: u32 = @cast(self.data.len())
+    let number: u32 = $cast(self.data.len())
 
     self.data.push({bytes = known.bytes, pointers = known.pointers})
 
@@ -1160,7 +1160,7 @@ const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text
 }
 
 /**
- * Lowers `@field(value, name)`: the field of a record the checker found the name
+ * Lowers `$field(value, name)`: the field of a record the checker found the name
  * of, or a value a type declares.
  */
 const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_range): operand {
@@ -1197,7 +1197,7 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
 
     for (index in 0..fields.len()) {
         if (fields[index].name == wanted) {
-            place = some(@cast(index))
+            place = some($cast(index))
         }
     }
 
@@ -1207,6 +1207,15 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
     self.read_field(made, self.lower(target), owner, found_place)
 
     operand.held(made)
+}
+
+/** Lowers the reading the checker took of an expression that parses two ways. */
+const lower_chosen_reading (var self: lowerer) = (id: node_id): operand {
+    for (found in self.chosen) {
+        if (found.node == id) return self.lower(found.branches[0])
+    }
+
+    self.not_handled(id)
 }
 
 /**
@@ -1370,7 +1379,7 @@ const receiver_value (var self: lowerer) = (target: node_id, changes_self: bool)
 }
 
 /**
- * Lowers `@ref(value)` or `@ref(t, value)`: the value in a block of its own, and the
+ * Lowers `$ref(value)` or `$ref(t, value)`: the value in a block of its own, and the
  * address of the block.
  */
 const lower_reference (var self: lowerer) = (id: node_id, arguments: node_range): operand {
@@ -1602,7 +1611,7 @@ const lower_test_block (var self: lowerer) = (description: node_id, body: node_i
     self.starts.push(self.tree.spans[description].start)
 
     self.tests.push({
-        function = @cast(self.functions.len()),
+        function = $cast(self.functions.len()),
         file = self.file,
         start = self.tree.spans[description].start
     })
@@ -1678,9 +1687,9 @@ const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operan
  * a cell already, and the function is given the cell. One that never changes is
  * copied to a cell of its own, which reads the same.
  */
-const environment_of (var self: lowerer) = (id: node_id, carried: []declaration_id): operand {
+const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
     let slots = self.store.add(type_kind.pointer(types.uint_type))
-    let size = operand.whole({magnitude = @cast(carried.len() * 8), is_negative = false})
+    let size = operand.whole({magnitude = $cast(carried.len() * 8), is_negative = false})
     let block = self.call_runtime("allocate", {size}, slots)
 
     for (place in 0..carried.len()) {
@@ -1700,7 +1709,7 @@ const environment_of (var self: lowerer) = (id: node_id, carried: []declaration_
             address = self.cell_of(address, self.declarations[declared].declared_type)
         }
 
-        let index = operand.whole({magnitude = @cast(place), is_negative = false})
+        let index = operand.whole({magnitude = $cast(place), is_negative = false})
         let slot = self.item_address(block, index, types.uint_type)
 
         self.add(instruction.store({address = slot, value = address}))
@@ -1801,7 +1810,7 @@ const lower_inner_function (var self: lowerer) = (
         hidden.push(none)
     }
 
-    let made: function_id = @cast(self.functions.len())
+    let made: function_id = $cast(self.functions.len())
 
     self.homes.push(self.file)
     self.starts.push(self.tree.spans[id].start)
@@ -1818,7 +1827,7 @@ const lower_inner_function (var self: lowerer) = (
     self.temporary_of = hidden
     self.begin(result)
 
-    var parameter_count: u32 = @cast(self.tree.children(parameters).len())
+    var parameter_count: u32 = $cast(self.tree.children(parameters).len())
 
     // A member is called by its declaration, and a method takes its value first,
     // or the address of it when the method changes it.
@@ -1853,7 +1862,7 @@ const lower_inner_function (var self: lowerer) = (
         for (place in 0..carried.len()) {
             let declared = carried[place]
             let held_type = self.declarations[declared].declared_type
-            let index = operand.whole({magnitude = @cast(place), is_negative = false})
+            let index = operand.whole({magnitude = $cast(place), is_negative = false})
             let slot = self.item_address(operand.held(block), index, types.uint_type)
             let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
 
@@ -1997,7 +2006,7 @@ const lower (var self: lowerer) = (id: node_id): operand {
 
     // While the program is built, a type is held as its number in the table of types.
     match (self.store.kind_of(self.found_types[id])) {
-        meta(inner) => return operand.whole({magnitude = @cast(inner), is_negative = false}),
+        meta(inner) => return operand.whole({magnitude = $cast(inner), is_negative = false}),
         else => {}
     }
 
@@ -2060,6 +2069,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
         while_expression(parts) => self.lower_while(parts.label, parts.condition, parts.body),
         compile_time(inner) => self.lower_compile_time(id, inner),
+        either_reading(parts) => self.lower_chosen_reading(id),
         return_expression(value) => self.lower_return(value),
         break_expression(parts) => {
             // A `break` with a value is not handled yet.
@@ -2241,7 +2251,7 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
             let made = operand.held(self.new_temporary(owner))
 
             for (place in 0..values.len()) {
-                let position = operand.whole({magnitude = @cast(place), is_negative = false})
+                let position = operand.whole({magnitude = $cast(place), is_negative = false})
                 let address = self.item_address(made, position, parts.element)
 
                 self.add(instruction.store({address, value = values[place]}))
@@ -2322,7 +2332,7 @@ const lower_prelude_method (var self: lowerer) = (
     self.call_runtime(name, given, self.found_types[id])
 }
 
-/** Lowers `@fill(value)`: a fixed array with the value in every place. */
+/** Lowers `$fill(value)`: a fixed array with the value in every place. */
 const lower_fill (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let given = self.tree.children(arguments)
 
@@ -2336,7 +2346,7 @@ const lower_fill (var self: lowerer) = (id: node_id, arguments: node_range): ope
     self.call_runtime("fill", {value}, self.found_types[id])
 }
 
-/** Lowers `@panic(message)`, which ends the program. */
+/** Lowers `$panic(message)`, which ends the program. */
 const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let given = self.tree.children(arguments)
 
@@ -2353,7 +2363,7 @@ const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): op
 }
 
 /**
- * Lowers `@field(value, name)` of a variant: `some` of what the tag of that name
+ * Lowers `$field(value, name)` of a variant: `some` of what the tag of that name
  * holds when the value has it, and `none` when it does not.
  */
 const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, owner: type_id, name: string): operand {
@@ -2379,7 +2389,7 @@ const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, own
 }
 
 /**
- * Lowers `@read_file`, `@list_dir` or `@embed`: what the checker read when the
+ * Lowers `$read_file`, `$list_dir` or `$embed`: what the checker read when the
  * program was built, or, in a run, a call the interpreter reads the file at, told
  * the file it is written in and the folder compile-time code may read below.
  */
@@ -2406,7 +2416,7 @@ const lower_file_read (var self: lowerer) = (id: node_id, text: string, argument
 }
 
 /**
- * Lowers `@error(message)`, which a run stops at with the message as its error. The
+ * Lowers `$error(message)`, which a run stops at with the message as its error. The
  * program itself never holds one, as a function that may reach it is left out.
  */
 const lower_error (var self: lowerer) = (id: node_id, arguments: node_range): operand {
@@ -2616,7 +2626,7 @@ const read_data (var self: lowerer) = (found: declaration_id, known: evaluate.va
     let block = match (self.data_of[found]) {
         some(number) => number,
         none => {
-            let number: u32 = @cast(self.data.len())
+            let number: u32 = $cast(self.data.len())
 
             self.data.push({bytes = known.bytes, pointers = known.pointers})
             self.data_of[found] = some(number)
@@ -2692,7 +2702,7 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
                     target = part,
                     source = operand.held(target),
                     owner = own,
-                    place = @cast(index)
+                    place = $cast(index)
                 }))
 
                 let copied = self.fresh_copy(operand.held(part), field_type)
@@ -2700,7 +2710,7 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
                 self.add(instruction.set_field({
                     target,
                     owner = own,
-                    place = @cast(index),
+                    place = $cast(index),
                     value = copied
                 }))
             }
@@ -2709,7 +2719,7 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
         },
         option(inner) => self.fresh_tagged_copy(source, own, 2),
         result(parts) => self.fresh_tagged_copy(source, own, 2),
-        variant_of(place) => self.fresh_tagged_copy(source, own, @cast(self.store.tags_of(own).len())),
+        variant_of(place) => self.fresh_tagged_copy(source, own, $cast(self.store.tags_of(own).len())),
         else => source
     }
 }
@@ -2824,7 +2834,7 @@ const tag_place (var self: lowerer) = (owner: type_id, text: string): ?u32 {
     let tags = self.store.tags_of(owner)
 
     for (place in 0..tags.len()) {
-        if (tags[place].name == wanted) return some(@cast(place))
+        if (tags[place].name == wanted) return some($cast(place))
     }
 
     none
@@ -2870,7 +2880,7 @@ const has_tag (var self: lowerer) = (subject: operand, place: u32, is_wanted: bo
         operation = if (is_wanted) binary_operation.equal else binary_operation.not_equal,
         mode = overflow.checked,
         left = operand.held(number),
-        right = operand.whole({magnitude = @cast(place), is_negative = false})
+        right = operand.whole({magnitude = $cast(place), is_negative = false})
     }))
 
     operand.held(answer)
@@ -3217,7 +3227,7 @@ const lower_array_pattern (var self: lowerer) = (
     let written = self.tree.children(items)
 
     for (place in 0..written.len()) {
-        let index = operand.whole({magnitude = @cast(place), is_negative = false})
+        let index = operand.whole({magnitude = $cast(place), is_negative = false})
 
         if (is_fixed) {
             let item = self.new_temporary(element)
@@ -3629,7 +3639,7 @@ const field_place (var self: lowerer) = (owner: type_id, name: token_id): ?u32 {
     let fields = self.store.fields_of(owner)
 
     for (place in 0..fields.len()) {
-        if (fields[place].name == wanted) return some(@cast(place))
+        if (fields[place].name == wanted) return some($cast(place))
     }
 
     none
@@ -3838,7 +3848,7 @@ const lower_method_value (var self: lowerer) = (
         temporaries.push(one)
     }
 
-    let count: u32 = @cast(temporaries.len())
+    let count: u32 = $cast(temporaries.len())
     let cell: temporary = count
     let receiver: temporary = count + 1
 
@@ -3866,7 +3876,7 @@ const lower_method_value (var self: lowerer) = (
         steps.push(instruction.give(operand.nothing))
     }
 
-    let made: function_id = @cast(self.functions.len())
+    let made: function_id = $cast(self.functions.len())
 
     self.homes.push(self.file)
     self.starts.push(self.tree.spans[id].start)
@@ -4029,13 +4039,13 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
         let value = self.lower(initial)
 
         self.enter(here)
-        self.write_field(target, owner, @cast(place), value)
+        self.write_field(target, owner, $cast(place), value)
     }
 
     operand.held(target)
 }
 
-/** Lowers `@cast`, which changes a number or a rune into one of another type. */
+/** Lowers `$cast`, which changes a number or a rune into one of another type. */
 const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let given = self.tree.children(arguments)
 
@@ -4096,7 +4106,7 @@ const is_backed (self: lowerer) = (found: type_id): bool {
 
 /** A whole number that is written out, as an operand. */
 const whole_value = (value: i64): operand {
-    let magnitude: u64 = if (value < 0) @cast(0 - value) else @cast(value)
+    let magnitude: u64 = if (value < 0) $cast(0 - value) else $cast(value)
 
     operand.whole({magnitude, is_negative = value < 0})
 }
@@ -4122,7 +4132,7 @@ const lower_tag_number (var self: lowerer) = (
             let found = self.new_block()
 
             self.leave(instruction.branch({
-                condition = self.has_tag(source, @cast(place), true),
+                condition = self.has_tag(source, $cast(place), true),
                 then = found,
                 otherwise = next
             }))
@@ -4172,7 +4182,7 @@ const lower_number_tag (var self: lowerer) = (value: node_id, owner: type_id): o
             otherwise = next
         }))
         self.start(found)
-        self.assign(target, self.make(owner, @cast(place), operand.nothing))
+        self.assign(target, self.make(owner, $cast(place), operand.nothing))
         self.leave(instruction.jump(done))
         self.start(next)
     }
@@ -4551,7 +4561,7 @@ const lower_call (var self: lowerer) = (
             }
 
             if (text == "$location") {
-                let place: int = @cast(self.tree.spans[id].start)
+                let place: int = $cast(self.tree.spans[id].start)
                 let found = check.location_known(self.files[self.file].path, self.tree.source, place)
 
                 return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], found))
@@ -4823,7 +4833,7 @@ const lower_pointer_method (var self: lowerer) = (
     self.not_handled(id)
 }
 
-/** Lowers `@size_of(type)` and `@align_of(type)`, which are numbers known here. */
+/** Lowers `$size_of(type)` and `$align_of(type)`, which are numbers known here. */
 const lower_size (var self: lowerer) = (id: node_id, name: string, arguments: node_range): operand {
     let given = self.tree.children(arguments)
 
@@ -4912,7 +4922,7 @@ const lower_integer_method (var self: lowerer) = (
     arguments: node_range
 ): operand {
     let own = self.node_types[target]
-    let bits: u64 = @cast(self.bits_of(own))
+    let bits: u64 = $cast(self.bits_of(own))
 
     if (bits > 64) return self.not_handled(id)
 
@@ -5101,7 +5111,7 @@ const lower_tag_call (var self: lowerer) = (
 
 /**
  * The declaration a name stands for. A name taken out of an import, as `half` is in
- * `const \{half\} = @import("math.ruka")`, stands for the one the file declares.
+ * `const \{half\} = $import("math.ruka")`, stands for the one the file declares.
  */
 const aliased (self: lowerer) = (id: declaration_id): declaration_id {
     let declared = self.declarations[id]
@@ -5125,7 +5135,7 @@ const aliased (self: lowerer) = (id: declaration_id): declaration_id {
             candidate.name == declared.part and
             self.member_of[place] == none
 
-        if (is_it) return @cast(place)
+        if (is_it) return $cast(place)
     }
 
     id
@@ -5699,7 +5709,7 @@ private lowered = (source: string): string {
 /** The linear form of the last function of a file, with what could not be lowered. */
 private last_lowered = (source: string): string {
     let made = program({check.file(parse.file(source))})
-    var printed = made.program.print_function(@cast(made.program.functions.len() - 1))
+    var printed = made.program.print_function($cast(made.program.functions.len() - 1))
 
     for (problem in made.errors) {
         printed = printed + "\nerror: {problem.found.message}"
@@ -6007,13 +6017,13 @@ test "a cast becomes the conversion its two types need" {
     let source =
         |"
         | const f = (small: u8, big: int, part: f32, letter: rune) \{
-        |     let a: int = @cast(small)
-        |     let b: u8 = @cast(big)
-        |     let c: f64 = @cast(big)
-        |     let d: int = @cast(part)
-        |     let e = @cast(f64, part)
-        |     let g = @cast(u32, letter)
-        |     let h = @cast(rune, big)
+        |     let a: int = $cast(small)
+        |     let b: u8 = $cast(big)
+        |     let c: f64 = $cast(big)
+        |     let d: int = $cast(part)
+        |     let e = $cast(f64, part)
+        |     let g = $cast(u32, letter)
+        |     let h = $cast(rune, big)
         |     let i = part + 0.5
         |     let j = letter == 'a'
         | \}
@@ -6049,8 +6059,8 @@ test "a cast becomes the conversion its two types need" {
 test "a function of another file is called through the file or by its own name" {
     let main =
         |"
-        | const math = @import("math.ruka")
-        | const \{half\} = @import("math.ruka")
+        | const math = $import("math.ruka")
+        | const \{half\} = $import("math.ruka")
         |
         | const f = (n: int): int \{
         |     math.double(half(n)) + math.limit
@@ -6409,10 +6419,10 @@ test "a string is its text, joined with the values in its braces" {
 test "an array is built, read, changed and cut" {
     let source =
         |"
-        | const f = (given: []int): int \{
+        | const f = (given: [&]int): int \{
         |     var list: [..]int = \{1, 2\}
         |     var fixed: [3]int = \{4, 5, 6\}
-        |     let zeroes: [8]u8 = @fill(0)
+        |     let zeroes: [8]u8 = $fill(0)
         |
         |     list.push(given[0])
         |     list[1] = fixed[2]
@@ -6491,7 +6501,7 @@ test "an array is built, read, changed and cut" {
 test "a for loop counts through a range or through the places of an array" {
     let source =
         |"
-        | const f = (given: []?int): int \{
+        | const f = (given: [&]?int): int \{
         |     var total = 0
         |
         |     for (index in 0..=10) \{
@@ -6707,7 +6717,7 @@ test "a function is a value that is passed on and called" {
 test "printing and the layer under std are calls of the runtime" {
     let library =
         |"
-        | const host = @import("host")
+        | const host = $import("host")
         |
         | const show = (value) \{
         |     host.write(1, value)
@@ -6717,13 +6727,13 @@ test "printing and the layer under std are calls of the runtime" {
 
     let main =
         |"
-        | const shown = @import("std:host.ruka")
+        | const shown = $import("std:host.ruka")
         |
         | const f = (n: int) \{
         |     shown.show(n)
         |     shown.show("text")
-        |     @println("n is \{n\}")
-        |     @print(n)
+        |     $println("n is \{n\}")
+        |     $print(n)
         | \}
         |"
 
@@ -6911,7 +6921,7 @@ test "std.check.equal is a call of the runtime" {
 
     let main =
         |"
-        | const check = @import("std:host.ruka")
+        | const check = $import("std:host.ruka")
         |
         | test "sums" \{
         |     check.equal(1 + 1, 2)?
@@ -6964,7 +6974,7 @@ test "an item of a fixed array in a field or behind an address is changed there"
         | \}
         |
         | const use = (): u8 \{
-        |     var made: grid = \{cells = @fill(0)\}
+        |     var made: grid = \{cells = $fill(0)\}
         |
         |     made.cells[2] = 5
         |
@@ -7003,7 +7013,7 @@ test "an item of a fixed array in a field or behind an address is changed there"
 
 private raw_source =
     |"
-    | const raw = @import("raw")
+    | const raw = $import("raw")
     |
     | const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
     | const allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
@@ -7065,14 +7075,14 @@ test "the addresses of a program's own data are taken, and a function from outsi
     let source =
         |"
         | const show = (text: string): int \{
-        |     var cells: [4]u8 = @fill(0)
+        |     var cells: [4]u8 = $fill(0)
         |     var status: i32 = 0
         |
         |     let first = raw.items(cells)
         |     let letters = raw.bytes(text)
         |     let place = raw.address_of(var status)
-        |     let size = @size_of(point)
-        |     let step = @align_of(u16)
+        |     let size = $size_of(point)
+        |     let step = $align_of(u16)
         |
         |     if (some(block) = allocate(size)) \{
         |         block.value = 1
@@ -7080,7 +7090,7 @@ test "the addresses of a program's own data are taken, and a function from outsi
         |
         |     let again = raw.text(letters, text.len())
         |
-        |     write(1, letters, @cast(again.len()))
+        |     write(1, letters, $cast(again.len()))
         | \}
         |"
 
@@ -7157,7 +7167,7 @@ test "a main that can fail is run by a function that prints the error it gives" 
 test "raw.items of a view or of an array that grows is the address of its first item" {
     let source =
         |"
-        | const starts = (shown: []u16, grown: [..]string) \{
+        | const starts = (shown: [&]u16, grown: [..]string) \{
         |     let first = raw.items(shown)
         |     let second = raw.items(grown)
         | \}
@@ -7165,7 +7175,7 @@ test "raw.items of a view or of an array that grows is the address of its first 
 
     std.check.equal(
         lowered(raw_source + source),
-        "function starts(t0: [&]u16, t1: [..]string): void\n" +
+        "function starts(t0: [&]u16, t1: []string): void\n" +
             "block0:\n" +
             "    t2 = item_address t0, 0\n" +
             "    t3 = copy t2\n" +
@@ -7434,7 +7444,7 @@ test "is_empty compares a length, and the runtime copies an array or counts rune
 
     std.check.equal(
         lowered(source),
-        "function f(t0: [..]u16, t1: string): bool\n" +
+        "function f(t0: []u16, t1: string): bool\n" +
             "block0:\n" +
             "    t2 = call runtime.view(t0)\n" +
             "    t3 = call runtime.clone(t2, 2)\n" +
@@ -7842,7 +7852,7 @@ test "a value worked out when the program is built is read from the program's da
     let made = program({check.file(parse.file(source))})
 
     std.check.equal(
-        made.program.print_function(@cast(made.program.functions.len() - 1)),
+        made.program.print_function($cast(made.program.functions.len() - 1)),
         "function read(): string\n" +
             "block0:\n" +
             "    t0 = data 0\n" +
@@ -8033,7 +8043,7 @@ test "a type, or a value that holds one, is not held by running code" {
         | const f = (const t: type): int \{
         |     const item = t
         |     let kind = t
-        |     let info = @type_info(t)
+        |     let info = $type_info(t)
         |     let other: item = 1
         |
         |     other
@@ -8086,7 +8096,7 @@ test "a function that may reach $error runs only while the program is built" {
     let source =
         |"
         | const checked = (number: int): int \{
-        |     if (number < 0) @error("negative") else number
+        |     if (number < 0) $error("negative") else number
         | \}
         |
         | const twice_checked = (number: int): int \{
@@ -8120,7 +8130,7 @@ test "a function with a const parameter that belongs to a built type is lowered 
         |     const from (t) = (const given: type, values: given): t \{
         |         var count = 0
         |
-        |         const if (record_info(info) = @type_info(given)) \{
+        |         const if (record_info(info) = $type_info(given)) \{
         |             const for (field in info.fields) \{
         |                 count = count + 1
         |             \}

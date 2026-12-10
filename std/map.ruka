@@ -17,7 +17,7 @@ const first_size = 8
 
 /** A hash with one more byte mixed into it. */
 private mix_byte = (hash: u64, byte: u8): u64 {
-    (hash ^ @cast(u64, byte)).wrapping_mul(hash_prime)
+    (hash ^ $cast(u64, byte)).wrapping_mul(hash_prime)
 }
 
 /** A hash with the eight bytes of a word mixed into it, the lowest first. */
@@ -25,7 +25,7 @@ private mix_word = (hash: u64, word: u64): u64 {
     var mixed = hash
 
     for (place in 0..8) {
-        mixed = mix_byte(mixed, (word >> @cast(u64, place * 8)).truncate(u8))
+        mixed = mix_byte(mixed, (word >> $cast(u64, place * 8)).truncate(u8))
     }
 
     mixed
@@ -39,14 +39,14 @@ private mix_text = (hash: u64, text: string): u64 {
         mixed = mix_byte(mixed, text[place])
     }
 
-    mix_word(mixed, @cast(text.len()))
+    mix_word(mixed, $cast(text.len()))
 }
 
 /** Whether a type declares something by this name, as an integer declares `is_signed`. */
 private declares = (const t: type, name: string): bool {
     var found = false
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (one in info.declarations) {
             if (one.name == name) {
                 found = true
@@ -61,7 +61,7 @@ private declares = (const t: type, name: string): bool {
 private has_field = (const t: type, name: string): bool {
     var found = false
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             if (field.name == name) {
                 found = true
@@ -87,30 +87,30 @@ private mix_key = (const t: type, hash: u64, key: t): u64 {
     const if (t == string) {
         mixed = mix_text(mixed, key)
     } else if (t == rune) {
-        mixed = mix_word(mixed, @cast(u64, @cast(u32, key)))
+        mixed = mix_word(mixed, $cast(u64, $cast(u32, key)))
     } else if (t == bool) {
         mixed = mix_byte(mixed, if (key) 1 else 0)
     } else if (declares(t, "is_signed")) {
-        mixed = mix_word(mixed, @cast(i64, key).truncate(u64))
+        mixed = mix_word(mixed, $cast(i64, key).truncate(u64))
     } else if (declares(t, "length")) {
         for (item in key) {
             mixed = mix_key(t.item, mixed, item)
         }
     } else if (declares(t, "bits") or declares(t, "item") or declares(t, "value") or declares(t, "result")) {
-        @error("{t} cannot be the key of a map: a key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those")
-    } else if (record_info(info) = @type_info(t)) {
+        $error("{t} cannot be the key of a map: a key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those")
+    } else if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
-            mixed = mix_key(field.value, mixed, @field(key, field.name))
+            mixed = mix_key(field.value, mixed, $field(key, field.name))
         }
-    } else if (variant_info(info) = @type_info(t)) {
+    } else if (variant_info(info) = $type_info(t)) {
         // The tag the key has is mixed in by its name, and then what it holds.
         const for (tag in info.tags) {
             const if (some(inner) = tag.holds) {
-                if (some(held) = @field(key, tag.name)) {
+                if (some(held) = $field(key, tag.name)) {
                     mixed = mix_key(inner, mix_text(mixed, tag.name), held)
                 }
             } else {
-                if (@field(key, tag.name) != none) {
+                if ($field(key, tag.name) != none) {
                     mixed = mix_text(mixed, tag.name)
                 }
             }
@@ -157,12 +157,12 @@ const map = (const key: type, const value: type): type {
     }
 
     const t = record {
-        private held: ref(table)
+        private held: &table
     }
 
     /** A map with nothing in it. */
     const empty (t) = (): t {
-        {held = @ref(table {places = {}, count = 0, removed = 0})}
+        {held = $ref(table {places = {}, count = 0, removed = 0})}
     }
 
     /**
@@ -179,18 +179,18 @@ const map = (const key: type, const value: type): type {
                     made.set(one.key, one.value)
                 }
             } else {
-                @error("map.from takes an array of records with a key and a value, not of {given.item}")
+                $error("map.from takes an array of records with a key and a value, not of {given.item}")
             }
-        } else if (record_info(info) = @type_info(given)) {
+        } else if (record_info(info) = $type_info(given)) {
             const if (key == string) {
                 const for (field in info.fields) {
-                    made.set(field.name, @field(values, field.name))
+                    made.set(field.name, $field(values, field.name))
                 }
             } else {
-                @error("map.from takes a record's fields as keys only for a map whose keys are strings")
+                $error("map.from takes a record's fields as keys only for a map whose keys are strings")
             }
         } else {
-            @error("map.from takes an array of keys and values, or a record, not a {given}")
+            $error("map.from takes an array of keys and values, or a record, not a {given}")
         }
 
         made
@@ -212,7 +212,7 @@ const map = (const key: type, const value: type): type {
 
         if (size == 0) return none
 
-        var at: int = @cast(hash & @cast(u64, size - 1))
+        var at: int = $cast(hash & $cast(u64, size - 1))
 
         // The table always has an empty place, so the search ends.
         while (true) {
@@ -261,7 +261,7 @@ const map = (const key: type, const value: type): type {
         }
 
         let size = self.held.places.len()
-        var at: int = @cast(hash & @cast(u64, size - 1))
+        var at: int = $cast(hash & $cast(u64, size - 1))
 
         while (true) {
             match (self.held.places[at]) {
@@ -292,7 +292,7 @@ const map = (const key: type, const value: type): type {
         for (one in old) {
             match (one) {
                 used(found) => {
-                    var at: int = @cast(found.hash & @cast(u64, size - 1))
+                    var at: int = $cast(found.hash & $cast(u64, size - 1))
 
                     while (places[at] != place.empty) {
                         at = if (at + 1 == size) 0 else at + 1

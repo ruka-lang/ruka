@@ -10,9 +10,9 @@
  * Created: 2026-12-07
  */
 
-const std = @import("std")
-const error = @import("error.ruka")
-const token = @import("token.ruka")
+const std = $import("std")
+const error = $import("error.ruka")
+const token = $import("token.ruka")
 
 /** What scanning a file gives: its tokens, the last of which is `end`, and its errors. */
 const scanned = record {
@@ -151,8 +151,8 @@ const report_unclosed (var self: scanner) = () {
 const add_token (var self: scanner) = (kind: token.kind, start: int) {
     self.tokens.push({
         kind,
-        start = @cast(start),
-        length = @cast(self.position - start),
+        start = $cast(start),
+        length = $cast(self.position - start),
         starts_line = self.line_is_empty
     })
 
@@ -257,19 +257,32 @@ const scan_name (var self: scanner) = () {
     self.add_token(token.keyword(spelled) or name, start)
 }
 
-/** Reads a name of the prelude, which starts with `$`, or with `@` as before 0.2.0. */
+/**
+ * Reads a name of the prelude, which starts with `$`. One written with `@`, as
+ * before 0.2.1, is reported and read as the same name, so that nothing after it is
+ * reported again.
+ */
 const scan_prelude_name (var self: scanner) = () {
     let start = self.position
+    let sigil = self.source[start..start + 1]
 
     self.position = self.position + 1
 
     if (not is_letter(self.peek(0))) {
-        self.add_error("a name is expected after {self.source[start..start + 1]}", start, self.position)
+        self.add_error("a name is expected after {sigil}", start, self.position)
 
         return
     }
 
     self.skip_name()
+
+    if (sigil == "@") {
+        var refused = error.t.new("a prelude name starts with $", start, self.position)
+
+        refused.help = some("write $" + self.source[start + 1..self.position])
+        self.errors.push(refused)
+    }
+
     self.add_token(prelude_name, start)
 }
 
@@ -657,7 +670,7 @@ const scan_multiline_gap (var self: scanner) = (has_line: bool) {
     if (has_line) {
         self.tokens.push({
             kind = string_text,
-            start = @cast(line_break),
+            start = $cast(line_break),
             length = 1,
             starts_line = false
         })
@@ -714,11 +727,12 @@ test "a keyword is its own kind" {
     std.check.equal(kinds("const let iffy if"), "keyword_const keyword_let name keyword_if")?
 }
 
-test "a prelude name starts with $ or @" {
-    std.check.equal(kinds("@println @cast"), "prelude_name prelude_name")?
+test "a prelude name starts with $, and not with @ as before 0.2.1" {
     std.check.equal(kinds("$println $cast"), "prelude_name prelude_name")?
-    std.check.equal(messages("@ 1"), "a name is expected after @\n")?
     std.check.equal(messages("$ 1"), "a name is expected after $\n")?
+    std.check.equal(messages("@println(1)"), "a prelude name starts with $\n")?
+    std.check.equal(scan("@println").errors[0].help, some("write $println"))?
+    std.check.equal(kinds("@println"), "prelude_name")?
 }
 
 test "a token knows where it is and how long" {

@@ -11,11 +11,11 @@
  * Created: 2026-12-07
  */
 
-const std = @import("std")
-const error = @import("error.ruka")
-const scan = @import("scan.ruka")
-const token = @import("token.ruka")
-const tree = @import("tree.ruka")
+const std = $import("std")
+const error = $import("error.ruka")
+const scan = $import("scan.ruka")
+const token = $import("token.ruka")
+const tree = $import("tree.ruka")
 
 const kind = token.kind
 const node = tree.node
@@ -39,7 +39,14 @@ const parser = record {
      * Where the labels of the function being parsed start. A function cannot break
      * out of a loop around it, so the labels before this place are out of reach.
      */
-    label_floor: int
+    label_floor: int,
+    /**
+     * Whether a `!` that a type or a value could follow, as in `a! & b`, makes a
+     * result type in the expression being read, in place of an unwrap.
+     */
+    reads_bang_as_type: bool = false,
+    /** Whether the expression being read has such a `!`, read as an unwrap. */
+    has_open_bang: bool = false
 }
 
 /**
@@ -242,17 +249,17 @@ const at_same_line_after (self: parser) = (expected: kind): bool {
 
 /** Where the text of the token the parser is at starts. */
 const here (self: parser) = (): int {
-    @cast(self.current().start)
+    $cast(self.current().start)
 }
 
 /** Where the text of a token starts. */
 const token_start (self: parser) = (id: token_id): int {
-    @cast(self.tokens[id].start)
+    $cast(self.tokens[id].start)
 }
 
 /** Where the text of a token ends. */
 const token_end (self: parser) = (id: token_id): int {
-    @cast(self.tokens[id].start + self.tokens[id].length)
+    $cast(self.tokens[id].start + self.tokens[id].length)
 }
 
 /** The source text of a token. */
@@ -264,22 +271,22 @@ const text_of (self: parser) = (id: token_id): string {
 const previous_end (self: parser) = (): int {
     if (self.index == 0) return 0
 
-    self.token_end(@cast(self.index - 1))
+    self.token_end($cast(self.index - 1))
 }
 
 /** Where the text of a node starts. */
 const start_of (self: parser) = (id: node_id): int {
-    @cast(self.spans[id].start)
+    $cast(self.spans[id].start)
 }
 
 /** Where the text of a node ends. */
 const end_of (self: parser) = (id: node_id): int {
-    @cast(self.spans[id].end)
+    $cast(self.spans[id].end)
 }
 
 /** Moves past the token the parser is at, unless it is the end, and gives its place. */
 const advance (var self: parser) = (): token_id {
-    let id: token_id = @cast(self.index)
+    let id: token_id = $cast(self.index)
 
     if (not self.at(kind.end)) {
         self.index = self.index + 1
@@ -326,9 +333,9 @@ const add_error_with_help (var self: parser) = (message: string, help: string) {
 /** Adds a node that was read from the text between `start` and `end`. */
 const add (var self: parser) = (made: node, start: int, end: int): node_id {
     self.nodes.push(made)
-    self.spans.push({start = @cast(start), end = @cast(end)})
+    self.spans.push({start = $cast(start), end = $cast(end)})
 
-    @cast(self.nodes.len() - 1)
+    $cast(self.nodes.len() - 1)
 }
 
 /** Adds a node read from the one token the parser is at, and moves past the token. */
@@ -355,7 +362,7 @@ const add_list (var self: parser) = (items: [..]node_id): node_range {
         self.lists.push(item)
     }
 
-    {start = @cast(start), length = @cast(items.len())}
+    {start = $cast(start), length = $cast(items.len())}
 }
 
 /** How far the parser has come. */
@@ -447,6 +454,61 @@ const skip_to_file_declaration (var self: parser) = () {
 
 /** Parses an expression. */
 const parse_expression (var self: parser) = (): node_id {
+    let outer_mode = self.reads_bang_as_type
+    let outer_open = self.has_open_bang
+
+    let made = self.read_expression()
+
+    self.reads_bang_as_type = outer_mode
+    self.has_open_bang = outer_open
+
+    made
+}
+
+/**
+ * Reads an expression with each `!` that a type or a value could follow as an
+ * unwrap and, when there is such a `!`, again with it as a result type. The parser
+ * cannot know whether what is left of the `!` gives a type, so where both readings
+ * parse to the same place it keeps both for the checker. Otherwise the one that
+ * parses, and goes further, is the expression. Each reading starts over from the same place, so neither leaves nodes
+ * the tree does not use.
+ */
+const read_expression (var self: parser) = (): node_id {
+    let start = self.here()
+    let saved = self.save()
+
+    let as_value = self.read_pipe(false)
+    if (not self.has_open_bang) return as_value
+
+    let value_parses = self.errors.len() == saved.errors
+    let value_end = self.index
+
+    self.restore(saved, false)
+
+    let as_type = self.read_pipe(true)
+    let type_parses = self.errors.len() == saved.errors
+
+    // A reading that stops sooner leaves what follows on its line to nothing, as
+    // the unwrap reading of `int![3]u8` leaves `u8`.
+    if (type_parses and (not value_parses or self.index > value_end)) return as_type
+
+    if (type_parses and self.index == value_end) {
+        self.index = saved.index
+
+        let again = self.read_pipe(false)
+
+        return self.add(node.either_reading({as_value = again, as_type}), start, self.previous_end())
+    }
+
+    self.restore(saved, false)
+    self.read_pipe(false)
+}
+
+/** Reads an expression, with a `!` that a type or a value could follow read as `as_type` says. */
+const read_pipe (var self: parser) = (as_type: bool): node_id {
+    self.reads_bang_as_type = as_type
+    self.has_open_bang = false
+
     self.parse_pipe()
 }
 
@@ -590,7 +652,7 @@ const accept_binding (var self: parser) = (): ?token_id {
 
     if (not has_binding) return none
 
-    let binding: token_id = @cast(self.index + 1)
+    let binding: token_id = $cast(self.index + 1)
     self.index = self.index + 3
 
     some(binding)
@@ -764,12 +826,55 @@ const parse_unary (var self: parser) = (): node_id {
         )
     }
 
+    // A type is a value, so the types written with a mark in front, `?t`, `&t` and
+    // `!t`, are written where a value goes as they are in a type. None of the three
+    // marks is an operator in front of a value.
+    if (self.at(kind.question) or self.at(kind.ampersand) or self.at(kind.bang)) {
+        return self.parse_type_prefix()
+    }
+
+    // `async` in front of a type is a task's type, and in front of a call that gives
+    // a value it starts a task. Which one it is depends on what its operand gives, so
+    // the checker tells them apart.
     if (self.at(kind.keyword_async)) {
-        self.add_error("async is not built yet")
-        self.index = self.index + 1
+        let start = self.token_start(self.advance())
+        let operand = self.parse_unary()
+
+        return self.add(node.task_type(operand), start, self.end_of(operand))
     }
 
     self.parse_postfix()
+}
+
+/**
+ * Whether only a type can follow a `!` here, as in `int!string`. An unwrap is
+ * followed by an operator, a `.`, a bracket that goes on with what it gives or the
+ * end of its line, never by a name or a type's keyword.
+ */
+const only_type_follows (self: parser) = (): bool {
+    let next = self.current()
+
+    if (next.starts_line) return false
+
+    match (next.kind) {
+        kind.name or kind.prelude_name or kind.keyword_record or kind.keyword_variant or kind.keyword_async => true,
+        else => false
+    }
+}
+
+/**
+ * Whether a type or what goes on after an unwrap could follow a `!` here: `?`, `!`,
+ * `&`, `[` and `(` each start a type, and are each an operator after a value.
+ */
+const either_follows (self: parser) = (): bool {
+    let next = self.current()
+
+    if (next.starts_line) return false
+
+    match (next.kind) {
+        kind.question or kind.bang or kind.ampersand or kind.left_bracket or kind.left_parenthesis => true,
+        else => false
+    }
 }
 
 /** Whether a data literal can have this node written in front of it as its type. */
@@ -809,7 +914,19 @@ const parse_postfix (var self: parser) = (): node_id {
         } else if (self.accept(kind.question)) {
             made = self.add(node.propagate(made), start, self.previous_end())
         } else if (self.accept(kind.bang)) {
-            made = self.add(node.unwrap(made), start, self.previous_end())
+            let makes_type = self.only_type_follows() or (self.either_follows() and self.reads_bang_as_type)
+
+            if (self.either_follows() and not self.reads_bang_as_type) {
+                self.has_open_bang = true
+            }
+
+            if (makes_type) {
+                let failure = self.parse_type_prefix()
+
+                made = self.add(node.result_type({value = made, error = some(failure)}), start, self.previous_end())
+            } else {
+                made = self.add(node.unwrap(made), start, self.previous_end())
+            }
         } else {
             return made
         }
@@ -890,7 +1007,7 @@ const parse_argument (var self: parser) = (): node_id {
 
 /** Parses what an expression is built from: a literal, a name, or a keyword's form. */
 const parse_primary (var self: parser) = (): node_id {
-    let id: token_id = @cast(self.index)
+    let id: token_id = $cast(self.index)
 
     match (self.current().kind) {
         kind.integer_literal => self.take(node.integer_literal(id)),
@@ -922,8 +1039,10 @@ const parse_primary (var self: parser) = (): node_id {
     }
 }
 
-/** Parses what starts with `(`: a function, or an expression in parentheses. */
+/** Parses what starts with `(`: a function, a function's type, or an expression in parentheses. */
 const parse_parenthesised (var self: parser) = (): node_id {
+    if (self.closing_parenthesis_is_followed_by_arrow()) return self.parse_parenthesised_type()
+
     if (some(function) = self.try_function()) return function
 
     self.index = self.index + 1
@@ -952,7 +1071,7 @@ const parse_string (var self: parser) = (): node_id {
 
     while (true) {
         if (self.at(kind.string_text)) {
-            let text: token_id = @cast(self.index)
+            let text: token_id = $cast(self.index)
 
             parts.push(self.take(node.string_text(text)))
         } else if (self.accept(kind.interpolation_start)) {
@@ -1062,11 +1181,11 @@ const parse_array_prefix (var self: parser) = (): node_id {
     var is_inferred = false
     var length: ?node_id = none
 
-    if (self.accept(kind.range_exclusive)) {
+    if (self.accept(kind.range_exclusive) or self.at(kind.right_bracket)) {
         is_dynamic = true
     } else if (self.accept(kind.ampersand)) {
         is_view = true
-    } else if (self.at(kind.name) and self.text_of(@cast(self.index)) == "_" and self.peek(1).kind == kind.right_bracket) {
+    } else if (self.at(kind.name) and self.text_of($cast(self.index)) == "_" and self.peek(1).kind == kind.right_bracket) {
         self.index = self.index + 1
         is_inferred = true
     } else if (not self.at(kind.right_bracket)) {
@@ -1110,7 +1229,7 @@ const parse_type (var self: parser) = (): node_id {
 /** Records that a type is missing, and gives a type with no name to stand for it. */
 const missing_type (var self: parser) = (): node_id {
     let start = self.here()
-    let first: token_id = @cast(self.index)
+    let first: token_id = $cast(self.index)
 
     self.add_error("expected a type")
 
@@ -1150,12 +1269,13 @@ const parse_type_prefix (var self: parser) = (): node_id {
     var is_dynamic = false
     var length: ?node_id = none
 
-    // `[&]` is a view, as `[]` is: the array is another's, as what a shared reference holds is.
-    if (self.accept(kind.range_exclusive)) {
+    // `[]` grows, as `[..]` still does until 0.3.0. `[&]` is a view: the array is
+    // another's, as what a shared reference holds is.
+    if (self.accept(kind.range_exclusive) or self.at(kind.right_bracket)) {
         is_dynamic = true
     } else if (self.accept(kind.ampersand)) {
         length = none
-    } else if (not self.at(kind.right_bracket)) {
+    } else {
         length = some(self.parse_expression())
     }
 
@@ -1175,7 +1295,7 @@ const parse_type_primary (var self: parser) = (): node_id {
     if (found == kind.name) {
         made = self.parse_type_path()
     } else if (found == kind.prelude_name) {
-        let name: token_id = @cast(self.index)
+        let name: token_id = $cast(self.index)
         let callee = self.take(node.prelude_name(name))
 
         if (not self.at_same_line(kind.left_parenthesis)) return self.missing_type()
@@ -1204,7 +1324,7 @@ const parse_type_primary (var self: parser) = (): node_id {
                 self.previous_end()
             )
         } else if (self.follows_call(made) and self.at(kind.dot) and self.peek(1).kind == kind.name) {
-            let name: token_id = @cast(self.index + 1)
+            let name: token_id = $cast(self.index + 1)
 
             self.index = self.index + 2
             made = self.add(node.member_type({target = made, name}), start, self.previous_end())
@@ -1602,7 +1722,7 @@ const parse_errdefer (var self: parser) = (): node_id {
 
 /** Parses the name a method or associated function is declared with. */
 const parse_declared_name (var self: parser) = (): node_id {
-    let name: token_id = @cast(self.index)
+    let name: token_id = $cast(self.index)
 
     self.take(node.bind_pattern({name, qualifiers = 0}))
 }
@@ -1957,7 +2077,7 @@ const accept_label (var self: parser) = (): ?token_id {
     let found = self.current()
     if (found.kind != kind.name or found.starts_line) return none
 
-    let label: token_id = @cast(self.index)
+    let label: token_id = $cast(self.index)
     let text = self.text_of(label)
     var is_label = false
 
@@ -2171,7 +2291,7 @@ const try_simple_pattern (var self: parser) = (): ?node_id {
         if (qualifiers > 1) return none
         if (qualifiers == 0) return self.try_collection_pattern(none, start)
 
-        let qualifier: token_id = @cast(self.index - 1)
+        let qualifier: token_id = $cast(self.index - 1)
 
         return self.try_collection_pattern(some(qualifier), start)
     }
@@ -2421,7 +2541,7 @@ test "literals of numbers, runes and booleans" {
     std.check.equal(printed("'\\n'"), "'\n'")?
     std.check.equal(printed("'\\u\{41\}'"), "'A'")?
     std.check.equal(printed("self"), "self")?
-    std.check.equal(printed("@println"), "@println")?
+    std.check.equal(printed("$println"), "$println")?
 }
 
 test "a plain string is its text" {
@@ -2455,13 +2575,13 @@ test "data literals" {
 }
 
 test "array literals and array types" {
-    std.check.equal(printed("[..]u8 \{1, 2\}"), "(literal<[..]u8> 1 2)")?
+    std.check.equal(printed("[]u8 \{1, 2\}"), "(literal<[]u8> 1 2)")?
     std.check.equal(printed("[3]int \{1, 2, 3\}"), "(literal<[3]int> 1 2 3)")?
-    std.check.equal(printed("[] \{1\}"), "(literal<[_]> 1)")?
-    std.check.equal(printed("[]u8 \{\}"), "(literal<[_]u8>)")?
+    std.check.equal(printed("[_] \{1\}"), "(literal<[_]> 1)")?
+    std.check.equal(printed("[_]u8 \{\}"), "(literal<[_]u8>)")?
     std.check.equal(printed("[3]int"), "[3]int")?
-    std.check.equal(printed("[..]?string"), "[..]?string")?
-    std.check.equal(printed("[]point"), "[&]point")?
+    std.check.equal(printed("[]?string"), "[]?string")?
+    std.check.equal(printed("[&]point"), "[&]point")?
 }
 
 test "functions" {
@@ -2688,7 +2808,7 @@ test "types as they are written" {
     std.check.equal(printed_file("const a: ?int = b"), "(const a: ?int b)")?
     std.check.equal(printed_file("const a: !void = b"), "(const a: !void b)")?
     std.check.equal(printed_file("const a: int!failure = b"), "(const a: int!failure b)")?
-    std.check.equal(printed_file("const a: [..][4]?u8 = b"), "(const a: [..][4]?u8 b)")?
+    std.check.equal(printed_file("const a: [][4]?u8 = b"), "(const a: [][4]?u8 b)")?
     std.check.equal(
         printed_file("const a: (int, string) -> ?bool = b"),
         "(const a: (int, string) -> ?bool b)"
@@ -2698,7 +2818,7 @@ test "types as they are written" {
         printed_file("const a: list(int)(2) = b"),
         "(const a: list(int)(2) b)"
     )?
-    std.check.equal(printed_file("const a: @uint(8) = b"), "(const a: @uint(8) b)")?
+    std.check.equal(printed_file("const a: $uint(8) = b"), "(const a: $uint(8) b)")?
     std.check.equal(
         printed_file("const a: shapes.point.t = b"),
         "(const a: shapes.point.t b)"
@@ -2833,8 +2953,8 @@ test "a variable of a file is var or private var, and one name" {
     std.check.equal(printed_file("var hits = 0"), "(var hits 0)")?
 
     std.check.equal(
-        printed_file("private var names: [..]string = \{\}\nconst b = 2"),
-        "(var names: [..]string (literal))\n(const b 2)"
+        printed_file("private var names: []string = \{\}\nconst b = 2"),
+        "(var names: []string (literal))\n(const b 2)"
     )?
 
     std.check.equal(file("var hits = 0").errors.len(), 0)?
@@ -3012,17 +3132,17 @@ test "a name may be read after a call where a type is written" {
         printed_file("const a: lists.list(u8).node.item = b"),
         "(const a: lists.list(u8).node.item b)"
     )?
-    std.check.equal(printed_file("const a: @type_of(c).item = b"), "(const a: @type_of(c).item b)")?
-    std.check.equal(printed_file("const a: [..]thing(int).t = b"), "(const a: [..]thing(int).t b)")?
+    std.check.equal(printed_file("const a: $type_of(c).item = b"), "(const a: $type_of(c).item b)")?
+    std.check.equal(printed_file("const a: []thing(int).t = b"), "(const a: []thing(int).t b)")?
 }
 
 test "a shared reference, a task and a view have their own syntax" {
     std.check.equal(printed_file("const a: &point = b"), "(const a: &point b)")?
     std.check.equal(printed_file("const a: &?int = b"), "(const a: &?int b)")?
     std.check.equal(printed_file("const a: async int = b"), "(const a: async int b)")?
-    std.check.equal(printed_file("const a: [..]async ?int = b"), "(const a: [..]async ?int b)")?
+    std.check.equal(printed_file("const a: []async ?int = b"), "(const a: []async ?int b)")?
     std.check.equal(printed_file("const a: [&]u8 = b"), "(const a: [&]u8 b)")?
-    std.check.equal(printed_file("const a: []u8 = b"), "(const a: [&]u8 b)")?
+    std.check.equal(printed_file("const a: [&]u8 = b"), "(const a: [&]u8 b)")?
     std.check.equal(printed_file("const a: [&]&int = b"), "(const a: [&]&int b)")?
 }
 
@@ -3043,4 +3163,42 @@ test "a fixed array whose length is left out is written [_], and a view has no l
         expression("[&]int \{1\}").errors[0].message,
         "a view is not written as a literal: it comes from slicing an array"
     )?
+}
+
+test "[] is a dynamic array, in a type and in front of a literal" {
+    std.check.equal(printed_file("const a: []u8 = b"), "(const a: []u8 b)")?
+    std.check.equal(printed_file("const a: [..]u8 = b"), "(const a: []u8 b)")?
+    std.check.equal(printed("[] \{1\}"), "(literal<[]> 1)")?
+    std.check.equal(printed("[]u8 \{\}"), "(literal<[]u8>)")?
+}
+
+test "a type is written where a value goes" {
+    std.check.equal(printed("?int"), "?int")?
+    std.check.equal(printed("&point"), "&point")?
+    std.check.equal(printed("!int"), "!int")?
+    std.check.equal(printed("int!string"), "int!string")?
+    std.check.equal(printed("list(int)!error.t"), "(call list int)!error.t")?
+    std.check.equal(printed("(int, u8) -> bool"), "(int, u8) -> bool")?
+    std.check.equal(printed("size(?int, &point)"), "(call size ?int &point)")?
+    std.check.equal(printed("async int"), "async int")?
+    std.check.equal(printed("async list(int)"), "async (call list int)")?
+}
+
+test "after !, what only a type can be makes a result type, and what only a value can follow unwraps" {
+    std.check.equal(printed("int![]u8"), "int![]u8")?
+    std.check.equal(printed("int![3]u8"), "int![3]u8")?
+    std.check.equal(printed("int!?string"), "int!?string")?
+    std.check.equal(printed("x!.y"), "(. (! x) y)")?
+    std.check.equal(printed("x!(1)"), "(call (! x) 1)")?
+    std.check.equal(printed("x![0]"), "(index (! x) 0)")?
+    std.check.equal(printed("x!?"), "(? (! x))")?
+    std.check.equal(printed("x! + 1"), "(+ (! x) 1)")?
+    std.check.equal(printed("(x)!"), "(! x)")?
+}
+
+test "an expression that reads both as a value and as a type keeps both, for the checker to pick" {
+    std.check.equal(printed("a! & b"), "(either (& (! a) b) a!&b)")?
+    std.check.equal(printed("a!(b)"), "(either (call (! a) b) a!b)")?
+    std.check.equal(printed("a![0](b)"), "(either (call (index (! a) 0) b) a![0]b)")?
+    std.check.equal(printed("f(a! & b, c)"), "(call f (either (& (! a) b) a!&b) c)")?
 }

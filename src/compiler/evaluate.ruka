@@ -11,18 +11,18 @@
  * Created: 2026-12-09
  */
 
-const std = @import("std")
-const raw = @import("raw")
-const check = @import("check.ruka")
-const tree = @import("tree.ruka")
-const float_bits = @import("float_bits.ruka")
-const layout = @import("layout.ruka")
-const linear = @import("linear.ruka")
-const names = @import("names.ruka")
-const lower = @import("lower.ruka")
-const compile_time_files = @import("compile_time_files.ruka")
-const parse = @import("parse.ruka")
-const types = @import("types.ruka")
+const std = $import("std")
+const raw = $import("raw")
+const check = $import("check.ruka")
+const tree = $import("tree.ruka")
+const float_bits = $import("float_bits.ruka")
+const layout = $import("layout.ruka")
+const linear = $import("linear.ruka")
+const names = $import("names.ruka")
+const lower = $import("lower.ruka")
+const compile_time_files = $import("compile_time_files.ruka")
+const parse = $import("parse.ruka")
+const types = $import("types.ruka")
 
 const block_id = linear.block_id
 const function_id = linear.function_id
@@ -131,7 +131,7 @@ const machine = record {
  */
 const constant = (
     var lowering: lower.lowerer,
-    checked: []check.t,
+    checked: [&]check.t,
     id: check.declaration_id,
     limit: u64
 ): outcome {
@@ -145,7 +145,7 @@ const constant = (
  */
 const expression = (
     var lowering: lower.lowerer,
-    checked: []check.t,
+    checked: [&]check.t,
     file: u32,
     value: tree.node_id,
     result: type_id,
@@ -159,7 +159,7 @@ const run = (lowered: lower.t, lowering: lower.lowerer, limit: u64): outcome {
     if (lowered.errors.len() > 0) return outcome.left_out
 
     let functions = lowered.program.functions
-    let entry: function_id = @cast(functions.len() - 1)
+    let entry: function_id = $cast(functions.len() - 1)
     let result = functions[entry].result
 
     if (not is_data(lowered.program.types, result)) return outcome.left_out
@@ -359,7 +359,7 @@ const capture_parts (var self: machine) = (
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
-                let part = self.layouts.field_at(held_as, @cast(index))
+                let part = self.layouts.field_at(held_as, $cast(index))
 
                 self.capture_part(var captured, fields[index].field_type, part, place, address)
             }
@@ -407,9 +407,9 @@ const capture_tagged (var self: machine) = (var captured: value, owner: type_id,
 
     let tag = self.read_word(address, shape.tag_size)
 
-    if (tag >= @cast(u64, payloads.len())) return self.leave_out()
+    if (tag >= $cast(u64, payloads.len())) return self.leave_out()
 
-    let part = self.layouts.payload_at(owner, @cast(tag))
+    let part = self.layouts.payload_at(owner, $cast(tag))
 
     self.capture_part(var captured, payloads[tag], part, place, address)
 }
@@ -424,7 +424,7 @@ const capture_block (var self: machine) = (var captured: value, pointer: u64, fr
         captured.bytes.push(0)
     }
 
-    let copied: u64 = @cast(captured.bytes.len())
+    let copied: u64 = $cast(captured.bytes.len())
 
     if (not self.owns(from, size)) return copied
 
@@ -446,11 +446,11 @@ const set_bytes = (var bytes: [..]u8, place: u64, word: u64) {
 }
 
 /** Reads a word from bytes at `place`, the lowest byte first. */
-const get_bytes = (bytes: []u8, place: u64, size: u64): u64 {
+const get_bytes = (bytes: [&]u8, place: u64, size: u64): u64 {
     var word: u64 = 0
 
     for (index in 0..size) {
-        word = word | (@cast(u64, bytes[place + index]) << (8 * index))
+        word = word | ($cast(u64, bytes[place + index]) << (8 * index))
     }
 
     word
@@ -496,7 +496,7 @@ const word_of_value = (store: types.t, found: value): u64 {
     var word: u64 = 0
 
     for (place in 0..found.bytes.len()) {
-        word = word | (@cast(u64, found.bytes[place]) << @cast(u64, 8 * place))
+        word = word | ($cast(u64, found.bytes[place]) << $cast(u64, 8 * place))
     }
 
     normalized(word, bits_of(store, found.held_as), is_signed(store, found.held_as))
@@ -542,7 +542,7 @@ const print_value = (store: types.t, found: value): string {
 }
 
 /**
- * A value as its parts, for the checker to make and take apart: what `@type_info`
+ * A value as its parts, for the checker to make and take apart: what `$type_info`
  * gives, and what a part of a value worked out when the program is built is.
  *
  * - `whole`: a number, a bool, a rune, or a type, by its id.
@@ -585,7 +585,7 @@ const add_block = (var made: value, size: u64): u64 {
         made.bytes.push(0)
     }
 
-    let start: u64 = @cast(made.bytes.len())
+    let start: u64 = $cast(made.bytes.len())
 
     for (0..size) {
         made.bytes.push(0)
@@ -623,7 +623,7 @@ const encode_part = (
             put_word(var made.bytes, place, number.truncate(u64), size)
         },
         text(written) => {
-            let length: u64 = @cast(written.len())
+            let length: u64 = $cast(written.len())
             let block = add_block(var made, length)
 
             for (index in 0..length) {
@@ -642,7 +642,7 @@ const encode_part = (
             }
 
             let size = layouts.of(element).size
-            let count: u64 = @cast(each.len())
+            let count: u64 = $cast(each.len())
 
             // A fixed array holds its items itself, a view points at them, and a
             // growing array points at a header that points at them.
@@ -683,7 +683,7 @@ const encode_part = (
             for (index in 0..fields.len()) {
                 if (index >= each.len()) return
 
-                let part = layouts.field_at(held_as, @cast(index))
+                let part = layouts.field_at(held_as, $cast(index))
 
                 encode_placed(store, var layouts, var made, fields[index].field_type, part, place, each[index])
             }
@@ -691,7 +691,7 @@ const encode_part = (
         tagged(shape) => {
             let tagging = layouts.tagged_layout(held_as)
             let payloads = layouts.payloads_of(held_as)
-            let tag: u64 = @cast(shape.tag)
+            let tag: u64 = $cast(shape.tag)
 
             // An option with no flag is what it holds, or zero for `none`.
             if (tagging.tag_size == 0) {
@@ -744,7 +744,7 @@ const decode = (store: types.t, found: value): ?known {
 const decode_part = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     held_as: type_id,
     place: u64
 ): ?known {
@@ -793,7 +793,7 @@ const decode_part = (
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
-                let part = layouts.field_at(held_as, @cast(index))
+                let part = layouts.field_at(held_as, $cast(index))
                 let at = if (part.is_boxed) get_bytes(bytes, place + part.offset, 8) else place + part.offset
 
                 each.push(decode_part(store, var layouts, bytes, fields[index].field_type, at)?)
@@ -812,7 +812,7 @@ const decode_part = (
 const decode_tagged = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     held_as: type_id,
     place: u64
 ): ?known {
@@ -828,7 +828,7 @@ const decode_tagged = (
         return some(known.tagged({tag = 1, payload = some(held)}))
     }
 
-    let tag: u32 = @cast(get_bytes(bytes, place, tagging.tag_size))
+    let tag: u32 = $cast(get_bytes(bytes, place, tagging.tag_size))
 
     if (tag >= payloads.len()) return none
     if (payloads[tag] == types.void_type) return some(known.tagged({tag, payload = none}))
@@ -844,7 +844,7 @@ const decode_tagged = (
 const decode_items = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     element: type_id,
     from: u64,
     count: u64
@@ -876,7 +876,7 @@ const text_of_value = (found: value): string {
 const print_part = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     held_as: type_id,
     place: u64
 ): string {
@@ -911,7 +911,7 @@ const print_part = (
             var printed = "\{"
 
             for (index in 0..fields.len()) {
-                let part = layouts.field_at(held_as, @cast(index))
+                let part = layouts.field_at(held_as, $cast(index))
                 let name = store.names.text(fields[index].name)
                 let shown = print_held(store, var layouts, bytes, fields[index].field_type, part, place)
 
@@ -940,7 +940,7 @@ const print_part = (
         },
         result(parts) => {
             let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
-            let shown = print_tagged(store, var layouts, bytes, held_as, @cast(tag), place)
+            let shown = print_tagged(store, var layouts, bytes, held_as, $cast(tag), place)
 
             if (tag == 0) "ok({shown})" else "err({shown})"
         },
@@ -951,7 +951,7 @@ const print_part = (
 
             if (found.payload == types.void_type) return name
 
-            "{name}({print_tagged(store, var layouts, bytes, held_as, @cast(tag), place)})"
+            "{name}({print_tagged(store, var layouts, bytes, held_as, $cast(tag), place)})"
         },
         else => print_scalar(store, held_as, get_bytes(bytes, place, layouts.of(held_as).size))
     }
@@ -961,7 +961,7 @@ const print_part = (
 const print_items = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     element: type_id,
     items: u64,
     length: u64
@@ -984,7 +984,7 @@ const print_items = (
 const print_tagged = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     owner: type_id,
     tag: u32,
     place: u64
@@ -998,7 +998,7 @@ const print_tagged = (
 const print_held = (
     store: types.t,
     var layouts: layout.t,
-    bytes: []u8,
+    bytes: [&]u8,
     held_as: type_id,
     part: layout.placed,
     place: u64
@@ -1016,7 +1016,7 @@ const print_scalar = (store: types.t, held_as: type_id, word: u64): string {
 
     match (store.kind_of(held_as)) {
         boolean => if (number == 0) "false" else "true",
-        character => "'{@cast(rune, @cast(u32, number))}'",
+        character => "'{$cast(rune, $cast(u32, number))}'",
         floating(bits) => "{float_of(number, bits)}",
         else => if (is_signed(store, held_as)) "{number.truncate(i64)}" else "{number}"
     }
@@ -1058,9 +1058,9 @@ const operand_of = (store: types.t, found: value): ?operand {
 const normalized = (word: u64, bits: u16, has_sign: bool): u64 {
     if (bits >= 64) return word
 
-    let mask = (@cast(u64, 1) << @cast(u64, bits)) - 1
+    let mask = ($cast(u64, 1) << $cast(u64, bits)) - 1
     let low = word & mask
-    let sign = @cast(u64, 1) << @cast(u64, bits - 1)
+    let sign = $cast(u64, 1) << $cast(u64, bits - 1)
 
     if (has_sign and low & sign != 0) low | not mask else low
 }
@@ -1074,12 +1074,12 @@ const fits = (word: u64, bits: u16, has_sign: bool): bool {
 
     if (has_sign) {
         let number = word.truncate(i64)
-        let limit = @cast(i64, 1) << @cast(i64, bits - 1)
+        let limit = $cast(i64, 1) << $cast(i64, bits - 1)
 
         return number >= 0 - limit and number < limit
     }
 
-    word < @cast(u64, 1) << @cast(u64, bits)
+    word < $cast(u64, 1) << $cast(u64, bits)
 }
 
 /** The number with a fraction that `bits` bits hold: an `f32`'s low 32, or an `f64`'s 64. */
@@ -1098,9 +1098,9 @@ const float_of = (word: u64, bits: u16): f64 {
 /** The bits of a number with a fraction, as a number of `bits` bits holds it. */
 const word_of_float = (number: f64, bits: u16): u64 {
     if (bits == 32) {
-        var single: f32 = @cast(number)
+        var single: f32 = $cast(number)
 
-        return @cast(u64, raw.address_of(var single).cast(raw.ptr(u32)).value)
+        return $cast(u64, raw.address_of(var single).cast(raw.ptr(u32)).value)
     }
 
     var double = number
@@ -1194,7 +1194,7 @@ const allocate (var self: machine) = (size: u64): u64 {
 
     self.used = self.used + words * 8
 
-    while (@cast(u64, self.memory.len()) < self.used) {
+    while ($cast(u64, self.memory.len()) < self.used) {
         self.memory.push(0)
     }
 
@@ -1212,7 +1212,7 @@ const allocate (var self: machine) = (size: u64): u64 {
 const owns (var self: machine) = (address: u64, size: u64): bool {
     if (size == 0) return true
 
-    if (address < 8 or address +% size > @cast(u64, self.memory.len()) or address +% size < address) {
+    if (address < 8 or address +% size > $cast(u64, self.memory.len()) or address +% size < address) {
         self.fail("compile-time code reached memory at {address}, which it was not given")
 
         return false
@@ -1228,7 +1228,7 @@ const read_word (var self: machine) = (address: u64, size: u64): u64 {
     var word: u64 = 0
 
     for (place in 0..size) {
-        word = word | (@cast(u64, self.memory[address + place]) << (8 * place))
+        word = word | ($cast(u64, self.memory[address + place]) << (8 * place))
     }
 
     word
@@ -1319,7 +1319,7 @@ const put (var self: machine) = (running: frame, given: operand, address: u64, h
 const call (var self: machine) = (
     caller: frame,
     callee: function_id,
-    arguments: []operand,
+    arguments: [&]operand,
     target: ?u64
 ) {
     let function = self.program.functions[callee]
@@ -1582,7 +1582,7 @@ const call_outside (var self: machine) = (
     running: frame,
     target: ?temporary,
     name: string,
-    arguments: []operand
+    arguments: [&]operand
 ): exit {
     if (name == "malloc") {
         let size = self.word_of(running, arguments[0])
@@ -1653,7 +1653,7 @@ const call_runtime (var self: machine) = (
     running: frame,
     target: ?temporary,
     name: string,
-    arguments: []operand
+    arguments: [&]operand
 ): exit {
     if (is_output(name)) {
         self.fail("compile-time code cannot print, since it has no output")
@@ -1681,7 +1681,7 @@ const runs_in_place (var self: machine) = (
     running: frame,
     target: ?temporary,
     name: string,
-    arguments: []operand
+    arguments: [&]operand
 ): bool {
     if (name == "clear" and arguments.len() == 1) {
         let header = self.word_of(running, arguments[0])
@@ -1697,7 +1697,7 @@ const runs_in_place (var self: machine) = (
         return true
     }
 
-    // `@error`: the run stops, with the message as what went wrong.
+    // `$error`: the run stops, with the message as what went wrong.
     if (name == "compile_error" and arguments.len() == 1) {
         self.fail(self.read_text(running, arguments[0]))
 
@@ -1711,7 +1711,7 @@ const runs_in_place (var self: machine) = (
 
     let place = running.places[kept]
 
-    // `@read_file`, `@list_dir` and `@embed`, told the file they are in and the
+    // `$read_file`, `$list_dir` and `$embed`, told the file they are in and the
     // folder compile-time code may read below.
     if ((name == "read_file" or name == "list_dir" or name == "embed") and arguments.len() == 3) {
         let path = self.read_text(running, arguments[0])
@@ -1951,7 +1951,7 @@ const make_variant (var self: machine) = (
         return
     }
 
-    self.write_word(to, shape.tag_size, @cast(place))
+    self.write_word(to, shape.tag_size, $cast(place))
     self.put(running, payload, to + shape.payload_offset, held_as)
 }
 
@@ -2064,14 +2064,14 @@ const binary (var self: machine) = (
         linear.binary_operation.bit_or => some(a | b),
         linear.binary_operation.bit_xor => some(a ^ b),
         linear.binary_operation.shift_left => {
-            if (is_checked and b >= @cast(u64, bits)) return self.fail(shift_message)
+            if (is_checked and b >= $cast(u64, bits)) return self.fail(shift_message)
 
             some(a << (b % 64))
         },
         linear.binary_operation.shift_right => {
-            if (is_checked and b >= @cast(u64, bits)) return self.fail(shift_message)
+            if (is_checked and b >= $cast(u64, bits)) return self.fail(shift_message)
 
-            if (has_sign) some((a.truncate(i64) >> @cast(i64, b % 64)).truncate(u64))
+            if (has_sign) some((a.truncate(i64) >> $cast(i64, b % 64)).truncate(u64))
             else some(a >> (b % 64))
         },
         linear.binary_operation.equal => some(truth(a == b)),
@@ -2179,7 +2179,7 @@ const quotient = (a: u64, b: u64, has_sign: bool): ?u64 {
     let divisor = b.truncate(i64)
 
     if (divisor == -1) {
-        return match (@cast(i64, 0).checked_sub(dividend)) {
+        return match ($cast(i64, 0).checked_sub(dividend)) {
             some(negated) => some(negated.truncate(u64)),
             none => none
         }
@@ -2320,10 +2320,10 @@ const float_convert (var self: machine) = (
         // The nearest `f32` is found from the whole number itself, as the processor
         // finds it, and not from the nearest `f64`, which could round a second time.
         let answer =
-            if (to_bits == 32 and has_sign) single_bits(@cast(f32, word.truncate(i64)))
-            else if (to_bits == 32) single_bits(@cast(f32, word))
-            else if (has_sign) word_of_float(@cast(f64, word.truncate(i64)), 64)
-            else word_of_float(@cast(f64, word), 64)
+            if (to_bits == 32 and has_sign) single_bits($cast(f32, word.truncate(i64)))
+            else if (to_bits == 32) single_bits($cast(f32, word))
+            else if (has_sign) word_of_float($cast(f64, word.truncate(i64)), 64)
+            else word_of_float($cast(f64, word), 64)
 
         return self.set_word(running, target, answer)
     }
@@ -2341,7 +2341,7 @@ const float_convert (var self: machine) = (
 
     if (not has_room) return self.fail(cast_message)
 
-    let word = if (has_sign) @cast(i64, number).truncate(u64) else @cast(u64, number)
+    let word = if (has_sign) $cast(i64, number).truncate(u64) else $cast(u64, number)
 
     if (not fits(word, to_bits, has_sign)) return self.fail(cast_message)
 
@@ -2352,7 +2352,7 @@ const float_convert (var self: machine) = (
 const single_bits = (number: f32): u64 {
     var single = number
 
-    @cast(u64, raw.address_of(var single).cast(raw.ptr(u32)).value)
+    $cast(u64, raw.address_of(var single).cast(raw.ptr(u32)).value)
 }
 
 /**
@@ -2360,11 +2360,11 @@ const single_bits = (number: f32): u64 {
  * they are and how many there are, as a string is held.
  */
 const text (var self: machine) = (running: frame, target: temporary, written: string) {
-    let length: u64 = @cast(written.len())
+    let length: u64 = $cast(written.len())
     let address = self.allocate(length)
 
     for (place in 0..written.len()) {
-        self.memory[address + @cast(u64, place)] = written[place]
+        self.memory[address + $cast(u64, place)] = written[place]
     }
 
     let held = running.places[target]
@@ -2378,7 +2378,7 @@ const text (var self: machine) = (running: frame, target: temporary, written: st
  * it is, and copies the value it begins with into a temporary.
  */
 const load_data (var self: machine) = (running: frame, target: temporary, block: linear.data_block) {
-    let size: u64 = @cast(block.bytes.len())
+    let size: u64 = $cast(block.bytes.len())
     let address = self.allocate(size)
 
     for (place in 0..size) {
@@ -2462,7 +2462,7 @@ private limited = (source: string, name: string, limit: u64): string {
 
         var lowering = lower.new_lowerer({checked})
 
-        return match (constant(var lowering, {checked}, @cast(id), limit)) {
+        return match (constant(var lowering, {checked}, $cast(id), limit)) {
             worked_out(found) => print_value(checked.types, found),
             failed(stopped) => stopped.message,
             outcome.left_out => "left out"
@@ -2602,7 +2602,7 @@ test "a panic while the program is built is an error" {
         | \}
         |
         | const stop = (): int \{
-        |     @panic("not this way")
+        |     $panic("not this way")
         | \}
         |
         | const too_big = add(200, 100)
@@ -2639,11 +2639,11 @@ test "numbers with a fraction are worked out as the program works them out" {
         | \}
         |
         | const shrunk = (n: f64): f32 \{
-        |     @cast(n)
+        |     $cast(n)
         | \}
         |
         | const whole = (n: f64): int \{
-        |     @cast(n)
+        |     $cast(n)
         | \}
         |
         | const widened = (n: i32): f64 \{
@@ -2671,7 +2671,7 @@ test "a number with a fraction that does not fit a whole number is an error" {
     let source =
         |"
         | const whole = (n: f64): int \{
-        |     @cast(n)
+        |     $cast(n)
         | \}
         |
         | const too_big = whole(100000000000000000000000.0)
@@ -2792,12 +2792,12 @@ test "a run that goes on too long is stopped" {
 test "compile-time code has no output and calls nothing from outside" {
     let source =
         |"
-        | const raw = @import("raw")
+        | const raw = $import("raw")
         |
         | const system_exit: (i32) -> void = raw.extern("exit")
         |
         | const shout = (): int \{
-        |     @println("hello")
+        |     $println("hello")
         |
         |     1
         | \}
@@ -2903,7 +2903,7 @@ test "strings and fixed arrays are measured, read, cut and filled" {
         | \}
         |
         | const filled = (): int \{
-        |     let grid: [2][3]int = @fill(@fill(7))
+        |     let grid: [2][3]int = $fill($fill(7))
         |
         |     grid[1][2] + grid.len()
         | \}
@@ -2940,7 +2940,7 @@ test "an index outside an array is an error while the program is built" {
 test "the functions of C's library the runtime uses are done by the interpreter" {
     let source =
         |"
-        | const raw = @import("raw")
+        | const raw = $import("raw")
         |
         | const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
         | const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
@@ -2948,10 +2948,10 @@ test "the functions of C's library the runtime uses are done by the interpreter"
         |
         | const joined_length = (left: string, right: string): int \{
         |     let total = left.len() + right.len()
-        |     let block = system_allocate(@cast(total)) or return 0
+        |     let block = system_allocate($cast(total)) or return 0
         |
-        |     let _ = system_copy(block, raw.bytes(left), @cast(left.len()))
-        |     let _ = system_copy(block.offset(left.len()), raw.bytes(right), @cast(right.len()))
+        |     let _ = system_copy(block, raw.bytes(left), $cast(left.len()))
+        |     let _ = system_copy(block.offset(left.len()), raw.bytes(right), $cast(right.len()))
         |
         |     let joined = raw.text(block, total)
         |
@@ -2977,7 +2977,7 @@ test "strings, records, fixed arrays and options are worked out with what they r
         | \}
         |
         | const squares = (): [3]int \{
-        |     var items: [3]int = @fill(0)
+        |     var items: [3]int = $fill(0)
         |
         |     for (place in 0..3) \{
         |         items[place] = place * place

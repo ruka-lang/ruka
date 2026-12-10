@@ -6,7 +6,7 @@
  * Created: 2026-12-09
  */
 
-const std = @import("std")
+const std = $import("std")
 
 const square = (n: int): int {
     n * n
@@ -25,7 +25,7 @@ const double = (n: int): int {
 
 const width = double(4)
 
-const low_byte = (n: u16): @uint(width) {
+const low_byte = (n: u16): $uint(width) {
     n.truncate(u8)
 }
 
@@ -100,15 +100,15 @@ const joined = joined_length()
 const grown = growing_sum(100)
 
 // Each width is known only once the constant it is worked out from is.
-const wrap_words = (n: u8): @uint(words + 3) {
+const wrap_words = (n: u8): $uint(words + 3) {
     n +% 1
 }
 
-const wrap_joined = (n: u8): @uint(joined - 3) {
+const wrap_joined = (n: u8): $uint(joined - 3) {
     n +% 1
 }
 
-const wrap_grown = (n: u8): @uint(grown / 1000000 + 4) {
+const wrap_grown = (n: u8): $uint(grown / 1000000 + 4) {
     n +% 1
 }
 
@@ -214,7 +214,7 @@ test "a const for repeats its body for each item" {
     var widths = ""
 
     const for (place in 1..=3) {
-        let held: [place]int = @fill(place)
+        let held: [place]int = $fill(place)
 
         sum = sum + held.len() * held[0]
     }
@@ -222,7 +222,7 @@ test "a const for repeats its body for each item" {
     const for (t in {u8, u16, u32}) {
         let small: t = 200
 
-        widths = widths + "{small}:{@size_of(t)} "
+        widths = widths + "{small}:{$size_of(t)} "
     }
 
     std.check.equal(sum, 14)?
@@ -250,19 +250,19 @@ test "a type's associated values are known when the program is built" {
     std.check.equal(sign_of(i8), "signed")?
     std.check.equal(sign_of(u64), "unsigned")?
 
-    let items: [3]u8 = @fill(1)
+    let items: [3]u8 = $fill(1)
 
-    std.check.equal(@type_of(items).length, 3)?
+    std.check.equal($type_of(items).length, 3)?
 }
 
-test "@field reads a field whose name is known when the program is built" {
+test "$field reads a field whose name is known when the program is built" {
     let here = spot {x = 4, y = 9}
     var picked = 0
 
     const if (is_even(square(3) + 1)) {
-        picked = @field(here, "y")
+        picked = $field(here, "y")
     } else {
-        picked = @field(here, "x")
+        picked = $field(here, "x")
     }
 
     std.check.equal(picked, 9)?
@@ -271,9 +271,9 @@ test "@field reads a field whose name is known when the program is built" {
 const sum_fields = (const t: type, values: t): int {
     var total = 0
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
-            total = total + @field(values, field.name)
+            total = total + $field(values, field.name)
         }
     }
 
@@ -288,11 +288,11 @@ const tone = variant {
 const field_names = (const t: type): string {
     var names = ""
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             names = names + field.name + " "
         }
-    } else if (variant_info(info) = @type_info(t)) {
+    } else if (variant_info(info) = $type_info(t)) {
         const for (tag in info.tags) {
             names = names + tag.name + " "
         }
@@ -301,7 +301,7 @@ const field_names = (const t: type): string {
     names
 }
 
-test "@type_info lists a type's fields and tags when the program is built" {
+test "$type_info lists a type's fields and tags when the program is built" {
     let here = spot {x = 4, y = 9}
 
     std.check.equal(sum_fields(here), 13)?
@@ -311,21 +311,21 @@ test "@type_info lists a type's fields and tags when the program is built" {
     std.check.equal(field_names(tone), "low high ")?
 }
 
-/** A field of a record that `@type` builds, of type `value`. */
+/** A field of a record that `$type` builds, of type `value`. */
 const field_of = (name: string, value: type): field_info {
     {name, value, is_private = false, has_default = false}
 }
 
 /** A record of two fields of `t`, built from what describes it. */
 const pair_of = (const t: type): type {
-    @type(record_info({
+    $type(record_info({
         name = none,
         fields = {field_of("first", t), field_of("second", t)},
         declarations = {}
     }))
 }
 
-const level = @type(variant_info({
+const level = $type(variant_info({
     name = some("level"),
     backing = some(u8),
     tags = {
@@ -342,7 +342,7 @@ const strength = (given: level): int {
     }
 }
 
-test "@type builds a record or a variant from what describes it" {
+test "$type builds a record or a variant from what describes it" {
     let numbers: pair_of(int) = {first = 3, second = 4}
     let words: pair_of(string) = {first = "a", second = "b"}
 
@@ -365,8 +365,8 @@ test "a function that gives a type is run where it is called" {
 
     const byte = integer_of(false)
 
-    std.check.equal(@size_of(byte), 1)?
-    std.check.equal(@size_of(integer_of(true)), 8)?
+    std.check.equal($size_of(byte), 1)?
+    std.check.equal($size_of(integer_of(true)), 8)?
     std.check.equal(large + 1, 100001)?
     std.check.equal(small, 100)?
 }
@@ -375,12 +375,12 @@ test "a function that gives a type is run where it is called" {
 const field_count = (const t: type): int {
     var count = 0
 
-    const if (record_info(info) = @type_info(t)) {
+    const if (record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             count = count + 1
         }
     } else {
-        @error("field_count takes a record, not {t}")
+        $error("field_count takes a record, not {t}")
     }
 
     count
@@ -388,43 +388,43 @@ const field_count = (const t: type): int {
 
 /** A width the program is built with, which may not be zero. */
 const width_of = (wanted: int): int {
-    if (wanted == 0) @error("a width is never zero") else wanted
+    if (wanted == 0) $error("a width is never zero") else wanted
 }
 
 const chosen_width = width_of(16)
 
-test "@error is not reported where nothing keeps it or reaches it" {
+test "$error is not reported where nothing keeps it or reaches it" {
     std.check.equal(field_count(spot), 2)?
     std.check.equal(chosen_width, 16)?
 }
 
-test "@target gives what the program is built for, and @location where it is written" {
-    let built_for = @target()
-    let place = @location()
+test "$target gives what the program is built for, and $location where it is written" {
+    let built_for = $target()
+    let place = $location()
 
     std.check.equal(built_for.os == macos, true)?
     std.check.equal(built_for.arch == aarch64, true)?
     std.check.equal(place.file, "tests/language/compile_time.ruka")?
     std.check.equal(place.line, 403)?
 
-    const if (@target().os == linux) {
+    const if ($target().os == linux) {
         std.check.equal(1, 2)?
     }
 }
 
 /** A note, read from a file when the program is built. */
-const note = @embed("support/listed/note.txt")
+const note = $embed("support/listed/note.txt")
 
 /** A file of the folder of notes, read by a function that runs as the program is built. */
 const read_listed = (name: string): string!file_error {
-    @read_file("support/listed/" + name)
+    $read_file("support/listed/" + name)
 }
 
 const listed_note = read_listed("note.txt")
 const listed_missing = read_listed("missing.txt")
 
-test "@embed, @read_file and @list_dir read files when the program is built" {
-    let kept = @embed("support/listed/inner/kept.txt")
+test "$embed, $read_file and $list_dir read files when the program is built" {
+    let kept = $embed("support/listed/inner/kept.txt")
 
     std.check.equal(note, "a note\n")?
     std.check.equal(kept, "kept\n")?
@@ -439,7 +439,7 @@ test "@embed, @read_file and @list_dir read files when the program is built" {
         ok(text) => false
     }
 
-    let names = match (@list_dir("support/listed")) {
+    let names = match ($list_dir("support/listed")) {
         ok(each) => each,
         err(why) => [..]string {}
     }
@@ -457,15 +457,15 @@ const mark = variant {
     box: record { width: int, height: int }
 }
 
-test "@field on a variant gives what a tag holds, if the value has that tag" {
+test "$field on a variant gives what a tag holds, if the value has that tag" {
     let line = mark.line(4)
     let box = mark.box({width = 2, height = 3})
     let maybe: ?int = some(3)
 
-    std.check.equal(@field(line, "line"), some(4))?
-    std.check.equal(@field(line, "box") == none, true)?
-    std.check.equal(@field(mark.dot, "dot") != none, true)?
-    std.check.equal(@field(line, "dot") == none, true)?
-    std.check.equal((@field(box, "box") or {width = 0, height = 0}).height, 3)?
-    std.check.equal(@field(maybe, "some"), some(3))?
+    std.check.equal($field(line, "line"), some(4))?
+    std.check.equal($field(line, "box") == none, true)?
+    std.check.equal($field(mark.dot, "dot") != none, true)?
+    std.check.equal($field(line, "dot") == none, true)?
+    std.check.equal(($field(box, "box") or {width = 0, height = 0}).height, 3)?
+    std.check.equal($field(maybe, "some"), some(3))?
 }

@@ -23,13 +23,13 @@
  * Created: 2026-12-07
  */
 
-const std = @import("std")
-const arm = @import("arm.ruka")
-const check = @import("check.ruka")
-const emit = @import("emit.ruka")
-const lower = @import("lower.ruka")
-const parse = @import("parse.ruka")
-const sha256 = @import("sha256.ruka")
+const std = $import("std")
+const arm = $import("arm.ruka")
+const check = $import("check.ruka")
+const emit = $import("emit.ruka")
+const lower = $import("lower.ruka")
+const parse = $import("parse.ruka")
+const sha256 = $import("sha256.ruka")
 
 /** The size of a page of memory on the machine, which every segment is a number of. */
 const page_size = 0x4000
@@ -100,23 +100,23 @@ const rounded = (amount: int, step: int): int {
 
 /** Adds a number as `count` bytes, lowest byte first, as the machine holds it. */
 const put = (var bytes: [..]u8, value: int, count: int) {
-    let bits: u64 = @cast(value)
+    let bits: u64 = $cast(value)
 
     for (place in 0..count) {
-        let shift: u64 = @cast(place * 8)
+        let shift: u64 = $cast(place * 8)
 
-        bytes.push(@cast((bits >> shift) & 0xff))
+        bytes.push($cast((bits >> shift) & 0xff))
     }
 }
 
 /** Adds a number as `count` bytes, highest byte first, as the signature holds them. */
 const put_big = (var bytes: [..]u8, value: int, count: int) {
-    let bits: u64 = @cast(value)
+    let bits: u64 = $cast(value)
 
     for (place in 0..count) {
-        let shift: u64 = @cast((count - 1 - place) * 8)
+        let shift: u64 = $cast((count - 1 - place) * 8)
 
-        bytes.push(@cast((bits >> shift) & 0xff))
+        bytes.push($cast((bits >> shift) & 0xff))
     }
 }
 
@@ -294,7 +294,7 @@ const lay_out = (
             return err("the address of {found.symbol} is taken too far from it")
         }
 
-        let register: arm.register = @cast(words[place] & 31)
+        let register: arm.register = $cast(words[place] & 31)
         let taken = arm.code.function_address({target = register, name = found.symbol})
 
         words[place] = arm.encode(taken, target - place)
@@ -316,7 +316,7 @@ const lay_out = (
         let offset: int = found.offset
         let wanted = text_start + offset
         let from = code_start + place * 4
-        let target: arm.register = @cast(words[place] & 31)
+        let target: arm.register = $cast(words[place] & 31)
 
         words[place] =
             if (found.is_page) {
@@ -338,7 +338,7 @@ const lay_out = (
         let outside: int = found.outside
         let wanted = text_size + outside * slot_size
         let from = code_start + place * 4
-        let target: arm.register = @cast(words[place] & 31)
+        let target: arm.register = $cast(words[place] & 31)
 
         words[place] =
             if (found.is_page) {
@@ -367,7 +367,7 @@ const lay_out = (
         let offset: int = found.offset
         let wanted = constant_start + offset
         let from = code_start + place * 4
-        let target: arm.register = @cast(words[place] & 31)
+        let target: arm.register = $cast(words[place] & 31)
 
         words[place] =
             if (found.is_page) {
@@ -387,7 +387,7 @@ const lay_out = (
     // The variables of files are after the slots in memory. They start as zeros,
     // which the system provides, so they take none of the file: what follows them
     // is that much further on in memory than it is in the file.
-    let data_bytes: int = @cast(image.data_size)
+    let data_bytes: int = $cast(image.data_size)
     let data_size = rounded(data_bytes, page_size)
 
     for (found in image.data_fixups) {
@@ -395,7 +395,7 @@ const lay_out = (
         let offset: int = found.offset
         let wanted = link_offset + offset
         let from = code_start + place * 4
-        let target: arm.register = @cast(words[place] & 31)
+        let target: arm.register = $cast(words[place] & 31)
 
         words[place] =
             if (found.is_page) {
@@ -649,7 +649,7 @@ const shared_segment = (image: emit.image, slots_size: int, constant_start: int,
     }
 
     for (place in 0..image.outside.len()) {
-        let wanted: u64 = @cast(place)
+        let wanted: u64 = $cast(place)
 
         put_at(var bytes, place * slot_size, bind_bit | wanted)
         is_fixed[place] = true
@@ -660,8 +660,8 @@ const shared_segment = (image: emit.image, slots_size: int, constant_start: int,
     }
 
     for (pointer in image.constant_pointers) {
-        let place = slots_size + @cast(int, pointer)
-        let target: u64 = @cast(constant_start)
+        let place = slots_size + $cast(int, pointer)
+        let target: u64 = $cast(constant_start)
 
         put_at(var bytes, place, target + read_at(bytes, place))
         is_fixed[place / 8] = true
@@ -683,7 +683,7 @@ const shared_segment = (image: emit.image, slots_size: int, constant_start: int,
         let page = place / page_size
 
         if (last >= 0 and last / page_size == page) {
-            let steps: u64 = @cast((place - last) / 4)
+            let steps: u64 = $cast((place - last) / 4)
 
             put_at(var bytes, last, read_at(bytes, last) | (steps << next_shift))
         } else {
@@ -699,20 +699,20 @@ const shared_segment = (image: emit.image, slots_size: int, constant_start: int,
 /** Writes a word over the eight bytes at `place`, the lowest byte first. */
 const put_at = (var bytes: [..]u8, place: int, word: u64) {
     for (index in 0..8) {
-        let shift: u64 = @cast(index * 8)
+        let shift: u64 = $cast(index * 8)
 
-        bytes[place + index] = @cast((word >> shift) & 0xff)
+        bytes[place + index] = $cast((word >> shift) & 0xff)
     }
 }
 
 /** The word in the eight bytes at `place`, the lowest byte first. */
-const read_at = (bytes: []u8, place: int): u64 {
+const read_at = (bytes: [&]u8, place: int): u64 {
     var word: u64 = 0
 
     for (index in 0..8) {
-        let shift: u64 = @cast(index * 8)
+        let shift: u64 = $cast(index * 8)
 
-        word = word | (@cast(u64, bytes[place + index]) << shift)
+        word = word | ($cast(u64, bytes[place + index]) << shift)
     }
 
     word
@@ -724,11 +724,11 @@ const read_at = (bytes: []u8, place: int): u64 {
  * starts, one for each of its pages; then each outside function's library and name.
  */
 const fixups_table = (
-    outside: []string,
+    outside: [&]string,
     segment_count: int,
     has_shared: bool,
     shared_offset: int,
-    page_starts: []int
+    page_starts: [&]int
 ): [..]u8 {
     var bytes: [..]u8 = {}
 
@@ -855,7 +855,7 @@ const put_signature = (var bytes: [..]u8, name: string, text_size: int, page_cou
 }
 
 /** A number read from `count` bytes at `place`, lowest byte first. */
-private read = (bytes: []u8, place: int, count: int): int {
+private read = (bytes: [&]u8, place: int, count: int): int {
     var value = 0
 
     for (at in 0..count) {

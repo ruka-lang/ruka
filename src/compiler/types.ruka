@@ -6,8 +6,8 @@
  * Created: 2026-12-07
  */
 
-const std = @import("std")
-const names = @import("names.ruka")
+const std = $import("std")
+const names = $import("names.ruka")
 
 /** The place of a type in a table. */
 const type_id = u32
@@ -97,7 +97,7 @@ const kind = variant {
     variant_of: u32,
     /** A range of values of this type, as `0..10` is. */
     range_of: type_id,
-    /** A file, as `@import` gives it: what it declares is reached through it. */
+    /** A file, as `$import` gives it: what it declares is reached through it. */
     module: u32,
     /**
      * The address of a value of this type: a `raw.ptr(t)`, or what the compiler
@@ -109,7 +109,7 @@ const kind = variant {
      * shares. It is stored as the address of the value, and is never empty.
      */
     reference: type_id,
-    /** The layer of raw memory, as `@import("raw")` gives it. */
+    /** The layer of raw memory, as `$import("raw")` gives it. */
     raw_module,
     /** Something the layer of raw memory provides, which is only ever called. */
     raw_member: raw_member,
@@ -117,7 +117,7 @@ const kind = variant {
     pointer_cast: type_id,
     /** `truncate` on an integer of this type, which is called with the type to cut it to. */
     truncation: type_id,
-    /** The layer under std, as `@import("host")` gives it. */
+    /** The layer under std, as `$import("host")` gives it. */
     host_module,
     /** A value of any type, which only a function of the host takes. */
     anything,
@@ -282,7 +282,7 @@ const add_with_key (var self: t) = (text: string, made: kind): type_id {
 
     self.kinds.push(made)
 
-    let id: type_id = @cast(self.kinds.len() - 1)
+    let id: type_id = $cast(self.kinds.len() - 1)
     self.by_key.push(id)
 
     id
@@ -305,7 +305,7 @@ const function (var self: t) = (parameters: [..]type_id, result: type_id): type_
     for (parameter in parameters) self.lists.push(parameter)
 
     let made = kind.function({
-        parameters = {start = @cast(start), length = @cast(parameters.len())},
+        parameters = {start = $cast(start), length = $cast(parameters.len())},
         result
     })
 
@@ -321,7 +321,7 @@ const function (var self: t) = (parameters: [..]type_id, result: type_id): type_
 }
 
 /** The types of a function's parameters. */
-const parameters_of (self: t) = (run: type_range): []type_id {
+const parameters_of (self: t) = (run: type_range): [&]type_id {
     self.lists[run.start..run.start + run.length]
 }
 
@@ -329,7 +329,7 @@ const parameters_of (self: t) = (run: type_range): []type_id {
 const new_record (var self: t) = (name: name_id): type_id {
     self.records.push({name = some(name), fields = {}})
 
-    self.add(kind.record_of(@cast(self.records.len() - 1)))
+    self.add(kind.record_of($cast(self.records.len() - 1)))
 }
 
 /** Gives a record its fields. */
@@ -368,14 +368,14 @@ const built_record (var self: t) = (name: ?name_id, fields: [..]field): type_id 
 
     self.records.push({name, fields})
 
-    self.add_with_key(key, kind.record_of(@cast(self.records.len() - 1)))
+    self.add_with_key(key, kind.record_of($cast(self.records.len() - 1)))
 }
 
 /** A new variant with this name and no tags yet. Each named variant is its own type. */
 const new_variant (var self: t) = (name: name_id): type_id {
     self.variants.push({name = some(name), tags = {}, backing = none})
 
-    self.add(kind.variant_of(@cast(self.variants.len() - 1)))
+    self.add(kind.variant_of($cast(self.variants.len() - 1)))
 }
 
 /** Gives a variant its tags and its backing type. */
@@ -416,7 +416,7 @@ const built_variant (var self: t) = (name: ?name_id, tags: [..]tag, backing: ?ty
 
     self.variants.push({name, tags, backing})
 
-    self.add_with_key(key, kind.variant_of(@cast(self.variants.len() - 1)))
+    self.add_with_key(key, kind.variant_of($cast(self.variants.len() - 1)))
 }
 
 /** The fields of a record, or none for any other type. */
@@ -491,7 +491,7 @@ const prelude (var self: t) = (name: string): ?type_id {
 
     if (bits == 0 or name[1] == '0') return none
 
-    some(self.integer(@cast(bits), name[0] == 'i'))
+    some(self.integer($cast(bits), name[0] == 'i'))
 }
 
 /** Whether a name is reserved by the prelude, and so cannot be declared again. */
@@ -530,7 +530,7 @@ const print (self: t) = (id: type_id): string {
             variable(number) => "!" + self.print(parts.value),
             else => self.print(parts.value) + "!" + self.print(parts.error)
         },
-        dynamic_array(element) => "[..]" + self.print(element),
+        dynamic_array(element) => "[]" + self.print(element),
         fixed_array(parts) => "[{parts.length}]" + self.print(parts.element),
         view(element) => "[&]" + self.print(element),
         function(parts) => {

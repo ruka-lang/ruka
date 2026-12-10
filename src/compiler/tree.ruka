@@ -10,8 +10,8 @@
  * Created: 2026-12-07
  */
 
-const error = @import("error.ruka")
-const token = @import("token.ruka")
+const error = $import("error.ruka")
+const token = $import("token.ruka")
 
 /** The place of a node in a tree's `nodes`. */
 const node_id = u32
@@ -177,6 +177,16 @@ const node = variant {
      * plain `if` or `for`.
      */
     compile_time: node_id,
+    /**
+     * An expression that parses both with an unwrap and with a result type, as
+     * `a! & b` and `a!(b)` do. Which one it is depends on whether the left of the
+     * `!` gives a type, so the checker picks one and records it, as it does for a
+     * `const if`.
+     */
+    either_reading: record {
+        as_value: node_id,
+        as_type: node_id
+    },
     return_expression: ?node_id,
     break_expression: record {
         label: ?token_id,
@@ -202,7 +212,7 @@ const node = variant {
     invalid,
 
     named_type: token_path,
-    /** A call that builds a type, such as `list(int)` or `@uint(8)`. */
+    /** A call that builds a type, such as `list(int)` or `$uint(8)`. */
     call_type: record {
         callee: node_id,
         arguments: node_range
@@ -222,7 +232,7 @@ const node = variant {
         value: node_id,
         error: ?node_id
     },
-    /** `[..]T` is dynamic, `[n]T` has a length, and `[&]T`, or `[]T` as before 0.2.0, is a view. */
+    /** `[]T` is dynamic, as `[..]T` still is until 0.3.0, `[n]T` has a length, and `[&]T` is a view. */
     array_type: record {
         is_dynamic: bool,
         length: ?node_id,
@@ -419,6 +429,13 @@ const copy (var self: t) = (id: node_id): node_id {
             node.for_expression({label = parts.label, pattern, iterable, body})
         },
         compile_time(inner) => node.compile_time(self.copy(inner)),
+        either_reading(parts) => {
+            // The parser makes the type reading first.
+            let as_type = self.copy(parts.as_type)
+            let as_value = self.copy(parts.as_value)
+
+            node.either_reading({as_value, as_type})
+        },
         return_expression(inner) => node.return_expression(self.copy_optional(inner)),
         break_expression(parts) => node.break_expression({label = parts.label, value = self.copy_optional(parts.value)}),
         match_expression(parts) => {
@@ -508,7 +525,7 @@ const copy (var self: t) = (id: node_id): node_id {
         else => self.nodes[id]
     }
 
-    let place: node_id = @cast(self.nodes.len())
+    let place: node_id = $cast(self.nodes.len())
 
     self.nodes.push(made)
     self.spans.push(self.spans[id])
@@ -532,7 +549,7 @@ const copy_run (var self: t) = (run: node_range): node_range {
         copies.push(self.copy(child))
     }
 
-    let start: u32 = @cast(self.lists.len())
+    let start: u32 = $cast(self.lists.len())
 
     for (child in copies) {
         self.lists.push(child)
@@ -609,7 +626,7 @@ const read_escape = (text: string, position: int, is_in_string: bool): ?escape {
     let is_surrogate = code_point >= 0xD800 and code_point <= 0xDFFF
     if (code_point > 0x10FFFF or is_surrogate) return none
 
-    some({length = digits + 4, value = "{@cast(rune, code_point)}"})
+    some({length = digits + 4, value = "{$cast(rune, code_point)}"})
 }
 
 /** The text that `text` stands for once each of its escapes is replaced. */
@@ -684,7 +701,7 @@ const token_text (self: t) = (id: token_id): string {
 
 /**
  * The name of the prelude a token is, spelled with `$` however it was written, so
- * that `@cast` and `$cast` are the same name.
+ * that `$cast` and `$cast` are the same name.
  */
 const prelude_text (self: t) = (id: token_id): string {
     let written = self.token_text(id)
@@ -695,7 +712,7 @@ const prelude_text (self: t) = (id: token_id): string {
 }
 
 /** The nodes of a run of children. */
-const children (self: t) = (run: node_range): []node_id {
+const children (self: t) = (run: node_range): [&]node_id {
     self.lists[run.start..run.start + run.length]
 }
 
@@ -783,7 +800,7 @@ const print_qualifiers (self: t) = (name: token_id, count: u32): string {
 
 /** The brackets of an array type, in front of `element`. */
 const print_array (self: t) = (is_dynamic: bool, length: ?node_id, element: string): string {
-    if (is_dynamic) return "[..]" + element
+    if (is_dynamic) return "[]" + element
     if (length == none) return "[&]" + element
 
     "[" + self.print_optional("", length, "") + "]" + element
@@ -980,6 +997,7 @@ const print_node (self: t) = (id: node_id): string {
             "(for{label} (in {pattern}{iterable}) {self.print_node(parts.body)})"
         },
         compile_time(inner) => "(const {self.print_node(inner)})",
+        either_reading(parts) => "(either {self.print_node(parts.as_value)} {self.print_node(parts.as_type)})",
         return_expression(value) => "(return{self.print_optional(" ", value, "")})",
         break_expression(parts) => {
             let label = self.print_optional_token(" :", parts.label)

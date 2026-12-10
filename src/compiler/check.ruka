@@ -21,18 +21,18 @@
  * Created: 2026-12-07
  */
 
-const std = @import("std")
-const error = @import("error.ruka")
-const position = @import("position.ruka")
-const evaluate = @import("evaluate.ruka")
-const lower = @import("lower.ruka")
-const load = @import("load.ruka")
-const compile_time_files = @import("compile_time_files.ruka")
-const names = @import("names.ruka")
-const parse = @import("parse.ruka")
-const token = @import("token.ruka")
-const tree = @import("tree.ruka")
-const types = @import("types.ruka")
+const std = $import("std")
+const error = $import("error.ruka")
+const position = $import("position.ruka")
+const evaluate = $import("evaluate.ruka")
+const lower = $import("lower.ruka")
+const load = $import("load.ruka")
+const compile_time_files = $import("compile_time_files.ruka")
+const names = $import("names.ruka")
+const parse = $import("parse.ruka")
+const token = $import("token.ruka")
+const tree = $import("tree.ruka")
+const types = $import("types.ruka")
 
 const name_id = names.name_id
 const node = tree.node
@@ -73,7 +73,7 @@ const declaration = record {
     is_private: bool,
     /**
      * For a name taken out of a value by a pattern at the top of a file, as `half`
-     * is in `const \{half\} = @import("math.ruka")`: the declaration of that value.
+     * is in `const \{half\} = $import("math.ruka")`: the declaration of that value.
      */
     whole: ?declaration_id,
     /**
@@ -120,14 +120,14 @@ const declaration = record {
      */
     is_built_member: bool = false,
     /**
-     * Whether the function may reach `@error` in code no `const if` or `const for`
+     * Whether the function may reach `$error` in code no `const if` or `const for`
      * kept, itself or through a function it calls, so that it runs only while the
      * program is built and is not built into the program.
      */
     runs_when_built: bool = false,
     /**
      * For a name taken out of a file that is a function with a `const` parameter,
-     * as `count_as` is in `const \{count_as\} = @import("counter.ruka")`: that function.
+     * as `count_as` is in `const \{count_as\} = $import("counter.ruka")`: that function.
      */
     stands_for: ?declaration_id = none,
     /** For an instance: the first node of the copy of the tree it was checked as. */
@@ -170,7 +170,7 @@ const compile_time_choice = record {
     branches: [..]node_id
 }
 
-/** The name an `@field` reads, which is known when the program is built, by its node. */
+/** The name an `$field` reads, which is known when the program is built, by its node. */
 const named_field = record {
     node: node_id,
     name: string
@@ -289,9 +289,9 @@ const t = record {
     captures: [..]capture,
     /** What each `const if` and `const for` of the file was worked out to. */
     chosen: [..]compile_time_choice = {},
-    /** The name each `@field` of the file reads, by its node. */
+    /** The name each `$field` of the file reads, by its node. */
     named_fields: [..]named_field = {},
-    /** What each `@read_file`, `@list_dir` and `@embed` of the file gave, by its node. */
+    /** What each `$read_file`, `$list_dir` and `$embed` of the file gave, by its node. */
     worked_out: [..]worked_value = {},
     errors: [..]error.t
 }
@@ -379,8 +379,13 @@ const checker = record {
     members_ahead: [..]declared_member = {},
     /** The function at the top of a file whose body is being checked. */
     checking: ?declaration_id = none,
-    /** What each `const if` and `const for` of the file being checked was worked out to. */
+    /**
+     * What each `const if` and `const for` of the file being checked was worked out
+     * to, and which reading of an expression that parses two ways was taken.
+     */
     chosen: [..]compile_time_choice = {},
+    /** Whether the left of a `t!e` being checked gave a value, not a type. */
+    bang_left_was_value: bool = false,
     named_fields: [..]named_field = {},
     worked_out: [..]worked_value = {},
     /**
@@ -412,9 +417,9 @@ const checker = record {
     lowering: ?lower.lowerer = none,
     /** Whether the runtime's declarations were checked for compile-time code to run. */
     is_runtime_checked: bool = false,
-    /** The variant `@type_info` gives, made the first time it is needed. */
+    /** The variant `$type_info` gives, made the first time it is needed. */
     reflection: ?reflection_types = none,
-    /** The types `@target` and `@location` give, made the first time they are needed. */
+    /** The types `$target` and `$location` give, made the first time they are needed. */
     platform: ?platform_types = none,
     /** Why a file cannot be read, as the prelude's `file_error`, made the first time it is needed. */
     file_error: ?type_id = none,
@@ -437,7 +442,7 @@ const file = (parsed: tree.t): t {
  * order they were given. Compile-time code may read files below the folder of the
  * first, which the program starts in.
  */
-const program = (files: []load.source_file): [..]t {
+const program = (files: [&]load.source_file): [..]t {
     if (files.len() == 0) return {}
 
     program_within(files, load.folder_of(files[0].path))
@@ -447,7 +452,7 @@ const program = (files: []load.source_file): [..]t {
  * Checks the files of a program together, as `program` does, where compile-time code
  * may read files below the folder `boundary`, as the tests of a folder may below it.
  */
-const program_within = (files: []load.source_file, boundary: string): [..]t {
+const program_within = (files: [&]load.source_file, boundary: string): [..]t {
     if (files.len() == 0) return {}
 
     var state = new_checker(files)
@@ -455,17 +460,17 @@ const program_within = (files: []load.source_file, boundary: string): [..]t {
     state.boundary = boundary
 
     for (place in 0..files.len()) {
-        state.enter(@cast(place))
+        state.enter($cast(place))
         state.declare_file()
     }
 
     for (place in 0..files.len()) {
-        state.enter(@cast(place))
+        state.enter($cast(place))
         state.attach_members()
     }
 
     for (place in 0..files.len()) {
-        state.enter(@cast(place))
+        state.enter($cast(place))
 
         for (index in 0..state.file_level.len()) {
             state.require(state.file_level[index])
@@ -502,7 +507,7 @@ const enter (var self: checker) = (id: file_id) {
 }
 
 /** A checker at the start of the first of `files`. */
-const new_checker = (files: []load.source_file): checker {
+const new_checker = (files: [&]load.source_file): checker {
     var units: [..]unit = {}
 
     for (found in files) {
@@ -588,7 +593,7 @@ const finish (var self: checker) = (): [..]t {
         }
 
         checked.push({
-            file = @cast(place),
+            file = $cast(place),
             path = found.path,
             boundary = self.boundary,
             tree = found.tree,
@@ -624,7 +629,7 @@ const print (self: t) = (): string {
         if (candidate.file != self.file or self.types.names.text(candidate.name) == "") continue
 
         var place = order.len()
-        order.push(@cast(id))
+        order.push($cast(id))
 
         while (place > 0 and self.name_start(order[place - 1]) > self.name_start(order[place])) {
             let earlier = order[place - 1]
@@ -1001,7 +1006,7 @@ const known_items (var self: checker) = (iterable: node_id): ?[..]compile_time_a
 
                 if (element == types.type_type) {
                     match (one) {
-                        whole(number) => items.push(compile_time_argument.of_type(@cast(number))),
+                        whole(number) => items.push(compile_time_argument.of_type($cast(number))),
                         else => {}
                     }
                 } else {
@@ -1084,7 +1089,7 @@ const unknown_name (self: checker) = (id: node_id): ?string {
 
 /**
  * Works out the condition of a `const if`, and checks it. A pattern condition waits
- * for `@type_info`. What is not known is reported, and gives `none`.
+ * for `$type_info`. What is not known is reported, and gives `none`.
  */
 const known_condition (var self: checker) = (id: node_id): ?bool {
     let value = match (self.tree.nodes[id]) {
@@ -1118,7 +1123,7 @@ const known_condition (var self: checker) = (id: node_id): ?bool {
 
 /**
  * Works out whether the value of a pattern condition of a `const if` matches its
- * pattern, a tag and what it holds, as `record_info(info) = @type_info(t)`. A name
+ * pattern, a tag and what it holds, as `record_info(info) = $type_info(t)`. A name
  * the pattern gives what the tag holds is a constant that holds it, in the branch
  * the condition leads to.
  */
@@ -1218,7 +1223,7 @@ const payload_type_of (self: checker) = (owner: type_id, place: u32): type_id {
 /**
  * The value an expression is when the program is built, as the checker can tell
  * without running it: a constant, a part of one, a value a type of the prelude
- * declares, or what `@type_info` gives.
+ * declares, or what `$type_info` gives.
  */
 const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
     match (self.tree.nodes[id]) {
@@ -1262,7 +1267,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
             if (text == "$target") return some(evaluate.encode(self.store, self.platform_types_of().target, target_known()))
 
             if (text == "$location") {
-                let place: int = @cast(self.tree.spans[id].start)
+                let place: int = $cast(self.tree.spans[id].start)
                 let found = location_known(self.units[self.current].path, self.tree.source, place)
 
                 return some(evaluate.encode(self.store, self.platform_types_of().location, found))
@@ -1289,7 +1294,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
     }
 }
 
-/** The types of the prelude that describe a type: what `@type_info` gives and `@type` takes. */
+/** The types of the prelude that describe a type: what `$type_info` gives and `$type` takes. */
 const reflection_types = record {
     type_info: type_id,
     field_info: type_id,
@@ -1306,12 +1311,12 @@ const platform_types = record {
 }
 
 /**
- * The types `@target` and `@location` give, made the first time they are needed:
+ * The types `$target` and `$location` give, made the first time they are needed:
  *
  *     const os = variant \{ macos, linux \}
  *     const arch = variant \{ aarch64, x86_64 \}
  *
- * `@target()` gives `record \{ os: os, arch: arch \}`, and `@location()` gives
+ * `$target()` gives `record \{ os: os, arch: arch \}`, and `$location()` gives
  * `record \{ file: string, line: u32 \}`.
  */
 const platform_types_of (var self: checker) = (): platform_types {
@@ -1346,7 +1351,7 @@ const platform_types_of (var self: checker) = (): platform_types {
 }
 
 /**
- * Why a file cannot be read, as `@read_file` and `@list_dir` say:
+ * Why a file cannot be read, as `$read_file` and `$list_dir` say:
  * `variant \{ not_found, permission_denied, is_directory, other: string \}`.
  */
 const file_error_type (var self: checker) = (): type_id {
@@ -1366,20 +1371,20 @@ const file_error_type (var self: checker) = (): type_id {
     made
 }
 
-/** What `@target()` gives, as its parts: the program is built only for macOS on aarch64 yet. */
+/** What `$target()` gives, as its parts: the program is built only for macOS on aarch64 yet. */
 const target_known = (): evaluate.known {
     evaluate.known.parts({evaluate.known.tagged({tag = 0, payload = none}), evaluate.known.tagged({tag = 0, payload = none})})
 }
 
-/** What `@location()` gives, as its parts, where it is written at `start` in the file at `path`. */
+/** What `$location()` gives, as its parts, where it is written at `start` in the file at `path`. */
 const location_known = (path: string, source: string, start: int): evaluate.known {
     evaluate.known.parts({
         evaluate.known.text(lower.shown_path(path)),
-        evaluate.known.whole(@cast(lower.line_of(source, start)))
+        evaluate.known.whole($cast(lower.line_of(source, start)))
     })
 }
 
-/** The variant `@type_info` gives. */
+/** The variant `$type_info` gives. */
 const type_info_type (var self: checker) = (): type_id {
     self.reflection_types_of().type_info
 }
@@ -1401,7 +1406,7 @@ const prelude_type (var self: checker) = (text: string): ?type_id {
 }
 
 /**
- * The variant `@type_info` gives, with the records it holds, made the first time
+ * The variant `$type_info` gives, with the records it holds, made the first time
  * they are needed:
  *
  *     const type_info = variant \{
@@ -1483,7 +1488,7 @@ const prelude_field (var self: checker) = (name: string, field_type: type_id): t
 }
 
 /**
- * What `@type_info` gives for a type, as its parts. Every type is a record or a
+ * What `$type_info` gives for a type, as its parts. Every type is a record or a
  * variant: the prelude's types are as the reference shows them, and what they hold
  * inside is not listed. A private field or declaration is listed only in its own file.
  */
@@ -1509,7 +1514,7 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
 
                 fields.push(evaluate.known.parts({
                     evaluate.known.text(self.store.names.text(one.name)),
-                    evaluate.known.whole(@cast(one.field_type)),
+                    evaluate.known.whole($cast(one.field_type)),
                     flag(one.is_private),
                     flag(one.initial != none)
                 }))
@@ -1519,7 +1524,7 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
         },
         variant_of(place) => {
             let backing = match (self.store.variants[place].backing) {
-                some(found) => present(evaluate.known.whole(@cast(found))),
+                some(found) => present(evaluate.known.whole($cast(found))),
                 none => absent()
             }
 
@@ -1542,7 +1547,7 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
             tag_info("err", parts.error, absent())
         }, declarations),
         type_kind.boolean => {
-            let backing = present(evaluate.known.whole(@cast(self.store.integer(1, false))))
+            let backing = present(evaluate.known.whole($cast(self.store.integer(1, false))))
 
             variant_info(name, backing, {
                 tag_info("false", types.void_type, present(evaluate.known.whole(0))),
@@ -1570,7 +1575,7 @@ const declarations_info (var self: checker) = (owner: type_id): [..]evaluate.kno
 
         listed.push(evaluate.known.parts({
             evaluate.known.text(self.store.names.text(found.name)),
-            evaluate.known.whole(@cast(self.settled(declared.declared_type))),
+            evaluate.known.whole($cast(self.settled(declared.declared_type))),
             flag(found.takes_self)
         }))
     }
@@ -1597,7 +1602,7 @@ const declarations_info (var self: checker) = (owner: type_id): [..]evaluate.kno
 
         listed.push(evaluate.known.parts({
             evaluate.known.text(text),
-            evaluate.known.whole(@cast(value_type)),
+            evaluate.known.whole($cast(value_type)),
             flag(false)
         }))
     }
@@ -1648,7 +1653,7 @@ const variant_info = (
 
 /** One `tag_info`, of a tag that holds `payload`, which is nothing for `void`. */
 const tag_info = (name: string, payload: type_id, number: evaluate.known): evaluate.known {
-    let holds = if (payload == types.void_type) absent() else present(evaluate.known.whole(@cast(payload)))
+    let holds = if (payload == types.void_type) absent() else present(evaluate.known.whole($cast(payload)))
 
     evaluate.known.parts({evaluate.known.text(name), holds, number})
 }
@@ -1753,7 +1758,7 @@ const associated_value (self: checker) = (target: node_id, text: string): ?evalu
 const prelude_associated = (store: types.t, owner: type_id, text: string): ?compile_time_argument {
     match (store.kind_of(owner)) {
         integer(parts) => {
-            let bits: i64 = @cast(parts.bits)
+            let bits: i64 = $cast(parts.bits)
 
             match (text) {
                 "bits" => some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, bits))),
@@ -1782,7 +1787,7 @@ const prelude_associated = (store: types.t, owner: type_id, text: string): ?comp
         floating(bits) => {
             if (text != "bits") return none
 
-            let width: i64 = @cast(bits)
+            let width: i64 = $cast(bits)
 
             some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, width)))
         },
@@ -1791,7 +1796,7 @@ const prelude_associated = (store: types.t, owner: type_id, text: string): ?comp
         fixed_array(parts) => match (text) {
             "item" => some(compile_time_argument.of_type(parts.element)),
             "length" => {
-                let length: i64 = @cast(parts.length)
+                let length: i64 = $cast(parts.length)
 
                 some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, length)))
             },
@@ -1877,7 +1882,7 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
             var left_type = types.unknown_type
             var right_type = types.unknown_type
 
-            // A bare tag takes the type of the other side, as in `@target().os == linux`.
+            // A bare tag takes the type of the other side, as in `$target().os == linux`.
             if (self.may_be_bare_tag(parts.left) or self.may_be_bare_tag(parts.right)) {
                 let compared = self.check_compared(parts.left, parts.right)
 
@@ -1931,7 +1936,7 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
 
 /** A new type variable. `origin` is the name it is the type of, if it is one. */
 const fresh (var self: checker) = (known: binding, origin: ?node_id): type_id {
-    let number: u32 = @cast(self.bindings.len())
+    let number: u32 = $cast(self.bindings.len())
 
     self.bindings.push(known)
     self.origins.push(origin)
@@ -2512,7 +2517,7 @@ const declare (var self: checker) = (
         part = self.store.names.intern(text)
     })
 
-    let id: declaration_id = @cast(self.declarations.len() - 1)
+    let id: declaration_id = $cast(self.declarations.len() - 1)
     self.references[name_node] = some(id)
 
     id
@@ -2618,7 +2623,7 @@ const declare_at_top (var self: checker) = (
 
 /**
  * Adds the names a pattern takes out of a value at the top of the file, as in
- * `const \{clamp, lerp\} = @import("math.ruka")`. The value is a declaration with
+ * `const \{clamp, lerp\} = $import("math.ruka")`. The value is a declaration with
  * no name, so that it is checked once however many names are taken out of it.
  */
 const declare_parts (var self: checker) = (
@@ -2641,7 +2646,7 @@ const declare_parts (var self: checker) = (
         part = self.store.names.intern("")
     })
 
-    let whole: declaration_id = @cast(self.declarations.len() - 1)
+    let whole: declaration_id = $cast(self.declarations.len() - 1)
 
     self.file_level.push(whole)
 
@@ -2836,7 +2841,7 @@ const is_known (self: checker) = (id: node_id): bool {
             none => self.is_known(parts.target)
         },
         // `some`, `ok`, `err` and a tag that holds something are written as calls,
-        // and so are `@cast` and `@fill`. A call of a function is not known.
+        // and so are `$cast` and `$fill`. A call of a function is not known.
         call(parts) => {
             let makes_value = match (self.tree.nodes[parts.callee]) {
                 name(literal) => self.references[parts.callee] == none,
@@ -3207,7 +3212,7 @@ const checked_so_far (self: checker) = (): [..]t {
         let found = self.units[place]
 
         checked.push({
-            file = @cast(place),
+            file = $cast(place),
             path = found.path,
             boundary = self.boundary,
             tree = found.tree,
@@ -3254,7 +3259,7 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
             none => continue
         }
 
-        let own_type = self.store.add(type_kind.variable(@cast(number)))
+        let own_type = self.store.add(type_kind.variable($cast(number)))
 
         let is_decided = match (self.store.kind_of(self.resolve(own_type))) {
             variable(other) => false,
@@ -3319,7 +3324,7 @@ const literal_value = (text: string): ?u64 {
     for (index in start..text.len()) {
         if (text[index] == '_') continue
 
-        let digit: u64 = @cast(tree.hex_value(text[index]))
+        let digit: u64 = $cast(tree.hex_value(text[index]))
 
         if (value > (largest - digit) / base) return none
 
@@ -3376,7 +3381,7 @@ const check_fit (var self: checker) = (written: pending_literal) {
             let place = self.tree.spans[written.blame]
 
             is_negative = found < 0
-            value = if (found < 0) @cast(0 - found) else @cast(found)
+            value = if (found < 0) $cast(0 - found) else $cast(found)
             shown = "{self.tree.source[place.start..place.end]}, which is {found},"
         },
         none => {
@@ -3495,6 +3500,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         while_expression(parts) => self.check_while(parts.condition, parts.body),
         for_expression(parts) => self.check_for(parts.pattern, parts.iterable, parts.body),
         compile_time(inner) => self.check_compile_time(id, inner, wanted),
+        either_reading(parts) => self.check_either_reading(id, parts.as_value, parts.as_type, wanted),
         break_expression(parts) => self.check_jump(id, "break", parts.value),
         continue_expression(label) => self.check_jump(id, "continue", none),
         index(parts) => self.check_index(id, parts.target, parts.index),
@@ -4171,7 +4177,7 @@ const check_function_call (var self: checker) = (
     id: node_id,
     callee: node_id,
     callee_type: type_id,
-    given: []node_id,
+    given: [&]node_id,
     trailing: ?node_id
 ): type_id {
     let parts = match (self.store.kind_of(callee_type)) {
@@ -4214,7 +4220,7 @@ const check_function_call (var self: checker) = (
 
     self.check_markers(callee, given)
 
-    // A function that calls one that may reach `@error`, outside what a `const if`
+    // A function that calls one that may reach `$error`, outside what a `const if`
     // or a `const for` keeps, may reach it too.
     if (some(found) = self.references[callee]) {
         if (self.declarations[found].runs_when_built) self.mark_runs_when_built()
@@ -4224,11 +4230,11 @@ const check_function_call (var self: checker) = (
 }
 
 /**
- * Checks `@error(message)`. Where a `const if` or a `const for` keeps it, it is an
+ * Checks `$error(message)`. Where a `const if` or a `const for` keeps it, it is an
  * error now; anywhere else it is one when a run reaches it, and the function it is
  * in runs only while the program is built.
  */
-const check_error (var self: checker) = (id: node_id, given: []node_id): type_id {
+const check_error (var self: checker) = (id: node_id, given: [&]node_id): type_id {
     let value = self.one_value(id, "$error", given) or return types.never_type
     let errors_before = self.errors.len()
 
@@ -4260,11 +4266,11 @@ const check_error (var self: checker) = (id: node_id, given: []node_id): type_id
 }
 
 /**
- * Checks `@read_file`, `@list_dir` or `@embed` of a path. A path known now is read
+ * Checks `$read_file`, `$list_dir` or `$embed` of a path. A path known now is read
  * now, and what it gives is kept for Lower; a function with one that is not known
  * runs only while the program is built, and reads it as it runs.
  */
-const check_file_read (var self: checker) = (id: node_id, name: string, given: []node_id): type_id {
+const check_file_read (var self: checker) = (id: node_id, name: string, given: [&]node_id): type_id {
     let made = match (name) {
         "$embed" => types.string_type,
         "$read_file" => self.store.add(type_kind.result({value = types.string_type, error = self.file_error_type()})),
@@ -4321,7 +4327,7 @@ const check_file_read (var self: checker) = (id: node_id, name: string, given: [
 /**
  * Marks the function being checked as one that runs only while the program is built.
  * `main` is where the running program starts, so it is never marked: what it calls
- * that may reach `@error` is reported instead.
+ * that may reach `$error` is reported instead.
  */
 const mark_runs_when_built (var self: checker) = () {
     if (self.kept_depth > 0) return
@@ -4347,14 +4353,14 @@ const type_given (var self: checker) = (id: node_id, result: type_id): type_id {
     let found = self.run_value(id, types.type_type) or return types.type_type
     let number = evaluate.word_of_value(self.store, found)
 
-    self.store.add(type_kind.meta(@cast(number)))
+    self.store.add(type_kind.meta($cast(number)))
 }
 
 /**
  * Checks that each argument of a call of a declared function is marked `var` when,
  * and only when, the function takes that parameter to change it.
  */
-const check_markers (var self: checker) = (callee: node_id, given: []node_id) {
+const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
     let declared = match (self.references[callee]) {
         some(found) => self.declarations[found],
         none => return
@@ -4418,7 +4424,7 @@ const check_markers (var self: checker) = (callee: node_id, given: []node_id) {
 }
 
 /** The one value a constructor or a tag is given, or `none` after reporting. */
-const one_value (var self: checker) = (id: node_id, text: string, given: []node_id): ?node_id {
+const one_value (var self: checker) = (id: node_id, text: string, given: [&]node_id): ?node_id {
     if (given.len() == 1) return some(self.argument_value(given[0]))
 
     self.fail(id, "{text} holds one value, but {given.len()} were given")
@@ -4432,7 +4438,7 @@ const one_value (var self: checker) = (id: node_id, text: string, given: []node_
 const check_constructor (var self: checker) = (
     id: node_id,
     text: string,
-    given: []node_id,
+    given: [&]node_id,
     wanted: expectation
 ): type_id {
     let value = match (self.one_value(id, text, given)) {
@@ -4483,7 +4489,7 @@ const check_constructor (var self: checker) = (
 const check_tag_call (var self: checker) = (
     id: node_id,
     text: string,
-    given: []node_id,
+    given: [&]node_id,
     wanted: expectation
 ): ?type_id {
     let target = match (self.wanted_type(wanted)) {
@@ -4571,6 +4577,11 @@ const check_prelude_call (var self: checker) = (
     }
 
     if (name == "$type") return self.store.add(type_kind.meta(self.check_type_from_info(id, given)))
+
+    if (name == "$int" or name == "$uint") {
+        return self.store.add(type_kind.meta(self.sized_integer(id, name, given)))
+    }
+
     if (name == "$error") return self.check_error(id, given)
 
     if (name == "$read_file" or name == "$list_dir" or name == "$embed") {
@@ -4604,10 +4615,10 @@ const check_prelude_call (var self: checker) = (
 }
 
 /**
- * Checks `@field(value, name)`, a field of a value or an associated value of a type
+ * Checks `$field(value, name)`, a field of a value or an associated value of a type
  * read by a name that is known when the program is built.
  */
-const check_named_field (var self: checker) = (id: node_id, given: []node_id): type_id {
+const check_named_field (var self: checker) = (id: node_id, given: [&]node_id): type_id {
     if (given.len() != 2) {
         self.fail(id, "$field takes a value and the name of one of its fields")
 
@@ -4663,10 +4674,10 @@ const check_named_field (var self: checker) = (id: node_id, given: []node_id): t
 }
 
 /**
- * Checks `@type(info)`, which builds the record or the variant a `type_info` known
+ * Checks `$type(info)`, which builds the record or the variant a `type_info` known
  * when the program is built describes, and gives the type it builds.
  */
-const check_type_from_info (var self: checker) = (id: node_id, given: []node_id): type_id {
+const check_type_from_info (var self: checker) = (id: node_id, given: [&]node_id): type_id {
     let value = self.one_value(id, "$type", given) or return types.unknown_type
     let info_type = self.type_info_type()
 
@@ -4756,7 +4767,7 @@ const record_from_info (var self: checker) = (
 
         fields.push({
             name = field_name,
-            field_type = @cast(whole_in(parts[1])),
+            field_type = $cast(whole_in(parts[1])),
             is_private = whole_in(parts[2]) != 0,
             initial = none,
             home = self.current
@@ -4778,7 +4789,7 @@ const variant_from_info (var self: checker) = (
     listed: [..]evaluate.known
 ): type_id {
     let backing: ?type_id = match (backing_known) {
-        some(found) => some(@cast(whole_in(found))),
+        some(found) => some($cast(whole_in(found))),
         none => none
     }
 
@@ -4799,7 +4810,7 @@ const variant_from_info (var self: checker) = (
         }
 
         let payload: type_id = match (option_in(parts[1])) {
-            some(held) => @cast(whole_in(held)),
+            some(held) => $cast(whole_in(held)),
             none => types.void_type
         }
 
@@ -4879,12 +4890,12 @@ const argument_value (self: checker) = (id: node_id): node_id {
 }
 
 /**
- * Checks `@cast(value)`, which converts to the type wanted where it is written, and
- * `@cast(type, value)`, which names the type.
+ * Checks `$cast(value)`, which converts to the type wanted where it is written, and
+ * `$cast(type, value)`, which names the type.
  */
 const check_cast (var self: checker) = (
     id: node_id,
-    given: []node_id,
+    given: [&]node_id,
     wanted: expectation
 ): type_id {
     if (given.len() == 0 or given.len() > 2) {
@@ -5451,7 +5462,7 @@ const check_generic_call (var self: checker) = (
     id: node_id,
     callee: node_id,
     generic: declaration_id,
-    given: []node_id,
+    given: [&]node_id,
     trailing: ?node_id,
     wanted: expectation
 ): type_id {
@@ -5573,7 +5584,7 @@ const check_inferred_call (var self: checker) = (
     callee: node_id,
     generic: declaration_id,
     literal: node_id,
-    given: []node_id,
+    given: [&]node_id,
     trailing: ?node_id,
     wanted: expectation
 ): type_id {
@@ -5694,7 +5705,7 @@ const check_inferred_call (var self: checker) = (
 }
 
 /** Whether a parameter's written type is just the name of a `const` parameter of its function. */
-const takes_const_type = (home: tree.t, parameters: []node_id, parameter: node_id): bool {
+const takes_const_type = (home: tree.t, parameters: [&]node_id, parameter: node_id): bool {
     let annotation = match (home.nodes[parameter]) {
         parameter(shape) => shape.declared_type or return false,
         else => return false
@@ -5726,7 +5737,7 @@ const takes_const_type = (home: tree.t, parameters: []node_id, parameter: node_i
  * written, where the type of a `const` parameter goes, and gives its type: an array
  * that grows, of the record the first item is. Each item must be the same record.
  */
-const check_inline_records (var self: checker) = (value: node_id, items: []node_id): ?type_id {
+const check_inline_records (var self: checker) = (value: node_id, items: [&]node_id): ?type_id {
     if (items.len() == 0) return none
 
     // Each item is looked at first, so that nothing is checked when this is not such an array.
@@ -5845,14 +5856,14 @@ const check_inline_record (var self: checker) = (argument: node_id): ?type_id {
 
 /**
  * Decides the `const` parameters that are types which a parameter's written type,
- * `annotation`, names, from the type `found` of what goes there: `t` in `[]t` is
- * `int` for a `[]int`. One already decided stays as it is. A type with a part still
+ * `annotation`, names, from the type `found` of what goes there: `t` in `[&]t` is
+ * `int` for a `[&]int`. One already decided stays as it is. A type with a part still
  * open decides nothing, unless `is_defaulting`, when the open parts are taken as
  * what they default to.
  */
 const solve (var self: checker) = (
     home: tree.t,
-    parameters: []node_id,
+    parameters: [&]node_id,
     annotation: node_id,
     found: type_id,
     is_defaulting: bool,
@@ -5964,7 +5975,7 @@ const argument_at_compile_time (var self: checker) = (
                 }
 
                 match (known) {
-                    some(held) => some(compile_time_argument.of_type(@cast(evaluate.word_of_value(self.store, held)))),
+                    some(held) => some(compile_time_argument.of_type($cast(evaluate.word_of_value(self.store, held)))),
                     none => {
                         self.fail(value, "the argument for {name} must be known when the program is built")
 
@@ -6031,7 +6042,7 @@ const instance_of (var self: checker) = (
 }
 
 /** Whether two sets of `const` arguments are the same: types by their ids, values by their bytes. */
-const same_arguments = (first: []compile_time_argument, second: []compile_time_argument): bool {
+const same_arguments = (first: [&]compile_time_argument, second: [&]compile_time_argument): bool {
     if (first.len() != second.len()) return false
 
     for (place in 0..first.len()) {
@@ -6068,7 +6079,7 @@ const make_instance (var self: checker) = (
 
     self.enter(declared.file)
 
-    let first_node: node_id = @cast(self.tree.nodes.len())
+    let first_node: node_id = $cast(self.tree.nodes.len())
     let copied = self.tree.copy(declared.node)
 
     self.grow_tables()
@@ -6282,7 +6293,7 @@ const built_by (var self: checker) = (
 }
 
 /** The name of an instance: its function's name, then its `const` arguments, as `swap(int)`. */
-const instance_name (self: checker) = (name: name_id, arguments: []compile_time_argument): string {
+const instance_name (self: checker) = (name: name_id, arguments: [&]compile_time_argument): string {
     var printed = self.store.names.text(name) + "("
 
     for (place in 0..arguments.len()) {
@@ -6863,6 +6874,80 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     self.tail_may_end = outer_may_end
 }
 
+/**
+ * Checks an expression that parses both with an unwrap and with a result type. When
+ * the left of the `!` gives a type, it is a type, and errors in it are reported as
+ * the type's. Otherwise it is the unwrap, and what checking the type said is dropped.
+ */
+const check_either_reading (var self: checker) = (
+    id: node_id,
+    as_value: node_id,
+    as_type: node_id,
+    wanted: expectation
+): type_id {
+    let errors_before = self.errors.len()
+    let outer_left = self.bang_left_was_value
+
+    self.bang_left_was_value = false
+
+    let made = self.check(as_type, wanted)
+    let is_value = self.bang_left_was_value
+
+    self.bang_left_was_value = outer_left
+
+    if (not is_value) {
+        self.chosen.push({node = id, branches = {as_type}})
+
+        return made
+    }
+
+    while (self.errors.len() > errors_before) {
+        self.errors.pop()
+    }
+
+    self.chosen.push({node = id, branches = {as_value}})
+    self.check(as_value, wanted)
+}
+
+/**
+ * The type on the left of `t!e`. Where a value may be written, the parser reads it as
+ * an expression, which must give a type.
+ */
+const result_value (var self: checker) = (value: node_id): type_id {
+    if (self.is_type_node(value)) return self.type_from(value)
+
+    let found = self.resolve(self.check(value, expectation.anything))
+
+    match (self.store.kind_of(found)) {
+        meta(inner) => inner,
+        type_kind.unknown => types.unknown_type,
+        else => {
+            self.bang_left_was_value = true
+            self.fail(value, "expected a type, found {self.describe(found)}")
+
+            types.unknown_type
+        }
+    }
+}
+
+/** Whether a node is written as a type, which `type_from` reads without checking it. */
+const is_type_node (self: checker) = (id: node_id): bool {
+    match (self.tree.nodes[id]) {
+        named_type(path) => true,
+        call_type(parts) => true,
+        member_type(parts) => true,
+        option_type(inner) => true,
+        reference_type(inner) => true,
+        task_type(inner) => true,
+        result_type(parts) => true,
+        array_type(parts) => true,
+        function_type(parts) => true,
+        record_type(fields) => true,
+        variant_type(parts) => true,
+        else => false
+    }
+}
+
 /** The type a type written in source stands for. */
 const type_from (var self: checker) = (id: node_id): type_id {
     match (self.tree.nodes[id]) {
@@ -6870,12 +6955,20 @@ const type_from (var self: checker) = (id: node_id): type_id {
         option_type(inner) => self.store.add(type_kind.option(self.type_from(inner))),
         reference_type(inner) => self.store.add(type_kind.reference(self.type_from(inner))),
         task_type(inner) => {
-            self.fail(id, "a task is not handled yet")
+            // `async` in front of a type makes a task's type, and in front of a call
+            // that gives a value starts a task. Neither is built yet.
+            let found = self.resolve(self.check(inner, expectation.anything))
+
+            match (self.store.kind_of(found)) {
+                meta(held) => self.fail(id, "a task is not handled yet"),
+                type_kind.unknown => {},
+                else => self.fail(id, "async is not built yet")
+            }
 
             types.unknown_type
         },
         result_type(parts) => {
-            let value = self.type_from(parts.value)
+            let value = self.result_value(parts.value)
 
             // `!T` leaves the error type to be worked out.
             let failure = match (parts.error) {
@@ -6918,7 +7011,10 @@ const type_from (var self: checker) = (id: node_id): type_id {
             self.store.inline_variant(self.build_tags(parts.tags, backing), backing)
         },
         node.invalid => types.unknown_type,
-        else => self.not_handled(id)
+
+        // A type is a value, so any other expression stands for the type it gives,
+        // as the value side of `list(int)!string` does.
+        else => self.type_of_value(id)
     }
 }
 
@@ -7032,7 +7128,7 @@ const built_type (var self: checker) = (
  * Checks `ref(t)` or `range(t)`, functions of the prelude that give a type: that of
  * a shared reference to a value of `t`, or of a range of values of `t`.
  */
-const check_type_call (var self: checker) = (id: node_id, text: string, given: []node_id): type_id {
+const check_type_call (var self: checker) = (id: node_id, text: string, given: [&]node_id): type_id {
     let value = match (self.one_value(id, text, given)) {
         some(found) => found,
         none => return types.unknown_type
@@ -7045,11 +7141,7 @@ const check_type_call (var self: checker) = (id: node_id, text: string, given: [
         type_kind.unknown => return types.unknown_type,
         else => {
             if (text == "ref") {
-                self.fail_with_help(
-                    id,
-                    "ref gives the type of a shared reference, and does not make one",
-                    "make one with $ref(value)"
-                )
+                self.fail(id, "a shared reference is made with $ref(value), and its type is written &t")
             } else {
                 self.fail_with_help(id, "range gives the type of a range, and does not make one", "make one with a..b")
             }
@@ -7058,18 +7150,26 @@ const check_type_call (var self: checker) = (id: node_id, text: string, given: [
         }
     }
 
-    let made = if (text == "ref") type_kind.reference(inner) else type_kind.range_of(inner)
+    // `ref(t)` was the type before 0.2.1. It is reported, and taken as `&t` so that
+    // nothing after it is reported again.
+    if (text == "ref") {
+        let made = self.store.add(type_kind.reference(inner))
 
-    self.store.add(type_kind.meta(self.store.add(made)))
+        self.fail(id, "a shared reference is written {self.store.print(made)}")
+
+        return self.store.add(type_kind.meta(made))
+    }
+
+    self.store.add(type_kind.meta(self.store.add(type_kind.range_of(inner))))
 }
 
 /**
- * Checks `@ref(value)`, which makes a handle to a new copy of the value that every
- * copy of the handle shares, and `@ref(t, value)`, which names the value's type.
+ * Checks `$ref(value)`, which makes a handle to a new copy of the value that every
+ * copy of the handle shares, and `$ref(t, value)`, which names the value's type.
  */
 const check_reference (var self: checker) = (
     id: node_id,
-    given: []node_id,
+    given: [&]node_id,
     wanted: expectation
 ): type_id {
     if (given.len() == 2) {
@@ -7099,10 +7199,10 @@ const check_reference (var self: checker) = (
 }
 
 /**
- * `@uint(width)` or `@int(width)`: the integer type of a width that is worked out
+ * `$uint(width)` or `$int(width)`: the integer type of a width that is worked out
  * from numbers that are written and constants.
  */
-const sized_integer (var self: checker) = (id: node_id, text: string, given: []node_id): type_id {
+const sized_integer (var self: checker) = (id: node_id, text: string, given: [&]node_id): type_id {
     if (given.len() != 1) {
         self.fail(id, "{text} takes one argument, the width in bits")
 
@@ -7132,7 +7232,7 @@ const sized_integer (var self: checker) = (id: node_id, text: string, given: []n
         return types.unknown_type
     }
 
-    self.store.integer(@cast(bits), text == "$int")
+    self.store.integer($cast(bits), text == "$int")
 }
 
 /**
@@ -7199,7 +7299,7 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
     found_type
 }
 
-/** An array type: `[..]T` is dynamic, `[n]T` has a length, and `[]T` is a view. */
+/** An array type: `[..]T` is dynamic, `[n]T` has a length, and `[&]T` is a view. */
 const array_type (var self: checker) = (
     is_dynamic: bool,
     length: ?node_id,
@@ -7681,7 +7781,7 @@ const written_whole (self: checker) = (id: node_id): ?i64 {
 
             if (value > most) return none
 
-            let found: i64 = @cast(value)
+            let found: i64 = $cast(value)
 
             some(found)
         },
@@ -7897,7 +7997,7 @@ const check_array_pattern (var self: checker) = (
     let written = self.tree.children(items)
 
     if (some(count) = length) {
-        let asked: u64 = @cast(written.len())
+        let asked: u64 = $cast(written.len())
 
         if (asked > count) {
             self.fail_with_help(
@@ -8172,7 +8272,7 @@ const check_pattern (var self: checker) = (
  * refers to the first's declaration, which the types of both decide, and the
  * alternative's own declarations leave scope. Each alternative binds the same names.
  */
-const join_alternative (var self: checker) = (first_names: []declaration_id, before: int) {
+const join_alternative (var self: checker) = (first_names: [&]declaration_id, before: int) {
     var bound: [..]bool = {}
 
     for (0..first_names.len()) bound.push(false)
@@ -8788,7 +8888,7 @@ const integer_method (var self: checker) = (own: type_id, text: string): ?type_i
  * Checks `number.truncate(type)`, which gives the low bits of an integer as an
  * integer of the type written.
  */
-const check_truncation (var self: checker) = (id: node_id, given: []node_id): type_id {
+const check_truncation (var self: checker) = (id: node_id, given: [&]node_id): type_id {
     if (given.len() != 1) {
         self.fail(id, "truncate takes the integer type to cut this number to")
 
@@ -9081,7 +9181,7 @@ const prelude_method (var self: checker) = (
 }
 
 /** Whether any item of a literal is written `name = value`, as a record's are. */
-const names_a_field (self: checker) = (given: []node_id): bool {
+const names_a_field (self: checker) = (given: [&]node_id): bool {
     for (one in given) {
         match (self.tree.nodes[one]) {
             item(parts) => {
@@ -9105,7 +9205,7 @@ const written_length (var self: checker) = (written: node_id): ?u64 {
     }
 
     match (self.known_whole(written)) {
-        some(found) => if (found >= 0) some(@cast(found)) else {
+        some(found) => if (found >= 0) some($cast(found)) else {
             self.not_handled(written)
 
             none
@@ -9136,7 +9236,7 @@ const prefix_type (var self: checker) = (
 
     if (is_dynamic) return self.store.add(type_kind.dynamic_array(element_type))
 
-    var counted_length: u64 = @cast(count)
+    var counted_length: u64 = $cast(count)
 
     if (some(written) = length) {
         counted_length = self.written_length(written) or counted_length
@@ -9187,7 +9287,7 @@ const check_literal (var self: checker) = (
             return self.store.add(type_kind.dynamic_array(element))
         },
         fixed_array(parts) => {
-            let count: u64 = @cast(given.len())
+            let count: u64 = $cast(given.len())
 
             self.check_items(given, parts.element)
 
@@ -9243,7 +9343,7 @@ const item_value (self: checker) = (id: node_id): node_id {
 }
 
 /** Checks the items of an array literal against the type of the array's items. */
-const check_items (var self: checker) = (given: []node_id, element: type_id) {
+const check_items (var self: checker) = (given: [&]node_id, element: type_id) {
     for (one in given) {
         let parts = match (self.tree.nodes[one]) {
             item(found) => found,
@@ -9261,7 +9361,7 @@ const check_items (var self: checker) = (given: []node_id, element: type_id) {
 /** Checks the fields a record literal gives against the fields of the record. */
 const check_record_literal (var self: checker) = (
     id: node_id,
-    given: []node_id,
+    given: [&]node_id,
     target: type_id
 ): type_id {
     var seen: [..]name_id = {}
@@ -9527,10 +9627,10 @@ const check_while (var self: checker) = (condition: node_id, body: node_id): typ
     types.void_type
 }
 
-/** Checks `@fill(value)`, a fixed array of the length wanted where it is written. */
+/** Checks `$fill(value)`, a fixed array of the length wanted where it is written. */
 const check_fill (var self: checker) = (
     id: node_id,
-    given: []node_id,
+    given: [&]node_id,
     wanted: expectation
 ): type_id {
     let expected = self.wanted_type(wanted) or types.unknown_type
@@ -9557,7 +9657,7 @@ const check_fill (var self: checker) = (
     expected
 }
 
-/** Checks `@import(path)`, which is the file at that path. */
+/** Checks `$import(path)`, which is the file at that path. */
 const check_import (var self: checker) = (id: node_id, arguments: node_range): type_id {
     let written = match (load.import_path(self.tree, arguments)) {
         some(found) => found,
@@ -9588,7 +9688,7 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
 
     for (place in 0..self.units.len()) {
         if (self.units[place].path == target) {
-            return self.store.add(type_kind.module(@cast(place)))
+            return self.store.add(type_kind.module($cast(place)))
         }
     }
 
@@ -9759,7 +9859,7 @@ const pointer_member (var self: checker) = (
 }
 
 /** Checks `pointer.cast(type)`: the same address, seen as a pointer of another type. */
-const check_pointer_cast (var self: checker) = (id: node_id, given: []node_id): type_id {
+const check_pointer_cast (var self: checker) = (id: node_id, given: [&]node_id): type_id {
     if (given.len() != 1) {
         self.fail(id, "cast takes the pointer type to see this pointer as")
 
@@ -9949,8 +10049,8 @@ const check_raw_call (var self: checker) = (
     }
 }
 
-/** Checks `@size_of(type)` and `@align_of(type)`, which give a number of bytes. */
-const check_size (var self: checker) = (id: node_id, name: string, given: []node_id): type_id {
+/** Checks `$size_of(type)` and `$align_of(type)`, which give a number of bytes. */
+const check_size (var self: checker) = (id: node_id, name: string, given: [&]node_id): type_id {
     if (given.len() != 1) {
         self.fail(id, "{name} takes one type")
 
@@ -9971,7 +10071,7 @@ const failing_with_reason (var self: checker) = (value: type_id): type_id {
  * Checks a call of `std.check.equal`, which takes two values of one type, whatever
  * that type is. It is the host's until Ruka has generic functions to write it with.
  */
-const check_equality (var self: checker) = (id: node_id, given: []node_id): type_id {
+const check_equality (var self: checker) = (id: node_id, given: [&]node_id): type_id {
     let outcome = self.failing_with_reason(types.void_type)
 
     if (given.len() != 2) {
@@ -10289,12 +10389,12 @@ test "a loop runs while its test holds" {
 }
 
 test "types as they are written" {
-    let source = "const f = (a: ?u8, b: [..]string, c: [4]i17, d: [&]bool, e: (int, f32) -> bool, g: !void, h: int!string) \{\n\}"
+    let source = "const f = (a: ?u8, b: []string, c: [4]i17, d: [&]bool, e: (int, f32) -> bool, g: !void, h: int!string) \{\n\}"
 
     std.check.equal(
         checked(source),
-        "f: (?u8, [..]string, [4]i17, [&]bool, (int, f32) -> bool, !void, int!string) -> void\n" +
-            "a: ?u8\nb: [..]string\nc: [4]i17\nd: [&]bool\ne: (int, f32) -> bool\ng: !void\nh: int!string"
+        "f: (?u8, []string, [4]i17, [&]bool, (int, f32) -> bool, !void, int!string) -> void\n" +
+            "a: ?u8\nb: []string\nc: [4]i17\nd: [&]bool\ne: (int, f32) -> bool\ng: !void\nh: int!string"
     )?
     std.check.equal(messages(source), "")?
 }
@@ -10825,8 +10925,8 @@ test "arrays are written, measured, indexed and sliced" {
         |     let xs = \{1, 2, 3\}
         |     let bytes = [..]u8 \{1, 2\}
         |     let rgb: [3]u8 = \{255, 128, 0\}
-        |     let pair = [] \{1, 2\}
-        |     let ints = []int \{1, 2, 3\}
+        |     let pair = [_] \{1, 2\}
+        |     let ints = [_]int \{1, 2, 3\}
         |     var names: [..]string = \{\}
         |     names.push("a")
         |     let last = names.pop()
@@ -10839,8 +10939,8 @@ test "arrays are written, measured, indexed and sliced" {
 
     std.check.equal(
         checked(source),
-        "f: () -> void\nxs: [..]int\nbytes: [..]u8\nrgb: [3]u8\npair: [2]int\nints: [3]int\n" +
-            "names: [..]string\nlast: ?string\ncount: int\nfirst: int\npart: [&]int\nmaybe: ?int"
+        "f: () -> void\nxs: []int\nbytes: []u8\nrgb: [3]u8\npair: [2]int\nints: [3]int\n" +
+            "names: []string\nlast: ?string\ncount: int\nfirst: int\npart: [&]int\nmaybe: ?int"
     )?
     std.check.equal(messages(source), "")?
 }
@@ -10848,7 +10948,7 @@ test "arrays are written, measured, indexed and sliced" {
 test "a later use decides what an empty array holds" {
     let source = "const f = () \{\n    var xs = \{\}\n    xs.push(1)\n    xs[0] = 2\n\}"
 
-    std.check.equal(checked(source), "f: () -> void\nxs: [..]int")?
+    std.check.equal(checked(source), "f: () -> void\nxs: []int")?
     std.check.equal(messages(source), "")?
 }
 
@@ -10877,7 +10977,7 @@ test "the mistakes of arrays" {
     )?
     std.check.equal(
         messages(head + "let xs = \{1\}\n    xs.shove(2)\n\}"),
-        "[..]int has no method named shove\n"
+        "[]int has no method named shove\n"
     )?
     std.check.equal(messages(head + "n[0]\n\}"), "an int cannot be indexed\n")?
     std.check.equal(
@@ -10905,7 +11005,7 @@ test "a string is indexed by byte" {
 test "an array is passed where a view is wanted" {
     let source =
         |"
-        | const sum = (values: []int): int \{
+        | const sum = (values: [&]int): int \{
         |     var total = 0
         |
         |     for (value in values) \{
@@ -10918,7 +11018,7 @@ test "an array is passed where a view is wanted" {
         |         continue
         |     \}
         |
-        |     for (0..3) @println("tick")
+        |     for (0..3) $println("tick")
         |
         |     total
         | \}
@@ -10935,7 +11035,7 @@ test "an array is passed where a view is wanted" {
     std.check.equal(
         checked(source),
         "sum: ([&]int) -> int\nvalues: [&]int\ntotal: int\nvalue: int\nindex: int\n" +
-            "main: () -> int\nfixed: [2]int\ngrown: [..]int\nevery: range(int)"
+            "main: () -> int\nfixed: [2]int\ngrown: []int\nevery: range(int)"
     )?
     std.check.equal(messages(source), "")?
 }
@@ -11069,7 +11169,7 @@ test "a method may be declared on a variant and call the others" {
 }
 
 /** Checks files together. `listed` holds a path and then its source, for each file. */
-private check_sources = (listed: []string): [..]t {
+private check_sources = (listed: [&]string): [..]t {
     var files: [..]load.source_file = {}
     var place = 0
 
@@ -11099,7 +11199,7 @@ private messages_of = (checked: t): string {
  */
 private small_runtime =
     |"
-    | const raw = @import("raw")
+    | const raw = $import("raw")
     |
     | const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
     | const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
@@ -11108,7 +11208,7 @@ private small_runtime =
     | const string_equal = (left: string, right: string): bool \{
     |     if (left.len() != right.len()) return false
     |
-    |     system_compare(raw.bytes(left), raw.bytes(right), @cast(left.len())) == 0
+    |     system_compare(raw.bytes(left), raw.bytes(right), $cast(left.len())) == 0
     | \}
     |
     | const array = record \{
@@ -11118,21 +11218,21 @@ private small_runtime =
     | \}
     |
     | const allocate = (size: uint): raw.ptr(u8) \{
-    |     system_allocate(size) or @panic("the program is out of memory")
+    |     system_allocate(size) or $panic("the program is out of memory")
     | \}
     |
     | const join = (left: string, right: string): string \{
     |     let total = left.len() + right.len()
-    |     let block = allocate(@cast(total))
+    |     let block = allocate($cast(total))
     |
-    |     let _ = system_copy(block, raw.bytes(left), @cast(left.len()))
-    |     let _ = system_copy(block.offset(left.len()), raw.bytes(right), @cast(right.len()))
+    |     let _ = system_copy(block, raw.bytes(left), $cast(left.len()))
+    |     let _ = system_copy(block.offset(left.len()), raw.bytes(right), $cast(right.len()))
     |
     |     raw.text(block, total)
     | \}
     |
     | const new_array = (): raw.ptr(array) \{
-    |     let made = allocate(@size_of(array)).cast(raw.ptr(array))
+    |     let made = allocate($size_of(array)).cast(raw.ptr(array))
     |
     |     made.value = \{items = none, length = 0, capacity = 0\}
     |
@@ -11142,11 +11242,11 @@ private small_runtime =
     | const grow = (found: raw.ptr(array), item_size: uint) \{
     |     let held = found.value
     |     let capacity = if (held.capacity == 0) 4 else held.capacity * 2
-    |     let room: uint = @cast(capacity)
+    |     let room: uint = $cast(capacity)
     |     let items = allocate(room * item_size)
     |
     |     if (some(old) = held.items) \{
-    |         let used: uint = @cast(held.length)
+    |         let used: uint = $cast(held.length)
     |         let _ = system_copy(items, old, used * item_size)
     |     \}
     |
@@ -11160,8 +11260,8 @@ private small_runtime =
     |     \}
     |
     |     let held = found.value
-    |     let size: int = @cast(item_size)
-    |     let items = held.items or @panic("an array has no room after it grew")
+    |     let size: int = $cast(item_size)
+    |     let items = held.items or $panic("an array has no room after it grew")
     |     let _ = system_copy(items.offset(held.length * size), item, item_size)
     |
     |     found.value.length = held.length + 1
@@ -11219,8 +11319,8 @@ private counter_source =
 test "a file is imported whole, or for some of its names" {
     let main =
         |"
-        | const math = @import("lib/math.ruka")
-        | const \{half\} = @import("lib/math.ruka")
+        | const math = $import("lib/math.ruka")
+        | const \{half\} = $import("lib/math.ruka")
         |
         | const four = math.double(2)
         | const p: math.point = \{x = 1\}
@@ -11256,10 +11356,10 @@ test "files may import each other" {
 test "the mistakes of imports" {
     let main =
         |"
-        | const math = @import("math.ruka")
-        | const gone = @import("gone.ruka")
-        | const \{nope\} = @import("math.ruka")
-        | const number = @import(1)
+        | const math = $import("math.ruka")
+        | const gone = $import("gone.ruka")
+        | const \{nope\} = $import("math.ruka")
+        | const number = $import(1)
         | const a = math.nothing
         | const b = math.secret
         | const c: math.limit = 1
@@ -11355,7 +11455,7 @@ test "what is private is used only in its own file" {
 test "a type of another file is named through the file" {
     let main =
         |"
-        | const counter = @import("counter.ruka")
+        | const counter = $import("counter.ruka")
         |
         | const busy = counter.kind.busy(2)
         |
@@ -11383,7 +11483,7 @@ test "a function that ends in branches that disagree gives nothing" {
         |     var items = xs
         |
         |     if (flag) \{
-        |         @println("none")
+        |         $println("none")
         |     \} else \{
         |         items.pop()
         |     \}
@@ -11400,7 +11500,7 @@ test "a function that ends in branches that disagree gives nothing" {
 
     std.check.equal(
         checked(source),
-        "f: (bool, [..]int) -> void\nflag: bool\nxs: [..]int\nitems: [..]int\n" +
+        "f: (bool, []int) -> void\nflag: bool\nxs: []int\nitems: []int\n" +
             "g: (int) -> void\nn: int"
     )?
     std.check.equal(messages(source), "")?
@@ -11460,7 +11560,7 @@ test "the name catch binds is declared whatever is caught" {
 test "std's host.ruka reaches what the runtime provides, which the checker knows" {
     let library =
         |"
-        | const provided = @import("host")
+        | const provided = $import("host")
         |
         | const equal = provided.check_equal
         |
@@ -11473,13 +11573,13 @@ test "std's host.ruka reaches what the runtime provides, which the checker knows
 
     let root =
         |"
-        | const host = @import("host.ruka")
-        | const provided = @import("host")
+        | const host = $import("host.ruka")
+        | const provided = $import("host")
         |"
 
     let main =
         |"
-        | const std = @import("std")
+        | const std = $import("std")
         |
         | const main = () \{
         |     std.host.show(1)
@@ -11538,7 +11638,7 @@ test "a body that gives !void ends with a result or without one" {
         |
         | const report = (flag: bool): !void \{
         |     if (flag) \{
-        |         @println("fine")
+        |         $println("fine")
         |     \} else \{
         |         err("bad")
         |     \}
@@ -11567,10 +11667,10 @@ test "a cast converts a rune or a tag to and from its number" {
         | const opcode = variant(u8) \{load = 1, halt = 0xFF\}
         |
         | const f = (code_point: u32, letter: rune, byte: u8) \{
-        |     let made = @cast(rune, code_point)
-        |     let number: u32 = @cast(letter)
-        |     let stored: u8 = @cast(opcode.halt)
-        |     let read = @cast(opcode, byte)
+        |     let made = $cast(rune, code_point)
+        |     let number: u32 = $cast(letter)
+        |     let stored: u8 = $cast(opcode.halt)
+        |     let read = $cast(opcode, byte)
         | \}
         |"
 
@@ -11637,7 +11737,7 @@ test "an argument is marked var when, and only when, the function changes it" {
 
 private raw_source =
     |"
-    | const raw = @import("raw")
+    | const raw = $import("raw")
     |
     | const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
     | const allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
@@ -11691,15 +11791,15 @@ test "raw gives the addresses of Ruka's own data, and functions from outside" {
     let source =
         |"
         | const show = (text: string) \{
-        |     var cells: [4]u8 = @fill(0)
+        |     var cells: [4]u8 = $fill(0)
         |     var status: i32 = 0
         |
         |     let first = raw.items(cells)
         |     let letters = raw.bytes(text)
         |     let place = raw.address_of(var status)
-        |     let size = @size_of(point)
-        |     let step = @align_of(u16)
-        |     let wrote = write(1, letters, @cast(text.len()))
+        |     let size = $size_of(point)
+        |     let step = $align_of(u16)
+        |     let wrote = write(1, letters, $cast(text.len()))
         |     let block = allocate(size)
         |     let again = raw.text(letters, text.len())
         |     let seen = raw.view(place, 1)
@@ -11767,7 +11867,7 @@ test "what raw is given wrongly is reported" {
 test "raw.items gives where the items of a view or of an array that grows start" {
     let source =
         |"
-        | const starts = (shown: []u16, grown: [..]string) \{
+        | const starts = (shown: [&]u16, grown: [..]string) \{
         |     let first = raw.items(shown)
         |     let second = raw.items(grown)
         | \}
@@ -11796,7 +11896,7 @@ test "a variable of a file is declared with var, and its functions change it" {
     std.check.equal(
         checked(source),
         "hits: int\n" +
-            "names: [..]string\n" +
+            "names: []string\n" +
             "ratio: f32\n" +
             "hit: (string) -> int\n" +
             "name: string"
@@ -11840,7 +11940,7 @@ test "another file reads a variable of a file, and changes nothing through it" {
 
     let reads =
         |"
-        | const counter = @import("counter.ruka")
+        | const counter = $import("counter.ruka")
         |
         | const f = (): int \{
         |     counter.names.len() + counter.hits
@@ -11854,8 +11954,8 @@ test "another file reads a variable of a file, and changes nothing through it" {
 
     let changes =
         |"
-        | const counter = @import("counter.ruka")
-        | const \{hits\} = @import("counter.ruka")
+        | const counter = $import("counter.ruka")
+        | const \{hits\} = $import("counter.ruka")
         |
         | const bump = (var n: int) \{
         |     n = n + 1
@@ -11886,7 +11986,7 @@ test "another file reads a variable of a file, and changes nothing through it" {
 test "arrays and strings say whether they are empty, and are copied or counted" {
     let source =
         |"
-        | const f = (xs: [..]int, part: []u8, fixed: [2]bool, text: string) \{
+        | const f = (xs: [..]int, part: [&]u8, fixed: [2]bool, text: string) \{
         |     let a: bool = xs.is_empty()
         |     let b: [..]int = xs.clone()
         |     let c: [..]u8 = part.clone()
@@ -12272,8 +12372,8 @@ test "an array is taken apart in order, and a tag has a number of its own" {
         | const f = (colour: [3]u8, numbers: [..]int): ?int \{
         |     let \{red, green\} = colour
         |     let \{first, second\} = numbers
-        |     let made: level = @cast(11)
-        |     let stored: u8 = @cast(made)
+        |     let made: level = $cast(11)
+        |     let stored: u8 = $cast(made)
         |
         |     second
         | \}
@@ -12301,8 +12401,8 @@ test "a constant that is a whole number is used as a number written there" {
         | const f = (byte: u8, ratio: f32): f32 \{
         |     const bits = 4
         |     let sum: u8 = byte + step
-        |     let sized: @uint(bits * 2) = 255
-        |     let signed: @int(wide) = -1
+        |     let sized: $uint(bits * 2) = 255
+        |     let signed: $int(wide) = -1
         |
         |     ratio / step
         | \}
@@ -12336,9 +12436,9 @@ test "a ref is a handle whose fields and methods are those of its value" {
         |     self.x * 2
         | \}
         |
-        | const f = (given: ref(point)): int \{
-        |     var made = @ref(point \{x = 1\})
-        |     let typed: ref(point) = @ref(\{x = 2\})
+        | const f = (given: &point): int \{
+        |     var made = $ref(point \{x = 1\})
+        |     let typed: &point = $ref(\{x = 2\})
         |
         |     made.x = given.x
         |
@@ -12349,7 +12449,7 @@ test "a ref is a handle whose fields and methods are those of its value" {
     std.check.equal(messages(source), "")?
 
     std.check.equal(
-        messages(source + "\nconst g = (place: point): ref(point) \{\n    place\n\}"),
+        messages(source + "\nconst g = (place: point): &point \{\n    place\n\}"),
         "expected a &point, found a point\n"
     )?
 
@@ -12398,7 +12498,7 @@ test "a function that never returns goes where one that gives any type is wanted
     let source =
         |"
         | const stop = (code: int): never \{
-        |     @panic("stopped")
+        |     $panic("stopped")
         | \}
         |
         | const run = (work: () -> void) \{
@@ -12411,7 +12511,7 @@ test "a function that never returns goes where one that gives any type is wanted
         |
         | const f = (): int \{
         |     run(() \{
-        |         @panic("left")
+        |         $panic("left")
         |     \})
         |
         |     pick(stop)
@@ -12428,7 +12528,7 @@ test "a function that never returns goes where one that gives any type is wanted
         | \}
         |
         | const h = (text: string): never \{
-        |     @panic(text)
+        |     $panic(text)
         | \}
         |
         | const i = () \{
@@ -12473,7 +12573,7 @@ test "a number worked out when the program is built may be the width of an integ
         |
         | const width = double(4)
         |
-        | const f = (n: @uint(width)): u8 \{
+        | const f = (n: $uint(width)): u8 \{
         |     n
         | \}
         |"
@@ -12645,7 +12745,7 @@ test "the mistakes of calling a function with a const parameter" {
 test "a const argument that is left out is worked out from the other arguments and where the result goes" {
     let source =
         |"
-        | const largest = (const t: type, items: []t): t \{
+        | const largest = (const t: type, items: [&]t): t \{
         |     items[0]
         | \}
         |
@@ -12825,18 +12925,18 @@ test "a function that gives a type builds one, named by its call" {
     )?
 }
 
-test "ref and range give types, and $ref makes a shared reference" {
+test "range gives a type, $ref makes a shared reference, and ref is no longer taken" {
     let source =
         |"
         | const point = record \{x: int\}
         |
-        | const handle = ref(point)
+        | const before = ref(point)
         |
-        | const f = (given: handle, steps: range(int)): int \{
-        |     let named = @ref(point, \{x = 3\})
+        | const f = (given: &point, steps: range(int)): int \{
+        |     let named = $ref(point, \{x = 3\})
         |     let counted: range(u8) = 1..4
         |     let old = ref(point \{x = 4\})
-        |     let _ = @ref(int, "text")
+        |     let _ = $ref(int, "text")
         |
         |     given.x + named.x
         | \}
@@ -12844,7 +12944,8 @@ test "ref and range give types, and $ref makes a shared reference" {
 
     std.check.equal(
         messages(source),
-        "ref gives the type of a shared reference, and does not make one\n" +
+        "a shared reference is written &point\n" +
+            "a shared reference is made with $ref(value), and its type is written &t\n" +
             "expected an int, found a string\n"
     )?
 }
@@ -12868,7 +12969,7 @@ test "a const if checks only the branch it takes, and a const for checks its bod
         |     var sum = 0
         |
         |     const for (place in 0..3) \{
-        |         let held: [place + 1]int = @fill(place)
+        |         let held: [place + 1]int = $fill(place)
         |
         |         sum = sum + held[0]
         |     \}
@@ -12877,7 +12978,7 @@ test "a const if checks only the branch it takes, and a const for checks its bod
         |         const if (t == u8) \{
         |             let small: t = 200
         |
-        |             sum = sum + @cast(int, small)
+        |             sum = sum + $cast(int, small)
         |         \}
         |     \}
         |
@@ -12950,12 +13051,12 @@ test "a type's associated values, $type_of and $field" {
         | const wanted = "y"
         |
         | const f = (x: u16): int \{
-        |     let same: @type_of(x) = 3
+        |     let same: $type_of(x) = 3
         |     let top: u8 = u8.max
         |     let bottom: i8 = i8.min
-        |     let items: [4]string = @fill("a")
-        |     let one: @type_of(items).item = "b"
-        |     let length: int = @type_of(items).length
+        |     let items: [4]string = $fill("a")
+        |     let one: $type_of(items).item = "b"
+        |     let length: int = $type_of(items).length
         |     let spot = point \{x = 1, y = 2\}
         |
         |     const if (is_even(square(4))) \{
@@ -12963,7 +13064,7 @@ test "a type's associated values, $type_of and $field" {
         |         let _ = repeat(square(2), one)
         |     \}
         |
-        |     length + @field(spot, "x") + @field(spot, wanted) + @field(u16, "bits")
+        |     length + $field(spot, "x") + $field(spot, wanted) + $field(u16, "bits")
         | \}
         |"
 
@@ -12978,9 +13079,9 @@ test "the mistakes of $type_of, $field and associated values" {
         | const f = (name: string): int \{
         |     let spot = point \{x = 1\}
         |
-        |     let _ = @type_of()
-        |     let _ = @field(spot, name)
-        |     let _ = @field(spot, "z")
+        |     let _ = $type_of()
+        |     let _ = $field(spot, name)
+        |     let _ = $field(spot, "z")
         |     let _ = u8.length
         |
         |     0
@@ -13005,9 +13106,9 @@ test "$type_info gives a type's fields and tags, which a const if and a const fo
         | const sum_fields = (const t: type, values: t): int \{
         |     var total = 0
         |
-        |     const if (record_info(info) = @type_info(t)) \{
+        |     const if (record_info(info) = $type_info(t)) \{
         |         const for (field in info.fields) \{
-        |             total = total + @field(values, field.name)
+        |             total = total + $field(values, field.name)
         |         \}
         |     \}
         |
@@ -13017,7 +13118,7 @@ test "$type_info gives a type's fields and tags, which a const if and a const fo
         | const count_tags = (const t: type): int \{
         |     var count = 0
         |
-        |     const if (variant_info(info) = @type_info(t)) \{
+        |     const if (variant_info(info) = $type_info(t)) \{
         |         const for (tag in info.tags) \{
         |             count = count + 1
         |         \}
@@ -13050,8 +13151,8 @@ test "a name read after a call where a type is written is a type the call's type
         | \}
         |
         | const f = (): int \{
-        |     let items: [4]string = @fill("a")
-        |     let one: @type_of(items).item = "b"
+        |     let items: [4]string = $fill("a")
+        |     let one: $type_of(items).item = "b"
         |     let held: holder(int).inner = 3
         |     let bad: holder(int).missing = 4
         |
@@ -13098,7 +13199,7 @@ test "each alternative of a pattern binds the same names, of the same types" {
 test "$type builds a record or a variant from a type_info" {
     let source =
         |"
-        | const pair = @type(record_info(\{
+        | const pair = $type(record_info(\{
         |     name = some("pair"),
         |     fields = \{
         |         \{name = "left", value = int, is_private = false, has_default = false\},
@@ -13107,7 +13208,7 @@ test "$type builds a record or a variant from a type_info" {
         |     declarations = \{\}
         | \}))
         |
-        | const same_pair = @type(record_info(\{
+        | const same_pair = $type(record_info(\{
         |     name = some("pair"),
         |     fields = \{
         |         \{name = "left", value = int, is_private = false, has_default = false\},
@@ -13116,7 +13217,7 @@ test "$type builds a record or a variant from a type_info" {
         |     declarations = \{\}
         | \}))
         |
-        | const level = @type(variant_info(\{
+        | const level = $type(variant_info(\{
         |     name = none,
         |     backing = some(u8),
         |     tags = \{\{name = "low", holds = none, number = some(1)\}, \{name = "high", holds = some(int), number = some(5)\}\},
@@ -13128,7 +13229,7 @@ test "$type builds a record or a variant from a type_info" {
         |     let again: same_pair = made
         |     let plain: record \{left: int, right: string\} = made
         |     let high: level = level.high(3)
-        |     let info: type_info = @type_info(pair)
+        |     let info: type_info = $type_info(pair)
         |
         |     again.left
         | \}
@@ -13144,15 +13245,15 @@ test "the mistakes of $type" {
         |
         | const area (self: point) = (): int \{ self.x \}
         |
-        | const with_declarations = @type(@type_info(point))
+        | const with_declarations = $type($type_info(point))
         |
-        | const with_default = @type(record_info(\{
+        | const with_default = $type(record_info(\{
         |     name = none,
         |     fields = \{\{name = "x", value = int, is_private = false, has_default = true\}\},
         |     declarations = \{\}
         | \}))
         |
-        | const twice = @type(record_info(\{
+        | const twice = $type(record_info(\{
         |     name = none,
         |     fields = \{
         |         \{name = "x", value = int, is_private = false, has_default = false\},
@@ -13161,14 +13262,14 @@ test "the mistakes of $type" {
         |     declarations = \{\}
         | \}))
         |
-        | const numbered = @type(variant_info(\{
+        | const numbered = $type(variant_info(\{
         |     name = none,
         |     backing = none,
         |     tags = \{\{name = "a", holds = none, number = some(1)\}\},
         |     declarations = \{\}
         | \}))
         |
-        | const not_info = @type(3)
+        | const not_info = $type(3)
         |"
 
     std.check.equal(
@@ -13210,7 +13311,7 @@ test "a function that gives a type is run where it is called, and its call is th
         |     let fourth: small = third
         |     let bad: double(2) = 1
         |
-        |     let size: uint = @size_of(pick(true)) + @size_of(small)
+        |     let size: uint = $size_of(pick(true)) + $size_of(small)
         |
         |     first
         | \}
@@ -13226,15 +13327,15 @@ test "$error reports where a const if keeps it, and where a run reaches it" {
     let source =
         |"
         | const sum_of = (const t: type, value: t): int \{
-        |     const if (record_info(info) = @type_info(t)) \{
+        |     const if (record_info(info) = $type_info(t)) \{
         |         0
         |     \} else \{
-        |         @error("sum_of takes a record, not \{t\}")
+        |         $error("sum_of takes a record, not \{t\}")
         |     \}
         | \}
         |
         | const checked = (number: int): int \{
-        |     if (number < 0) @error("checked takes no negative number") else number
+        |     if (number < 0) $error("checked takes no negative number") else number
         | \}
         |
         | const twice_checked = (number: int): int \{
@@ -13251,7 +13352,7 @@ test "$error reports where a const if keeps it, and where a run reaches it" {
         |
         | const g = (): int \{
         |     const if (fine == 8) \{
-        |         @error(3)
+        |         $error(3)
         |     \}
         |
         |     0
@@ -13271,28 +13372,28 @@ test "$target gives what the program is built for, and $location where it is wri
     let source =
         |"
         | const f = (): int \{
-        |     const if (@target().os == macos and @target().arch == aarch64) \{
+        |     const if ($target().os == macos and $target().arch == aarch64) \{
         |         0
         |     \} else \{
-        |         @error("only macos on aarch64")
+        |         $error("only macos on aarch64")
         |     \}
         | \}
         |
         | const g = (): u32 \{
-        |     let place = @location()
+        |     let place = $location()
         |     let file: string = place.file
-        |     let system: os = @target().os
+        |     let system: os = $target().os
         |
-        |     const if (@target().os == linux) \{
-        |         @error("never linux")
+        |     const if ($target().os == linux) \{
+        |         $error("never linux")
         |     \}
         |
         |     place.line
         | \}
         |
         | const h = () \{
-        |     let wrong = @location(1)
-        |     let also = @target(2, 3)
+        |     let wrong = $location(1)
+        |     let also = $target(2, 3)
         | \}
         |"
 
@@ -13307,17 +13408,17 @@ test "$read_file, $list_dir and $embed read below the folder of the program's st
     let source =
         |"
         | const load = (name: string): string!file_error \{
-        |     @read_file(name)
+        |     $read_file(name)
         | \}
         |
         | const loaded = load("../up.txt")
         |
         | const f = (): string \{
-        |     let note = @embed("../outside.txt")
-        |     let missing = @embed("no_such_file_for_ruka_tests.txt")
-        |     let wrong = @embed(3)
-        |     let listed: [..]string!file_error = @list_dir("no_such_folder_for_ruka_tests")
-        |     let read: string!file_error = @read_file("no_such_file_for_ruka_tests.txt")
+        |     let note = $embed("../outside.txt")
+        |     let missing = $embed("no_such_file_for_ruka_tests.txt")
+        |     let wrong = $embed(3)
+        |     let listed: [..]string!file_error = $list_dir("no_such_folder_for_ruka_tests")
+        |     let read: string!file_error = $read_file("no_such_file_for_ruka_tests.txt")
         |
         |     note
         | \}
@@ -13341,10 +13442,10 @@ test "$field on a variant gives what a tag holds, if the value has that tag" {
         | \}
         |
         | const f = (given: shape, maybe: ?string): int \{
-        |     let length: ?int = @field(given, "line")
-        |     let is_dot: ?void = @field(given, "dot")
-        |     let held: ?string = @field(maybe, "some")
-        |     let wrong = @field(given, "circle")
+        |     let length: ?int = $field(given, "line")
+        |     let is_dot: ?void = $field(given, "dot")
+        |     let held: ?string = $field(maybe, "some")
+        |     let wrong = $field(given, "circle")
         |
         |     length or 0
         | \}
@@ -13366,12 +13467,12 @@ test "a function with a const parameter may belong to a type a type builder buil
         |     const from (t) = (const given: type, values: given): t \{
         |         var made = t.empty()
         |
-        |         const if (record_info(info) = @type_info(given)) \{
+        |         const if (record_info(info) = $type_info(given)) \{
         |             const for (field in info.fields) \{
         |                 made.count = made.count + 1
         |             \}
         |         \} else \{
-        |             @error("from takes a record, not \{given\}")
+        |             $error("from takes a record, not \{given\}")
         |         \}
         |
         |         made
@@ -13457,7 +13558,7 @@ test "a value of type type known when the program is built is the type it holds 
         | const size_of_each = (const t: type): uint \{
         |     var total: uint = 0
         |
-        |     const if (record_info(info) = @type_info(t)) \{
+        |     const if (record_info(info) = $type_info(t)) \{
         |         const for (field in info.fields) \{
         |             total = total + size_of(field.value)
         |         \}
@@ -13467,7 +13568,7 @@ test "a value of type type known when the program is built is the type it holds 
         | \}
         |
         | const size_of = (const t: type): uint \{
-        |     @size_of(t)
+        |     $size_of(t)
         | \}
         |
         | const point = record \{ x: i32, y: u8 \}
@@ -13489,7 +13590,7 @@ test "a map refuses a key it cannot hash, and from refuses what it cannot take" 
 
     let main =
         |"
-        | const maps = @import("map.ruka")
+        | const maps = $import("map.ruka")
         |
         | const f = () \{
         |     var floats = maps.map(float, int).empty()
@@ -13511,7 +13612,7 @@ test "a map refuses a key it cannot hash, and from refuses what it cannot take" 
     )?
 }
 
-test "a prelude function may be written with $, as with @" {
+test "a prelude function is written with $" {
     let source =
         |"
         | const point = record \{ x: int \}
@@ -13538,8 +13639,8 @@ test "&t is a shared reference, the type $ref gives" {
         | \}
         |
         | const f = (): int \{
-        |     let shared: &point = @ref(point \{x = 1\})
-        |     let same: ref(point) = shared
+        |     let shared: &point = $ref(point \{x = 1\})
+        |     let same: &point = shared
         |     let wrong: &int = shared
         |
         |     read(same)
@@ -13595,4 +13696,97 @@ test "[_] in front of a literal gives a fixed array as long as the literal" {
         |"
 
     std.check.equal(messages(source), "expected [2]int, found [3]u8\n")?
+}
+
+test "[]t is a dynamic array, as [..]t still is until 0.3.0" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     var grown: []int = \{1\}
+        |     let older: [..]int = grown
+        |     let inferred = [] \{1, 2\}
+        |     let bytes = []u8 \{3\}
+        |     let wrong: [1]u8 = bytes
+        |
+        |     grown.push(2)
+        |
+        |     grown.len() + older.len() + inferred.len()
+        | \}
+        |"
+
+    std.check.equal(messages(source), "expected [1]u8, found []u8\n")?
+}
+
+test "a type is a value wherever it is written, and async on a type is a task's type" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const pick = (const t: type): int \{
+        |     $cast(int, $size_of(t))
+        | \}
+        |
+        | const handle = &point
+        | const maybe = ?int
+        | const failing = int!string
+        | const action = (int) -> bool
+        | const byte = $int(8)
+        |
+        | const f = (given: handle, decide: action): int \{
+        |     let a: maybe = none
+        |     let b: byte = 1
+        |     let c: failing = ok(2)
+        |
+        |     given.x + c! + pick(?int) + pick(&point) + pick(int!string) + pick(?u8) + pick(byte)
+        | \}
+        |
+        | const sizes = (): uint \{
+        |     $size_of(?u8) + $size_of(&point) + $align_of(int!string)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(source + "\nconst wrong = 1!string\nconst task = async int\nconst started = async pick(int)"),
+        "expected a type, found a number\n" +
+            "a task is not handled yet\n" +
+            "async is not built yet\n"
+    )?
+}
+
+test "where both readings parse, the left of ! being a type picks the type" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const bytes = int![]u8
+        | const shared = int!&point
+        | const plain = int!(string)
+        |
+        | const parse = (): int!string \{
+        |     ok(6)
+        | \}
+        |
+        | const make = (): ((int) -> int)!string \{
+        |     ok((given: int): int \{ given + 1 \})
+        | \}
+        |
+        | const f = (): int \{
+        |     let a: bytes = ok(1)
+        |     let b: plain = err("no")
+        |     let masked = parse()! & 3
+        |     let called = make()!(1)
+        |
+        |     masked + called
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages(source + "\nconst wrong = int!&missing\nconst also = 5! & 1"),
+        "there is no type named missing\n" +
+            "! cannot be used on a number\n"
+    )?
 }

@@ -1,12 +1,13 @@
 /*!
  * The spellings 0.2.0 adds: `$` for the prelude, `&t` for a shared reference and
- * `[&]t` for a view.
+ * `[&]t` for a view. 0.2.1 adds `[]t` for a dynamic array, and every type written
+ * where a value goes.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-10
  */
 
-const std = @import("std")
+const std = $import("std")
 
 const counter = record {
     count: int
@@ -14,6 +15,21 @@ const counter = record {
 
 const bump = (var given: &counter) {
     given.count = given.count + 1
+}
+
+const shared_counter = &counter
+const small = $int(8)
+const parsed = int!string
+const listed = int![]u8
+
+/** A result to unwrap and mask, where `!` is followed by `&`. */
+const reading = (): int!string {
+    ok(14)
+}
+
+/** How many bytes a value of a type takes, as an int. */
+const size_in_bytes = (const t: type): int {
+    $cast(int, $size_of(t))
 }
 
 const total = (numbers: [&]int): int {
@@ -50,4 +66,32 @@ test "a view is written [&]t" {
 
     std.check.equal(total(numbers), 10)?
     std.check.equal(total(tail), 7)?
+}
+
+test "a dynamic array is written []t" {
+    var grown: []int = {1}
+    let made = [] {3, 4}
+
+    grown.push(2)
+
+    std.check.equal(total(grown) + total(made), 10)?
+}
+
+test "a type is a value wherever it is written" {
+    let shared: shared_counter = $ref(counter {count = 1})
+    let narrow: small = -3
+    let read: parsed = ok(4)
+
+    std.check.equal(shared.count, 1)?
+    std.check.equal("{$type_of(narrow)}", "i8")?
+    std.check.equal(read!, 4)?
+    std.check.equal(size_in_bytes(&counter), 8)?
+}
+
+test "after an unwrap, & is an operator, and after a type it makes the error type" {
+    let masked = reading()! & 6
+    let bytes: listed = err([]u8 {1, 2})
+
+    std.check.equal(masked, 6)?
+    std.check.equal(bytes catch 0, 0)?
 }
