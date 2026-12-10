@@ -1,0 +1,370 @@
+/*!
+ * Maps from keys to values, over a table that is open-addressed and grows. A key is
+ * hashed by walking its type when the program is built: a string, a rune, a bool or
+ * an integer is hashed as it is, and a record, a variant or a fixed array through
+ * its fields, its tags or its items. Keys are compared with `==`.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-10
+ */
+
+/** Where a hash starts, and what it is multiplied by after each byte: FNV-1a's numbers. */
+const hash_start: u64 = 14695981039346656037
+const hash_prime: u64 = 1099511628211
+
+/** How many places the first table of a map has. Each later one has twice as many. */
+const first_size = 8
+
+/** A hash with one more byte mixed into it. */
+private mix_byte = (hash: u64, byte: u8): u64 {
+    (hash ^ @cast(u64, byte)).wrapping_mul(hash_prime)
+}
+
+/** A hash with the eight bytes of a word mixed into it, the lowest first. */
+private mix_word = (hash: u64, word: u64): u64 {
+    var mixed = hash
+
+    for (place in 0..8) {
+        mixed = mix_byte(mixed, (word >> @cast(u64, place * 8)).truncate(u8))
+    }
+
+    mixed
+}
+
+/** A hash with the bytes of a text mixed into it, and then its length. */
+private mix_text = (hash: u64, text: string): u64 {
+    var mixed = hash
+
+    for (place in 0..text.len()) {
+        mixed = mix_byte(mixed, text[place])
+    }
+
+    mix_word(mixed, @cast(text.len()))
+}
+
+/** Whether a type declares something by this name, as an integer declares `is_signed`. */
+private declares = (const t: type, name: string): bool {
+    var found = false
+
+    const if (record_info(info) = @type_info(t)) {
+        const for (one in info.declarations) {
+            if (one.name == name) {
+                found = true
+            }
+        }
+    }
+
+    found
+}
+
+/** Whether a type is a record with a field by this name. */
+private has_field = (const t: type, name: string): bool {
+    var found = false
+
+    const if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
+            if (field.name == name) {
+                found = true
+            }
+        }
+    }
+
+    found
+}
+
+/** The hash of a key, of the type `t`. */
+const hash_of = (const t: type, key: t): u64 {
+    mix_key(t, hash_start, key)
+}
+
+/**
+ * A hash with a key mixed into it, walked through its type. A type a key cannot be
+ * is a mistake, said when the program is built.
+ */
+private mix_key = (const t: type, hash: u64, key: t): u64 {
+    var mixed = hash
+
+    const if (t == string) {
+        mixed = mix_text(mixed, key)
+    } else if (t == rune) {
+        mixed = mix_word(mixed, @cast(u64, @cast(u32, key)))
+    } else if (t == bool) {
+        mixed = mix_byte(mixed, if (key) 1 else 0)
+    } else if (declares(t, "is_signed")) {
+        mixed = mix_word(mixed, @cast(i64, key).truncate(u64))
+    } else if (declares(t, "length")) {
+        for (item in key) {
+            mixed = mix_key(t.item, mixed, item)
+        }
+    } else if (declares(t, "bits") or declares(t, "item") or declares(t, "value") or declares(t, "result")) {
+        @error("{t} cannot be the key of a map: a key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those")
+    } else if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
+            mixed = mix_key(field.value, mixed, @field(key, field.name))
+        }
+    } else if (variant_info(info) = @type_info(t)) {
+        // The tag the key has is mixed in by its name, and then what it holds.
+        const for (tag in info.tags) {
+            const if (some(inner) = tag.holds) {
+                if (some(held) = @field(key, tag.name)) {
+                    mixed = mix_key(inner, mix_text(mixed, tag.name), held)
+                }
+            } else {
+                if (@field(key, tag.name) != none) {
+                    mixed = mix_text(mixed, tag.name)
+                }
+            }
+        }
+    }
+
+    mixed
+}
+
+/**
+ * A map from keys of the type `key` to values of the type `value`. It is a handle:
+ * every copy of a map is the same map, and what is set through one is seen through
+ * every other.
+ */
+const map = (const key: type, const value: type): type {
+    /** A key and the value it is set to. */
+    const entry = record {
+        key: key,
+        value: value
+    }
+
+    /** What a key that is set is kept as, with its hash, which finds it again faster. */
+    const kept = record {
+        hash: u64,
+        key: key,
+        value: value
+    }
+
+    /**
+     * A place of the table. A place a key was removed from is not empty, so that a
+     * key placed after it, when it was taken, is still found.
+     */
+    const place = variant {
+        empty,
+        removed,
+        used: kept
+    }
+
+    /** The table, behind the handle every copy of the map shares. */
+    const table = record {
+        places: [..]place,
+        count: int,
+        removed: int
+    }
+
+    const t = record {
+        private held: ref(table)
+    }
+
+    /** A map with nothing in it. */
+    const empty (t) = (): t {
+        {held = @ref(table {places = {}, count = 0, removed = 0})}
+    }
+
+    /**
+     * A map of what `values` holds: an array of records with the fields `key` and
+     * `value`, or, for a map with keys that are strings, a record whose fields are
+     * the keys.
+     */
+    const from (t) = (const given: type, values: given): t {
+        var made = t.empty()
+
+        const if (declares(given, "item")) {
+            const if (has_field(given.item, "key") and has_field(given.item, "value")) {
+                for (one in values) {
+                    made.set(one.key, one.value)
+                }
+            } else {
+                @error("map.from takes an array of records with a key and a value, not of {given.item}")
+            }
+        } else if (record_info(info) = @type_info(given)) {
+            const if (key == string) {
+                const for (field in info.fields) {
+                    made.set(field.name, @field(values, field.name))
+                }
+            } else {
+                @error("map.from takes a record's fields as keys only for a map whose keys are strings")
+            }
+        } else {
+            @error("map.from takes an array of keys and values, or a record, not a {given}")
+        }
+
+        made
+    }
+
+    /** How many keys are set. */
+    const len (self: t) = (): int {
+        self.held.count
+    }
+
+    /** Whether no key is set. */
+    const is_empty (self: t) = (): bool {
+        self.held.count == 0
+    }
+
+    /** Where a key is in the table, if it is set. */
+    const place_of (self: t) = (wanted: key, hash: u64): ?int {
+        let size = self.held.places.len()
+
+        if (size == 0) return none
+
+        var at: int = @cast(hash & @cast(u64, size - 1))
+
+        // The table always has an empty place, so the search ends.
+        while (true) {
+            match (self.held.places[at]) {
+                empty => return none,
+                removed => {},
+                used(found) => {
+                    if (found.hash == hash and found.key == wanted) return some(at)
+                }
+            }
+
+            at = if (at + 1 == size) 0 else at + 1
+        }
+
+        none
+    }
+
+    /** The value a key is set to, if it is set. */
+    const get (self: t) = (wanted: key): ?value {
+        let at = self.place_of(wanted, hash_of(key, wanted))?
+
+        match (self.held.places[at]) {
+            used(found) => some(found.value),
+            else => none
+        }
+    }
+
+    /** Whether a key is set. */
+    const has (self: t) = (wanted: key): bool {
+        self.place_of(wanted, hash_of(key, wanted)) != none
+    }
+
+    /** Sets a key to a value, in place of any value it was set to. */
+    const set (var self: t) = (given: key, held: value) {
+        let hash = hash_of(key, given)
+
+        if (some(at) = self.place_of(given, hash)) {
+            self.held.places[at] = place.used({hash, key = given, value = held})
+
+            return
+        }
+
+        // A table at most three quarters full keeps its searches short.
+        if ((self.held.count + self.held.removed + 1) * 4 > self.held.places.len() * 3) {
+            self.grow()
+        }
+
+        let size = self.held.places.len()
+        var at: int = @cast(hash & @cast(u64, size - 1))
+
+        while (true) {
+            match (self.held.places[at]) {
+                used(found) => {},
+                removed => {
+                    self.held.removed = self.held.removed - 1
+
+                    break
+                },
+                empty => break
+            }
+
+            at = if (at + 1 == size) 0 else at + 1
+        }
+
+        self.held.places[at] = place.used({hash, key = given, value = held})
+        self.held.count = self.held.count + 1
+    }
+
+    /** Places every key that is set again, in a table twice as large, or of the first size. */
+    const grow (var self: t) = () {
+        let old = self.held.places
+        let size = if (old.len() == 0) first_size else old.len() * 2
+        var places: [..]place = {}
+
+        for (0..size) places.push(place.empty)
+
+        for (one in old) {
+            match (one) {
+                used(found) => {
+                    var at: int = @cast(found.hash & @cast(u64, size - 1))
+
+                    while (places[at] != place.empty) {
+                        at = if (at + 1 == size) 0 else at + 1
+                    }
+
+                    places[at] = one
+                },
+                else => {}
+            }
+        }
+
+        self.held.places = places
+        self.held.removed = 0
+    }
+
+    /** Removes a key, and gives the value it was set to, if it was set. */
+    const remove (var self: t) = (wanted: key): ?value {
+        let at = self.place_of(wanted, hash_of(key, wanted))?
+
+        let found = match (self.held.places[at]) {
+            used(found) => found.value,
+            else => return none
+        }
+
+        self.held.places[at] = place.removed
+        self.held.count = self.held.count - 1
+        self.held.removed = self.held.removed + 1
+
+        some(found)
+    }
+
+    /** The keys that are set, in no order that may be relied on. */
+    const keys (self: t) = (): [..]key {
+        var found: [..]key = {}
+
+        for (one in self.held.places) {
+            match (one) {
+                used(kept_one) => found.push(kept_one.key),
+                else => {}
+            }
+        }
+
+        found
+    }
+
+    /** The values keys are set to, in the order `keys` gives the keys. */
+    const values (self: t) = (): [..]value {
+        var found: [..]value = {}
+
+        for (one in self.held.places) {
+            match (one) {
+                used(kept_one) => found.push(kept_one.value),
+                else => {}
+            }
+        }
+
+        found
+    }
+
+    /** Each key that is set with its value, in the order `keys` gives the keys. */
+    const entries (self: t) = (): [..]entry {
+        var found: [..]entry = {}
+
+        for (one in self.held.places) {
+            match (one) {
+                used(kept_one) => found.push({key = kept_one.key, value = kept_one.value}),
+                else => {}
+            }
+        }
+
+        found
+    }
+
+    t
+}

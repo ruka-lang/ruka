@@ -1185,6 +1185,9 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
     match (self.store.kind_of(owner)) {
         meta(inner) => return self.lower_type_member(id, inner, name),
         record_of(place) => {},
+        variant_of(place) => return self.lower_tag_by_name(id, target, owner, name),
+        option(inner) => return self.lower_tag_by_name(id, target, owner, name),
+        result(parts) => return self.lower_tag_by_name(id, target, owner, name),
         else => return self.not_handled(id)
     }
 
@@ -2347,6 +2350,32 @@ const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): op
     self.leave(instruction.panic(message))
 
     operand.nothing
+}
+
+/**
+ * Lowers `@field(value, name)` of a variant: `some` of what the tag of that name
+ * holds when the value has it, and `none` when it does not.
+ */
+const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, owner: type_id, name: string): operand {
+    let place = self.tag_place(owner, name) or return self.not_handled(id)
+    let answer_type = self.found_types[id]
+
+    let subject = self.typed(self.lower(target), owner)
+    let answer = self.new_temporary(answer_type)
+    let missing = self.new_block()
+    let after = self.new_block()
+
+    self.continue_if(self.has_tag(subject, place, true), missing)
+    self.assign(answer, self.make(answer_type, 1, self.take_payload(subject, owner, place)))
+    self.leave(instruction.jump(after))
+
+    self.start(missing)
+    self.assign(answer, self.make(answer_type, 0, operand.nothing))
+    self.leave(instruction.jump(after))
+
+    self.start(after)
+
+    operand.held(answer)
 }
 
 /**
@@ -8080,4 +8109,43 @@ test "a function that may reach @error runs only while the program is built" {
 
     std.check.equal(listed, "checked runs only while the program is built, as it may reach @error\n")?
     std.check.equal(made.program.functions.len(), 1)?
+}
+
+test "a function with a const parameter that belongs to a built type is lowered as each of its instances" {
+    let source =
+        |"
+        | const bag = (const item: type): type \{
+        |     const t = record \{ count: int \}
+        |
+        |     const from (t) = (const given: type, values: given): t \{
+        |         var count = 0
+        |
+        |         const if (record_info(info) = @type_info(given)) \{
+        |             const for (field in info.fields) \{
+        |                 count = count + 1
+        |             \}
+        |         \}
+        |
+        |         \{count\}
+        |     \}
+        |
+        |     t
+        | \}
+        |
+        | const f = (): int \{
+        |     bag(int).from(\{a = 1, b = 2\}).count
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+
+    for (found in made.errors) std.check.equal(found.found.message, "")?
+
+    var names = ""
+
+    for (function in made.program.functions) {
+        names = names + function.name + "\n"
+    }
+
+    std.check.equal(names, "f\nfrom(record \{a: int, b: int\})\n")?
 }
