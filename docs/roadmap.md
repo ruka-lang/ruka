@@ -8,7 +8,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 
 ## How a release is made
 
-- **Each milestone is a minor release.** 0.2.0, 0.3.0 and so on, each named for the one thing it adds. Fixes between them are patch releases.
+- **Each milestone is a minor release.** 0.2.0, 0.3.0 and so on, each named for the one thing it adds. Fixes between them are patch releases, as is a release that brings the tool's own source up to date with the one before it, as 0.2.1 does.
 - **A milestone is planned on its own branch before work starts.** The plan says what the milestone changes in the reference and the toolchain, and the order of its steps. The branch is merged, and the work is done on a branch of its own.
 - **Tests come first.** A feature starts as language tests in `tests/language/` that fail, and is done when they pass.
 - **A milestone is done when its tests pass and its documents say so:** the "built so far" notes in the toolchain, and the site's reference and tools page.
@@ -21,7 +21,8 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | --- | --- |
 | 0.1.0 | The first release: a basic but usable language, the basic language server and `rukaup` |
 | 0.2.0 | Compile-time evaluation and generics |
-| 0.3.0 | The x86-64 Linux target |
+| 0.2.1 | The tool's source in 0.2.0's Ruka |
+| 0.3.0 | Linux on aarch64 and x86-64 |
 | 0.4.0 | The garbage collector, `local` and `move` |
 | 0.5.0 | Interfaces, iteration and comprehensions |
 | 0.6.0 | Packages, and the rest of the language server |
@@ -48,17 +49,25 @@ The rest of the language is built on this, so it comes first. The reference's [C
 - **`std.map` and `std.set`.**
 - **The new spellings,** beside the old ones: `$` for the prelude, `&T` for a shared reference, `async T` for a task, `[&]T` for a view and `[_]` for a fixed array whose length is inferred.
 
-After the release and the seed's raise, the tables the compiler writes by hand for one key and value type become `std.map`, and `std.json` keeps its objects in one.
+After the release, 0.2.1 raises the seed and uses what 0.2.0 added in the tool's own source.
 
-### 0.3.0: the x86-64 Linux target
+### 0.2.1: the tool's source in 0.2.0's Ruka
 
-A second target, while the backend is still small, so that the collector and tasks are built for both from the start. It opens by finishing the change of spellings 0.2.0 began: once 0.2.0 is the seed, the tool's source, `std` and the tests are converted, and then `@` is no longer taken, `[]T` is a dynamic array and `[..]T` a range.
+0.2.0 becomes the seed, and the tool's own source, `std` and the runtime use what it added. The [plan](./plans/0.2.1.md) has the details.
 
-- **An x86-64 emitter** beside the aarch64 one, from the same linear form.
-- **An ELF writer** beside the Mach-O one.
+- **The spellings 0.2.0 began,** in the source: `$`, `&T`, `[&]T` and `[_]`. The compiler no longer takes `@` or `ref(T)`, and reads `[]T` as a dynamic array. `[..]T` keeps meaning one too until 0.3.0, since a spelling that changes meaning takes two releases.
+- **The tables the compiler writes by hand** become `std.map` and `std.set`, repeated match arms become patterns with alternatives, and `std.check.equal` and `host.write` become generic.
+
+### 0.3.0: Linux
+
+Linux, while the backend is still small, so that the collector and tasks are built for every target from the start. The [plan](./plans/0.3.0.md) has the details.
+
+- **The last spellings.** With 0.2.1 as the seed, the source writes `[]T` for every dynamic array, and `[..]T` becomes the range.
+- **Targets:** `ruka build --target` and `ruka test --target`, for `aarch64-macos`, `aarch64-linux` and `x86_64-linux`.
+- **An ELF writer** beside the Mach-O one. A Linux program links glibc, as a macOS one links libSystem.
 - **A Linux layer** under `std.host` and the runtime, picked with `const if` on `$target()`, so that code above them does not know which system it is on.
-- **Building for either target from either machine:** `ruka build --target`. How a program reaches the system on Linux, through C's library or by system calls alone, is settled in the milestone's plan.
-- **Releases for both targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on both. The first Linux toolchain is built by the macOS one for Linux, since there is no Linux seed before it.
+- **aarch64 Linux** with the aarch64 emitter, then **an x86-64 emitter** beside it, from the same linear form.
+- **Releases for the three targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on each. The first Linux toolchains are built by the macOS one, since there is no Linux seed before them.
 
 ### 0.4.0: the garbage collector, `local` and `move`
 
@@ -74,6 +83,7 @@ The [memory model](./reference.md#memory-model) as the reference has it.
 The reference's [Interfaces](./reference.md#interfaces) section, and what is built on it.
 
 - **Interfaces** and `$satisfies`, used statically and dynamically.
+- **Printing, a string's braces and `==` through interfaces,** written in Ruka with generics and reflection, in place of the boxes and type descriptions the runtime walks now.
 - **The prelude's interfaces,** the operator interfaces among them, and `castable` behind `$cast`.
 - **Derived methods.**
 - **Iteration:** `for` over any type that can be iterated.
