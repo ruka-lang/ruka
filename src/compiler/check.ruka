@@ -2738,7 +2738,7 @@ const check_call (var self: checker) = (
     }
 
     if (some(generic) = self.generic_callee(callee)) {
-        return self.check_generic_call(id, callee, generic, given, trailing)
+        return self.check_generic_call(id, callee, generic, given, trailing, wanted)
     }
 
     let callee_type = self.resolve(self.check(callee, expectation.anything))
@@ -3473,14 +3473,17 @@ const generic_member (var self: checker) = (id: node_id, home: file_id, text: st
 /**
  * Checks a call of a function with a `const` parameter. Its `const` arguments are
  * worked out, and the instance for them is found, or made and checked, then the
- * other arguments are checked against the instance's parameters.
+ * other arguments are checked against the instance's parameters. The `const`
+ * arguments may be left out, all of them, and are then decided by the types of the
+ * other arguments and of where the result goes.
  */
 const check_generic_call (var self: checker) = (
     id: node_id,
     callee: node_id,
     generic: declaration_id,
     given: []node_id,
-    trailing: ?node_id
+    trailing: ?node_id,
+    wanted: expectation
 ): type_id {
     let declared = self.declarations[generic]
     let home = self.units[declared.file].tree
@@ -3493,8 +3496,17 @@ const check_generic_call (var self: checker) = (
 
     let flags = const_parameters(home, literal)
     let count = given.len() + (if (trailing == none) 0 else 1)
+    var const_count = 0
 
-    if (count != flags.len()) {
+    for (flag in flags) {
+        if (flag) {
+            const_count = const_count + 1
+        }
+    }
+
+    let is_inferred = count != flags.len() and count == flags.len() - const_count
+
+    if (count != flags.len() and not is_inferred) {
         let were = if (count == 1) "was" else "were"
 
         self.fail(id, "this function takes {counted(flags.len(), "argument")}, but {count} {were} given")
@@ -3502,6 +3514,10 @@ const check_generic_call (var self: checker) = (
         for (argument in given) self.check_argument(argument, expectation.anything)
 
         return types.unknown_type
+    }
+
+    if (is_inferred) {
+        return self.check_inferred_call(id, callee, generic, literal, given, trailing, wanted)
     }
 
     var arguments: [..]compile_time_argument = {}
@@ -3563,6 +3579,191 @@ const check_generic_call (var self: checker) = (
     self.check_markers(callee, passed)
 
     parts.result
+}
+
+/**
+ * Checks a call of a function with `const` parameters that leaves their arguments
+ * out. The arguments given are checked first, for nothing in particular, and each
+ * `const` parameter that is a type is decided where a parameter's written type
+ * names it: from the type of the argument given for that parameter, then from where
+ * the result goes. An argument whose type is still open, as a number written is,
+ * decides a parameter only when nothing else does. The arguments are then checked
+ * against the instance's parameters.
+ */
+const check_inferred_call (var self: checker) = (
+    id: node_id,
+    callee: node_id,
+    generic: declaration_id,
+    literal: node_id,
+    given: []node_id,
+    trailing: ?node_id,
+    wanted: expectation
+): type_id {
+    let home = self.units[self.declarations[generic].file].tree
+
+    let parts = match (home.nodes[literal]) {
+        function_literal(written) => written,
+        else => return types.unknown_type
+    }
+
+    let parameters = home.children(parts.parameters)
+    var taken_parameters: [..]node_id = {}
+    var solved: [..]?type_id = {}
+
+    for (parameter in parameters) {
+        solved.push(none)
+
+        if (not is_const_parameter(home, parameter)) taken_parameters.push(parameter)
+    }
+
+    for (argument in given) self.check_argument(argument, expectation.anything)
+
+    // Types that are decided come first, then where the result goes, then numbers
+    // written, as what they default to.
+    for (is_defaulting in {false, true}) {
+        for (place in 0..given.len()) {
+            let annotation = match (home.nodes[taken_parameters[place]]) {
+                parameter(shape) => shape.declared_type or continue,
+                else => continue
+            }
+
+            self.solve(home, parameters, annotation, self.node_types[given[place]], is_defaulting, var solved)
+        }
+
+        if (is_defaulting) continue
+
+        match (wanted) {
+            exactly(result) => {
+                if (some(annotation) = parts.return_type) {
+                    self.solve(home, parameters, annotation, result, false, var solved)
+                }
+            },
+            else => {}
+        }
+    }
+
+    var arguments: [..]compile_time_argument = {}
+
+    for (place in 0..parameters.len()) {
+        if (not is_const_parameter(home, parameters[place])) continue
+
+        match (solved[place]) {
+            some(found) => arguments.push(compile_time_argument.of_type(found)),
+            none => {
+                let name = match (home.nodes[parameters[place]]) {
+                    parameter(shape) => home.token_text(shape.name),
+                    else => ""
+                }
+
+                self.fail(id, "nothing in this call decides {name}, so it is given as an argument")
+            }
+        }
+    }
+
+    if (arguments.len() != parameters.len() - taken_parameters.len()) {
+        if (some(function) = trailing) self.check(function, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    let made = self.instance_of(generic, arguments)
+    let signature = self.resolve(self.declarations[made].declared_type)
+
+    self.references[callee] = some(made)
+    self.node_types[callee] = signature
+
+    let function = match (self.store.kind_of(signature)) {
+        function(found) => found,
+        else => return types.unknown_type
+    }
+
+    let taken = self.store.parameters_of(function.parameters)
+
+    for (place in 0..given.len()) {
+        if (place >= taken.len()) break
+
+        let value = match (self.tree.nodes[given[place]]) {
+            argument(shape) => shape.value,
+            else => given[place]
+        }
+
+        let _ = self.accept(value, self.node_types[given[place]], taken[place])
+    }
+
+    if (some(function) = trailing) {
+        if (taken.len() > 0) {
+            self.check(function, expectation.exactly(taken[taken.len() - 1]))
+        } else {
+            self.check(function, expectation.anything)
+        }
+    }
+
+    self.check_markers(callee, given)
+
+    function.result
+}
+
+/**
+ * Decides the `const` parameters that are types which a parameter's written type,
+ * `annotation`, names, from the type `found` of what goes there: `t` in `[]t` is
+ * `int` for a `[]int`. One already decided stays as it is. A type with a part still
+ * open decides nothing, unless `is_defaulting`, when the open parts are taken as
+ * what they default to.
+ */
+const solve (var self: checker) = (
+    home: tree.t,
+    parameters: []node_id,
+    annotation: node_id,
+    found: type_id,
+    is_defaulting: bool,
+    var solved: [..]?type_id
+) {
+    let open = self.settled_open(found)
+    let whole = self.settled(found)
+
+    if (not is_defaulting and open != whole) return
+
+    let top = self.resolve(whole)
+
+    match (home.nodes[annotation]) {
+        named_type(path) => {
+            if (path.names != 1) return
+
+            let text = home.token_text(path.first)
+
+            for (place in 0..parameters.len()) {
+                let is_named = match (home.nodes[parameters[place]]) {
+                    parameter(shape) => home.token_text(shape.name) == text,
+                    else => false
+                }
+
+                if (is_named and is_const_parameter(home, parameters[place]) and solved[place] == none) {
+                    solved[place] = some(top)
+                }
+            }
+        },
+        array_type(written) => match (self.store.kind_of(top)) {
+            dynamic_array(element) => {
+                if (written.is_dynamic) self.solve(home, parameters, written.element, element, is_defaulting, var solved)
+            },
+            view(element) => {
+                if (not written.is_dynamic and written.length == none) {
+                    self.solve(home, parameters, written.element, element, is_defaulting, var solved)
+                }
+            },
+            fixed_array(shape) => {
+                if (written.length != none) {
+                    self.solve(home, parameters, written.element, shape.element, is_defaulting, var solved)
+                }
+            },
+            else => {}
+        },
+        option_type(inner) => match (self.store.kind_of(top)) {
+            option(element) => self.solve(home, parameters, inner, element, is_defaulting, var solved),
+            else => {}
+        },
+        else => {}
+    }
 }
 
 /**
@@ -9644,5 +9845,72 @@ test "the mistakes of calling a function with a const parameter" {
             "expected an int, found a string\n" +
             "the argument for count must be known when the program is built\n" +
             "swap has a const parameter, so it is called with its const arguments, and is not a value\n"
+    )?
+}
+
+test "a const argument that is left out is worked out from the other arguments and where the result goes" {
+    let source =
+        |"
+        | const largest = (const t: type, items: []t): t \{
+        |     items[0]
+        | \}
+        |
+        | const pair = (const t: type, a: t, b: t): t \{
+        |     a
+        | \}
+        |
+        | const empty = (const t: type): [..]t \{
+        |     \{\}
+        | \}
+        |
+        | const f = (small: u8): u8 \{
+        |     let numbers: [3]int = \{4, 9, 2\}
+        |     let biggest = largest(numbers[..])
+        |     let both: u8 = pair(small, 9)
+        |     let turned = pair(9, small)
+        |     let given = pair(i32, 9, 4)
+        |     let counted = pair(1, 2)
+        |     var items: [..]i32 = empty()
+        |
+        |     items.push(given)
+        |
+        |     let _ = biggest + counted
+        |
+        |     both + turned
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of leaving out a const argument" {
+    let source =
+        |"
+        | const pair = (const t: type, a: t, b: t): t \{
+        |     a
+        | \}
+        |
+        | const empty = (const t: type): [..]t \{
+        |     \{\}
+        | \}
+        |
+        | const repeat = (const count: int, text: string): string \{
+        |     text
+        | \}
+        |
+        | const f = () \{
+        |     let items = empty()
+        |     let _ = pair(1, "a")
+        |     let _ = pair(1)
+        |     let _ = repeat("a")
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "nothing in this call decides t, so it is given as an argument\n" +
+            "expected a string, found a number\n" +
+            "this function takes 3 arguments, but 1 was given\n" +
+            "nothing in this call decides count, so it is given as an argument\n"
     )?
 }
