@@ -3616,7 +3616,19 @@ const check_inferred_call (var self: checker) = (
         if (not is_const_parameter(home, parameter)) taken_parameters.push(parameter)
     }
 
-    for (argument in given) self.check_argument(argument, expectation.anything)
+    for (place in 0..given.len()) {
+        // A record literal where a `const` parameter's type goes has no type to take,
+        // and is a record of its own fields.
+        if (takes_const_type(home, parameters, taken_parameters[place])) {
+            if (some(made) = self.check_inline_record(given[place])) {
+                self.node_types[given[place]] = made
+
+                continue
+            }
+        }
+
+        self.check_argument(given[place], expectation.anything)
+    }
 
     // Types that are decided come first, then where the result goes, then numbers
     // written, as what they default to.
@@ -3701,6 +3713,105 @@ const check_inferred_call (var self: checker) = (
     self.check_markers(callee, given)
 
     function.result
+}
+
+/** Whether a parameter's written type is just the name of a `const` parameter of its function. */
+const takes_const_type = (home: tree.t, parameters: []node_id, parameter: node_id): bool {
+    let annotation = match (home.nodes[parameter]) {
+        parameter(shape) => shape.declared_type or return false,
+        else => return false
+    }
+
+    let path = match (home.nodes[annotation]) {
+        named_type(found) => found,
+        else => return false
+    }
+
+    if (path.names != 1) return false
+
+    let text = home.token_text(path.first)
+
+    for (other in parameters) {
+        let is_named = match (home.nodes[other]) {
+            parameter(shape) => home.token_text(shape.name) == text,
+            else => false
+        }
+
+        if (is_named and is_const_parameter(home, other)) return true
+    }
+
+    false
+}
+
+/**
+ * Checks an argument that is a record literal with no type written, where the type
+ * of a `const` parameter goes, and gives its type: a record written inline, made of
+ * its fields in the order they are written, each of the type its value has, a
+ * number written as what it defaults to. An argument that is not such a literal is
+ * left alone.
+ */
+const check_inline_record (var self: checker) = (argument: node_id): ?type_id {
+    let value = match (self.tree.nodes[argument]) {
+        argument(shape) => if (shape.mode == none) shape.value else return none,
+        else => argument
+    }
+
+    let items = match (self.tree.nodes[value]) {
+        data_literal(parts) => if (parts.prefix == none) self.tree.children(parts.items) else return none,
+        else => return none
+    }
+
+    if (not self.names_a_field(items)) return none
+
+    var fields: [..]types.field = {}
+
+    for (one in items) {
+        let parts = match (self.tree.nodes[one]) {
+            item(found) => found,
+            else => continue
+        }
+
+        let found_type = self.check(parts.value, expectation.anything)
+        let field_type = self.settled(found_type)
+
+        self.unify(found_type, field_type)
+        self.node_types[one] = field_type
+
+        let literal = match (self.item_name(parts.name, parts.value)) {
+            some(found) => found,
+            none => {
+                self.fail_with_help(one, "a record literal names each field", "write name = value")
+
+                continue
+            }
+        }
+
+        let text = self.text_of(literal)
+        let name = self.store.names.intern(text)
+        var is_repeated = false
+
+        for (earlier in fields) {
+            if (earlier.name == name) {
+                is_repeated = true
+            }
+        }
+
+        if (is_repeated) {
+            self.fail(one, "the field {text} is given twice")
+
+            continue
+        }
+
+        fields.push({name, field_type, is_private = false, initial = none, home = self.current})
+    }
+
+    let made = self.store.inline_record(fields)
+
+    // The literal was not checked through `check`, which notes both of these.
+    self.node_types[value] = made
+    self.found_types[value] = made
+
+    some(made)
 }
 
 /**
@@ -9912,5 +10023,32 @@ test "the mistakes of leaving out a const argument" {
             "expected a string, found a number\n" +
             "this function takes 3 arguments, but 1 was given\n" +
             "nothing in this call decides count, so it is given as an argument\n"
+    )?
+}
+
+test "a record literal passed where a const parameter's type is inferred is a record of its own fields" {
+    let source =
+        |"
+        | const keep = (const t: type, value: t): t \{
+        |     value
+        | \}
+        |
+        | const f = (age: u8): u8 \{
+        |     let made = keep(\{dave = 35, george = age\})
+        |     let same: record \{ dave: int, george: u8 \} = made
+        |
+        |     same.george
+        | \}
+        |
+        | const g = () \{
+        |     let _ = keep(\{dave = 1, dave = 2\})
+        |     let p = \{x = 1\}
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "the field dave is given twice\n" +
+            "nothing says what type this record is\n"
     )?
 }
