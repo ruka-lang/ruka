@@ -2,6 +2,8 @@
 
 This page is the formal grammar of Ruka, written in a variant of Extended Backus–Naur Form. It pairs with the [reference](./reference.md): the reference describes semantics in prose, and this page pins down the surface syntax. It is the source of truth for Ruka's syntax.
 
+The productions are those of 0.3.0 and later. The 0.2.0 tool also takes the spellings before them, as the [reference](./reference.md) says: `@` for `$`, `"[" ".." "]"` for a dynamic array, `"[" "]"` for a view and, in front of a literal, for a fixed array whose length is inferred.
+
 ## Notation
 
 Each production has the form:
@@ -70,11 +72,11 @@ Reserved names, which are identifiers that cannot be declared:
 
 ### Prelude names
 
-Functions and values provided by the compiler are written with `@`. Prelude types are ordinary reserved names.
+Functions and values provided by the compiler are written with `$`. Prelude types are ordinary reserved names, or have their own syntax.
 
 ```ebnf
-prelude-name  ::=  "@" identifier
-                   -- no whitespace between "@" and the name
+prelude-name  ::=  "$" identifier
+                   -- no whitespace between "$" and the name
 ```
 
 ### Integer literals
@@ -242,7 +244,7 @@ Braces are a block or a data literal, decided by where they appear:
 
 ### Types
 
-Types are compile-time expressions; any compile-time expression yielding a `type` is valid in type position, including calls such as `list(int)` and `ref(point)`.
+Types are compile-time expressions; any compile-time expression yielding a `type` is valid in type position, including calls such as `list(int)` and `$uint(8)`. A type made from another type by the prelude has its own syntax, so a call in a type is always to a function a program or a package declares, or to a prelude function.
 
 ```ebnf
 type          ::=  type-and
@@ -257,12 +259,18 @@ type-prefix   ::=  "?" type-prefix
                    -- option
                |   "!" type-prefix
                    -- result with an inferred error type
-               |   "[" ".." "]" type-prefix
+               |   "&" type-prefix
+                   -- shared reference
+               |   "async" type-prefix
+                   -- task
+               |   "[" "]" type-prefix
                    -- dynamic array
                |   "[" expr "]" type-prefix
                    -- fixed array; expr is compile-time
-               |   "[" "]" type-prefix
+               |   "[" "&" "]" type-prefix
                    -- view
+               |   "[" ".." "]" type-prefix
+                   -- range
                |   type-primary
 
 type-primary  ::=  identifier ( "." identifier )*
@@ -270,7 +278,10 @@ type-primary  ::=  identifier ( "." identifier )*
                |   type-primary "(" arg-list? ")"
                    -- type-building call
                |   prelude-name "(" arg-list? ")"
-                   -- prelude type-building call: @uint(8)
+                   -- prelude type-building call: $uint(8)
+               |   type-primary "." identifier
+                   -- a type that the type a call gives declares:
+                   -- list(int).node; only after a call
                |   function-type
                |   record-type
                |   variant-type
@@ -404,7 +415,7 @@ primary       ::=  literal
                |   identifier
                |   "self"
                |   prelude-name
-                   -- usually called: @println("hi")
+                   -- usually called: $println("hi")
                |   type-prefix-lit
                |   data-lit
                |   function-expr
@@ -449,12 +460,13 @@ data-item     ::=  identifier "=" expr
                    -- array literal.
 
 type-prefix-lit
-              ::=  "[" ".." "]" type-prefix? data-lit
-                   -- [..]u8 {…}, [..] {…}
-               |   "[" expr? "]" type-prefix? data-lit
-                   -- [3]int {…}, [] {…}, []int {…}
-                   -- an empty "[]" prefix on a literal is a fixed array with
-                   -- inferred length
+              ::=  "[" "]" type-prefix? data-lit
+                   -- []u8 {…}, [] {…}: a dynamic array
+               |   "[" expr "]" type-prefix? data-lit
+                   -- [3]int {…}
+               |   "[" "_" "]" type-prefix? data-lit
+                   -- [_] {…}, [_]int {…}: a fixed array whose length is the
+                   -- number of items
 ```
 
 A record type prefix is a postfix `data-lit` on a type expression: `point {x = 1.0}`, `list(int) {…}`. Spaces may separate the prefix from its literal, but the `{` must be on the same line: a `{` on a new line starts a new statement.
@@ -477,7 +489,8 @@ param-qual    ::=  "local" | "var" | "move" | "const"
 if-expr       ::=  "const"? "if" "(" condition ")" branch else-clause?
 else-clause   ::=  "else" ( if-expr | branch )
                    -- the branches of one chain may mix blocks and single
-                   -- expressions
+                   -- expressions; a "const" before the first "if" covers
+                   -- every condition of the chain
 
 condition     ::=  expr
                |   pattern "=" expr

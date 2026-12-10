@@ -38,24 +38,25 @@ Released on 2026-12-08. The tool builds itself from a seed, the basic language s
 
 The rest of the language is built on this, so it comes first. The reference's [Compile-time evaluation](./reference.md#compile-time-evaluation) section, all of it:
 
-- **A compile-time interpreter**, which runs the linear form, as the toolchain plans. A `const` initialiser runs any code it reaches, with a step limit, and may read files of its package with `@read_file`, `@list_dir` and `@embed`.
+- **A compile-time interpreter**, which runs the linear form, as the toolchain plans. A `const` initialiser runs any code it reaches, with a step limit, and may read files of its package with `$read_file`, `$list_dir` and `$embed`.
 - **Generics.** A `const` parameter makes a function generic, and is inferred where its use decides it. Each distinct set of compile-time arguments is compiled once, and calls are cached by their arguments.
-- **Building types.** A function that returns `type` declares a type and its methods. `ref` and `range` become such functions, and a shared reference is made with `@ref(value)`. `task` follows with asynchronous code.
+- **Building types.** A function that returns `type` declares a type and its methods. A shared reference is made with `$ref(value)`.
 - **`const if` and `const for`.**
-- **Reflection:** `@type_of`, `@type_info`, `@type` and `@field`.
-- **`@error`** for compile errors from compile-time code, with the errors that help that the toolchain's goals ask for.
-- **`@target()`**, which the next milestone needs.
+- **Reflection:** `$type_of`, `$type_info`, `$type` and `$field`.
+- **`$error`** for compile errors from compile-time code, with the errors that help that the toolchain's goals ask for.
+- **`$target()`**, which the next milestone needs.
 - **`std.map` and `std.set`.**
+- **The new spellings,** beside the old ones: `$` for the prelude, `&T` for a shared reference, `async T` for a task, `[&]T` for a view and `[_]` for a fixed array whose length is inferred.
 
 After the release and the seed's raise, the tables the compiler writes by hand for one key and value type become `std.map`, and `std.json` keeps its objects in one.
 
 ### 0.3.0: the x86-64 Linux target
 
-A second target, while the backend is still small, so that the collector and tasks are built for both from the start.
+A second target, while the backend is still small, so that the collector and tasks are built for both from the start. It opens by finishing the change of spellings 0.2.0 began: once 0.2.0 is the seed, the tool's source, `std` and the tests are converted, and then `@` is no longer taken, `[]T` is a dynamic array and `[..]T` a range.
 
 - **An x86-64 emitter** beside the aarch64 one, from the same linear form.
 - **An ELF writer** beside the Mach-O one.
-- **A Linux layer** under `std.host` and the runtime, picked with `const if` on `@target()`, so that code above them does not know which system it is on.
+- **A Linux layer** under `std.host` and the runtime, picked with `const if` on `$target()`, so that code above them does not know which system it is on.
 - **Building for either target from either machine:** `ruka build --target`. How a program reaches the system on Linux, through C's library or by system calls alone, is settled in the milestone's plan.
 - **Releases for both targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on both. The first Linux toolchain is built by the macOS one for Linux, since there is no Linux seed before it.
 
@@ -72,8 +73,8 @@ The [memory model](./reference.md#memory-model) as the reference has it.
 
 The reference's [Interfaces](./reference.md#interfaces) section, and what is built on it.
 
-- **Interfaces** and `@satisfies`, used statically and dynamically.
-- **The prelude's interfaces,** the operator interfaces among them, and `castable` behind `@cast`.
+- **Interfaces** and `$satisfies`, used statically and dynamically.
+- **The prelude's interfaces,** the operator interfaces among them, and `castable` behind `$cast`.
 - **Derived methods.**
 - **Iteration:** `for` over any type that can be iterated.
 - **Comprehensions.**
@@ -102,7 +103,7 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release.
 
 - **The language:** a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, and comparing records and variants in every place.
-- **The prelude:** the methods of floats and the remaining methods of its types, and `@fill` of an array that grows.
+- **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 
