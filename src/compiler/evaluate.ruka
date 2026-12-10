@@ -20,6 +20,7 @@ const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
 const names = @import("names.ruka")
 const lower = @import("lower.ruka")
+const compile_time_files = @import("compile_time_files.ruka")
 const parse = @import("parse.ruka")
 const types = @import("types.ruka")
 
@@ -1696,12 +1697,44 @@ const runs_in_place (var self: machine) = (
         return true
     }
 
+    // `@error`: the run stops, with the message as what went wrong.
+    if (name == "compile_error" and arguments.len() == 1) {
+        self.fail(self.read_text(running, arguments[0]))
+
+        return true
+    }
+
     let kept = match (target) {
         some(found) => found,
         none => return false
     }
 
     let place = running.places[kept]
+
+    // `@read_file`, `@list_dir` and `@embed`, told the file they are in and the
+    // folder compile-time code may read below.
+    if ((name == "read_file" or name == "list_dir" or name == "embed") and arguments.len() == 3) {
+        let path = self.read_text(running, arguments[0])
+        let reader = self.read_text(running, arguments[1])
+        let boundary = self.read_text(running, arguments[2])
+
+        let read = match (name) {
+            "embed" => compile_time_files.embed(boundary, reader, path),
+            "read_file" => compile_time_files.read_file(boundary, reader, path),
+            else => compile_time_files.list_dir(boundary, reader, path)
+        }
+
+        match (read) {
+            worked_out(found) => {
+                let made = encode(self.program.types, self.type_of(running, kept), found)
+
+                self.load_data(running, kept, {bytes = made.bytes, pointers = made.pointers})
+            },
+            failed(message) => self.fail(message)
+        }
+
+        return true
+    }
 
     if (name == "fill" and arguments.len() == 1) {
         match (self.program.types.kind_of(self.type_of(running, kept))) {

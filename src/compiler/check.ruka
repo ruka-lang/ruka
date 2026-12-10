@@ -27,6 +27,7 @@ const position = @import("position.ruka")
 const evaluate = @import("evaluate.ruka")
 const lower = @import("lower.ruka")
 const load = @import("load.ruka")
+const compile_time_files = @import("compile_time_files.ruka")
 const names = @import("names.ruka")
 const parse = @import("parse.ruka")
 const token = @import("token.ruka")
@@ -119,6 +120,12 @@ const declaration = record {
      */
     is_built_member: bool = false,
     /**
+     * Whether the function may reach `@error` in code no `const if` or `const for`
+     * kept, itself or through a function it calls, so that it runs only while the
+     * program is built and is not built into the program.
+     */
+    runs_when_built: bool = false,
+    /**
      * For a name taken out of a file that is a function with a `const` parameter,
      * as `count_as` is in `const \{count_as\} = @import("counter.ruka")`: that function.
      */
@@ -167,6 +174,12 @@ const compile_time_choice = record {
 const named_field = record {
     node: node_id,
     name: string
+}
+
+/** What a prelude function that reads a file gave when the program was built, by its node. */
+const worked_value = record {
+    node: node_id,
+    value: evaluate.value
 }
 
 /** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
@@ -237,6 +250,8 @@ const pending_literal = record {
 const t = record {
     file: file_id,
     path: string,
+    /** The folder compile-time code of the program may read below. */
+    boundary: string = "",
     tree: tree.t,
     /**
      * The types of every file checked with this one, with the names of their
@@ -266,6 +281,8 @@ const t = record {
     chosen: [..]compile_time_choice = {},
     /** The name each `@field` of the file reads, by its node. */
     named_fields: [..]named_field = {},
+    /** What each `@read_file`, `@list_dir` and `@embed` of the file gave, by its node. */
+    worked_out: [..]worked_value = {},
     errors: [..]error.t
 }
 
@@ -287,6 +304,7 @@ const unit = record {
     items: [..]node_id = {},
     chosen: [..]compile_time_choice = {},
     named_fields: [..]named_field = {},
+    worked_out: [..]worked_value = {},
     errors: [..]error.t
 }
 
@@ -343,9 +361,14 @@ const checker = record {
     loop_depth: int,
     /** The `loop_depth` inside the body of the innermost `const for`, or -1 outside one. */
     compile_time_loop_at: int = -1,
+    /** How many branches of a `const if`, or bodies of a `const for`, are being checked. */
+    kept_depth: int = 0,
+    /** The function at the top of a file whose body is being checked. */
+    checking: ?declaration_id = none,
     /** What each `const if` and `const for` of the file being checked was worked out to. */
     chosen: [..]compile_time_choice = {},
     named_fields: [..]named_field = {},
+    worked_out: [..]worked_value = {},
     /**
      * Whether what is being checked is deferred code, outside any function written
      * in it. The loops counted are then only those of the deferred code.
@@ -377,6 +400,12 @@ const checker = record {
     is_runtime_checked: bool = false,
     /** The variant `@type_info` gives, made the first time it is needed. */
     reflection: ?reflection_types = none,
+    /** The types `@target` and `@location` give, made the first time they are needed. */
+    platform: ?platform_types = none,
+    /** Why a file cannot be read, as the prelude's `file_error`, made the first time it is needed. */
+    file_error: ?type_id = none,
+    /** The folder compile-time code may read below: that of the program's start file, until packages. */
+    boundary: string = "",
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: [..]instance = {},
     /** The calls that made the instances being checked, the latest last. */
@@ -391,12 +420,25 @@ const file = (parsed: tree.t): t {
 
 /**
  * Checks the files of a program together, and gives what was found for each, in the
- * order they were given.
+ * order they were given. Compile-time code may read files below the folder of the
+ * first, which the program starts in.
  */
 const program = (files: []load.source_file): [..]t {
     if (files.len() == 0) return {}
 
+    program_within(files, load.folder_of(files[0].path))
+}
+
+/**
+ * Checks the files of a program together, as `program` does, where compile-time code
+ * may read files below the folder `boundary`, as the tests of a folder may below it.
+ */
+const program_within = (files: []load.source_file, boundary: string): [..]t {
+    if (files.len() == 0) return {}
+
     var state = new_checker(files)
+
+    state.boundary = boundary
 
     for (place in 0..files.len()) {
         state.enter(@cast(place))
@@ -441,6 +483,7 @@ const enter (var self: checker) = (id: file_id) {
     self.unattached = found.unattached
     self.chosen = found.chosen
     self.named_fields = found.named_fields
+    self.worked_out = found.worked_out
     self.errors = found.errors
 }
 
@@ -498,6 +541,7 @@ const new_checker = (files: []load.source_file): checker {
         unattached = first.unattached,
         chosen = first.chosen,
         named_fields = first.named_fields,
+        worked_out = first.worked_out,
         self_type = none,
         self_is_mutable = false,
         loop_depth = 0,
@@ -532,6 +576,7 @@ const finish (var self: checker) = (): [..]t {
         checked.push({
             file = @cast(place),
             path = found.path,
+            boundary = self.boundary,
             tree = found.tree,
             types = self.store,
             node_types,
@@ -542,6 +587,7 @@ const finish (var self: checker) = (): [..]t {
             captures = self.captures,
             chosen = found.chosen,
             named_fields = found.named_fields,
+            worked_out = found.worked_out,
             errors = found.errors
         })
     }
@@ -758,8 +804,11 @@ const check_compile_if (var self: checker) = (id: node_id, first: node_id, wante
         some(branch) => {
             branches.push(branch)
 
+            self.kept_depth = self.kept_depth + 1
+
             let made = self.check(branch, if (parts_otherwise_of(self.tree, first)) wanted else expectation.discarded)
 
+            self.kept_depth = self.kept_depth - 1
             self.leave(taken_depth)
 
             made
@@ -850,7 +899,9 @@ const check_compile_for (var self: checker) = (
 
         self.loop_depth = self.loop_depth + 1
         self.compile_time_loop_at = self.loop_depth
+        self.kept_depth = self.kept_depth + 1
         self.check(copied, expectation.discarded)
+        self.kept_depth = self.kept_depth - 1
         self.loop_depth = self.loop_depth - 1
         self.compile_time_loop_at = outer_at
 
@@ -1192,7 +1243,18 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
                 else => return none
             }
 
-            if (self.text_of(literal) != "@type_info") return none
+            let text = self.text_of(literal)
+
+            if (text == "@target") return some(evaluate.encode(self.store, self.platform_types_of().target, target_known()))
+
+            if (text == "@location") {
+                let place: int = @cast(self.tree.spans[id].start)
+                let found = location_known(self.units[self.current].path, self.tree.source, place)
+
+                return some(evaluate.encode(self.store, self.platform_types_of().location, found))
+            }
+
+            if (text != "@type_info") return none
 
             let given = self.tree.children(parts.arguments)
 
@@ -1221,6 +1283,88 @@ const reflection_types = record {
     declaration_info: type_id
 }
 
+/** The types of the prelude that say what a program is built for, and where code is written. */
+const platform_types = record {
+    os: type_id,
+    arch: type_id,
+    target: type_id,
+    location: type_id
+}
+
+/**
+ * The types `@target` and `@location` give, made the first time they are needed:
+ *
+ *     const os = variant \{ macos, linux \}
+ *     const arch = variant \{ aarch64, x86_64 \}
+ *
+ * `@target()` gives `record \{ os: os, arch: arch \}`, and `@location()` gives
+ * `record \{ file: string, line: u32 \}`.
+ */
+const platform_types_of (var self: checker) = (): platform_types {
+    if (some(made) = self.platform) return made
+
+    let os = self.store.new_variant(self.store.names.intern("os"))
+
+    self.store.set_tags(os, {
+        {name = self.store.names.intern("macos"), payload = types.void_type},
+        {name = self.store.names.intern("linux"), payload = types.void_type}
+    }, none)
+
+    let arch = self.store.new_variant(self.store.names.intern("arch"))
+
+    self.store.set_tags(arch, {
+        {name = self.store.names.intern("aarch64"), payload = types.void_type},
+        {name = self.store.names.intern("x86_64"), payload = types.void_type}
+    }, none)
+
+    let target = self.store.inline_record({self.prelude_field("os", os), self.prelude_field("arch", arch)})
+
+    let location = self.store.inline_record({
+        self.prelude_field("file", types.string_type),
+        self.prelude_field("line", self.store.integer(32, false))
+    })
+
+    let found: platform_types = {os, arch, target, location}
+
+    self.platform = some(found)
+
+    found
+}
+
+/**
+ * Why a file cannot be read, as `@read_file` and `@list_dir` say:
+ * `variant \{ not_found, permission_denied, is_directory, other: string \}`.
+ */
+const file_error_type (var self: checker) = (): type_id {
+    if (some(made) = self.file_error) return made
+
+    let made = self.store.new_variant(self.store.names.intern("file_error"))
+
+    self.store.set_tags(made, {
+        {name = self.store.names.intern("not_found"), payload = types.void_type},
+        {name = self.store.names.intern("permission_denied"), payload = types.void_type},
+        {name = self.store.names.intern("is_directory"), payload = types.void_type},
+        {name = self.store.names.intern("other"), payload = types.string_type}
+    }, none)
+
+    self.file_error = some(made)
+
+    made
+}
+
+/** What `@target()` gives, as its parts: the program is built only for macOS on aarch64 yet. */
+const target_known = (): evaluate.known {
+    evaluate.known.parts({evaluate.known.tagged({tag = 0, payload = none}), evaluate.known.tagged({tag = 0, payload = none})})
+}
+
+/** What `@location()` gives, as its parts, where it is written at `start` in the file at `path`. */
+const location_known = (path: string, source: string, start: int): evaluate.known {
+    evaluate.known.parts({
+        evaluate.known.text(lower.shown_path(path)),
+        evaluate.known.whole(@cast(lower.line_of(source, start)))
+    })
+}
+
 /** The variant `@type_info` gives. */
 const type_info_type (var self: checker) = (): type_id {
     self.reflection_types_of().type_info
@@ -1231,6 +1375,9 @@ const prelude_type (var self: checker) = (text: string): ?type_id {
     if (some(found) = self.store.prelude(text)) return some(found)
 
     match (text) {
+        "os" => some(self.platform_types_of().os),
+        "file_error" => some(self.file_error_type()),
+        "arch" => some(self.platform_types_of().arch),
         "type_info" => some(self.reflection_types_of().type_info),
         "field_info" => some(self.reflection_types_of().field_info),
         "tag_info" => some(self.reflection_types_of().tag_info),
@@ -1713,8 +1860,19 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
                 return none
             }
 
-            let left_type = self.resolve(self.check(parts.left, expectation.anything))
-            let right_type = self.resolve(self.check(parts.right, expectation.anything))
+            var left_type = types.unknown_type
+            var right_type = types.unknown_type
+
+            // A bare tag takes the type of the other side, as in `@target().os == linux`.
+            if (self.may_be_bare_tag(parts.left) or self.may_be_bare_tag(parts.right)) {
+                let compared = self.check_compared(parts.left, parts.right)
+
+                left_type = self.resolve(compared.left)
+                right_type = self.resolve(compared.right)
+            } else {
+                left_type = self.resolve(self.check(parts.left, expectation.anything))
+                right_type = self.resolve(self.check(parts.right, expectation.anything))
+            }
 
             self.node_types[id] = types.bool_type
             self.found_types[id] = types.bool_type
@@ -2765,7 +2923,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
             for (parameter in written) {
                 if (not is_const_parameter(self.tree, parameter)) {
-                    self.fail(parameter, "a function that gives a type takes only const parameters")
+                    self.fail(parameter, "a function that gives a type takes only const parameters, or none")
                 }
             }
         }
@@ -2780,7 +2938,15 @@ const check_declaration (var self: checker) = (id: declaration_id) {
         }
 
         self.unify(declared, known)
+
+        let outer_checking = self.checking
+        let outer_kept = self.kept_depth
+
+        self.checking = some(id)
+        self.kept_depth = 0
         self.check_body(parts.value, signature)
+        self.checking = outer_checking
+        self.kept_depth = outer_kept
         self.node_types[parts.value] = signature
     } else if (self.may_refer_to_itself(id)) {
         // A record or a variant that is declared has the declaration's name. Its
@@ -3029,6 +3195,7 @@ const checked_so_far (self: checker) = (): [..]t {
         checked.push({
             file = @cast(place),
             path = found.path,
+            boundary = self.boundary,
             tree = found.tree,
             types = self.store,
             node_types = found.node_types,
@@ -3039,6 +3206,7 @@ const checked_so_far (self: checker) = (): [..]t {
             captures = self.captures,
             chosen = found.chosen,
             named_fields = found.named_fields,
+            worked_out = found.worked_out,
             errors = found.errors
         })
     }
@@ -3956,22 +4124,36 @@ const check_call (var self: checker) = (
 
     let callee_type = self.resolve(self.check(callee, expectation.anything))
 
-    let parts = match (self.store.kind_of(callee_type)) {
-        function(found) => found,
-        type_kind.equality_check => return self.check_equality(id, given),
-        raw_member(which) => return self.check_raw_call(id, which, arguments, wanted),
-        pointer_cast(from) => return self.check_pointer_cast(id, given),
-        truncation(from) => return self.check_truncation(id, given),
+    match (self.store.kind_of(callee_type)) {
+        function(found) => self.type_given(id, self.check_function_call(id, callee, callee_type, given, trailing)),
+        type_kind.equality_check => self.check_equality(id, given),
+        raw_member(which) => self.check_raw_call(id, which, arguments, wanted),
+        pointer_cast(from) => self.check_pointer_cast(id, given),
+        truncation(from) => self.check_truncation(id, given),
         type_kind.unknown => {
             for (argument in given) self.check_argument(argument, expectation.anything)
 
-            return types.unknown_type
+            types.unknown_type
         },
         else => {
             self.fail(callee, "{self.describe(callee_type)} cannot be called")
 
-            return types.unknown_type
+            types.unknown_type
         }
+    }
+}
+
+/** Checks a call of a function of type `callee_type`, and gives the type of what it gives. */
+const check_function_call (var self: checker) = (
+    id: node_id,
+    callee: node_id,
+    callee_type: type_id,
+    given: []node_id,
+    trailing: ?node_id
+): type_id {
+    let parts = match (self.store.kind_of(callee_type)) {
+        function(found) => found,
+        else => return types.unknown_type
     }
 
     let parameters = self.store.parameters_of(parts.parameters)
@@ -4009,7 +4191,140 @@ const check_call (var self: checker) = (
 
     self.check_markers(callee, given)
 
+    // A function that calls one that may reach `@error`, outside what a `const if`
+    // or a `const for` keeps, may reach it too.
+    if (some(found) = self.references[callee]) {
+        if (self.declarations[found].runs_when_built) self.mark_runs_when_built()
+    }
+
     parts.result
+}
+
+/**
+ * Checks `@error(message)`. Where a `const if` or a `const for` keeps it, it is an
+ * error now; anywhere else it is one when a run reaches it, and the function it is
+ * in runs only while the program is built.
+ */
+const check_error (var self: checker) = (id: node_id, given: []node_id): type_id {
+    let value = self.one_value(id, "@error", given) or return types.never_type
+    let errors_before = self.errors.len()
+
+    self.check(value, expectation.exactly(types.string_type))
+
+    if (self.errors.len() > errors_before) return types.never_type
+
+    if (self.kept_depth == 0) {
+        self.mark_runs_when_built()
+
+        return types.never_type
+    }
+
+    let known = match (self.known_value_of(value)) {
+        some(found) => some(found),
+        none => self.run_value(value, types.string_type)
+    }
+
+    match (known) {
+        some(found) => self.fail(id, evaluate.text_of_value(found)),
+        none => {
+            if (self.errors.len() == errors_before) {
+                self.fail(value, "the message given to @error must be known when the program is built")
+            }
+        }
+    }
+
+    types.never_type
+}
+
+/**
+ * Checks `@read_file`, `@list_dir` or `@embed` of a path. A path known now is read
+ * now, and what it gives is kept for Lower; a function with one that is not known
+ * runs only while the program is built, and reads it as it runs.
+ */
+const check_file_read (var self: checker) = (id: node_id, name: string, given: []node_id): type_id {
+    let made = match (name) {
+        "@embed" => types.string_type,
+        "@read_file" => self.store.add(type_kind.result({value = types.string_type, error = self.file_error_type()})),
+        else => {
+            let names = self.store.add(type_kind.dynamic_array(types.string_type))
+
+            self.store.add(type_kind.result({value = names, error = self.file_error_type()}))
+        }
+    }
+
+    let value = self.one_value(id, name, given) or return made
+    let errors_before = self.errors.len()
+
+    self.check(value, expectation.exactly(types.string_type))
+
+    if (self.errors.len() > errors_before) return made
+
+    let known = match (self.known_value_of(value)) {
+        some(found) => some(found),
+        none => self.run_value(value, types.string_type)
+    }
+
+    let path = match (known) {
+        some(found) => evaluate.text_of_value(found),
+        none => {
+            if (self.errors.len() > errors_before) return made
+
+            if (self.kept_depth > 0) {
+                self.fail(value, "the path given to {name} must be known when the program is built")
+            } else {
+                self.mark_runs_when_built()
+            }
+
+            return made
+        }
+    }
+
+    let reader = self.units[self.current].path
+
+    let read = match (name) {
+        "@embed" => compile_time_files.embed(self.boundary, reader, path),
+        "@read_file" => compile_time_files.read_file(self.boundary, reader, path),
+        else => compile_time_files.list_dir(self.boundary, reader, path)
+    }
+
+    match (read) {
+        worked_out(found) => self.worked_out.push({node = id, value = evaluate.encode(self.store, made, found)}),
+        failed(message) => self.fail(id, message)
+    }
+
+    made
+}
+
+/**
+ * Marks the function being checked as one that runs only while the program is built.
+ * `main` is where the running program starts, so it is never marked: what it calls
+ * that may reach `@error` is reported instead.
+ */
+const mark_runs_when_built (var self: checker) = () {
+    if (self.kept_depth > 0) return
+
+    if (some(found) = self.checking) {
+        if (self.store.names.text(self.declarations[found].name) == "main") return
+
+        self.declarations[found].runs_when_built = true
+    }
+}
+
+/**
+ * The type of a call that gives `result`. A call that gives a type is run where it
+ * is, when what it is given is known, and is then the type it gives; it is left a
+ * value of type `type` where it is not, as in a function run while the program is built.
+ */
+const type_given (var self: checker) = (id: node_id, result: type_id): type_id {
+    if (self.resolve(result) != types.type_type) return result
+
+    self.node_types[id] = types.type_type
+    self.found_types[id] = types.type_type
+
+    let found = self.run_value(id, types.type_type) or return types.type_type
+    let number = evaluate.word_of_value(self.store, found)
+
+    self.store.add(type_kind.meta(@cast(number)))
 }
 
 /**
@@ -4233,6 +4548,23 @@ const check_prelude_call (var self: checker) = (
     }
 
     if (name == "@type") return self.store.add(type_kind.meta(self.check_type_from_info(id, given)))
+    if (name == "@error") return self.check_error(id, given)
+
+    if (name == "@read_file" or name == "@list_dir" or name == "@embed") {
+        return self.check_file_read(id, name, given)
+    }
+
+    if (name == "@target" or name == "@location") {
+        if (given.len() > 0) {
+            let were = if (given.len() == 1) "was" else "were"
+
+            self.fail(id, "{name} takes nothing, but {given.len()} {were} given")
+        }
+
+        let made = self.platform_types_of()
+
+        return if (name == "@target") made.target else made.location
+    }
     if (name == "@fill") return self.check_fill(id, given, wanted)
     if (name == "@import") return self.check_import(id, arguments)
     if (name == "@size_of" or name == "@align_of") return self.check_size(id, name, given)
@@ -4485,6 +4817,14 @@ const whole_in = (found: evaluate.known): i64 {
     match (found) {
         whole(number) => number,
         else => 0
+    }
+}
+
+/** Whether a type is that of a function. */
+const is_function_type (self: checker) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        function(parts) => true,
+        else => false
     }
 }
 
@@ -4923,13 +5263,23 @@ const generic_literal (self: checker) = (found: declaration_id): ?node_id {
         else => return none
     }
 
-    if (gives_type(home, value)) return some(value)
+    let flags = const_parameters(home, value)
+    var any_const = false
+    var all_const = true
 
-    for (flag in const_parameters(home, value)) {
-        if (flag) return some(value)
+    for (flag in flags) {
+        if (flag) {
+            any_const = true
+        } else {
+            all_const = false
+        }
     }
 
-    none
+    // One that gives a type from what it is given as it runs is an ordinary
+    // function, run where it is called; a type builder takes only `const` parameters.
+    if (gives_type(home, value) and all_const) return some(value)
+
+    if (any_const) some(value) else none
 }
 
 /** Whether a function literal's result is written `type`, so that it builds a type. */
@@ -6302,7 +6652,26 @@ const built_type (var self: checker) = (
     }
 
     let found = match (self.tree.nodes[callee]) {
-        named_type(path) => self.named_value(callee, path.first, path.names),
+        named_type(path) => {
+            let callee_type = self.resolve(self.named_value(callee, path.first, path.names))
+
+            if (self.is_function_type(callee_type)) {
+                let given = self.tree.children(arguments)
+                let made = self.type_given(id, self.check_function_call(id, callee, callee_type, given, none))
+
+                return match (self.store.kind_of(self.resolve(made))) {
+                    meta(inner) => inner,
+                    type_kind.unknown => types.unknown_type,
+                    else => {
+                        self.fail(id, "{self.text_of(path.first)} does not give a type, so it cannot be written where a type goes")
+
+                        types.unknown_type
+                    }
+                }
+            }
+
+            callee_type
+        },
         prelude_name(literal) => {
             let text = self.text_of(literal)
 
@@ -10396,10 +10765,11 @@ private messages_of = (checked: t): string {
 }
 
 /**
- * The part of the runtime that makes an array that grows, standing in for the whole
- * of it where compile-time code a test checks makes one, which is cheaper to check.
+ * The parts of the runtime that make an array that grows and join two strings,
+ * standing in for the whole of it where compile-time code a test checks does, which
+ * is cheaper to check.
  */
-private array_runtime =
+private small_runtime =
     |"
     | const raw = @import("raw")
     |
@@ -10414,6 +10784,16 @@ private array_runtime =
     |
     | const allocate = (size: uint): raw.ptr(u8) \{
     |     system_allocate(size) or @panic("the program is out of memory")
+    | \}
+    |
+    | const join = (left: string, right: string): string \{
+    |     let total = left.len() + right.len()
+    |     let block = allocate(@cast(total))
+    |
+    |     let _ = system_copy(block, raw.bytes(left), @cast(left.len()))
+    |     let _ = system_copy(block.offset(left.len()), raw.bytes(right), @cast(right.len()))
+    |
+    |     raw.text(block, total)
     | \}
     |
     | const new_array = (): raw.ptr(array) \{
@@ -10453,9 +10833,9 @@ private array_runtime =
     | \}
     |"
 
-/** The messages of the errors of a file whose compile-time code makes arrays that grow. */
-private messages_with_arrays = (source: string): string {
-    let checked = check_sources({"main.ruka", source, "runtime:root.ruka", array_runtime})
+/** The messages of the errors of a file whose compile-time code makes arrays or joins strings. */
+private messages_with_runtime = (source: string): string {
+    let checked = check_sources({"main.ruka", source, "runtime:root.ruka", small_runtime})
 
     messages_of(checked[0]) + messages_of(checked[1])
 }
@@ -12106,7 +12486,7 @@ test "a function that gives a type builds one, named by its call" {
     std.check.equal(
         messages(source),
         "expected a twin_of(int), found a pair_of(int)\n" +
-            "a function that gives a type takes only const parameters\n"
+            "a function that gives a type takes only const parameters, or none\n"
     )?
 }
 
@@ -12419,7 +12799,7 @@ test "@type builds a record or a variant from a type_info" {
         | \}
         |"
 
-    std.check.equal(messages_with_arrays(source), "expected record \{left: int, right: string\}, found a pair\n")?
+    std.check.equal(messages_with_runtime(source), "expected record \{left: int, right: string\}, found a pair\n")?
 }
 
 test "the mistakes of @type" {
@@ -12457,11 +12837,162 @@ test "the mistakes of @type" {
         |"
 
     std.check.equal(
-        messages_with_arrays(source),
+        messages_with_runtime(source),
         "@type cannot build declarations, so the type_info's declarations must be empty\n" +
             "@type cannot build a default, so the has_default of x must be false\n" +
             "x is listed twice\n" +
             "the tag a has a number, but the variant has no backing type\n" +
             "expected a type_info, found a number\n"
+    )?
+}
+
+test "a function that gives a type is run where it is called, and its call is that type" {
+    let source =
+        |"
+        | const describe = (value: type): type \{
+        |     value
+        | \}
+        |
+        | const pick = (wide: bool): type \{
+        |     if (wide) i64 else i32
+        | \}
+        |
+        | const wider = (value: type): type \{
+        |     describe(value)
+        | \}
+        |
+        | const double = (number: int): int \{
+        |     number * 2
+        | \}
+        |
+        | const f = (): int \{
+        |     let first: describe(int) = 3
+        |     let second: pick(true) = 4
+        |     let third: wider(pick(false)) = 5
+        |
+        |     const small = pick(false)
+        |
+        |     let fourth: small = third
+        |     let bad: double(2) = 1
+        |
+        |     let size: uint = @size_of(pick(true)) + @size_of(small)
+        |
+        |     first
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "double does not give a type, so it cannot be written where a type goes\n"
+    )?
+}
+
+test "@error reports where a const if keeps it, and where a run reaches it" {
+    let source =
+        |"
+        | const sum_of = (const t: type, value: t): int \{
+        |     const if (record_info(info) = @type_info(t)) \{
+        |         0
+        |     \} else \{
+        |         @error("sum_of takes a record, not \{t\}")
+        |     \}
+        | \}
+        |
+        | const checked = (number: int): int \{
+        |     if (number < 0) @error("checked takes no negative number") else number
+        | \}
+        |
+        | const twice_checked = (number: int): int \{
+        |     checked(number) * 2
+        | \}
+        |
+        | const fine = twice_checked(4)
+        | const negative = checked(-1)
+        | const deeper = twice_checked(-2)
+        |
+        | const f = (): int \{
+        |     sum_of(\{x = 1\}) + sum_of(true)
+        | \}
+        |
+        | const g = (): int \{
+        |     const if (fine == 8) \{
+        |         @error(3)
+        |     \}
+        |
+        |     0
+        | \}
+        |"
+
+    std.check.equal(
+        messages_with_runtime(source),
+        "checked takes no negative number\n" +
+            "checked takes no negative number\n" +
+            "sum_of takes a record, not bool\n" +
+            "expected a string, found a number\n"
+    )?
+}
+
+test "@target gives what the program is built for, and @location where it is written" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     const if (@target().os == macos and @target().arch == aarch64) \{
+        |         0
+        |     \} else \{
+        |         @error("only macos on aarch64")
+        |     \}
+        | \}
+        |
+        | const g = (): u32 \{
+        |     let place = @location()
+        |     let file: string = place.file
+        |     let system: os = @target().os
+        |
+        |     const if (@target().os == linux) \{
+        |         @error("never linux")
+        |     \}
+        |
+        |     place.line
+        | \}
+        |
+        | const h = () \{
+        |     let wrong = @location(1)
+        |     let also = @target(2, 3)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "@location takes nothing, but 1 was given\n" +
+            "@target takes nothing, but 2 were given\n"
+    )?
+}
+
+test "@read_file, @list_dir and @embed read below the folder of the program's start file" {
+    let source =
+        |"
+        | const load = (name: string): string!file_error \{
+        |     @read_file(name)
+        | \}
+        |
+        | const loaded = load("../up.txt")
+        |
+        | const f = (): string \{
+        |     let note = @embed("../outside.txt")
+        |     let missing = @embed("no_such_file_for_ruka_tests.txt")
+        |     let wrong = @embed(3)
+        |     let listed: [..]string!file_error = @list_dir("no_such_folder_for_ruka_tests")
+        |     let read: string!file_error = @read_file("no_such_file_for_ruka_tests.txt")
+        |
+        |     note
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "../up.txt is outside the folder of the program, which is all compile-time code may read\n" +
+            "../outside.txt is outside the folder of the program, which is all compile-time code may read\n" +
+            "no_such_file_for_ruka_tests.txt cannot be embedded: there is no file there\n" +
+            "expected a string, found a number\n"
     )?
 }

@@ -142,6 +142,8 @@ const lowerer = record {
     chosen: [..]check.compile_time_choice = {},
     /** The name each `@field` of the file being lowered reads. */
     named_fields: [..]check.named_field = {},
+    /** What each `@read_file`, `@list_dir` and `@embed` of the file being lowered gave. */
+    worked_out: [..]check.worked_value = {},
     /** The function being built. */
     temporaries: [..]type_id,
     blocks: [..]linear.block,
@@ -760,6 +762,7 @@ const new_lowerer = (checked: []check.t): lowerer {
         references = first.references,
         chosen = first.chosen,
         named_fields = first.named_fields,
+        worked_out = first.worked_out,
         temporaries = {},
         blocks = {},
         self_holder = none,
@@ -787,6 +790,7 @@ const enter (var self: lowerer) = (id: u32) {
     self.references = found.references
     self.chosen = found.chosen
     self.named_fields = found.named_fields
+    self.worked_out = found.worked_out
 }
 
 /** Whether a declaration is one at the top of a file whose value is a function. */
@@ -798,8 +802,9 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     if (declared.is_generic or declared.builds != none) return false
     if (not declared.is_file_level and not declared.is_built_member) return false
 
-    // One that takes or gives a type is lowered only for a run, which may hold one.
+    // One that takes or gives a type, or may reach `@error`, is lowered only for a run.
     if (not self.is_for_runs and check.is_compile_time_only(self.store, declared.declared_type)) return false
+    if (not self.is_for_runs and declared.runs_when_built) return false
     if (declared.whole != none) return false
 
     let home = self.files[declared.file].tree
@@ -873,6 +878,18 @@ const not_handled (var self: lowerer) = (id: node_id): operand {
             length = place.end - place.start,
             help = none
         }
+    })
+
+    operand.nothing
+}
+
+/** Reports a mistake at a node. */
+const report (var self: lowerer) = (id: node_id, message: string): operand {
+    let place = self.tree.spans[id]
+
+    self.errors.push({
+        file = self.file,
+        found = {message, start = place.start, length = place.end - place.start, help = none}
     })
 
     operand.nothing
@@ -983,13 +1000,26 @@ const holds_nothing (self: lowerer) = (found: type_id): bool {
  * function written after the call is the last of them.
  */
 const lower_arguments (var self: lowerer) = (id: node_id, var given: [..]operand) {
-    let parts = match (self.tree.nodes[id]) {
-        call(found) => found,
+    var callee: node_id = 0
+    var arguments: node_range = {start = 0, length = 0}
+    var trailing: ?node_id = none
+
+    // A call written where a type goes has no function after it.
+    match (self.tree.nodes[id]) {
+        call(found) => {
+            callee = found.callee
+            arguments = found.arguments
+            trailing = found.trailing
+        },
+        call_type(found) => {
+            callee = found.callee
+            arguments = found.arguments
+        },
         else => return
     }
 
-    let skipped = self.compile_time_places(parts.callee, parts.arguments)
-    let written = self.tree.children(parts.arguments)
+    let skipped = self.compile_time_places(callee, arguments)
+    let written = self.tree.children(arguments)
 
     for (place in 0..written.len()) {
         let one = written[place]
@@ -1017,7 +1047,7 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: [..]operand
         }
     }
 
-    if (some(function) = parts.trailing) {
+    if (some(function) = trailing) {
         given.push(self.lower(function))
     }
 }
@@ -2003,6 +2033,8 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         unary(parts) => self.lower_unary(id, parts.operator, parts.operand),
         binary(parts) => self.lower_binary(id, parts.operator, parts.left, parts.right),
         call(parts) => self.lower_call(id, parts.callee, parts.arguments, parts.trailing),
+        // A call written where a type goes is run while the program is built, as any call is.
+        call_type(parts) => self.lower_call(id, parts.callee, parts.arguments, none),
         block(statements) => self.lower_block(id, statements),
         defer_statement(body) => {
             self.deferred.push({statement = id, body, is_error = false})
@@ -2075,6 +2107,16 @@ const lower_string (var self: lowerer) = (parts: node_range): operand {
                 self.text_value(tree.unescape(written, true))
             },
             else => {
+                // A type is shown by its name, which is known when the program is built.
+                match (self.store.kind_of(self.found_types[part])) {
+                    meta(inner) => {
+                        whole = some(self.joined(whole, self.text_value(self.store.print(inner))))
+
+                        continue
+                    },
+                    else => {}
+                }
+
                 let value = self.lower(part)
 
                 if (self.node_types[part] == types.string_type) value
@@ -2086,15 +2128,20 @@ const lower_string (var self: lowerer) = (parts: node_range): operand {
             }
         }
 
-        whole = match (whole) {
-            some(so_far) => some(self.call_runtime("join", {so_far, piece}, types.string_type)),
-            none => some(piece)
-        }
+        whole = some(self.joined(whole, piece))
     }
 
     match (whole) {
         some(found) => found,
         none => self.text_value("")
+    }
+}
+
+/** A string so far, if there is one yet, with `piece` after it. */
+const joined (var self: lowerer) = (so_far: ?operand, piece: operand): operand {
+    match (so_far) {
+        some(found) => self.call_runtime("join", {found, piece}, types.string_type),
+        none => piece
     }
 }
 
@@ -2297,6 +2344,54 @@ const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): op
         else => self.lower(given[0])
     }
 
+    self.leave(instruction.panic(message))
+
+    operand.nothing
+}
+
+/**
+ * Lowers `@read_file`, `@list_dir` or `@embed`: what the checker read when the
+ * program was built, or, in a run, a call the interpreter reads the file at, told
+ * the file it is written in and the folder compile-time code may read below.
+ */
+const lower_file_read (var self: lowerer) = (id: node_id, text: string, arguments: node_range): operand {
+    for (found in self.worked_out) {
+        if (found.node == id) return self.value_operand(id, found.value)
+    }
+
+    if (not self.is_for_runs) return self.not_handled(id)
+
+    let given = self.tree.children(arguments)
+
+    if (given.len() != 1) return self.not_handled(id)
+
+    let path = match (self.tree.nodes[given[0]]) {
+        argument(parts) => self.lower(parts.value),
+        else => self.lower(given[0])
+    }
+
+    let reader = self.text_value(self.files[self.file].path)
+    let boundary = self.text_value(self.files[0].boundary)
+
+    self.call_runtime(text[1..text.len()], {path, reader, boundary}, self.found_types[id])
+}
+
+/**
+ * Lowers `@error(message)`, which a run stops at with the message as its error. The
+ * program itself never holds one, as a function that may reach it is left out.
+ */
+const lower_error (var self: lowerer) = (id: node_id, arguments: node_range): operand {
+    let given = self.tree.children(arguments)
+
+    if (given.len() != 1) return self.not_handled(id)
+
+    let message = match (self.tree.nodes[given[0]]) {
+        argument(parts) => self.lower(parts.value),
+        else => self.lower(given[0])
+    }
+
+    // The run stops at the call, so the panic after it, which ends the block, is never reached.
+    self.call_runtime("compile_error", {message}, types.void_type)
     self.leave(instruction.panic(message))
 
     operand.nothing
@@ -2524,6 +2619,15 @@ const can_copy (self: lowerer) = (own: type_id): bool {
 
             true
         },
+        option(inner) => self.can_copy(inner),
+        result(parts) => self.can_copy(parts.value) and self.can_copy(parts.error),
+        variant_of(place) => {
+            for (part in self.store.tags_of(own)) {
+                if (not self.can_copy(part.payload)) return false
+            }
+
+            true
+        },
         else => false
     }
 }
@@ -2574,8 +2678,40 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
 
             operand.held(target)
         },
+        option(inner) => self.fresh_tagged_copy(source, own, 2),
+        result(parts) => self.fresh_tagged_copy(source, own, 2),
+        variant_of(place) => self.fresh_tagged_copy(source, own, @cast(self.store.tags_of(own).len())),
         else => source
     }
+}
+
+/**
+ * A value of a variant with each growing array in it copied: for each of its
+ * `tag_count` tags whose payload holds one, when the value has that tag, the value
+ * is made again with a copy of the payload.
+ */
+const fresh_tagged_copy (var self: lowerer) = (source: operand, own: type_id, tag_count: u32): operand {
+    let target = self.new_temporary(own)
+
+    self.assign(target, source)
+
+    for (place in 0..tag_count) {
+        let held_type = self.payload_type(own, place)
+
+        if (not evaluate.holds_handle(self.store, held_type)) continue
+
+        let after = self.new_block()
+
+        self.continue_if(self.has_tag(source, place, true), after)
+
+        let copied = self.fresh_copy(self.take_payload(source, own, place), held_type)
+
+        self.assign(target, self.make(own, place, copied))
+        self.leave(instruction.jump(after))
+        self.start(after)
+    }
+
+    operand.held(target)
 }
 
 /** What a name that is declared holds, as the type it was declared with. */
@@ -4374,6 +4510,23 @@ const lower_call (var self: lowerer) = (
             if (text == "@field") return self.lower_named_field(id, arguments)
             if (text == "@fill") return self.lower_fill(id, arguments)
             if (text == "@panic") return self.lower_panic(id, arguments)
+            if (text == "@error") return self.lower_error(id, arguments)
+
+            if (text == "@read_file" or text == "@list_dir" or text == "@embed") {
+                return self.lower_file_read(id, text, arguments)
+            }
+
+            // What the program is built for, and where code is written, are known as it is built.
+            if (text == "@target") {
+                return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], check.target_known()))
+            }
+
+            if (text == "@location") {
+                let place: int = @cast(self.tree.spans[id].start)
+                let found = check.location_known(self.files[self.file].path, self.tree.source, place)
+
+                return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], found))
+            }
 
             if (text == "@size_of" or text == "@align_of") {
                 return self.lower_size(id, text, arguments)
@@ -4447,6 +4600,8 @@ const lower_call (var self: lowerer) = (
 
             receiver = some(parts.target)
         },
+        // A function named where a type goes, as in a call that gives one.
+        named_type(path) => {},
         else => return self.not_handled(callee)
     }
 
@@ -4473,6 +4628,10 @@ const lower_call (var self: lowerer) = (
         self.add(instruction.call_outside({target = some(kept), name, arguments = passed}))
 
         return operand.held(kept)
+    }
+
+    if (not self.is_for_runs and self.declarations[declared].runs_when_built) {
+        return self.report(id, "{self.name_of(declared)} runs only while the program is built, as it may reach @error")
     }
 
     let target_function = match (self.function_of[declared]) {
@@ -7892,4 +8051,33 @@ test "a function that takes or gives a type is run only while the program is bui
 
     std.check.equal(made.program.functions.len(), 1)?
     std.check.equal(made.program.functions[0].name, "f")?
+}
+
+test "a function that may reach @error runs only while the program is built" {
+    let source =
+        |"
+        | const checked = (number: int): int \{
+        |     if (number < 0) @error("negative") else number
+        | \}
+        |
+        | const twice_checked = (number: int): int \{
+        |     checked(number) * 2
+        | \}
+        |
+        | const known = twice_checked(4)
+        |
+        | const main = (): int \{
+        |     known + checked(1)
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+    var listed = ""
+
+    for (found in made.errors) {
+        listed = listed + found.found.message + "\n"
+    }
+
+    std.check.equal(listed, "checked runs only while the program is built, as it may reach @error\n")?
+    std.check.equal(made.program.functions.len(), 1)?
 }

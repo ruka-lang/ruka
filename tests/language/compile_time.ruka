@@ -353,3 +353,100 @@ test "@type builds a record or a variant from what describes it" {
     std.check.equal(field_names(pair_of(bool)), "first second ")?
     std.check.equal(field_names(level), "low high ")?
 }
+
+/** The integer type of a width, chosen as the program is built. */
+const integer_of = (wide: bool): type {
+    if (wide) i64 else i8
+}
+
+test "a function that gives a type is run where it is called" {
+    let small: integer_of(false) = 100
+    let large: integer_of(true) = 100000
+
+    const byte = integer_of(false)
+
+    std.check.equal(@size_of(byte), 1)?
+    std.check.equal(@size_of(integer_of(true)), 8)?
+    std.check.equal(large + 1, 100001)?
+    std.check.equal(small, 100)?
+}
+
+/** How many fields a record has, which only a record has. */
+const field_count = (const t: type): int {
+    var count = 0
+
+    const if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
+            count = count + 1
+        }
+    } else {
+        @error("field_count takes a record, not {t}")
+    }
+
+    count
+}
+
+/** A width the program is built with, which may not be zero. */
+const width_of = (wanted: int): int {
+    if (wanted == 0) @error("a width is never zero") else wanted
+}
+
+const chosen_width = width_of(16)
+
+test "@error is not reported where nothing keeps it or reaches it" {
+    std.check.equal(field_count(spot), 2)?
+    std.check.equal(chosen_width, 16)?
+}
+
+test "@target gives what the program is built for, and @location where it is written" {
+    let built_for = @target()
+    let place = @location()
+
+    std.check.equal(built_for.os == macos, true)?
+    std.check.equal(built_for.arch == aarch64, true)?
+    std.check.equal(place.file, "tests/language/compile_time.ruka")?
+    std.check.equal(place.line, 403)?
+
+    const if (@target().os == linux) {
+        std.check.equal(1, 2)?
+    }
+}
+
+/** A note, read from a file when the program is built. */
+const note = @embed("support/listed/note.txt")
+
+/** A file of the folder of notes, read by a function that runs as the program is built. */
+const read_listed = (name: string): string!file_error {
+    @read_file("support/listed/" + name)
+}
+
+const listed_note = read_listed("note.txt")
+const listed_missing = read_listed("missing.txt")
+
+test "@embed, @read_file and @list_dir read files when the program is built" {
+    let kept = @embed("support/listed/inner/kept.txt")
+
+    std.check.equal(note, "a note\n")?
+    std.check.equal(kept, "kept\n")?
+
+    let found = match (listed_note) {
+        ok(text) => text,
+        err(why) => "failed"
+    }
+
+    let is_missing = match (listed_missing) {
+        err(why) => why == not_found,
+        ok(text) => false
+    }
+
+    let names = match (@list_dir("support/listed")) {
+        ok(each) => each,
+        err(why) => [..]string {}
+    }
+
+    std.check.equal(found, "a note\n")?
+    std.check.equal(is_missing, true)?
+    std.check.equal(names.len(), 2)?
+    std.check.equal(names[0], "inner/")?
+    std.check.equal(names[1], "note.txt")?
+}
