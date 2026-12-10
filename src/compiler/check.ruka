@@ -5521,14 +5521,10 @@ const check_local_member (var self: checker) = (
         }
     }
 
-    // Only a function is handled: a constant of a type made in a function is not yet.
+    // A constant that belongs to a type is reached through the type, as a function is.
     match (self.tree.nodes[value]) {
         function_literal(parts) => {},
-        else => {
-            self.not_handled(id)
-
-            return
-        }
+        else => return self.check_local_constant(id, pattern, name, receiver, value)
     }
 
     var owner = types.unknown_type
@@ -5583,6 +5579,42 @@ const check_local_member (var self: checker) = (
 
     self.self_type = outer_self
     self.self_is_mutable = outer_self_is_mutable
+}
+
+/**
+ * Checks a constant declared in a function that belongs to a type declared there,
+ * as `const inner (box) = t`. A use of it is its value, so it must be a type or a
+ * whole number that is known.
+ */
+const check_local_constant (var self: checker) = (
+    id: node_id,
+    pattern: node_id,
+    name: token_id,
+    receiver: node_id,
+    value: node_id
+) {
+    let owner = match (self.tree.nodes[receiver]) {
+        type_receiver(on_type) => self.resolve(self.type_from(on_type)),
+        else => {
+            self.not_handled(receiver)
+
+            return
+        }
+    }
+
+    let found = self.settled(self.check(value, expectation.anything))
+    let made = self.declare(id, pattern, name, found, false, false)
+    let member_name = self.declarations[made].name
+
+    self.declarations[made].folded = self.fold(value)
+
+    if (self.find_member(owner, member_name) != none and owner != types.unknown_type) {
+        self.fail(pattern, "{self.store.print(owner)} already has something named {self.text_of(name)}")
+
+        return
+    }
+
+    self.members.push({owner, name = member_name, declaration = made, takes_self = false, changes_self = false})
 }
 
 /**
@@ -5907,6 +5939,21 @@ const type_from (var self: checker) = (id: node_id): type_id {
         },
         array_type(parts) => self.array_type(parts.is_dynamic, parts.length, parts.element),
         call_type(parts) => self.built_type(id, parts.callee, parts.arguments),
+        member_type(parts) => {
+            let owner = self.type_from(parts.target)
+
+            if (owner == types.unknown_type) return types.unknown_type
+
+            match (self.store.kind_of(self.resolve(self.check_type_member(id, owner, self.text_of(parts.name))))) {
+                meta(inner) => inner,
+                type_kind.unknown => types.unknown_type,
+                else => {
+                    self.fail(id, "{self.store.print(owner)}.{self.text_of(parts.name)} is not a type")
+
+                    types.unknown_type
+                }
+            }
+        },
         function_type(parts) => {
             var parameters: [..]type_id = {}
 
@@ -7121,11 +7168,23 @@ const check_pattern (var self: checker) = (
         },
         alternatives_pattern(choices) => {
             var any_matches = false
+            let depth = self.visible.len()
+            var first_names: [..]declaration_id = {}
 
             for (choice in self.tree.children(choices)) {
+                let before = self.visible.len()
+
                 if (self.check_pattern(choice, target, is_mutable, is_top)) {
                     any_matches = true
                 }
+
+                if (before == depth) {
+                    for (place in depth..self.visible.len()) first_names.push(self.visible[place])
+
+                    continue
+                }
+
+                self.join_alternative(first_names, before)
             }
 
             any_matches
@@ -7136,6 +7195,69 @@ const check_pattern (var self: checker) = (
             true
         }
     }
+}
+
+/**
+ * Makes the names an alternative of a pattern declared, from `before` in scope, the
+ * names the first alternative declared, `first_names`: each binding of a name
+ * refers to the first's declaration, which the types of both decide, and the
+ * alternative's own declarations leave scope. Each alternative binds the same names.
+ */
+const join_alternative (var self: checker) = (first_names: []declaration_id, before: int) {
+    var bound: [..]bool = {}
+
+    for (0..first_names.len()) bound.push(false)
+
+    for (place in before..self.visible.len()) {
+        let made = self.visible[place]
+        let name = self.declarations[made].name
+        var found: ?int = none
+
+        for (index in 0..first_names.len()) {
+            if (self.declarations[first_names[index]].name == name) {
+                found = some(index)
+            }
+        }
+
+        let node = self.declarations[made].name_node
+
+        match (found) {
+            some(index) => {
+                let first = first_names[index]
+                let first_type = self.declarations[first].declared_type
+                let own_type = self.declarations[made].declared_type
+
+                bound[index] = true
+
+                if (not self.unify(first_type, own_type)) {
+                    self.fail(
+                        node,
+                        "{self.store.names.text(name)} is {self.describe(own_type)} in one alternative and {self.describe(first_type)} in another"
+                    )
+                }
+
+                self.references[node] = some(first)
+            },
+            none => self.fail(
+                node,
+                "each alternative binds the same names, and {self.store.names.text(name)} is not bound in every one"
+            )
+        }
+    }
+
+    // A name of the first that this alternative does not bind.
+    for (index in 0..first_names.len()) {
+        if (bound[index]) continue
+
+        let first = first_names[index]
+
+        self.fail(
+            self.declarations[first].name_node,
+            "each alternative binds the same names, and {self.store.names.text(self.declarations[first].name)} is not bound in every one"
+        )
+    }
+
+    self.leave(before)
 }
 
 /** Whether `var` is among the `count` words written before the token `name`. */
@@ -11767,8 +11889,7 @@ test "a type's associated values, @type_of and @field" {
         |     let top: u8 = u8.max
         |     let bottom: i8 = i8.min
         |     let items: [4]string = @fill("a")
-        |     const item = @type_of(items).item
-        |     let one: item = "b"
+        |     let one: @type_of(items).item = "b"
         |     let length: int = @type_of(items).length
         |     let spot = point \{x = 1, y = 2\}
         |
@@ -11850,4 +11971,61 @@ test "@type_info gives a type's fields and tags, which a const if and a const fo
         |"
 
     std.check.equal(messages(source), "maybe is not known when the program is built, so a const if cannot read it\n")?
+}
+
+test "a name read after a call where a type is written is a type the call's type declares" {
+    let source =
+        |"
+        | const holder = (const t: type): type \{
+        |     const box = record \{ held: t \}
+        |
+        |     const inner (box) = t
+        |
+        |     box
+        | \}
+        |
+        | const f = (): int \{
+        |     let items: [4]string = @fill("a")
+        |     let one: @type_of(items).item = "b"
+        |     let held: holder(int).inner = 3
+        |     let bad: holder(int).missing = 4
+        |
+        |     held
+        | \}
+        |"
+
+    std.check.equal(messages(source), "holder(int) has nothing named missing\n")?
+}
+
+test "each alternative of a pattern binds the same names, of the same types" {
+    let source =
+        |"
+        | const shape = variant \{
+        |     first: int,
+        |     second: int,
+        |     third: string,
+        |     fourth: int
+        | \}
+        |
+        | const f = (given: shape): int \{
+        |     match (given) \{
+        |         first(number) or second(number) => number,
+        |         third(number) or fourth(number) => 0
+        |     \}
+        | \}
+        |
+        | const g = (given: shape): int \{
+        |     match (given) \{
+        |         first(number) or second(other) => 0,
+        |         else => 1
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "number is an int in one alternative and a string in another\n" +
+            "each alternative binds the same names, and other is not bound in every one\n" +
+            "each alternative binds the same names, and number is not bound in every one\n"
+    )?
 }

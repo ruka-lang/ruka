@@ -1672,9 +1672,10 @@ const lower_local_member (var self: lowerer) = (
 
     if (self.member_of[declared] == none) return self.not_handled(id)
 
+    // A constant that belongs to a type is its value where it is named.
     let parts = match (self.tree.nodes[value]) {
         function_literal(found) => found,
-        else => return self.not_handled(id)
+        else => return operand.nothing
     }
 
     let own = self.declarations[declared].declared_type
@@ -2819,7 +2820,14 @@ const lower_pattern (var self: lowerer) = (
         node.wildcard_pattern => {},
         bind_pattern(parts) => match (self.references[id]) {
             some(declared) => {
-                let target = self.new_temporary(self.declarations[declared].declared_type)
+                // A later alternative of a pattern binds the name the first declared,
+                // in the same place, so the arm reads it whichever alternative matched.
+                let is_first = self.declarations[declared].name_node == id
+
+                let target = match (self.temporary_of[declared]) {
+                    some(held) => if (is_first) self.new_temporary(self.declarations[declared].declared_type) else held,
+                    none => self.new_temporary(self.declarations[declared].declared_type)
+                }
 
                 self.temporary_of[declared] = some(target)
                 self.assign(target, subject)
@@ -2926,18 +2934,14 @@ const lower_pattern (var self: lowerer) = (
             self.lower_pattern(parts.right, subject, owner, on_fail)
         },
         alternatives_pattern(choices) => {
-            // Alternatives bind no names, so a match that is known needs nothing.
-            let fail = match (on_fail) {
-                some(found) => found,
-                none => return
-            }
-
+            // The last alternative is tried with what the whole pattern does when it
+            // does not match, which is nothing where the match is known to hold.
             let given = self.tree.children(choices)
             let matched = self.new_block()
 
             for (place in 0..given.len()) {
                 if (place == given.len() - 1) {
-                    self.lower_pattern(given[place], subject, owner, some(fail))
+                    self.lower_pattern(given[place], subject, owner, on_fail)
                 } else {
                     let next = self.new_block()
 
