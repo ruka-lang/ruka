@@ -764,9 +764,11 @@ const enter (var self: lowerer) = (id: u32) {
 const is_function (self: lowerer) = (id: declaration_id): bool {
     let declared = self.declarations[id]
 
-    // A function with a `const` parameter is lowered as each of its instances.
-    if (declared.is_generic) return false
-    if (not declared.is_file_level or declared.whole != none) return false
+    // A function with a `const` parameter is lowered as each of its instances, but
+    // for one that builds a type, which is used up when the program is built.
+    if (declared.is_generic or declared.builds != none) return false
+    if (not declared.is_file_level and not declared.is_built_member) return false
+    if (declared.whole != none) return false
 
     let home = self.files[declared.file].tree
 
@@ -1123,17 +1125,22 @@ const receiver_value (var self: lowerer) = (target: node_id, changes_self: bool)
     operand.held(read)
 }
 
-/** Lowers `ref(value)`: the value in a block of its own, and the address of the block. */
+/**
+ * Lowers `@ref(value)` or `@ref(t, value)`: the value in a block of its own, and the
+ * address of the block.
+ */
 const lower_reference (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let own = self.found_types[id]
     let held_type = self.behind(own)
     let given = self.tree.children(arguments)
 
-    if (given.len() != 1) return self.not_handled(id)
+    if (given.len() == 0) return self.not_handled(id)
 
-    let value = match (self.tree.nodes[given[0]]) {
+    let last = given[given.len() - 1]
+
+    let value = match (self.tree.nodes[last]) {
         argument(parts) => parts.value,
-        else => given[0]
+        else => last
     }
 
     var layouts = layout.new(self.store)
@@ -4132,6 +4139,7 @@ const lower_call (var self: lowerer) = (
             let text = self.tree.token_text(literal)
 
             if (text == "@cast") return self.lower_cast(id, arguments)
+            if (text == "@ref") return self.lower_reference(id, arguments)
             if (text == "@fill") return self.lower_fill(id, arguments)
             if (text == "@panic") return self.lower_panic(id, arguments)
 
@@ -4168,8 +4176,6 @@ const lower_call (var self: lowerer) = (
                 },
                 none => {
                     let text = self.tree.token_text(literal)
-
-                    if (text == "ref") return self.lower_reference(id, arguments)
 
                     return self.lower_tag_call(id, text, arguments)
                 }
@@ -7529,4 +7535,39 @@ test "an instance for a record literal is named by its inline record type" {
     }
 
     std.check.equal(names, "g\nkeep(record \{dave: int, george: int\})\n")?
+}
+
+test "a function that gives a type is not built into the program" {
+    let source =
+        |"
+        | const pair_of = (const t: type): type \{
+        |     record \{ first: t, second: t \}
+        | \}
+        |
+        | const list = (const t: type): type \{
+        |     const node = record \{ items: [..]t \}
+        |
+        |     const count (self: node) = (): int \{
+        |         self.items.len()
+        |     \}
+        |
+        |     node
+        | \}
+        |
+        | const g = (): int \{
+        |     let p: pair_of(int) = \{first = 1, second = 2\}
+        |     let names: list(string) = \{items = \{\}\}
+        |
+        |     p.second + names.count()
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+    var names = ""
+
+    for (found in made.program.functions) {
+        names = names + found.name + "\n"
+    }
+
+    std.check.equal(names, "g\nlist(string).count\n")?
 }
