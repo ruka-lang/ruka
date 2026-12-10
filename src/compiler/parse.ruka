@@ -162,8 +162,8 @@ const starts_literal = (found: kind): bool {
 const starts_type = (found: kind): bool {
     match (found) {
         kind.name or kind.prelude_name or kind.question or kind.bang or
-        kind.left_bracket or kind.left_parenthesis or kind.keyword_record or
-        kind.keyword_variant => true,
+        kind.ampersand or kind.keyword_async or kind.left_bracket or
+        kind.left_parenthesis or kind.keyword_record or kind.keyword_variant => true,
         else => false
     }
 }
@@ -1098,7 +1098,7 @@ const missing_type (var self: parser) = (): node_id {
     self.add(node.named_type({first, names = 0}), start, start)
 }
 
-/** Parses a type with what is written in front of it: `?`, `!` or array brackets. */
+/** Parses a type with what is written in front of it: `?`, `!`, `&`, `async` or array brackets. */
 const parse_type_prefix (var self: parser) = (): node_id {
     let start = self.here()
 
@@ -1114,13 +1114,28 @@ const parse_type_prefix (var self: parser) = (): node_id {
         return self.add(node.result_type({value, error = none}), start, self.previous_end())
     }
 
+    if (self.accept(kind.ampersand)) {
+        let inner = self.parse_type_prefix()
+
+        return self.add(node.reference_type(inner), start, self.previous_end())
+    }
+
+    if (self.accept(kind.keyword_async)) {
+        let inner = self.parse_type_prefix()
+
+        return self.add(node.task_type(inner), start, self.previous_end())
+    }
+
     if (not self.accept(kind.left_bracket)) return self.parse_type_primary()
 
     var is_dynamic = false
     var length: ?node_id = none
 
+    // `[&]` is a view, as `[]` is: the array is another's, as what a shared reference holds is.
     if (self.accept(kind.range_exclusive)) {
         is_dynamic = true
+    } else if (self.accept(kind.ampersand)) {
+        length = none
     } else if (not self.at(kind.right_bracket)) {
         length = some(self.parse_expression())
     }
@@ -2423,11 +2438,11 @@ test "data literals" {
 test "array literals and array types" {
     std.check.equal(printed("[..]u8 \{1, 2\}"), "(literal<[..]u8> 1 2)")?
     std.check.equal(printed("[3]int \{1, 2, 3\}"), "(literal<[3]int> 1 2 3)")?
-    std.check.equal(printed("[] \{1\}"), "(literal<[]> 1)")?
-    std.check.equal(printed("[]u8 \{\}"), "(literal<[]u8>)")?
+    std.check.equal(printed("[] \{1\}"), "(literal<[&]> 1)")?
+    std.check.equal(printed("[]u8 \{\}"), "(literal<[&]u8>)")?
     std.check.equal(printed("[3]int"), "[3]int")?
     std.check.equal(printed("[..]?string"), "[..]?string")?
-    std.check.equal(printed("[]point"), "[]point")?
+    std.check.equal(printed("[]point"), "[&]point")?
 }
 
 test "functions" {
@@ -2980,4 +2995,19 @@ test "a name may be read after a call where a type is written" {
     )?
     std.check.equal(printed_file("const a: @type_of(c).item = b"), "(const a: @type_of(c).item b)")?
     std.check.equal(printed_file("const a: [..]thing(int).t = b"), "(const a: [..]thing(int).t b)")?
+}
+
+test "a shared reference, a task and a view have their own syntax" {
+    std.check.equal(printed_file("const a: &point = b"), "(const a: &point b)")?
+    std.check.equal(printed_file("const a: &?int = b"), "(const a: &?int b)")?
+    std.check.equal(printed_file("const a: async int = b"), "(const a: async int b)")?
+    std.check.equal(printed_file("const a: [..]async ?int = b"), "(const a: [..]async ?int b)")?
+    std.check.equal(printed_file("const a: [&]u8 = b"), "(const a: [&]u8 b)")?
+    std.check.equal(printed_file("const a: []u8 = b"), "(const a: [&]u8 b)")?
+    std.check.equal(printed_file("const a: [&]&int = b"), "(const a: [&]&int b)")?
+}
+
+test "a prelude function may be written with $" {
+    std.check.equal(printed_file("const a = $cast(u8, b)"), "(const a (call $cast u8 b))")?
+    std.check.equal(printed_file("const a: $uint(8) = b"), "(const a: $uint(8) b)")?
 }

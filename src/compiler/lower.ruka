@@ -4532,37 +4532,37 @@ const lower_call (var self: lowerer) = (
 
     match (self.tree.nodes[callee]) {
         prelude_name(literal) => {
-            let text = self.tree.token_text(literal)
+            let text = self.tree.prelude_text(literal)
 
-            if (text == "@cast") return self.lower_cast(id, arguments)
-            if (text == "@ref") return self.lower_reference(id, arguments)
-            if (text == "@field") return self.lower_named_field(id, arguments)
-            if (text == "@fill") return self.lower_fill(id, arguments)
-            if (text == "@panic") return self.lower_panic(id, arguments)
-            if (text == "@error") return self.lower_error(id, arguments)
+            if (text == "$cast") return self.lower_cast(id, arguments)
+            if (text == "$ref") return self.lower_reference(id, arguments)
+            if (text == "$field") return self.lower_named_field(id, arguments)
+            if (text == "$fill") return self.lower_fill(id, arguments)
+            if (text == "$panic") return self.lower_panic(id, arguments)
+            if (text == "$error") return self.lower_error(id, arguments)
 
-            if (text == "@read_file" or text == "@list_dir" or text == "@embed") {
+            if (text == "$read_file" or text == "$list_dir" or text == "$embed") {
                 return self.lower_file_read(id, text, arguments)
             }
 
             // What the program is built for, and where code is written, are known as it is built.
-            if (text == "@target") {
+            if (text == "$target") {
                 return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], check.target_known()))
             }
 
-            if (text == "@location") {
+            if (text == "$location") {
                 let place: int = @cast(self.tree.spans[id].start)
                 let found = check.location_known(self.files[self.file].path, self.tree.source, place)
 
                 return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], found))
             }
 
-            if (text == "@size_of" or text == "@align_of") {
+            if (text == "$size_of" or text == "$align_of") {
                 return self.lower_size(id, text, arguments)
             }
 
 
-            if (text == "@print" or text == "@println") {
+            if (text == "$print" or text == "$println") {
                 var given: [..]operand = {}
 
                 for (one in self.tree.children(arguments)) {
@@ -4660,7 +4660,7 @@ const lower_call (var self: lowerer) = (
     }
 
     if (not self.is_for_runs and self.declarations[declared].runs_when_built) {
-        return self.report(id, "{self.name_of(declared)} runs only while the program is built, as it may reach @error")
+        return self.report(id, "{self.name_of(declared)} runs only while the program is built, as it may reach $error")
     }
 
     let target_function = match (self.function_of[declared]) {
@@ -4836,7 +4836,7 @@ const lower_size (var self: lowerer) = (id: node_id, name: string, arguments: no
 
     var layouts = layout.new(self.store)
     let found = layouts.of(measured)
-    let magnitude = if (name == "@size_of") found.size else found.alignment
+    let magnitude = if (name == "$size_of") found.size else found.alignment
 
     operand.whole({magnitude, is_negative = false})
 }
@@ -6430,7 +6430,7 @@ test "an array is built, read, changed and cut" {
 
     std.check.equal(
         lowered(source),
-        "function f(t0: []int): int\n" +
+        "function f(t0: [&]int): int\n" +
             "block0:\n" +
             "    t1 = call runtime.new_array()\n" +
             "    t2 = constant 1\n" +
@@ -6510,7 +6510,7 @@ test "a for loop counts through a range or through the places of an array" {
 
     std.check.equal(
         lowered(source),
-        "function f(t0: []?int): int\n" +
+        "function f(t0: [&]?int): int\n" +
             "block0:\n" +
             "    t1 = constant 0\n" +
             "    t2 = constant 0\n" +
@@ -6560,7 +6560,7 @@ test "a for loop counts through a range or through the places of an array" {
 
 test "a panic ends the block it is in" {
     std.check.equal(
-        lowered("const f = (n: int): int \{\n    if (n < 0) @panic(\"negative\")\n\n    n\n\}"),
+        lowered("const f = (n: int): int \{\n    if (n < 0) $panic(\"negative\")\n\n    n\n\}"),
         "function f(t0: int): int\n" +
             "block0:\n" +
             "    t1 = less t0, 0\n" +
@@ -6907,7 +6907,7 @@ test "a function written in place is a function of its own" {
 }
 
 test "std.check.equal is a call of the runtime" {
-    let library = "const host = @import(\"host\")\n\nconst equal = host.check_equal"
+    let library = "const host = $import(\"host\")\n\nconst equal = host.check_equal"
 
     let main =
         |"
@@ -7165,7 +7165,7 @@ test "raw.items of a view or of an array that grows is the address of its first 
 
     std.check.equal(
         lowered(raw_source + source),
-        "function starts(t0: []u16, t1: [..]string): void\n" +
+        "function starts(t0: [&]u16, t1: [..]string): void\n" +
             "block0:\n" +
             "    t2 = item_address t0, 0\n" +
             "    t3 = copy t2\n" +
@@ -8082,7 +8082,7 @@ test "a function that takes or gives a type is run only while the program is bui
     std.check.equal(made.program.functions[0].name, "f")?
 }
 
-test "a function that may reach @error runs only while the program is built" {
+test "a function that may reach $error runs only while the program is built" {
     let source =
         |"
         | const checked = (number: int): int \{
@@ -8107,7 +8107,7 @@ test "a function that may reach @error runs only while the program is built" {
         listed = listed + found.found.message + "\n"
     }
 
-    std.check.equal(listed, "checked runs only while the program is built, as it may reach @error\n")?
+    std.check.equal(listed, "checked runs only while the program is built, as it may reach $error\n")?
     std.check.equal(made.program.functions.len(), 1)?
 }
 

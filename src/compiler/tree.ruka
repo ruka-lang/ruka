@@ -213,12 +213,16 @@ const node = variant {
         name: token_id
     },
     option_type: node_id,
+    /** `&T`, a shared reference. */
+    reference_type: node_id,
+    /** `async T`, a task. */
+    task_type: node_id,
     /** `!T` leaves the error type to be worked out; `T!E` writes it. */
     result_type: record {
         value: node_id,
         error: ?node_id
     },
-    /** `[..]T` is dynamic, `[n]T` has a length, and `[]T` is a view. */
+    /** `[..]T` is dynamic, `[n]T` has a length, and `[&]T`, or `[]T` as before 0.2.0, is a view. */
     array_type: record {
         is_dynamic: bool,
         length: ?node_id,
@@ -445,6 +449,8 @@ const copy (var self: t) = (id: node_id): node_id {
         },
         member_type(parts) => node.member_type({target = self.copy(parts.target), name = parts.name}),
         option_type(inner) => node.option_type(self.copy(inner)),
+        reference_type(inner) => node.reference_type(self.copy(inner)),
+        task_type(inner) => node.task_type(self.copy(inner)),
         result_type(parts) => {
             let value = self.copy(parts.value)
             let failure = self.copy_optional(parts.error)
@@ -676,6 +682,18 @@ const token_text (self: t) = (id: token_id): string {
     self.source[start..end]
 }
 
+/**
+ * The name of the prelude a token is, spelled with `$` however it was written, so
+ * that `@cast` and `$cast` are the same name.
+ */
+const prelude_text (self: t) = (id: token_id): string {
+    let written = self.token_text(id)
+
+    if (written[0] == '$') return written
+
+    "$" + written[1..]
+}
+
 /** The nodes of a run of children. */
 const children (self: t) = (run: node_range): []node_id {
     self.lists[run.start..run.start + run.length]
@@ -766,6 +784,7 @@ const print_qualifiers (self: t) = (name: token_id, count: u32): string {
 /** The brackets of an array type, in front of `element`. */
 const print_array (self: t) = (is_dynamic: bool, length: ?node_id, element: string): string {
     if (is_dynamic) return "[..]" + element
+    if (length == none) return "[&]" + element
 
     "[" + self.print_optional("", length, "") + "]" + element
 }
@@ -996,6 +1015,8 @@ const print_node (self: t) = (id: node_id): string {
         },
         member_type(parts) => "{self.print_node(parts.target)}.{self.token_text(parts.name)}",
         option_type(inner) => "?" + self.print_node(inner),
+        reference_type(inner) => "&" + self.print_node(inner),
+        task_type(inner) => "async " + self.print_node(inner),
         result_type(parts) => match (parts.error) {
             some(found) => self.print_node(parts.value) + "!" + self.print_node(found),
             none => "!" + self.print_node(parts.value)
