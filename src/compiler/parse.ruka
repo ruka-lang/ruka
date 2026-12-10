@@ -1159,17 +1159,36 @@ const parse_type_primary (var self: parser) = (): node_id {
         return self.missing_type()
     }
 
-    while (self.at_same_line(kind.left_parenthesis)) {
-        let arguments = self.parse_arguments()
+    // After a call, a name may be read from the type it gives: `list(int).node`.
+    while (true) {
+        if (self.at_same_line(kind.left_parenthesis)) {
+            let arguments = self.parse_arguments()
 
-        made = self.add(
-            node.call_type({callee = made, arguments}),
-            start,
-            self.previous_end()
-        )
+            made = self.add(
+                node.call_type({callee = made, arguments}),
+                start,
+                self.previous_end()
+            )
+        } else if (self.follows_call(made) and self.at(kind.dot) and self.peek(1).kind == kind.name) {
+            let name: token_id = @cast(self.index + 1)
+
+            self.index = self.index + 2
+            made = self.add(node.member_type({target = made, name}), start, self.previous_end())
+        } else {
+            break
+        }
     }
 
     made
+}
+
+/** Whether a type is a call, or a name read from one, which a name may be read from in turn. */
+const follows_call (self: parser) = (id: node_id): bool {
+    match (self.nodes[id]) {
+        call_type(parts) => true,
+        member_type(parts) => true,
+        else => false
+    }
 }
 
 /** Parses the name of a type, which may be a path such as `token.kind`. */
@@ -2951,4 +2970,14 @@ test "a part of a tree is copied after every node there was, and is written the 
     std.check.equal(copied >= before, true)?
     std.check.equal(made.print_node(copied), made.print_node(value))?
     std.check.equal(made.spans[copied], made.spans[value])?
+}
+
+test "a name may be read after a call where a type is written" {
+    std.check.equal(printed_file("const a: thing(int).t = b"), "(const a: thing(int).t b)")?
+    std.check.equal(
+        printed_file("const a: lists.list(u8).node.item = b"),
+        "(const a: lists.list(u8).node.item b)"
+    )?
+    std.check.equal(printed_file("const a: @type_of(c).item = b"), "(const a: @type_of(c).item b)")?
+    std.check.equal(printed_file("const a: [..]thing(int).t = b"), "(const a: [..]thing(int).t b)")?
 }
