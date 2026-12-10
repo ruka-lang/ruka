@@ -153,6 +153,16 @@ const instance_call = record {
     first_node: node_id
 }
 
+/**
+ * What a `const if` or a `const for` was worked out to, at its node: the branch a
+ * `const if` takes, if it takes one, or the copy of a `const for`'s body for each
+ * item, in order. Lower builds these, and nothing else of them.
+ */
+const compile_time_choice = record {
+    node: node_id,
+    branches: [..]node_id
+}
+
 /** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
 const parameter_argument = record {
     file: file_id,
@@ -246,6 +256,8 @@ const t = record {
     members: [..]member,
     /** What the functions of every file checked with this one captured. */
     captures: [..]capture,
+    /** What each `const if` and `const for` of the file was worked out to. */
+    chosen: [..]compile_time_choice = {},
     errors: [..]error.t
 }
 
@@ -265,6 +277,7 @@ const unit = record {
      * are those after the one before it, up to its own.
      */
     items: [..]node_id = {},
+    chosen: [..]compile_time_choice = {},
     errors: [..]error.t
 }
 
@@ -319,6 +332,10 @@ const checker = record {
     self_is_mutable: bool,
     /** How many loops of the function being checked the checker is inside. */
     loop_depth: int,
+    /** The `loop_depth` inside the body of the innermost `const for`, or -1 outside one. */
+    compile_time_loop_at: int = -1,
+    /** What each `const if` and `const for` of the file being checked was worked out to. */
+    chosen: [..]compile_time_choice = {},
     /**
      * Whether what is being checked is deferred code, outside any function written
      * in it. The loops counted are then only those of the deferred code.
@@ -410,6 +427,7 @@ const enter (var self: checker) = (id: file_id) {
     self.file_level = found.file_level
     self.tests = found.tests
     self.unattached = found.unattached
+    self.chosen = found.chosen
     self.errors = found.errors
 }
 
@@ -465,6 +483,7 @@ const new_checker = (files: []load.source_file): checker {
         tests = first.tests,
         members = {},
         unattached = first.unattached,
+        chosen = first.chosen,
         self_type = none,
         self_is_mutable = false,
         loop_depth = 0,
@@ -507,6 +526,7 @@ const finish (var self: checker) = (): [..]t {
             declarations = self.declarations,
             members = self.members,
             captures = self.captures,
+            chosen = found.chosen,
             errors = found.errors
         })
     }
@@ -634,19 +654,429 @@ const not_handled (var self: checker) = (id: node_id): type_id {
     types.unknown_type
 }
 
+/** Checks a `const if` or a `const for`, which are worked out when the program is built. */
+const check_compile_time (var self: checker) = (id: node_id, inner: node_id, wanted: expectation): type_id {
+    match (self.tree.nodes[inner]) {
+        if_expression(parts) => self.check_compile_if(id, inner, wanted),
+        for_expression(parts) => self.check_compile_for(id, parts.pattern, parts.iterable, parts.body),
+        else => self.not_handled(id)
+    }
+}
+
 /**
- * Reports a `const if` or a `const for`, which wait for compile-time evaluation.
- * Checking one as a plain `if` or `for` would check branches it must leave out.
+ * Checks a `const if`. Each condition of the chain is worked out in turn, and only
+ * the branch taken is checked; the others are not, so they may use what only the
+ * types that take them have. A chain that takes no branch gives nothing.
  */
-const check_compile_time (var self: checker) = (id: node_id, inner: node_id): type_id {
-    let word = match (self.tree.nodes[inner]) {
-        if_expression(parts) => "if",
-        else => "for"
+const check_compile_if (var self: checker) = (id: node_id, first: node_id, wanted: expectation): type_id {
+    // The whole chain is worked out when the program is built, so `const` in it is
+    // a mistake, whichever branch is taken.
+    var link = first
+
+    while (true) {
+        let other = match (self.tree.nodes[link]) {
+            if_expression(parts) => parts.otherwise or break,
+            else => break
+        }
+
+        match (self.tree.nodes[other]) {
+            if_expression(parts) => {
+                link = other
+            },
+            compile_time(inner) => {
+                self.fail(other, "this if is part of a const if, which is worked out when the program is built already")
+
+                return types.unknown_type
+            },
+            else => break
+        }
     }
 
-    self.fail(id, "const {word} is not built yet")
+    var current = first
+    var taken: ?node_id = none
 
-    types.unknown_type
+    while (true) {
+        let parts = match (self.tree.nodes[current]) {
+            if_expression(found) => found,
+            else => return self.not_handled(current)
+        }
+
+        let holds = match (self.known_condition(parts.condition)) {
+            some(found) => found,
+            none => return types.unknown_type
+        }
+
+        if (holds) {
+            taken = some(parts.then)
+
+            break
+        }
+
+        let other = parts.otherwise or break
+
+        match (self.tree.nodes[other]) {
+            if_expression(found) => {
+                current = other
+            },
+            else => {
+                taken = some(other)
+
+                break
+            }
+        }
+    }
+
+    var branches: [..]node_id = {}
+
+    let found = match (taken) {
+        some(branch) => {
+            branches.push(branch)
+
+            self.check(branch, if (parts_otherwise_of(self.tree, first)) wanted else expectation.discarded)
+        },
+        none => types.void_type
+    }
+
+    self.chosen.push({node = id, branches})
+
+    found
+}
+
+/** Whether an `if` ends with an `else`, through any `else if`, so that it always gives a value. */
+const parts_otherwise_of = (home: tree.t, id: node_id): bool {
+    match (home.nodes[id]) {
+        if_expression(parts) => match (parts.otherwise) {
+            some(other) => match (home.nodes[other]) {
+                if_expression(found) => parts_otherwise_of(home, other),
+                else => true
+            },
+            none => false
+        },
+        else => false
+    }
+}
+
+/**
+ * Checks a `const for`. What it runs over is worked out, and its body is copied for
+ * each item, after every node of the file, as an instance copies a function. Each
+ * copy is checked with the item as a constant, so each may work with another type.
+ */
+const check_compile_for (var self: checker) = (
+    id: node_id,
+    pattern: ?node_id,
+    iterable: node_id,
+    body: node_id
+): type_id {
+    let items = match (self.known_items(iterable)) {
+        some(found) => found,
+        none => return types.void_type
+    }
+
+    var name: ?token_id = none
+
+    if (some(written) = pattern) {
+        match (self.tree.nodes[written]) {
+            bind_pattern(parts) => {
+                name = some(parts.name)
+            },
+            wildcard_pattern => {},
+            else => {
+                self.not_handled(written)
+
+                return types.void_type
+            }
+        }
+    }
+
+    var copies: [..]node_id = {}
+    let outer_at = self.compile_time_loop_at
+
+    for (item in items) {
+        let copied = self.tree.copy(body)
+
+        self.grow_tables()
+
+        let depth = self.visible.len()
+
+        if (some(literal) = name) {
+            let written = pattern or continue
+
+            let held_as = match (item) {
+                of_type(found) => self.store.add(type_kind.meta(found)),
+                of_value(found) => found.held_as
+            }
+
+            let made = self.declare(written, written, literal, held_as, false, false)
+
+            match (item) {
+                of_value(found) => {
+                    self.declarations[made].value = some(found)
+                },
+                else => {}
+            }
+
+            self.visible.push(made)
+        }
+
+        self.loop_depth = self.loop_depth + 1
+        self.compile_time_loop_at = self.loop_depth
+        self.check(copied, expectation.discarded)
+        self.loop_depth = self.loop_depth - 1
+        self.compile_time_loop_at = outer_at
+
+        self.leave(depth)
+        copies.push(copied)
+    }
+
+    self.chosen.push({node = id, branches = copies})
+
+    types.void_type
+}
+
+/**
+ * What a `const for` runs over, when it is known when the program is built: the
+ * whole numbers of a range whose ends are known, or types written out in braces.
+ * What is not known is reported.
+ */
+const known_items (var self: checker) = (iterable: node_id): ?[..]compile_time_argument {
+    var items: [..]compile_time_argument = {}
+
+    match (self.tree.nodes[iterable]) {
+        range_expression(parts) => {
+            let range_type = self.resolve(self.check(iterable, expectation.anything))
+
+            let element = match (self.store.kind_of(range_type)) {
+                range_of(found) => self.settled(found),
+                else => return none
+            }
+
+            let from = parts.from or return self.not_known(iterable, "for")
+            let to = parts.to or return self.not_known(iterable, "for")
+            let low = self.fold(from) or return self.not_known(from, "for")
+            var high = self.fold(to) or return self.not_known(to, "for")
+
+            if (parts.is_inclusive) {
+                high = high + 1
+            }
+
+            for (number in low..high) {
+                items.push(compile_time_argument.of_value(evaluate.from_whole(self.store, element, number)))
+            }
+
+            some(items)
+        },
+        data_literal(parts) => {
+            if (parts.prefix != none) return self.not_known(iterable, "for")
+
+            for (one in self.tree.children(parts.items)) {
+                let value = self.item_value(one)
+                let found = self.resolve(self.check(value, expectation.anything))
+
+                match (self.store.kind_of(found)) {
+                    meta(inner) => items.push(compile_time_argument.of_type(self.settled(inner))),
+                    type_kind.unknown => return none,
+                    else => return self.not_known(value, "for")
+                }
+            }
+
+            some(items)
+        },
+        else => {
+            self.check(iterable, expectation.anything)
+
+            self.not_known(iterable, "for")
+        }
+    }
+}
+
+/**
+ * Reports what a `const if` or a `const for` reads that is not known when the
+ * program is built: the first name in it that is not, or the whole of it.
+ */
+const not_known (var self: checker) = (id: node_id, word: string): ?[..]compile_time_argument {
+    match (self.unknown_name(id)) {
+        some(name) => self.fail(id, "{name} is not known when the program is built, so a const {word} cannot read it"),
+        none => {
+            if (word == "for") {
+                self.fail_with_help(
+                    id,
+                    "a const for runs over what is known when the program is built",
+                    "write a range whose ends are known, or types in braces"
+                )
+            } else {
+                self.fail(id, "the condition of a const if is not known when the program is built")
+            }
+        }
+    }
+
+    none
+}
+
+/** The first name an expression reads that is not known when the program is built. */
+const unknown_name (self: checker) = (id: node_id): ?string {
+    match (self.tree.nodes[id]) {
+        name(literal) => {
+            let found = self.references[id] or return none
+            let declared = self.declarations[found]
+
+            if (declared.value != none or declared.folded != none) return none
+
+            match (self.store.kind_of(self.resolve(declared.declared_type))) {
+                meta(inner) => none,
+                else => some(self.text_of(literal))
+            }
+        },
+        unary(parts) => self.unknown_name(parts.operand),
+        binary(parts) => {
+            if (some(found) = self.unknown_name(parts.left)) return some(found)
+
+            self.unknown_name(parts.right)
+        },
+        range_expression(parts) => {
+            if (some(from) = parts.from) {
+                if (some(found) = self.unknown_name(from)) return some(found)
+            }
+
+            match (parts.to) {
+                some(to) => self.unknown_name(to),
+                none => none
+            }
+        },
+        else => none
+    }
+}
+
+/**
+ * Works out the condition of a `const if`, and checks it. A pattern condition waits
+ * for `@type_info`. What is not known is reported, and gives `none`.
+ */
+const known_condition (var self: checker) = (id: node_id): ?bool {
+    let value = match (self.tree.nodes[id]) {
+        condition(parts) => {
+            if (parts.pattern != none) {
+                self.not_handled(id)
+
+                return none
+            }
+
+            parts.value
+        },
+        else => id
+    }
+
+    self.node_types[id] = types.bool_type
+
+    match (self.known_bool(value)) {
+        some(found) => some(found),
+        none => {
+            let _ = self.not_known(value, "if")
+
+            none
+        }
+    }
+}
+
+/**
+ * The `bool` an expression is when the program is built, checking it on the way:
+ * `true` and `false`, a constant, `not`, `and` and `or`, and a comparison of whole
+ * numbers that are known or of two types.
+ */
+const known_bool (var self: checker) = (id: node_id): ?bool {
+    match (self.tree.nodes[id]) {
+        boolean_literal(written) => {
+            self.check(id, expectation.exactly(types.bool_type))
+
+            some(written)
+        },
+        name(literal) => {
+            self.check(id, expectation.exactly(types.bool_type))
+
+            let found = self.references[id]?
+            let known = self.declarations[found].value?
+
+            if (known.bytes.len() == 0) return none
+
+            some(known.bytes[0] != 0)
+        },
+        unary(parts) => {
+            if (self.text_of(parts.operator) != "not") {
+                self.check(id, expectation.exactly(types.bool_type))
+
+                return none
+            }
+
+            let inner = self.known_bool(parts.operand)?
+
+            self.node_types[id] = types.bool_type
+
+            some(not inner)
+        },
+        binary(parts) => {
+            let operator = self.text_of(parts.operator)
+
+            if (operator == "and" or operator == "or") {
+                let left = self.known_bool(parts.left)
+                let right = self.known_bool(parts.right)
+
+                self.node_types[id] = types.bool_type
+
+                let first = left?
+                let second = right?
+
+                return some(if (operator == "and") first and second else first or second)
+            }
+
+            let is_comparison =
+                operator == "==" or operator == "!=" or operator == "<" or
+                operator == "<=" or operator == ">" or operator == ">="
+
+            if (not is_comparison) {
+                self.check(id, expectation.exactly(types.bool_type))
+
+                return none
+            }
+
+            let left_type = self.resolve(self.check(parts.left, expectation.anything))
+            let right_type = self.resolve(self.check(parts.right, expectation.anything))
+
+            self.node_types[id] = types.bool_type
+
+            // Two types are compared by whether they are the same type.
+            match (self.store.kind_of(left_type)) {
+                meta(left) => match (self.store.kind_of(right_type)) {
+                    meta(right) => {
+                        let is_same = self.settled(left) == self.settled(right)
+
+                        if (operator == "==") return some(is_same)
+                        if (operator == "!=") return some(not is_same)
+
+                        self.fail(id, "types are compared with == and !=")
+
+                        return none
+                    },
+                    else => {}
+                },
+                else => {}
+            }
+
+            let left = self.fold(parts.left)?
+            let right = self.fold(parts.right)?
+
+            match (operator) {
+                "==" => some(left == right),
+                "!=" => some(left != right),
+                "<" => some(left < right),
+                "<=" => some(left <= right),
+                ">" => some(left > right),
+                else => some(left >= right)
+            }
+        },
+        else => {
+            self.check(id, expectation.exactly(types.bool_type))
+
+            none
+        }
+    }
 }
 
 /** A new type variable. `origin` is the name it is the type of, if it is one. */
@@ -1603,6 +2033,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     let errors_before = self.errors.len()
     let declarations_before = self.declarations.len()
+    let nodes_before = self.tree.nodes.len()
 
     // The declaration sees the file's names, and none of the function that needed it.
     let outer_visible = self.visible
@@ -1705,7 +2136,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     // What compile-time code runs is declared at the top of a file, and a local is
     // settled with the declaration it is in.
     if (self.declarations[id].is_file_level) {
-        self.settle_in_place(id, declarations_before)
+        self.settle_in_place(id, declarations_before, nodes_before)
     }
 
     if (self.errors.len() == errors_before) {
@@ -1848,7 +2279,11 @@ const require_runtime (var self: checker) = () {
  * needed. Nothing changes them after, so compile-time code that runs one of its
  * functions reads the checker's tables as they are, with nothing to copy.
  */
-const settle_in_place (var self: checker) = (id: declaration_id, declarations_before: int) {
+const settle_in_place (var self: checker) = (
+    id: declaration_id,
+    declarations_before: int,
+    nodes_before: int
+) {
     let last = self.declarations[id].node
     let items = self.units[self.current].items
 
@@ -1889,6 +2324,12 @@ const settle_in_place (var self: checker) = (id: declaration_id, declarations_be
         self.found_types[node] = self.settled_open(self.found_types[node])
     }
 
+    // The copies a `const for` made are after every node of the file.
+    for (node in nodes_before..self.tree.nodes.len()) {
+        self.node_types[node] = self.settled_open(self.node_types[node])
+        self.found_types[node] = self.settled_open(self.found_types[node])
+    }
+
     self.declarations[id].declared_type = self.settled_open(self.declarations[id].declared_type)
 
     for (made in declarations_before..self.declarations.len()) {
@@ -1918,6 +2359,7 @@ const checked_so_far (self: checker) = (): [..]t {
             declarations = self.declarations,
             members = self.members,
             captures = self.captures,
+            chosen = found.chosen,
             errors = found.errors
         })
     }
@@ -2191,7 +2633,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         if_expression(parts) => self.check_if(parts.condition, parts.then, parts.otherwise, wanted),
         while_expression(parts) => self.check_while(parts.condition, parts.body),
         for_expression(parts) => self.check_for(parts.pattern, parts.iterable, parts.body),
-        compile_time(inner) => self.check_compile_time(id, inner),
+        compile_time(inner) => self.check_compile_time(id, inner, wanted),
         break_expression(parts) => self.check_jump(id, "break", parts.value),
         continue_expression(label) => self.check_jump(id, "continue", none),
         index(parts) => self.check_index(id, parts.target, parts.index),
@@ -6818,18 +7260,30 @@ const names_a_field (self: checker) = (given: []node_id): bool {
     false
 }
 
-/** The length written in an array type or prefix, when it is written as a number. */
+/**
+ * The length written in an array type or prefix: a number written out, or a whole
+ * number known when the program is built, as a `const for`'s item is.
+ */
 const written_length (var self: checker) = (written: node_id): ?u64 {
-    let literal = match (self.tree.nodes[written]) {
-        integer_literal(found) => found,
-        else => {
-            self.not_handled(written)
-
-            return none
-        }
+    match (self.tree.nodes[written]) {
+        integer_literal(found) => return literal_value(self.text_of(found)),
+        else => {}
     }
 
-    literal_value(self.text_of(literal))
+    self.check(written, expectation.anything)
+
+    match (self.fold(written)) {
+        some(found) => if (found >= 0) some(@cast(found)) else {
+            self.not_handled(written)
+
+            none
+        },
+        none => {
+            self.not_handled(written)
+
+            none
+        }
+    }
 }
 
 /**
@@ -7218,8 +7672,8 @@ const check_jump (var self: checker) = (id: node_id, word: string, value: ?node_
         return types.never_type
     }
 
-    // A loop that breaks with a value is not handled yet.
-    if (value != none) {
+    // A loop that breaks with a value is not handled yet, nor is leaving a `const for`.
+    if (value != none or self.loop_depth == self.compile_time_loop_at) {
         self.not_handled(id)
     }
 
@@ -10076,7 +10530,7 @@ test "a function that never returns goes where one that gives any type is wanted
 }
 
 
-test "const if and const for wait for compile-time evaluation" {
+test "what a const if or a const for reads is known when the program is built" {
     let source =
         |"
         | const f = (a: bool): int \{
@@ -10090,7 +10544,8 @@ test "const if and const for wait for compile-time evaluation" {
 
     std.check.equal(
         messages(source),
-        "const if is not built yet\nconst for is not built yet\n"
+        "a is not known when the program is built, so a const if cannot read it\n" +
+            "items is not known when the program is built, so a const for cannot read it\n"
     )?
 }
 
@@ -10476,5 +10931,82 @@ test "ref and range give types, and @ref makes a shared reference" {
         messages(source),
         "ref gives the type of a shared reference, and does not make one\n" +
             "expected an int, found a string\n"
+    )?
+}
+
+test "a const if checks only the branch it takes, and a const for checks its body for each item" {
+    let source =
+        |"
+        | const width = 8
+        |
+        | const pick = (const t: type): int \{
+        |     const if (t == int) \{
+        |         1
+        |     \} else if (t == string) \{
+        |         2
+        |     \} else \{
+        |         t.missing
+        |     \}
+        | \}
+        |
+        | const total = (): int \{
+        |     var sum = 0
+        |
+        |     const for (place in 0..3) \{
+        |         let held: [place + 1]int = @fill(place)
+        |
+        |         sum = sum + held[0]
+        |     \}
+        |
+        |     const for (t in \{u8, string\}) \{
+        |         const if (t == u8) \{
+        |             let small: t = 200
+        |
+        |             sum = sum + @cast(int, small)
+        |         \}
+        |     \}
+        |
+        |     sum
+        | \}
+        |
+        | const f = (): int \{
+        |     const if (width > 4 and not false) \{
+        |         pick(int) + pick(string)
+        |     \} else \{
+        |         nothing_here
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "the mistakes of a const if and a const for" {
+    let source =
+        |"
+        | const pick = (const t: type): int \{
+        |     const if (t == int) 1 else t.missing
+        | \}
+        |
+        | const g = (count: int) \{
+        |     const if (count > 2) \{\}
+        |     const if (true) \{\} else const if (false) \{\}
+        |     const for (place in 0..count) \{\}
+        |     const for (place in 0..2) \{
+        |         break
+        |     \}
+        |
+        |     let _ = pick(bool)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "count is not known when the program is built, so a const if cannot read it\n" +
+            "this if is part of a const if, which is worked out when the program is built already\n" +
+            "count is not known when the program is built, so a const for cannot read it\n" +
+            "the checker does not handle this yet\n" +
+            "the checker does not handle this yet\n" +
+            "bool has nothing named missing\n"
     )?
 }

@@ -138,6 +138,8 @@ const lowerer = record {
     node_types: [..]type_id,
     found_types: [..]type_id,
     references: [..]?declaration_id,
+    /** What each `const if` and `const for` of the file being lowered was worked out to. */
+    chosen: [..]check.compile_time_choice = {},
     /** The function being built. */
     temporaries: [..]type_id,
     blocks: [..]linear.block,
@@ -733,6 +735,7 @@ const new_lowerer = (checked: []check.t): lowerer {
         node_types = first.node_types,
         found_types = first.found_types,
         references = first.references,
+        chosen = first.chosen,
         temporaries = {},
         blocks = {},
         self_holder = none,
@@ -758,6 +761,7 @@ const enter (var self: lowerer) = (id: u32) {
     self.node_types = found.node_types
     self.found_types = found.found_types
     self.references = found.references
+    self.chosen = found.chosen
 }
 
 /** Whether a declaration is one at the top of a file whose value is a function. */
@@ -998,6 +1002,39 @@ const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_ra
     if (flags.len() != arguments.length) return none_skipped
 
     flags
+}
+
+/**
+ * Lowers a `const if` as the branch it took, or nothing when it took none, and a
+ * `const for` as the copy of its body for each item, one after another.
+ */
+const lower_compile_time (var self: lowerer) = (id: node_id, inner: node_id): operand {
+    var branches: ?[..]node_id = none
+
+    for (found in self.chosen) {
+        if (found.node == id) {
+            branches = some(found.branches)
+        }
+    }
+
+    let taken = branches or return self.not_handled(id)
+
+    match (self.tree.nodes[inner]) {
+        if_expression(parts) => {
+            if (taken.len() == 0) return operand.nothing
+
+            self.lower(taken[0])
+        },
+        else => {
+            for (copy in taken) {
+                if (not self.is_reachable) break
+
+                let _ = self.lower(copy)
+            }
+
+            operand.nothing
+        }
+    }
 }
 
 /** A `bool` turned round: `true` for `false`. */
@@ -1802,6 +1839,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         assignment(parts) => self.lower_assignment(id, parts.target, parts.value),
         if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
         while_expression(parts) => self.lower_while(parts.label, parts.condition, parts.body),
+        compile_time(inner) => self.lower_compile_time(id, inner),
         return_expression(value) => self.lower_return(value),
         break_expression(parts) => {
             // A `break` with a value is not handled yet.
@@ -7570,4 +7608,33 @@ test "a function that gives a type is not built into the program" {
     }
 
     std.check.equal(names, "g\nlist(string).count\n")?
+}
+
+test "a const if is lowered as the branch it takes, and a const for as a copy of its body for each item" {
+    let source =
+        |"
+        | const g = (): int \{
+        |     var sum = 0
+        |
+        |     const for (place in 0..2) \{
+        |         sum = sum + place
+        |     \}
+        |
+        |     const if (false) 5 else sum
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+
+    std.check.equal(
+        made.program.print_function(0),
+        "function g(): int\n" +
+            "block0:\n" +
+            "    t0 = constant 0\n" +
+            "    t1 = add checked t0, 0\n" +
+            "    t0 = copy t1\n" +
+            "    t2 = add checked t0, 1\n" +
+            "    t0 = copy t2\n" +
+            "    return t0"
+    )?
 }
