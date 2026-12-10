@@ -18,6 +18,7 @@
 const std = @import("std")
 const raw = @import("raw")
 const answer = @import("answer.ruka")
+const error = @import("../compiler/error.ruka")
 const protocol = @import("protocol.ruka")
 const load = @import("../compiler/load.ruka")
 const position = @import("../compiler/position.ruka")
@@ -201,10 +202,7 @@ const diagnostics_of (self: t) = (found: answer.file_errors): string {
         let start: int = one.start
         let length: int = one.length
 
-        let said = match (one.help) {
-            some(help) => one.message + "\nhelp: " + help,
-            none => one.message
-        }
+        let said = diagnostic_text(one)
 
         items.push(json.value.object({
             protocol.member("range", range_value(lines, start, start + length)),
@@ -218,6 +216,21 @@ const diagnostics_of (self: t) = (found: answer.file_errors): string {
         protocol.member("uri", json.value.text(address_of(real_path(self.toolchain, found.path)))),
         protocol.member("diagnostics", json.value.list(items))
     }))
+}
+
+/** What a diagnostic says of an error: its message, then its help and its trail, each on a line. */
+const diagnostic_text = (one: error.t): string {
+    var said = one.message
+
+    if (some(help) = one.help) {
+        said = said + "\nhelp: " + help
+    }
+
+    if (some(trail) = one.trail) {
+        said = said + "\nnote: " + trail
+    }
+
+    said
 }
 
 /** Whether a path is among some paths. */
@@ -828,5 +841,22 @@ test "a name is found where it is declared, and described, through an open file"
     std.check.equal(
         server.sent_for(request(9, "textDocument/hover", "\{\}")),
         "\{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null\}\n"
+    )?
+}
+
+test "a diagnostic says an error's help and its trail after its message" {
+    let trailed: error.t = {
+        message = "+ cannot be used on a bool",
+        start = 0,
+        length = 5,
+        help = some("compare them with =="),
+        trail = some("this happened in double(bool), made for the call at main.ruka:6:13")
+    }
+
+    std.check.equal(
+        diagnostic_text(trailed),
+        "+ cannot be used on a bool\n" +
+            "help: compare them with ==\n" +
+            "note: this happened in double(bool), made for the call at main.ruka:6:13"
     )?
 }
