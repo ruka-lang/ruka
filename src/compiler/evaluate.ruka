@@ -14,6 +14,7 @@
 const std = @import("std")
 const raw = @import("raw")
 const check = @import("check.ruka")
+const tree = @import("tree.ruka")
 const float_bits = @import("float_bits.ruka")
 const layout = @import("layout.ruka")
 const linear = @import("linear.ruka")
@@ -133,8 +134,27 @@ const constant = (
     id: check.declaration_id,
     limit: u64
 ): outcome {
-    let lowered = lowering.for_constant(checked, id)
+    run(lowering.for_constant(checked, id), lowering, limit)
+}
 
+/**
+ * Works out the value of an expression of a file, from what the checker has found
+ * so far, as a value of type `result`: a condition of a `const if`, or an argument
+ * given to a `const` parameter. Its names are constants, or it is left out.
+ */
+const expression = (
+    var lowering: lower.lowerer,
+    checked: []check.t,
+    file: u32,
+    value: tree.node_id,
+    result: type_id,
+    limit: u64
+): outcome {
+    run(lowering.for_expression(checked, file, value, result, "the value"), lowering, limit)
+}
+
+/** Runs the last function of a program that was lowered to work out a value. */
+const run = (lowered: lower.t, lowering: lower.lowerer, limit: u64): outcome {
     if (lowered.errors.len() > 0) return outcome.left_out
 
     let functions = lowered.program.functions
@@ -516,6 +536,337 @@ const print_value = (store: types.t, found: value): string {
     var layouts = layout.new(store)
 
     print_part(store, var layouts, found.bytes, found.held_as, 0)
+}
+
+/**
+ * A value as its parts, for the checker to make and take apart: what `@type_info`
+ * gives, and what a part of a value worked out when the program is built is.
+ *
+ * - `whole`: a number, a bool, a rune, or a type, by its id.
+ * - `text`: a string.
+ * - `items`: the items of an array, in order.
+ * - `parts`: the fields of a record, in the order written.
+ * - `tagged`: a tag of a variant, an option or a result, by its place among the
+ *   tags, and what it holds, if anything.
+ */
+const known = variant {
+    whole: i64,
+    text: string,
+    items: [..]known,
+    parts: [..]known,
+    tagged: record {
+        tag: u32,
+        payload: ?known
+    }
+}
+
+/** The value of type `held_as` that a known value is, laid out as the target lays it out. */
+const encode = (store: types.t, held_as: type_id, found: known): value {
+    var layouts = layout.new(store)
+    var made: value = {held_as, bytes = {}, pointers = {}}
+
+    let size = layouts.of(held_as).size
+
+    for (0..size) {
+        made.bytes.push(0)
+    }
+
+    encode_part(store, var layouts, var made, held_as, 0, found)
+
+    made
+}
+
+/** A block of `size` bytes at the end of a value, at a place that is a whole word. Gives where it is. */
+const add_block = (var made: value, size: u64): u64 {
+    while (made.bytes.len() % 8 != 0) {
+        made.bytes.push(0)
+    }
+
+    let start: u64 = @cast(made.bytes.len())
+
+    for (0..size) {
+        made.bytes.push(0)
+    }
+
+    start
+}
+
+/** Writes in place a pointer to a place in the value, and notes it is one. */
+const point_to = (var made: value, place: u64, target: u64) {
+    set_bytes(var made.bytes, place, target)
+    made.pointers.push(place)
+}
+
+/** Writes the low `size` bytes of a word at `place`. */
+const put_word = (var bytes: [..]u8, place: u64, word: u64, size: u64) {
+    for (index in 0..size) {
+        bytes[place + index] = (word >> (8 * index)).truncate(u8)
+    }
+}
+
+/** Writes a known value of type `held_as` at `place` in a value being made. */
+const encode_part = (
+    store: types.t,
+    var layouts: layout.t,
+    var made: value,
+    held_as: type_id,
+    place: u64,
+    found: known
+) {
+    match (found) {
+        whole(number) => {
+            let size = layouts.of(held_as).size
+
+            put_word(var made.bytes, place, number.truncate(u64), size)
+        },
+        text(written) => {
+            let length: u64 = @cast(written.len())
+            let block = add_block(var made, length)
+
+            for (index in 0..length) {
+                made.bytes[block + index] = written[index]
+            }
+
+            point_to(var made, place, block)
+            set_bytes(var made.bytes, place + 8, length)
+        },
+        items(each) => {
+            let element = match (store.kind_of(held_as)) {
+                dynamic_array(inner) => inner,
+                view(inner) => inner,
+                fixed_array(parts) => parts.element,
+                else => return
+            }
+
+            let size = layouts.of(element).size
+            let count: u64 = @cast(each.len())
+
+            // A fixed array holds its items itself, a view points at them, and a
+            // growing array points at a header that points at them.
+            let items_at = match (store.kind_of(held_as)) {
+                fixed_array(parts) => place,
+                view(inner) => {
+                    let block = add_block(var made, count * size)
+
+                    point_to(var made, place, block)
+                    set_bytes(var made.bytes, place + 8, count)
+
+                    block
+                },
+                else => {
+                    let header = add_block(var made, 24)
+
+                    point_to(var made, place, header)
+                    set_bytes(var made.bytes, header + array_length, count)
+                    set_bytes(var made.bytes, header + array_capacity, count)
+
+                    if (count == 0) return
+
+                    let block = add_block(var made, count * size)
+
+                    point_to(var made, header + array_items, block)
+
+                    block
+                }
+            }
+
+            for (index in 0..count) {
+                encode_part(store, var layouts, var made, element, items_at + index * size, each[index])
+            }
+        },
+        parts(each) => {
+            let fields = store.fields_of(held_as)
+
+            for (index in 0..fields.len()) {
+                if (index >= each.len()) return
+
+                let part = layouts.field_at(held_as, @cast(index))
+
+                encode_placed(store, var layouts, var made, fields[index].field_type, part, place, each[index])
+            }
+        },
+        tagged(shape) => {
+            let tagging = layouts.tagged_layout(held_as)
+            let payloads = layouts.payloads_of(held_as)
+            let tag: u64 = @cast(shape.tag)
+
+            // An option with no flag is what it holds, or zero for `none`.
+            if (tagging.tag_size == 0) {
+                if (some(inner) = shape.payload) {
+                    encode_part(store, var layouts, var made, payloads[1], place, inner)
+                }
+
+                return
+            }
+
+            put_word(var made.bytes, place, tag, tagging.tag_size)
+
+            if (some(inner) = shape.payload) {
+                let part = layouts.payload_at(held_as, shape.tag)
+
+                encode_placed(store, var layouts, var made, payloads[tag], part, place, inner)
+            }
+        }
+    }
+}
+
+/** Writes a part of a record or a variant, in place or in a block of its own when it is boxed. */
+const encode_placed = (
+    store: types.t,
+    var layouts: layout.t,
+    var made: value,
+    held_as: type_id,
+    part: layout.placed,
+    place: u64,
+    found: known
+) {
+    if (not part.is_boxed) {
+        return encode_part(store, var layouts, var made, held_as, place + part.offset, found)
+    }
+
+    let block = add_block(var made, layouts.of(held_as).size)
+
+    point_to(var made, place + part.offset, block)
+    encode_part(store, var layouts, var made, held_as, block, found)
+}
+
+/** A value as its parts, when its type is one whose parts can be taken apart. */
+const decode = (store: types.t, found: value): ?known {
+    var layouts = layout.new(store)
+
+    decode_part(store, var layouts, found.bytes, found.held_as, 0)
+}
+
+/** The known value of type `held_as` at `place` in the bytes of a value. */
+const decode_part = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    held_as: type_id,
+    place: u64
+): ?known {
+    match (store.kind_of(held_as)) {
+        integer(parts) => {
+            let size = layouts.of(held_as).size
+            var word = get_bytes(bytes, place, size)
+
+            // A signed number takes the sign of its highest bit.
+            if (parts.is_signed and size < 8 and (word >> (size * 8 - 1)) & 1 == 1) {
+                word = word | (0xFFFF_FFFF_FFFF_FFFF << (size * 8))
+            }
+
+            some(known.whole(word.truncate(i64)))
+        },
+        type_kind.boolean => some(known.whole(get_bytes(bytes, place, 1).truncate(i64))),
+        type_kind.character => some(known.whole(get_bytes(bytes, place, 4).truncate(i64))),
+        type_kind.type_value => some(known.whole(get_bytes(bytes, place, 8).truncate(i64))),
+        text => {
+            let from = get_bytes(bytes, place, 8)
+            let length = get_bytes(bytes, place + 8, 8)
+            var copied: [..]u8 = {}
+
+            for (index in 0..length) {
+                copied.push(bytes[from + index])
+            }
+
+            some(known.text(raw.text(raw.items(copied), copied.len())))
+        },
+        dynamic_array(element) => {
+            let header = get_bytes(bytes, place, 8)
+            let count = get_bytes(bytes, header + array_length, 8)
+            let from = get_bytes(bytes, header + array_items, 8)
+
+            decode_items(store, var layouts, bytes, element, from, count)
+        },
+        view(element) => {
+            let from = get_bytes(bytes, place, 8)
+            let count = get_bytes(bytes, place + 8, 8)
+
+            decode_items(store, var layouts, bytes, element, from, count)
+        },
+        fixed_array(parts) => decode_items(store, var layouts, bytes, parts.element, place, parts.length),
+        record_of(number) => {
+            var each: [..]known = {}
+            let fields = store.fields_of(held_as)
+
+            for (index in 0..fields.len()) {
+                let part = layouts.field_at(held_as, @cast(index))
+                let at = if (part.is_boxed) get_bytes(bytes, place + part.offset, 8) else place + part.offset
+
+                each.push(decode_part(store, var layouts, bytes, fields[index].field_type, at)?)
+            }
+
+            some(known.parts(each))
+        },
+        option(inner) => decode_tagged(store, var layouts, bytes, held_as, place),
+        result(parts) => decode_tagged(store, var layouts, bytes, held_as, place),
+        variant_of(number) => decode_tagged(store, var layouts, bytes, held_as, place),
+        else => none
+    }
+}
+
+/** The known value of a variant, an option or a result at `place` in the bytes of a value. */
+const decode_tagged = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    held_as: type_id,
+    place: u64
+): ?known {
+    let tagging = layouts.tagged_layout(held_as)
+    let payloads = layouts.payloads_of(held_as)
+
+    // An option with no flag is what it holds, or zero for `none`.
+    if (tagging.tag_size == 0) {
+        if (get_bytes(bytes, place, 8) == 0) return some(known.tagged({tag = 0, payload = none}))
+
+        let held = decode_part(store, var layouts, bytes, payloads[1], place)?
+
+        return some(known.tagged({tag = 1, payload = some(held)}))
+    }
+
+    let tag: u32 = @cast(get_bytes(bytes, place, tagging.tag_size))
+
+    if (tag >= payloads.len()) return none
+    if (payloads[tag] == types.void_type) return some(known.tagged({tag, payload = none}))
+
+    let part = layouts.payload_at(held_as, tag)
+    let at = if (part.is_boxed) get_bytes(bytes, place + part.offset, 8) else place + part.offset
+    let held = decode_part(store, var layouts, bytes, payloads[tag], at)?
+
+    some(known.tagged({tag, payload = some(held)}))
+}
+
+/** The known values of `count` items of type `element` from `from` in the bytes of a value. */
+const decode_items = (
+    store: types.t,
+    var layouts: layout.t,
+    bytes: []u8,
+    element: type_id,
+    from: u64,
+    count: u64
+): ?known {
+    var each: [..]known = {}
+    let size = layouts.of(element).size
+
+    for (index in 0..count) {
+        each.push(decode_part(store, var layouts, bytes, element, from + index * size)?)
+    }
+
+    some(known.items(each))
+}
+
+/** The text a value of type `string` holds. */
+const text_of_value = (found: value): string {
+    let from = get_bytes(found.bytes, 0, 8)
+    let length = get_bytes(found.bytes, 8, 8)
+    var copied: [..]u8 = {}
+
+    for (index in 0..length) {
+        copied.push(found.bytes[from + index])
+    }
+
+    raw.text(raw.items(copied), copied.len())
 }
 
 /** The part of type `held_as` at `place` in the bytes of a value, as it is written in source. */

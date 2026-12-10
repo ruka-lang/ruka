@@ -228,3 +228,85 @@ test "a const for repeats its body for each item" {
     std.check.equal(sum, 14)?
     std.check.equal(widths, "200:1 200:2 200:4 ")?
 }
+
+const spot = record {
+    x: int,
+    y: int
+}
+
+const is_even = (n: int): bool {
+    n % 2 == 0
+}
+
+const sign_of = (const t: type): string {
+    const if (t.is_signed) "signed" else "unsigned"
+}
+
+test "a type's associated values are known when the program is built" {
+    std.check.equal(u8.max, 255)?
+    std.check.equal(i8.min, -128)?
+    std.check.equal(i16.max, 32767)?
+    std.check.equal(u32.bits, 32)?
+    std.check.equal(sign_of(i8), "signed")?
+    std.check.equal(sign_of(u64), "unsigned")?
+
+    let items: [3]u8 = @fill(1)
+
+    std.check.equal(@type_of(items).length, 3)?
+}
+
+test "@field reads a field whose name is known when the program is built" {
+    let here = spot {x = 4, y = 9}
+    var picked = 0
+
+    const if (is_even(square(3) + 1)) {
+        picked = @field(here, "y")
+    } else {
+        picked = @field(here, "x")
+    }
+
+    std.check.equal(picked, 9)?
+}
+
+const sum_fields = (const t: type, values: t): int {
+    var total = 0
+
+    const if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
+            total = total + @field(values, field.name)
+        }
+    }
+
+    total
+}
+
+const tone = variant {
+    low,
+    high
+}
+
+const field_names = (const t: type): string {
+    var names = ""
+
+    const if (record_info(info) = @type_info(t)) {
+        const for (field in info.fields) {
+            names = names + field.name + " "
+        }
+    } else if (variant_info(info) = @type_info(t)) {
+        const for (tag in info.tags) {
+            names = names + tag.name + " "
+        }
+    }
+
+    names
+}
+
+test "@type_info lists a type's fields and tags when the program is built" {
+    let here = spot {x = 4, y = 9}
+
+    std.check.equal(sum_fields(here), 13)?
+    std.check.equal(sum_fields({dave = 35, george = 27}), 62)?
+    std.check.equal(field_names(spot), "x y ")?
+    std.check.equal(field_names(bool), "false true ")?
+    std.check.equal(field_names(tone), "low high ")?
+}
