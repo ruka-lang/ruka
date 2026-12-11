@@ -57,6 +57,16 @@ const system_is_terminal: (i32) -> i32 = raw.extern("isatty")
 /** The value of a variable of the program's environment, if it is set. */
 const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
 
+/**
+ * Asks something of a device. Its third argument varies with the request: here it
+ * is where the size of a terminal is put, as four numbers of 16 bits.
+ */
+const system_control: (i32, uint, raw.ptr(u16)) -> i32 = raw.extern_varying("ioctl", 2)
+
+/** The request that asks a terminal its size, `TIOCGWINSZ`, as each system numbers it. */
+const macos_window_size: uint = 0x40087468
+const linux_window_size: uint = 0x5413
+
 /** Ends the program at once, without the work C's library does when a program ends. */
 const system_leave: (i32) -> never = raw.extern("_exit")
 
@@ -1441,8 +1451,19 @@ const test_run = record {
     /** Where what is read from that pipe is put, a piece at a time. */
     piece: raw.ptr(u8),
     /** Whether a test's status is printed in colour. */
-    is_coloured: bool
+    is_coloured: bool,
+    /** How many characters wide the terminal is, or 0 when the report goes elsewhere. */
+    terminal_width: int,
+    /** How wide the column of names of the file being run is, before the terminal is fit. */
+    column: int
 }
+
+/**
+ * The room a test's line keeps for what is not its name: the status and the spaces
+ * after it, and the spaces and the time after the name, as in `  1234.5 ms`.
+ */
+const status_room = 6
+const time_room = 11
 
 /** How many bytes are read at a time of what a test wrote to standard error. */
 const piece_size: uint = 4096
@@ -1469,10 +1490,69 @@ const tests_begin = (failed: int): raw.ptr(test_run) {
         test_began = now,
         ends = allocate(2 * $size_of(i32)).cast(raw.ptr(i32)),
         piece = allocate(piece_size),
-        is_coloured = may_colour()
+        is_coloured = may_colour(),
+        terminal_width = terminal_width(),
+        column = 0
     }
 
     run
+}
+
+/** How many characters wide the terminal the report goes to is, or 0 when it is not one. */
+const terminal_width = (): int {
+    if (system_is_terminal(standard_output) != 1) return 0
+
+    let request = const if ($target().os == linux) linux_window_size else macos_window_size
+
+    // Rows, then columns, then two sizes in pixels.
+    var size: [4]u16 = {0, 0, 0, 0}
+
+    if (system_control(standard_output, request, raw.items(size)) != 0) return 0
+
+    $cast(size[1])
+}
+
+/** Starts the tests of a file, whose longest name is so wide, or 40 if none is wider. */
+const test_column = (run: raw.ptr(test_run), width: int) {
+    run.value.column = width
+}
+
+/**
+ * A test's name made as wide as its column, with spaces after it. When the line
+ * would be wider than the terminal, the column is made narrower, and a name that
+ * does not fit is cut and ends with `...`. Where the report is not going to a
+ * terminal, nothing is cut.
+ */
+const fitted = (run: raw.ptr(test_run), indent: string, name: string): string {
+    var width = run.value.column
+    let terminal = run.value.terminal_width
+
+    if (terminal > 0) {
+        let room = terminal - indent.len() - status_room - time_room
+
+        // A terminal too narrow for any of a name still shows a little of it.
+        width = if (room < width) room else width
+        width = if (width < 8) 8 else width
+    }
+
+    var made = name
+
+    if (name.len() > width) {
+        var kept = width - 3
+
+        // A character of more than one byte is not cut through.
+        while (kept > 0 and name[kept] & 0xC0 == 0x80) {
+            kept = kept - 1
+        }
+
+        made = name[0..kept] + "..."
+    }
+
+    while (made.len() < width) {
+        made = made + " "
+    }
+
+    made
 }
 
 /**
@@ -1522,7 +1602,8 @@ const test_line = (text: string) {
  * program in any other way, ends only its own copy. Gives true in the copy, which
  * runs the test, reports it and ends. In the program itself it waits for the copy,
  * counts the test, and gives false; a test that ended its copy is reported here,
- * with why. `name` is as wide as its column, and `place` is where the test is.
+ * with why. `name` is the test's, which its line fits to the column, and `place` is
+ * where the test is.
  *
  * What the copy writes to standard error comes back through a pipe, so that the
  * message of a panic can be told from the rest and put in the report.
@@ -1644,13 +1725,14 @@ const text_of_time = (time: uint, unit: uint): string {
 const test_ended = (run: raw.ptr(test_run), indent: string, passed: bool, name: string) {
     let taken = time_now() - run.value.test_began
     let status = status_of(run, passed)
+    let shown = fitted(run, indent, name)
 
-    test_line(indent + status + "  " + name + "  " + text_of_time(taken, 1000000) + " ms")
+    test_line(indent + status + "  " + shown + "  " + text_of_time(taken, 1000000) + " ms")
 }
 
 /**
  * Prints the line of a test that passed, and ends the copy of the program the test
- * ran in. `name` is as wide as its column.
+ * ran in.
  */
 const test_passed = (run: raw.ptr(test_run), indent: string, name: string): never {
     test_ended(run, indent, true, name)

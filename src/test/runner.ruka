@@ -139,7 +139,8 @@ const holder_of (var self: writer) = (result: type_id): temporary {
 
 /**
  * Writes the running of one test: the call, and then the report of a pass or of the
- * error the test gave. `label` is the test's name, as wide as its column.
+ * error the test gave. `label` is the test's name, which the runtime fits to its
+ * column.
  */
 const run_test (var self: writer) = (
     callee: linear.function_id,
@@ -243,17 +244,6 @@ const run_test (var self: writer) = (
     self.add(instruction.jump(after))
 
     self.current = after
-}
-
-/** A text with spaces after it, to make it as wide as a column. */
-private padded = (text: string, width: int): string {
-    var made = text
-
-    while (made.len() < width) {
-        made = made + " "
-    }
-
-    made
 }
 
 /** A file's headings as its one line of the report: joined by `/`, as `compiler/check`. */
@@ -442,6 +432,13 @@ const with_runner = (
             continue
         }
 
+        // The runtime pads each name to the column, and cuts one that would make
+        // its line wider than the terminal, which only the runtime can ask about.
+        made.tell("test_column", {
+            operand.held(made.run),
+            operand.whole({magnitude = $cast(width), is_negative = false})
+        })
+
         for (block in lowered.tests) {
             if (block.file != one.file) continue
 
@@ -461,9 +458,7 @@ const with_runner = (
                 continue
             }
 
-            let label = padded(written.name, width)
-
-            made.run_test(block.function, written.result, indent, label, place)
+            made.run_test(block.function, written.result, indent, written.name, place)
         }
     }
 
@@ -548,8 +543,9 @@ test "a test is called, and its pass or its error goes to the runtime" {
             "    t0 = call runtime.tests_begin(0)\n" +
             "    t1 = string \"tests/sums\"\n" +
             "    call runtime.test_line(t1)\n" +
+            "    call runtime.test_column(t0, 40)\n" +
             "    t2 = string \"    \"\n" +
-            "    t3 = string \"one is one                              \"\n" +
+            "    t3 = string \"one is one\"\n" +
             "    t4 = string \"tests/sums.ruka:1\"\n" +
             "    t7 = call runtime.test_start(t0, t2, t3, t4)\n" +
             "    branch t7, block1, block2\n" +
@@ -602,6 +598,7 @@ test "a test that cannot be built is reported and not called" {
             "    t0 = call runtime.tests_begin(1)\n" +
             "    t1 = string \"tests/sums\"\n" +
             "    call runtime.test_line(t1)\n" +
+            "    call runtime.test_column(t0, 40)\n" +
             "    t2 = string \"    \"\n" +
             "    t1 = string \"halves\"\n" +
             "    call runtime.test_not_run(t0, t2, t1)\n" +
