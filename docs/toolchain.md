@@ -106,10 +106,10 @@ The version is in `src/version.ruka`, and nowhere else. A release is a GitHub re
 | `ruka-0.1.0-aarch64-linux.tar.gz.sha256` | its SHA-256, as `shasum` writes one |
 | `rukaup-aarch64-linux` | the toolchain manager |
 
-- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool and `rukaup` for each with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka`, written so, which is how a machine of the target builds it to compare. What macOS keeps beside a file is left out of the archives.
+- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool and `rukaup` for each with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka` and `rukaup` from `rukaup/main.ruka`, written so: a path to the source is put in the program, so every machine names them the same way and packs the same bytes. What macOS keeps beside a file is left out of the archives.
 - **`scripts/check-release.sh`** has the `rukaup` for this machine install what was packed for it into a folder of its own, builds and runs a program with the `ruka` it installed, and removes it again.
-- **The pull request check** (`.github/workflows/test.yml`) and the release share their jobs (`.github/workflows/check.yml`). On macOS, the tool is built from the seed and tested, everything is packed and the macOS release is checked, and `dist/` is passed on. Then on each of GitHub's Linux runners, `ubuntu-24.04-arm` and `ubuntu-24.04`, the toolchain packed for it runs the tests, builds the tool with `scripts/build.sh`, builds `src/main.ruka` once more to the bytes it was packed as, and its release is checked.
-- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tag is checked against `src/version.ruka`, every target is checked as a pull request is, and only then are all nine files published.
+- **The pull request check** (`.github/workflows/test.yml`) and the release share their jobs (`.github/workflows/check.yml`). On macOS and on each of GitHub's Linux runners, `ubuntu-24.04-arm` and `ubuntu-24.04`, side by side, the tool is built from the seed for that machine and tested, everything is packed, and the release for that machine is checked. Then `scripts/compare-packs.sh` checks that the three machines packed the same `ruka` and `rukaup` for every target, byte for byte; the archives are not compared, since they keep when each file was written. What each machine packs is kept for a day, since only the comparison and a release's publishing read it, in the same run.
+- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tag is checked against `src/version.ruka`, every target is checked as a pull request is, and only then are the nine files that macOS packed published.
 - **`install.sh`** at the top of the repository is the first install: it picks the `rukaup` for the machine by `uname`, fetches it from the latest release into `~/.ruka/bin`, and runs `rukaup install`. It refuses a machine there is no release for. Running it again fetches a newer `rukaup`; `rukaup` does not update itself yet.
 
 ## Packages
@@ -236,7 +236,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 **The seed is a release.** A clone has no `bin/ruka`, so the first build fetches one: the `ruka` of a release of the repository, named in `scripts/build.sh`. The release's archive is checked against the SHA-256 published with it. The seed builds the first program with the `std` and the runtime of its own release, and the programs after it with those of the source being built, since this source's `std` may use what only the new compiler knows, as `std.map` does. `scripts/build.sh --from-seed` starts from the seed whatever is in `bin/`, which is how the pull request check and the release build.
 
-**On Linux,** the seed is the release's toolchain for the machine, which there is none of before 0.3.0. Until then a Linux machine builds from a `bin/ruka` that the macOS tool built for it with `ruka build --target`. `scripts/test-linux.sh` checks this in Docker: from a copy of the source with that tool at `bin/ruka`, `scripts/build.sh` builds the tool twice to the same bytes. The tool then builds itself once more from `src/main.ruka`, as the macOS tool built it, and the two must be the same byte for byte, since the compiler gives the same output on any machine. A path to the source is written into the program as it is given, so the two builds name it the same way.
+**On Linux,** the seed is the release's toolchain for the machine, as on macOS; the first was 0.3.0's. A tool that the macOS one built for Linux with `ruka build --target` builds the same as one built there, and `scripts/test-linux.sh` checks this in Docker: from a copy of the source with that tool at `bin/ruka`, `scripts/build.sh` builds the tool twice to the same bytes. The tool then builds itself once more from `src/main.ruka`, as the macOS tool built it, and the two must be the same byte for byte, since the compiler gives the same output on any machine. A path to the source is written into the program as it is given, so the two builds name it the same way.
 
 **Releases are the chain.** Each release is built from the one before it, so every `ruka` can be built again from the first seed forward. That first seed is the release `seed-1`, a lone `ruka` published before there were versions, which built 0.1.0. No release is ever deleted.
 
@@ -248,11 +248,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With 0.2.1 as the seed, what 0.3.0 adds is held back:
-
-- `var` in a function type, as `(var int) -> void`, and a function with a `var` parameter as a value
-- another name for a function, as `const put = bytes.put`. A name taken out of an import, as `const {put} = $import("bytes.ruka")`, may be used
-- a range kept in a name, and two types compared outside a `const if`
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With 0.3.0 as the seed, nothing the compiler has is held back.
 
 **Not used until the compiler has them:**
 

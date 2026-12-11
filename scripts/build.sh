@@ -29,12 +29,11 @@ set -eu
 
 # The release whose `ruka` is the seed. It is raised to a release once that
 # release is published, so the source may use what its compiler knows.
-seed_version="0.2.1"
+seed_version="0.3.0"
 seed_release="v$seed_version"
 
-# The seed is the release's toolchain for this machine. Before 0.3.0 there is one
-# for macOS alone, so a Linux machine is given a `bin/ruka` that the macOS tool
-# built for it.
+# The seed is the release's toolchain for this machine. There is none for a
+# machine the releases do not cover, and the fetch says so.
 case "$(uname -sm)" in
     "Darwin arm64") machine=aarch64-macos ;;
     "Linux aarch64") machine=aarch64-linux ;;

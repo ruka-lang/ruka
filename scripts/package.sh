@@ -8,9 +8,10 @@
 #
 # The targets are aarch64-macos, aarch64-linux and x86_64-linux. `bin/ruka` builds
 # every one of them, on whatever machine this runs on, since the compiler gives the
-# same bytes on any machine. Each tool is built from `src/main.ruka`, written so,
-# which is how a machine of that target builds the tool to compare it with this
-# one. The version is the one in `src/version.ruka`, so build `bin/ruka` first with
+# same bytes on any machine. The tool is built from `src/main.ruka` and `rukaup`
+# from `rukaup/main.ruka`, written so: a path to the source is put in the program,
+# so every machine names them the same way and builds the same bytes. The version
+# is the one in `src/version.ruka`, so build `bin/ruka` first with
 # `scripts/build.sh`.
 #
 # Usage: scripts/package.sh
@@ -63,9 +64,8 @@ mkdir -p "$distribution"
 for target in $targets; do
     archive="ruka-$version-$target.tar.gz"
     toolchain="$work/$target/toolchain"
-    manager="$work/$target/manager"
 
-    mkdir -p "$toolchain/bin" "$manager"
+    mkdir -p "$toolchain/bin"
 
     # `ruka build` leaves a program for a target under the folder it is run from,
     # in a folder of the target's name.
@@ -81,8 +81,9 @@ for target in $targets; do
 
     (cd "$distribution" && $checksum "$archive" > "$archive.sha256")
 
-    (cd "$manager" && "$repository/bin/ruka" build --target "$target" "$repository/rukaup/main.ruka")
-    cp "$manager/.ruka/build/$target/main" "$distribution/rukaup-$target"
+    # Both are called `main`, so each is copied out before the next is built.
+    (cd "$repository" && bin/ruka build --target "$target" rukaup/main.ruka)
+    cp "$repository/.ruka/build/$target/main" "$distribution/rukaup-$target"
 done
 
 echo "packed ruka $version for $targets into $distribution:"
