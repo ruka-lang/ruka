@@ -14,6 +14,7 @@ const std = $import("std")
 const parse = $import("parse.ruka")
 const tree = $import("tree.ruka")
 
+const node_id = tree.node_id
 const node_range = tree.node_range
 
 /** One file of a program: its path and the tree its source was parsed into. */
@@ -94,10 +95,20 @@ const import_path = (parsed: tree.t, arguments: node_range): ?string {
 
     if (given.len() != 1) return none
 
-    let value = match (parsed.nodes[given[0]]) {
+    text_argument(parsed, given[0])
+}
+
+/** What an argument is, without the name it may be given with. */
+const argument_value = (parsed: tree.t, id: node_id): node_id {
+    match (parsed.nodes[id]) {
         argument(parts) => parts.value,
-        else => given[0]
+        else => id
     }
+}
+
+/** The text an argument is, if it is one plain string. */
+const text_argument = (parsed: tree.t, id: node_id): ?string {
+    let value = argument_value(parsed, id)
 
     let pieces = match (parsed.nodes[value]) {
         string_literal(found) => parsed.children(found),
@@ -110,6 +121,49 @@ const import_path = (parsed: tree.t, arguments: node_range): ?string {
         string_text(literal) => some(tree.unescape(parsed.token_text(literal), true)),
         else => none
     }
+}
+
+/** The number an argument is, if it is a whole number written in decimal digits. */
+const count_argument = (parsed: tree.t, id: node_id): ?u32 {
+    let literal = match (parsed.nodes[argument_value(parsed, id)]) {
+        integer_literal(found) => found,
+        else => return none
+    }
+
+    let text = parsed.token_text(literal)
+    var count: u32 = 0
+
+    for (place in 0..text.len()) {
+        let digit = text[place]
+
+        // A count past a thousand is no count of arguments, and would not fit.
+        if (digit < '0' or digit > '9' or count > 1000) return none
+
+        count = count * 10 + $cast(u32, digit - '0')
+    }
+
+    some(count)
+}
+
+/**
+ * The function from outside that the arguments of `raw.extern` or
+ * `raw.extern_varying` name: its symbol, and for the second, how many of its
+ * arguments are its own. The rest vary.
+ */
+const outside_function = record {
+    name: string,
+    fixed: ?u32
+}
+
+/** What a call of `raw.extern` or of `raw.extern_varying` names, if it is written rightly. */
+const outside_of = (parsed: tree.t, arguments: node_range, is_varying: bool): ?outside_function {
+    let given = parsed.children(arguments)
+
+    if (not is_varying) return some({name = import_path(parsed, arguments)?, fixed = none})
+
+    if (given.len() != 2) return none
+
+    some({name = text_argument(parsed, given[0])?, fixed = some(count_argument(parsed, given[1])?)})
 }
 
 /** Every path a file imports, as it is written, in the order they are written. */

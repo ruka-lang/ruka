@@ -5715,7 +5715,7 @@ const is_outside (self: checker) = (id: declaration_id): bool {
     }
 
     match (self.store.kind_of(self.units[declared.file].node_types[called])) {
-        raw_member(which) => which == types.raw_member.outside,
+        raw_member(which) => which == types.raw_member.outside or which == types.raw_member.outside_varying,
         else => false
     }
 }
@@ -10266,6 +10266,28 @@ const type_argument (var self: checker) = (id: node_id): type_id {
     made
 }
 
+/**
+ * Checks the second argument of `raw.extern_varying`: how many of the arguments in
+ * the declared type are the function's own. At least one is, as C asks, and no
+ * more than the type lists.
+ */
+const check_own_count (var self: checker) = (id: node_id, listed: u32) {
+    let fixed = match (load.count_argument(self.tree, id)) {
+        some(found) => found,
+        none => {
+            self.fail(id, "raw.extern_varying takes how many arguments are the function's own, as a number")
+
+            return
+        }
+    }
+
+    if (fixed == 0) {
+        self.fail(id, "a function with a varying number of arguments has at least one of its own")
+    } else if (fixed > listed) {
+        self.fail(id, "the function takes {listed} arguments, so {fixed} cannot be its own")
+    }
+}
+
 /** Checks a call of something the layer of raw memory provides. */
 const check_raw_call (var self: checker) = (
     id: node_id,
@@ -10278,7 +10300,7 @@ const check_raw_call (var self: checker) = (
 
     // A string and a view are made from where they start and how long they are.
     let takes = match (which) {
-        types.raw_member.text or types.raw_member.view => 2,
+        types.raw_member.text or types.raw_member.view or types.raw_member.outside_varying => 2,
         else => 1
     }
 
@@ -10302,16 +10324,22 @@ const check_raw_call (var self: checker) = (
 
             self.store.add(type_kind.meta(made))
         },
-        types.raw_member.outside => {
-            if (load.import_path(self.tree, arguments) == none) {
-                self.fail(given[0], "raw.extern takes the name of the function, as a string")
+        types.raw_member.outside or types.raw_member.outside_varying => {
+            if (load.text_argument(self.tree, given[0]) == none) {
+                self.fail(given[0], "raw.{name} takes the name of the function, as a string")
             }
 
             // A call says nothing of what the function takes and gives, so its
             // type is the one written where it is declared.
             if (some(expected) = self.wanted_type(wanted)) {
                 match (self.store.kind_of(expected)) {
-                    function(parts) => return expected,
+                    function(parts) => {
+                        if (which == types.raw_member.outside_varying) {
+                            self.check_own_count(given[1], parts.parameters.length)
+                        }
+
+                        return expected
+                    },
                     else => {}
                 }
             }
@@ -12270,6 +12298,35 @@ test "what raw is given wrongly is reported" {
             "raw.text takes 2 arguments, but 1 was given\n" +
             "raw.view takes a pointer to the first item, and this is an int\n" +
             ""
+    )?
+}
+
+test "a function from outside with a varying number of arguments says how many are its own" {
+    let source =
+        |"
+        | const format: (raw.ptr(u8), uint, raw.ptr(u8), int) -> i32 = raw.extern_varying("snprintf", 3)
+        | const all_own: (raw.ptr(u8)) -> i32 = raw.extern_varying("printf", 1)
+        |
+        | const unwritten = raw.extern_varying("printf", 1)
+        | const unnamed: (raw.ptr(u8)) -> i32 = raw.extern_varying(1, 1)
+        | const uncounted: (raw.ptr(u8)) -> i32 = raw.extern_varying("printf", "one")
+        | const too_many: (raw.ptr(u8), int) -> i32 = raw.extern_varying("printf", 3)
+        | const none_own: (raw.ptr(u8), int) -> i32 = raw.extern_varying("printf", 0)
+        | const one_given: (raw.ptr(u8)) -> i32 = raw.extern_varying("printf")
+        |
+        | const use = (buffer: raw.ptr(u8)): i32 \{
+        |     all_own(buffer) + format(buffer, 8, buffer, 4)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(raw_source + source),
+        "a function from outside needs its type written where it is declared\n" +
+            "raw.extern_varying takes the name of the function, as a string\n" +
+            "raw.extern_varying takes how many arguments are the function's own, as a number\n" +
+            "the function takes 2 arguments, so 3 cannot be its own\n" +
+            "a function with a varying number of arguments has at least one of its own\n" +
+            "raw.extern_varying takes 2 arguments, but 1 was given\n"
     )?
 }
 

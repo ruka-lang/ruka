@@ -40,6 +40,7 @@ const names = $import("../names.ruka")
 const lower = $import("../lower.ruka")
 const parse = $import("../parse.ruka")
 const steps = $import("steps.ruka")
+const targets = $import("../target.ruka")
 const types = $import("../types.ruka")
 
 const condition = steps.condition
@@ -140,9 +141,18 @@ const emitter = record {
     constant_starts: []u64
 }
 
-/** What Emit has to know of a processor. */
-const machine_of = (processor: arch): steps.machine {
-    if (processor == x86_64) x86_64_part.machine else aarch64_part.machine
+/**
+ * What Emit has to know of a target: its processor's, and how the system passes
+ * the arguments of a function from outside that vary.
+ */
+const machine_of = (built_for: targets.t): steps.machine {
+    if (built_for.arch == x86_64) return x86_64_part.machine
+
+    var made = aarch64_part.machine
+
+    made.varying_on_stack = built_for.os == macos
+
+    made
 }
 
 /** The registers an instruction works in. None holds a value between instructions. */
@@ -187,10 +197,10 @@ const symbols_of = (lowered: linear.program): []string {
 }
 
 /** An emitter for a program, with none of its functions emitted yet. */
-const new_emitter = (lowered: linear.program, processor: arch): emitter {
+const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
     var state: emitter = {
         program = lowered,
-        machine = machine_of(processor),
+        machine = machine_of(built_for),
         symbols = symbols_of(lowered),
         layouts = layout.new(lowered.types),
         texts = names.t.new(),
@@ -273,14 +283,14 @@ const new_emitter = (lowered: linear.program, processor: arch): emitter {
     state
 }
 
-/** Emits every function of a program, for aarch64. */
+/** Emits every function of a program, for aarch64 macOS. */
 const program = (lowered: linear.program): t {
-    program_for(lowered, aarch64)
+    program_for(lowered, {arch = aarch64, os = macos})
 }
 
-/** Emits every function of a program, for a processor. */
-const program_for = (lowered: linear.program, processor: arch): t {
-    var state = new_emitter(lowered, processor)
+/** Emits every function of a program, for a target. */
+const program_for = (lowered: linear.program, built_for: targets.t): t {
+    var state = new_emitter(lowered, built_for)
     var routines: []steps.routine = {}
     var errors: []failure = {}
 
@@ -299,7 +309,7 @@ const program_for = (lowered: linear.program, processor: arch): t {
     }
 
     {
-        processor,
+        processor = built_for.arch,
         routines,
         texts = state.texts.texts,
         data_size = state.data_size,
@@ -315,8 +325,8 @@ const program_for = (lowered: linear.program, processor: arch): t {
  * the part of a library the program does not use, is left out, and so is whatever
  * in it could not be emitted. A test is never the entry.
  */
-const reached_from = (lowered: linear.program, entry: string, processor: arch): t {
-    var state = new_emitter(lowered, processor)
+const reached_from = (lowered: linear.program, entry: string, built_for: targets.t): t {
+    var state = new_emitter(lowered, built_for)
     var routines: []steps.routine = {}
     var errors: []failure = {}
 
@@ -349,7 +359,7 @@ const reached_from = (lowered: linear.program, entry: string, processor: arch): 
     }
 
     {
-        processor,
+        processor = built_for.arch,
         routines,
         texts = state.texts.texts,
         data_size = state.data_size,
@@ -373,8 +383,8 @@ const surveyed = record {
  * tests uses this to leave out the tests that reach something not handled yet,
  * and still run the rest.
  */
-const survey = (lowered: linear.program, processor: arch): surveyed {
-    var state = new_emitter(lowered, processor)
+const survey = (lowered: linear.program, built_for: targets.t): surveyed {
+    var state = new_emitter(lowered, built_for)
     var problems: []?string = {}
     var calls: [][]linear.function_id = {}
 
@@ -1141,6 +1151,23 @@ const passed_on_stack (var self: emitter) = (arguments: []operand): u64 {
 }
 
 /**
+ * How many bytes the arguments that vary of a call of a function from outside take
+ * on the stack: a word each, where the system passes them there, and none elsewhere.
+ */
+const varying_passed_on_stack (self: emitter) = (arguments: [&]operand, fixed: ?u32): u64 {
+    if (not self.machine.varying_on_stack) return 0
+
+    let own: int = match (fixed) {
+        some(count) => $cast(count),
+        none => return 0
+    }
+
+    if (arguments.len() <= own) return 0
+
+    $cast(u64, arguments.len() - own) * layout.word
+}
+
+/**
  * How many bytes at the bottom of the frame are kept for the arguments the
  * function's calls pass on the stack: as many as the call that passes most.
  */
@@ -1153,6 +1180,7 @@ const room_for_passing (var self: emitter) = (): u64 {
                 call(parts) => self.passed_on_stack(parts.arguments),
                 call_value(parts) => self.passed_on_stack(parts.arguments),
                 call_runtime(parts) => self.passed_on_stack(parts.arguments),
+                call_outside(parts) => self.varying_passed_on_stack(parts.arguments, parts.fixed),
                 else => 0
             }
 
@@ -1251,7 +1279,8 @@ const array_length: u64 = 8
  */
 const reached = variant {
     by_name,
-    outside,
+    /** A function from outside, with how many arguments are its own when the rest vary. */
+    outside: ?u32,
     by_value: location
 }
 
@@ -1272,11 +1301,18 @@ const emit_call (var self: emitter) = (
     var passed: u64 = 0
 
     let is_outside = match (how) {
-        reached.outside => true,
+        outside(fixed) => true,
         else => false
     }
 
-    for (one in arguments) {
+    let own = match (how) {
+        outside(fixed) => fixed,
+        else => none
+    }
+
+    for (place in 0..arguments.len()) {
+        let one = arguments[place]
+
         let held_as = match (one) {
             held(found) => self.current.temporaries[found],
             operand.nothing => continue,
@@ -1287,6 +1323,27 @@ const emit_call (var self: emitter) = (
         let needed = self.registers_for(held_as)
 
         if (needed == 0) continue
+
+        let is_varying = match (own) {
+            some(count) => place >= count,
+            none => false
+        }
+
+        // C makes an argument that varies at least an int or a double, so a value
+        // of one word is passed as one, and nothing else is taken.
+        if (is_varying and (not self.is_scalar(held_as) or not self.is_double(held_as))) {
+            self.fail("it passes more than a word as an argument that varies")
+
+            return
+        }
+
+        if (is_varying and self.machine.varying_on_stack) {
+            self.read(one, first)
+            self.store_word(first, {base = register.stack, offset = passed})
+            passed = passed + layout.word
+
+            continue
+        }
 
         // A function from outside takes a number with a fraction in the registers
         // for those, which are counted apart. The program's own take the bits of
@@ -1366,7 +1423,13 @@ const emit_call (var self: emitter) = (
 
     match (how) {
         reached.by_name => self.add(step.call(symbol)),
-        reached.outside => self.add(step.call_outside(symbol)),
+        outside(fixed) => {
+            if (fixed != none and self.machine.counts_float_arguments) {
+                self.add(step.number({target = register.given(0), value = $cast(next_float)}))
+            }
+
+            self.add(step.call_outside(symbol))
+        },
         // The arguments are in place already, since putting them there may work in
         // the registers these go in.
         by_value(callee) => {
@@ -2176,7 +2239,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 none => types.void_type
             }
 
-            self.emit_call(parts.target, parts.name, reached.outside, given, parts.arguments)
+            self.emit_call(parts.target, parts.name, reached.outside(parts.fixed), given, parts.arguments)
         },
         // The runtime prints the message and does not come back.
         panic(message) => match (self.runtime_function("panic")) {
@@ -3480,7 +3543,7 @@ private seven_arguments = (by_runtime: bool): string {
         }
     }
 
-    let found = program_for(made, x86_64)
+    let found = program_for(made, {arch = x86_64, os = linux})
 
     x86_64_part.print_routine(found.routines[1])
 }
@@ -3901,6 +3964,143 @@ test "a function from outside is called through its slot, and what it gives is k
     )?
 }
 
+/**
+ * A call of a function from outside, with a number and a number with a fraction
+ * among the arguments that vary.
+ */
+private varying_source =
+    |"
+    | const raw = $import("raw")
+    |
+    | const format: (raw.ptr(u8), uint, raw.ptr(u8), int, f64) -> i32 = raw.extern_varying("snprintf", 3)
+    |
+    | const use = (buffer: raw.ptr(u8)): i32 \{
+    |     format(buffer, 8, buffer, 4, 1.5)
+    | \}
+    |"
+
+/** The steps of the program in `varying_source`, for a target. */
+private varying_for = (name: string): string {
+    let made = lower.program({check.file(parse.file(varying_source))})
+
+    program_for(made.program, targets.named(name)!).print()
+}
+
+test "on macOS, the arguments of a function from outside that vary go on the stack, a word each" {
+    std.check.equal(
+        varying_for("aarch64-macos"),
+        "_use:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #48\n" +
+            "    str x0, [sp, #16]\n" +
+            "L0:\n" +
+            "    movz x9, #16376, lsl #48\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x0, [sp, #16]\n" +
+            "    movz x1, #8\n" +
+            "    ldr x2, [sp, #16]\n" +
+            "    movz x9, #4\n" +
+            "    str x9, [sp]\n" +
+            "    ldr x9, [sp, #24]\n" +
+            "    str x9, [sp, #8]\n" +
+            "    adrp x16, snprintf@GOTPAGE\n" +
+            "    ldr x16, [x16, snprintf@GOTPAGEOFF]\n" +
+            "    blr x16\n" +
+            "    str w0, [sp, #32]\n" +
+            "    ldrsw x0, [sp, #32]\n" +
+            "    add sp, sp, #48\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "on aarch64 Linux, the arguments of a function from outside that vary are passed as any are" {
+    std.check.equal(
+        varying_for("aarch64-linux"),
+        "_use:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #32\n" +
+            "    str x0, [sp]\n" +
+            "L0:\n" +
+            "    movz x9, #16376, lsl #48\n" +
+            "    str x9, [sp, #8]\n" +
+            "    ldr x0, [sp]\n" +
+            "    movz x1, #8\n" +
+            "    ldr x2, [sp]\n" +
+            "    movz x3, #4\n" +
+            "    ldr x9, [sp, #8]\n" +
+            "    fmov d0, x9\n" +
+            "    adrp x16, snprintf@GOTPAGE\n" +
+            "    ldr x16, [x16, snprintf@GOTPAGEOFF]\n" +
+            "    blr x16\n" +
+            "    str w0, [sp, #16]\n" +
+            "    ldrsw x0, [sp, #16]\n" +
+            "    add sp, sp, #32\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+}
+
+test "on x86-64, a function from outside whose arguments vary is told how many have a fraction" {
+    std.check.equal(
+        varying_for("x86_64-linux"),
+        "_use:\n" +
+            "    push rbp\n" +
+            "    mov rbp, rsp\n" +
+            "    sub rsp, 32\n" +
+            "    mov qword ptr [rsp], rdi\n" +
+            "L0:\n" +
+            "    movabs r10, 4609434218613702656\n" +
+            "    mov qword ptr [rsp + 8], r10\n" +
+            "    mov rdi, qword ptr [rsp]\n" +
+            "    movabs rsi, 8\n" +
+            "    mov rdx, qword ptr [rsp]\n" +
+            "    movabs rcx, 4\n" +
+            "    mov r10, qword ptr [rsp + 8]\n" +
+            "    movq xmm0, r10\n" +
+            "    movabs rax, 1\n" +
+            "    call qword ptr [rip + snprintf@GOTPCREL]\n" +
+            "    mov dword ptr [rsp + 16], eax\n" +
+            "    movsxd rax, dword ptr [rsp + 16]\n" +
+            "    add rsp, 32\n" +
+            "    pop rbp\n" +
+            "    ret"
+    )?
+}
+
+test "a value of more than one word is not passed where the arguments of a function from outside vary" {
+    let source =
+        |"
+        | const raw = $import("raw")
+        |
+        | const show: (raw.ptr(u8), string) -> i32 = raw.extern_varying("printf", 1)
+        | const narrow: (raw.ptr(u8), f32) -> i32 = raw.extern_varying("printf", 1)
+        |
+        | const greet = (format: raw.ptr(u8)): i32 \{
+        |     show(format, "hi")
+        | \}
+        |
+        | const halve = (format: raw.ptr(u8), half: f32): i32 \{
+        |     narrow(format, half)
+        | \}
+        |"
+
+    let made = lower.program({check.file(parse.file(source))})
+    var listed = ""
+
+    for (problem in program(made.program).errors) {
+        listed = listed + problem.function + ": " + problem.message + "\n"
+    }
+
+    std.check.equal(
+        listed,
+        "greet: it passes more than a word as an argument that varies\n" +
+            "halve: it passes more than a word as an argument that varies\n"
+    )?
+}
+
 test "an option of a pointer has no flag: none is zero, and some is the pointer" {
     std.check.equal(
         emitted(
@@ -4096,7 +4296,7 @@ test "a program is emitted from its entry: what nothing reaches is left out" {
         |"
 
     let made = lower.program({check.file(parse.file(source))})
-    let found = reached_from(made.program, "main", aarch64)
+    let found = reached_from(made.program, "main", {arch = aarch64, os = macos})
 
     std.check.equal(found.errors.len(), 0)?
     std.check.equal(found.routines.len(), 2)?
@@ -4136,7 +4336,7 @@ test "a value that is printed goes to the runtime in a box that says what it is"
         {path = "runtime:root.ruka", tree = parse.file(runtime)}
     }))
 
-    let found = reached_from(made.program, "main", aarch64)
+    let found = reached_from(made.program, "main", {arch = aarch64, os = macos})
 
     std.check.equal(found.routines.len(), 5)?
     std.check.equal(
@@ -4209,7 +4409,7 @@ test "an array that grows is a pointer: its items and length are read through it
         {path = "runtime:root.ruka", tree = parse.file(runtime)}
     }))
 
-    let found = reached_from(made.program, "main", aarch64)
+    let found = reached_from(made.program, "main", {arch = aarch64, os = macos})
 
     std.check.equal(found.errors.len(), 0)?
 
@@ -4476,7 +4676,7 @@ test "a survey says which functions cannot be built, and what each calls" {
         |"
 
     let made = lower.program({check.file(parse.file(source))})
-    let found = survey(made.program, aarch64)
+    let found = survey(made.program, {arch = aarch64, os = macos})
 
     std.check.equal(
         found.problems[0],
