@@ -1,0 +1,606 @@
+/*!
+ * Lays a program's instructions out as an executable file for Linux.
+ *
+ * The file is an ELF executable that is loaded at a fixed address, so that what it
+ * holds may name places in it as they are. It has three segments:
+ *
+ * - the headers, the code and the texts, which are read and executed;
+ * - what is only read: the name of the loader, the tables the loader reads, and the
+ *   values worked out while the program was built;
+ * - what is written: what the loader is told, and the slots, one for each function
+ *   from outside, which the loader fills with the function's address and then makes
+ *   read only; then the variables of the program's files, which take no room in the
+ *   file.
+ *
+ * Every segment starts on a page of its own in memory, at the place in its page that
+ * it has in the file, so no room is left between them in the file.
+ *
+ * The program starts at a few instructions that hand it to glibc, which sets itself
+ * up, calls the function it is given as C's `main`, and ends the program with what
+ * that gives.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+const aarch64 = $import("../emit/aarch64_part.ruka")
+const arm = $import("../emit/aarch64.ruka")
+const assembled = $import("../emit/image.ruka")
+const {pad_to, put, put_at, put_text, read_at, rounded} = $import("bytes.ruka")
+const check = $import("../check.ruka")
+const emit = $import("../emit/emit.ruka")
+const lower = $import("../lower.ruka")
+const parse = $import("../parse.ruka")
+
+/** The largest page a Linux for aarch64 uses. No two segments share one in memory. */
+const page_size = 0x10000
+
+/** Where the program is loaded. What is below it is left empty to catch null pointers. */
+const base_address = 0x400000
+
+/** The sizes of the file's header, and of the header of each segment. */
+const header_size = 64
+const segment_size = 56
+
+/** How many segments are described: the three that are loaded, and five that say what is in them. */
+const segment_count = 8
+
+/** Where the code starts in the file. */
+const code_start = header_size + segment_count * segment_size
+
+/** The sizes of an entry of each table the loader reads. */
+const symbol_size = 24
+const relocation_size = 24
+const told_size = 16
+
+/** The function of glibc that starts a program. */
+const starter = "__libc_start_main"
+
+/** The libraries every program names. `pow` is in the second. */
+const libraries = [_]string {"libc.so.6", "libm.so.6"}
+
+/** What a segment may be used for, as bits. */
+const may_execute = 1
+const may_write = 2
+const may_read = 4
+
+/** What the file says of the processor it is for. */
+const machine: int = 183
+
+/** The program that loads this one. */
+const loader = "/lib/ld-linux-aarch64.so.1"
+
+/** The kind of fixup that writes the address of a function in a slot. */
+const slot_relocation = 1025
+
+/** Adds the header of a segment, which is as far into memory as `address` says. */
+const put_segment = (
+    var bytes: []u8,
+    kind: int,
+    permissions: int,
+    file_offset: int,
+    address: int,
+    file_size: int,
+    memory_size: int,
+    alignment: int
+) {
+    put(var bytes, kind, 4)
+    put(var bytes, permissions, 4)
+    put(var bytes, file_offset, 8)
+    put(var bytes, base_address + address, 8)
+    put(var bytes, base_address + address, 8)
+    put(var bytes, file_size, 8)
+    put(var bytes, memory_size, 8)
+    put(var bytes, alignment, 8)
+}
+
+/** What the loader reads, with where each part is from the start of the segment it is in. */
+const tables = record {
+    bytes: []u8,
+    hash: int,
+    symbols: int,
+    names: int,
+    names_size: int,
+    /** Where in the names each library's is. */
+    library_names: []int,
+    relocations: int,
+    constant: int
+}
+
+/**
+ * The segment that is only read: the loader's name, the functions from outside as
+ * symbols and their names, a fixup for each slot, and then the values worked out
+ * while the program was built. It is at `address` in memory, and the slots at `slots`.
+ */
+const read_only = (
+    image: assembled.t,
+    outside: [&]string,
+    address: int,
+    slots: int
+): tables {
+    var bytes: []u8 = {}
+
+    put_text(var bytes, loader, rounded(loader.len() + 1, 8))
+
+    // Nothing is looked up in the program, so its table of symbols has no chains.
+    // It still says how many symbols there are, the first of which is no symbol.
+    let hash = bytes.len()
+    let symbol_count = outside.len() + 1
+
+    put(var bytes, 1, 4)
+    put(var bytes, symbol_count, 4)
+    pad_to(var bytes, rounded(bytes.len() + 4 + symbol_count * 4, 8))
+
+    let symbols = bytes.len()
+    var name_place = 1
+
+    pad_to(var bytes, symbols + symbol_size)
+
+    // Each is a function that others are to see, and that is not defined here.
+    for (found in outside) {
+        put(var bytes, name_place, 4)
+        put(var bytes, 0x12, 1)
+        pad_to(var bytes, bytes.len() + symbol_size - 5)
+        name_place = name_place + found.len() + 1
+    }
+
+    let names = bytes.len()
+    var library_names: []int = {}
+
+    bytes.push(0)
+
+    for (found in outside) {
+        put_text(var bytes, found, found.len() + 1)
+    }
+
+    for (found in libraries) {
+        library_names.push(bytes.len() - names)
+        put_text(var bytes, found, found.len() + 1)
+    }
+
+    let names_size = bytes.len() - names
+
+    pad_to(var bytes, rounded(bytes.len(), 8))
+
+    let relocations = bytes.len()
+
+    for (place in 0..outside.len()) {
+        put(var bytes, base_address + slots + place * arm.slot_size, 8)
+        put(var bytes, slot_relocation, 4)
+        put(var bytes, place + 1, 4)
+        put(var bytes, 0, 8)
+    }
+
+    let constant = bytes.len()
+
+    for (one in image.constant) {
+        bytes.push(one)
+    }
+
+    // A pointer holds how far into the values it points, and they are at a place
+    // that is known.
+    for (pointer in image.constant_pointers) {
+        let place = constant + $cast(int, pointer)
+        let start: u64 = $cast(base_address + address + constant)
+
+        put_at(var bytes, place, start + read_at(bytes, place))
+    }
+
+    {bytes, hash, symbols, names, names_size, library_names, relocations, constant}
+}
+
+/** How many things the loader is told, the last of which is that there are no more. */
+const told_count = libraries.len() + 12
+
+/** What the loader is told of the tables, which are at `address` in memory. */
+const told = (found: tables, address: int, outside_count: int): []u8 {
+    var bytes: []u8 = {}
+    let start = base_address + address
+
+    for (name in found.library_names) put_told(var bytes, 1, name)
+
+    // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ and DT_SYMENT.
+    put_told(var bytes, 4, start + found.hash)
+    put_told(var bytes, 5, start + found.names)
+    put_told(var bytes, 6, start + found.symbols)
+    put_told(var bytes, 10, found.names_size)
+    put_told(var bytes, 11, symbol_size)
+
+    // DT_RELA, DT_RELASZ and DT_RELAENT.
+    put_told(var bytes, 7, start + found.relocations)
+    put_told(var bytes, 8, outside_count * relocation_size)
+    put_told(var bytes, 9, relocation_size)
+
+    // DT_FLAGS and DT_FLAGS_1: every slot is filled before the program starts.
+    put_told(var bytes, 30, 8)
+    put_told(var bytes, 0x6ffffffb, 1)
+
+    // DT_DEBUG, where the loader leaves a debugger what it needs, then DT_NULL.
+    put_told(var bytes, 21, 0)
+    put_told(var bytes, 0, 0)
+
+    bytes
+}
+
+/** Adds one thing the loader is told: what it is, and its value. */
+const put_told = (var bytes: []u8, what: int, value: int) {
+    put(var bytes, what, 8)
+    put(var bytes, value, 8)
+}
+
+/**
+ * The bytes of an executable that runs the function called `entry`. Its exit code is
+ * what the function gives when `gives_code` is set, and otherwise zero.
+ */
+const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!string {
+    let entry_at = match (image.starts().get(entry)) {
+        some(found) => found,
+        none => return err("the program has no function named {entry[1..entry.len()]}")
+    }
+
+    // glibc's starter is called from a slot of its own, after the program's.
+    var outside = image.outside.clone()
+
+    outside.push(starter)
+
+    // After the program's functions come the one glibc calls as `main`, and then
+    // where the program starts.
+    let main_place = image.words.len()
+    let main_code = aarch64.main_words(main_place, entry_at, gives_code)
+    let main_start = code_start + main_place * 4
+    let program_start = main_start + main_code.len() * 4
+    let text_start = program_start + aarch64.start_count * 4
+    let code_end = text_start + image.text.len()
+
+    // Each segment is so many pages further on in memory than it is in the file.
+    // The size of the tables does not depend on where the slots are, which is what
+    // follows from it.
+    let read_start = rounded(code_end, 16)
+    let read_address = read_start + page_size
+    let read_size = read_only(image, outside, 0, 0).bytes.len()
+    let write_start = rounded(read_start + read_size, 16)
+    let write_address = write_start + 2 * page_size
+    let slots = write_address + told_count * told_size
+    let write_size = told_count * told_size + outside.len() * arm.slot_size
+    let found = read_only(image, outside, read_address, slots)
+
+    // What the loader closes once it has filled it ends on a page, and the variables
+    // are after that.
+    let data_start = rounded(write_address + write_size, page_size)
+    let data_size: int = $cast(image.data_size)
+
+    let words = arm.finished(image, {
+        code = code_start,
+        text = text_start,
+        slots,
+        constant = read_address + found.constant,
+        data = data_start
+    })?
+
+    let start_code = aarch64.start_words(
+        program_start,
+        main_start,
+        slots + image.outside.len() * arm.slot_size
+    )
+
+    var bytes: []u8 = {}
+
+    put_header(var bytes, program_start)
+
+    // PT_PHDR: the headers of the segments, themselves.
+    let headers_size = segment_count * segment_size
+
+    put_segment(var bytes, 6, may_read, header_size, header_size, headers_size, headers_size, 8)
+
+    // PT_INTERP: the loader's name, which the tables start with.
+    let loader_size = loader.len() + 1
+
+    put_segment(var bytes, 3, may_read, read_start, read_address, loader_size, loader_size, 1)
+
+    // PT_LOAD: the three segments that are loaded.
+    put_segment(
+        var bytes,
+        1,
+        may_read | may_execute,
+        0,
+        0,
+        code_end,
+        code_end,
+        page_size
+    )
+
+    put_segment(
+        var bytes,
+        1,
+        may_read,
+        read_start,
+        read_address,
+        read_size,
+        read_size,
+        page_size
+    )
+
+    put_segment(
+        var bytes,
+        1,
+        may_read | may_write,
+        write_start,
+        write_address,
+        write_size,
+        data_start + data_size - write_address,
+        page_size
+    )
+
+    // PT_DYNAMIC: what the loader is told.
+    let told_bytes = told_count * told_size
+
+    put_segment(
+        var bytes,
+        2,
+        may_read | may_write,
+        write_start,
+        write_address,
+        told_bytes,
+        told_bytes,
+        8
+    )
+
+    // PT_GNU_RELRO: what is made read only once the loader is done with it.
+    put_segment(
+        var bytes,
+        0x6474e552,
+        may_read,
+        write_start,
+        write_address,
+        write_size,
+        data_start - write_address,
+        1
+    )
+
+    // PT_GNU_STACK: the stack is not executed.
+    put_segment(var bytes, 0x6474e551, may_read | may_write, 0, -base_address, 0, 0, 16)
+
+    for (word in words) put(var bytes, word, 4)
+    for (word in main_code) put(var bytes, word, 4)
+    for (word in start_code) put(var bytes, word, 4)
+    for (one in image.text) bytes.push(one)
+
+    pad_to(var bytes, read_start)
+
+    for (one in found.bytes) bytes.push(one)
+
+    pad_to(var bytes, write_start)
+
+    for (one in told(found, read_address, outside.len())) bytes.push(one)
+
+    pad_to(var bytes, write_start + write_size)
+
+    ok(bytes)
+}
+
+/** Adds the header of the file. `program_start` is where the program starts. */
+const put_header = (var bytes: []u8, program_start: int) {
+    // A 64-bit file that holds its numbers lowest byte first.
+    put(var bytes, 0x7f, 1)
+    put_text(var bytes, "ELF", 3)
+    put(var bytes, 2, 1)
+    put(var bytes, 1, 1)
+    put(var bytes, 1, 1)
+    pad_to(var bytes, 16)
+
+    // ET_EXEC: an executable that is loaded where it says.
+    put(var bytes, 2, 2)
+    put(var bytes, machine, 2)
+    put(var bytes, 1, 4)
+    put(var bytes, base_address + program_start, 8)
+
+    // Where the headers of the segments are. There are none of sections.
+    put(var bytes, header_size, 8)
+    put(var bytes, 0, 8)
+    put(var bytes, 0, 4)
+    put(var bytes, header_size, 2)
+    put(var bytes, segment_size, 2)
+    put(var bytes, segment_count, 2)
+    put(var bytes, 0, 2)
+    put(var bytes, 0, 2)
+    put(var bytes, 0, 2)
+}
+
+/** A number read from `count` bytes at `place`, lowest byte first. */
+private read = (bytes: [&]u8, place: int, count: int): int {
+    var value = 0
+
+    for (at in 0..count) {
+        let one: int = bytes[place + count - 1 - at]
+
+        value = value * 256 + one
+    }
+
+    value
+}
+
+/** The header of a segment as a test reads it, with its address from where the program is loaded. */
+const segment = record {
+    kind: int,
+    permissions: int,
+    file_offset: int,
+    address: int,
+    file_size: int,
+    memory_size: int
+}
+
+/** The header of the segment at a place among them. */
+private segment_at = (bytes: [&]u8, place: int): segment {
+    let start = header_size + place * segment_size
+
+    {
+        kind = read(bytes, start, 4),
+        permissions = read(bytes, start + 4, 4),
+        file_offset = read(bytes, start + 8, 8),
+        address = read(bytes, start + 16, 8) - base_address,
+        file_size = read(bytes, start + 32, 8),
+        memory_size = read(bytes, start + 40, 8)
+    }
+}
+
+/** What the loader is told of one thing, and nothing when it is not told of it. */
+private told_of = (bytes: [&]u8, what: int): ?int {
+    let start = segment_at(bytes, 5).file_offset
+
+    for (place in 0..told_count) {
+        if (read(bytes, start + place * told_size, 8) == what) {
+            return some(read(bytes, start + place * told_size + 8, 8))
+        }
+    }
+
+    none
+}
+
+/** The bytes of a file up to the zero that ends them, as text. */
+private text_at = (bytes: [&]u8, place: int): string {
+    var text = ""
+    var at = place
+
+    while (bytes[at] != 0) {
+        let letter: rune = $cast(bytes[at])
+
+        text = text + "{letter}"
+        at = at + 1
+    }
+
+    text
+}
+
+/** The executable of a file on its own, which runs its `main`. */
+private built = (source: string): []u8 {
+    let made = lower.program({check.file(parse.file(source))})
+
+    executable(emit.program(made.program).assemble(), "_main", true)!
+}
+
+/** A program with a function from outside, a text, a value worked out, and a variable. */
+private whole_program =
+    |"
+    | const raw = $import("raw")
+    |
+    | const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+    |
+    | const worked_out = (): [3]int \{
+    |     \{1, 2, 3\}
+    | \}
+    |
+    | const kept = worked_out()
+    |
+    | var hits = 5
+    |
+    | const main = (): int \{
+    |     let _ = write(1, raw.bytes("hi"), 2)
+    |     hits = kept[1]
+    |     hits
+    | \}
+    |"
+
+test "an executable for Linux says what it is and where it starts" {
+    let bytes = built("const main = (): int \{\n    42\n\}")
+
+    std.check.equal(read(bytes, 0, 4), 0x464c457f)?
+
+    // Fixed in place, for aarch64.
+    std.check.equal(read(bytes, 16, 2), 2)?
+    std.check.equal(read(bytes, 18, 2), 183)?
+    std.check.equal(read(bytes, 56, 2), segment_count)?
+
+    // It starts after `main`, and what calls `main`.
+    let program_start = read(bytes, 24, 8) - base_address
+    let first = arm.code.move_wide({target = 29, value = 0, shift = 0, keeps_rest = false})
+
+    std.check.equal(program_start > code_start, true)?
+    std.check.equal(read(bytes, program_start, 4), arm.encode(first, 0))?
+}
+
+test "each segment has pages of its own in memory, and no room between them in the file" {
+    let bytes = built(whole_program)
+    let code = segment_at(bytes, 2)
+    let reading = segment_at(bytes, 3)
+    let writing = segment_at(bytes, 4)
+
+    std.check.equal(code.permissions, may_read | may_execute)?
+    std.check.equal(reading.permissions, may_read)?
+    std.check.equal(writing.permissions, may_read | may_write)?
+
+    std.check.equal(code.address, 0)?
+    std.check.equal(reading.address, reading.file_offset + page_size)?
+    std.check.equal(writing.address, writing.file_offset + 2 * page_size)?
+    std.check.equal(reading.file_offset - code.file_size < 16, true)?
+    std.check.equal(bytes.len(), writing.file_offset + writing.file_size)?
+
+    // What is closed once it is filled ends on a page, and the variable is after it.
+    let closed = segment_at(bytes, 6)
+
+    std.check.equal((closed.address + closed.memory_size) % page_size, 0)?
+    std.check.equal(writing.memory_size, closed.memory_size + 8)?
+
+    // The stack is not executed.
+    std.check.equal(segment_at(bytes, 7).permissions, may_read | may_write)?
+}
+
+test "the loader is named, and told of the libraries and of each function from outside" {
+    let bytes = built(whole_program)
+
+    // What is in the segment that is only read is so much further on in memory.
+    let shift = base_address + page_size
+    let names = told_of(bytes, 5)! - shift
+    let symbols = told_of(bytes, 6)! - shift
+    let relocations = told_of(bytes, 7)! - shift
+
+    std.check.equal(text_at(bytes, segment_at(bytes, 1).file_offset), loader)?
+    std.check.equal(text_at(bytes, names + told_of(bytes, 1)!), "libc.so.6")?
+
+    // The first symbol is none, and no name has C's underscore of macOS in front.
+    std.check.equal(read(bytes, symbols, 8), 0)?
+    std.check.equal(text_at(bytes, names + read(bytes, symbols + symbol_size, 4)), "write")?
+    std.check.equal(text_at(bytes, names + read(bytes, symbols + 2 * symbol_size, 4)), starter)?
+    std.check.equal(told_of(bytes, 8), some(2 * relocation_size))?
+
+    // The first fixup fills the first slot, which is after what the loader is told.
+    let slots = segment_at(bytes, 4).address + told_count * told_size
+
+    std.check.equal(read(bytes, relocations, 8), base_address + slots)?
+    std.check.equal(read(bytes, relocations + 8, 4), slot_relocation)?
+    std.check.equal(read(bytes, relocations + 12, 4), 1)?
+    std.check.equal(read(bytes, relocations + relocation_size, 8), base_address + slots + 8)?
+}
+
+test "a pointer in a value that was worked out is to where the value is loaded" {
+    let image: assembled.t = {
+        words = {arm.encode(arm.code.give, 0)},
+        symbols = {{name = "_main", start = 0}},
+        fixups = {},
+        text = {},
+        text_fixups = {},
+        outside = {},
+        outside_fixups = {},
+        data_size = 0,
+        data_fixups = {},
+        constant = {8, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0},
+        constant_pointers = {0}
+    }
+
+    let bytes = executable(image, "_main", true)!
+    let reading = segment_at(bytes, 3)
+    let place = reading.file_offset + reading.file_size - 16
+
+    // The values are last in what is only read, and the pointer is to the second word.
+    std.check.equal(read(bytes, place, 8), base_address + page_size + place + 8)?
+    std.check.equal(read(bytes, place + 8, 8), 7)?
+}
+
+test "a program for Linux must have the function it starts in" {
+    let made = lower.program({check.file(parse.file("const f = () \{\}"))})
+
+    std.check.equal(
+        executable(emit.program(made.program).assemble(), "_main", true),
+        err("the program has no function named main")
+    )?
+}

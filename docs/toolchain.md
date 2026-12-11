@@ -370,7 +370,7 @@ A build compiles the whole program, every package included, in one run and write
 | Emit | `emit/emit.ruka` | linear form | steps, which the processor's part turns into machine code and a list of fixups |
 | Write | `write/write.ruka` | machine code, fixups | the signed executable |
 
-**A target is a processor and a system** (`target.ruka`): `aarch64-macos`, `aarch64-linux` and `x86_64-linux`. The default is the machine the tool runs on. Check is given the target, and `$target()` gives it; Lower takes it from there, and only Emit and Write choose by it. `emit/image.ruka` is what Emit hands to Write: the instructions, and which of them wait for something to have a place. Write decides the places, and `emit/aarch64.ruka` finishes those instructions with them, so each file format does only what is its own. Programs for Linux are not built yet: they are checked, and then refused.
+**A target is a processor and a system** (`target.ruka`): `aarch64-macos`, `aarch64-linux` and `x86_64-linux`. The default is the machine the tool runs on. Check is given the target, and `$target()` gives it; Lower takes it from there, and only Emit and Write choose by it. `emit/image.ruka` is what Emit hands to Write: the instructions, and which of them wait for something to have a place. Write decides the places, and `emit/aarch64.ruka` finishes those instructions with them, so each file format does only what is its own. A program for `aarch64-linux` is built, but one that uses what `std` and the runtime still take from macOS alone does not start there: the loader says which function it lacks. One for `x86_64-linux` is checked, and then refused.
 
 Scan and Parse work on one file and know nothing of other files. Check is the first stage that sees the whole program. Lower and Emit work on one function and know nothing of other functions. That keeps each stage simple now, and lets files and functions be handled in parallel later.
 
@@ -538,7 +538,11 @@ Built so far: functions over integers of up to 64 bits, booleans and runes, and 
 
 ### Write
 
-Lays the functions and data out in the executable, fills in the fixups, and writes the file. The first target is aarch64 macOS. Two rules of that platform shape this stage:
+Lays the functions and data out in the executable, fills in the fixups, and writes the file, in the format of the system it is for. `write/write.ruka` picks the format.
+
+#### macOS
+
+Two rules of the platform shape the file:
 
 - An executable must be loaded by `dyld` and reach the system through `libSystem`; fully static executables are not supported. Outside functions are therefore imports that `dyld` binds.
 - An executable must carry a code signature. An ad-hoc signature is enough, and this stage writes it.
@@ -561,6 +565,23 @@ The file is a Mach-O executable, as small as the system accepts (`src/compiler/w
 - **The signature is ad hoc:** a code directory with the SHA-256 of each 4096-byte page of the file before it, in a wrapper that holds only it. The hash is `src/compiler/sha256.ruka`.
 
 The variables of files are in a segment of their own, `__DATA`, with one section, `__bss`. Emit gives each a place among them, a word apart at least, and reaches one with `adrp` and `add`, which Write finishes as it does those that reach a text. The segment is read and write, comes after the slots in memory, and takes none of the file: its section is zeros the system fills in, so what follows it is that much further on in memory than in the file. The table of fixups counts it among the segments, with nothing to fill. Built so far: an executable from any program Emit handles, and the slots and fixups for functions from outside. `raw.extern` is what reaches one from Ruka. `dyld_info` lists the slots of such a program as the system linker's are listed. An executable has been run on the machine: a `main` that returns a number ends with that exit code, and `codesign -v` accepts the file. `ruka build <file>` in `src/main.ruka` runs every stage and writes the program to `.ruka/build/` under the file's name, through `std.files.write_program`.
+
+#### Linux
+
+The file is an ELF executable (`src/compiler/write/elf.ruka`), loaded at 4 MB, a fixed address, so a pointer in its read-only data is written as it is. It has no sections. Three segments are loaded, with nothing between them in the file:
+
+| Segment | Holds |
+| --- | --- |
+| read and execute | the headers, the code, and the bytes of the program's texts |
+| read | the loader's name, the symbols and their names, a fixup for each slot, and the values worked out while the program was built |
+| read and write | what the loader is told, the slots, and then the variables of files, which take none of the file |
+
+- **Each segment has pages of its own in memory,** 64 KB each, the largest an aarch64 Linux uses. Each is at the place in its page that it has in the file, and a page or two further on, so the file holds no padding.
+- **The loader fills every slot before the program starts,** and then closes what it was told and the slots to writing. The variables are on the page after. The stack is not executed.
+- **Functions from outside are named with no version,** so a program is not tied to the glibc of one release. It names `libc.so.6`, and `libm.so.6`, which has `pow`. It is tried on glibc 2.31 and on a current one.
+- **A program starts at a few instructions** (`start_words` in the aarch64 part) that call glibc's `__libc_start_main` with the arguments the kernel left on the stack and the function that is C's `main`, which is the one macOS programs have. glibc sets itself up, calls it, and ends the program with the code it gives.
+- **C's names have no underscore in front** here, as they have on macOS, so Emit names a function from outside as it is declared, and the Mach-O writer adds the underscore.
+- **`scripts/linux.sh target command`** runs a command in a container of that target, with `--oldest` for the older glibc.
 
 ## The linear form
 
