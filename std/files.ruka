@@ -26,40 +26,33 @@ const failure = (code: string): error {
     }
 }
 
-/** The text of the file at `path`, which must be UTF-8. */
-const read = (path: string): string!error {
-    let text = host.read_text(path) catch (code) {
+/** What the host gives, with the code of its failure as the error it stands for. */
+const converted = (const t: type, outcome: t!string): t!error {
+    let value = outcome catch (code) {
         return err(failure(code))
     }
 
-    ok(text)
+    ok(value)
+}
+
+/** The text of the file at `path`, which must be UTF-8. */
+const read = (path: string): string!error {
+    converted(host.read_text(path))
 }
 
 /** The bytes of the file at `path`. */
 const read_bytes = (path: string): [..]u8!error {
-    let bytes = host.read_bytes(path) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(bytes)
+    converted(host.read_bytes(path))
 }
 
 /** Makes the file at `path` hold `text`, replacing what it held. */
 const write = (path: string, text: string): void!error {
-    host.write_text(path, text) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(void)
+    converted(host.write_text(path, text))
 }
 
 /** Makes the file at `path` hold `bytes`, replacing what it held. */
 const write_bytes = (path: string, bytes: [&]u8): void!error {
-    host.write_bytes(path, bytes) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(void)
+    converted(host.write_bytes(path, bytes))
 }
 
 /**
@@ -67,11 +60,7 @@ const write_bytes = (path: string, bytes: [&]u8): void!error {
  * file that was there is replaced by a new one.
  */
 const write_program = (path: string, bytes: [&]u8): void!error {
-    host.write_program(path, bytes) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(void)
+    converted(host.write_program(path, bytes))
 }
 
 /**
@@ -79,20 +68,12 @@ const write_program = (path: string, bytes: [&]u8): void!error {
  * that is already there is left as it is.
  */
 const make_folder = (path: string): void!error {
-    host.make_folder(path) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(void)
+    converted(host.make_folder(path))
 }
 
 /** Removes the file or the link at `path`, or the folder there if it holds nothing. */
 const remove = (path: string): void!error {
-    host.remove(path) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(void)
+    converted(host.remove(path))
 }
 
 /**
@@ -100,11 +81,7 @@ const remove = (path: string): void!error {
  * not a full path is found from the folder the link is in.
  */
 const link = (target: string, path: string): void!error {
-    host.link(target, path) catch (code) {
-        return err(failure(code))
-    }
-
-    ok(void)
+    converted(host.link(target, path))
 }
 
 /** One thing a folder holds: its name, and whether it is itself a folder. */
@@ -128,9 +105,7 @@ private comes_before = (left: string, right: string): bool {
 
 /** What a folder holds, in the order of the names. What its folders hold is not listed. */
 const list = (path: string): [..]entry!error {
-    let names = host.list_folder(path) catch (code) {
-        return err(failure(code))
-    }
+    let names = converted(host.list_folder(path))?
 
     var found: [..]entry = {}
 
@@ -166,6 +141,16 @@ test "a failure the host names becomes its tag" {
 
 test "any other failure keeps what the host said" {
     check.equal(failure("disk full"), error.other("disk full"))?
+}
+
+test "what the host gives is passed on, with its failure as a tag" {
+    let found: int!string = ok(3)
+    let missing: int!string = err("not_found")
+    let nothing: void!string = ok(void)
+
+    check.equal(converted(found), ok(3))?
+    check.equal(converted(missing), err(error.not_found))?
+    check.equal(converted(nothing), ok(void))?
 }
 
 test "reading a file that is not there fails" {

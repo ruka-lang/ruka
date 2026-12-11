@@ -124,8 +124,7 @@ const machine = record {
 
 /**
  * Works out the value of a constant at the top of a file, from what the checker has
- * found so far, in at most `limit` steps. Only numbers, bools and runes are worked
- * out yet.
+ * found so far, in at most `limit` steps.
  */
 const constant = (
     var lowering: lower.lowerer,
@@ -187,38 +186,14 @@ const run = (lowered: lower.t, lowering: lower.lowerer, limit: u64): outcome {
  * which every copy of the value shares.
  */
 const holds_handle = (store: types.t, found: type_id): bool {
-    var seen = std.set(type_id).empty()
-
-    holds_handle_within(store, found, var seen)
-}
-
-/** Whether a type holds a handle, where `seen` holds the types already being asked about. */
-const holds_handle_within = (store: types.t, found: type_id, var seen: std.set(type_id)): bool {
-    if (seen.has(found)) return false
-
-    seen.add(found)
-
-    match (store.kind_of(found)) {
-        dynamic_array(element) or view(element) => true,
-        option(inner) => holds_handle_within(store, inner, var seen),
-        result(parts) => holds_handle_within(store, parts.value, var seen) or holds_handle_within(store, parts.error, var seen),
-        fixed_array(parts) => holds_handle_within(store, parts.element, var seen),
-        record_of(place) => {
-            for (part in store.fields_of(found)) {
-                if (holds_handle_within(store, part.field_type, var seen)) return true
-            }
-
-            false
-        },
-        variant_of(place) => {
-            for (part in store.tags_of(found)) {
-                if (holds_handle_within(store, part.payload, var seen)) return true
-            }
-
-            false
-        },
-        else => false
-    }
+    store.has_part(found, (part: type_kind): types.search_step {
+        match (part) {
+            dynamic_array(element) or view(element) => matches,
+            // A function that takes or gives a handle holds none.
+            function(parts) => pass_over,
+            else => look_inside
+        }
+    })
 }
 
 /**
@@ -228,43 +203,22 @@ const holds_handle_within = (store: types.t, found: type_id, var seen: std.set(t
  * what they point at.
  */
 const is_data = (store: types.t, found: type_id): bool {
-    var seen = std.set(type_id).empty()
-
-    is_data_within(store, found, var seen)
-}
-
-/** Whether a type is data, where `seen` holds the types already being asked about. */
-const is_data_within = (store: types.t, found: type_id, var seen: std.set(type_id)): bool {
-    if (seen.has(found)) return true
-
-    seen.add(found)
-
-    match (store.kind_of(found)) {
-        integer(parts) => parts.bits <= 64,
-        floating(bits) => true,
-        boolean or character or text or type_kind.nothing => true,
-        // A type is its number in the table of types, as a run holds it.
-        type_kind.type_value => true,
-        option(inner) => is_data_within(store, inner, var seen),
-        result(parts) => is_data_within(store, parts.value, var seen) and is_data_within(store, parts.error, var seen),
-        dynamic_array(element) or view(element) => is_data_within(store, element, var seen),
-        fixed_array(parts) => is_data_within(store, parts.element, var seen),
-        record_of(place) => {
-            for (part in store.fields_of(found)) {
-                if (not is_data_within(store, part.field_type, var seen)) return false
-            }
-
-            true
-        },
-        variant_of(place) => {
-            for (part in store.tags_of(found)) {
-                if (not is_data_within(store, part.payload, var seen)) return false
-            }
-
-            true
-        },
-        else => false
-    }
+    // The search is for a part that is not data.
+    not store.has_part(found, (part: type_kind): types.search_step {
+        match (part) {
+            integer(parts) => if (parts.bits <= 64) look_inside else matches,
+            boolean or character or text or type_kind.nothing => look_inside,
+            // A type is its number in the table of types, as a run holds it.
+            type_kind.type_value => look_inside,
+            floating(bits) => look_inside,
+            option(inner) => look_inside,
+            result(parts) => look_inside,
+            dynamic_array(element) or view(element) => look_inside,
+            fixed_array(parts) => look_inside,
+            record_of(place) or variant_of(place) => look_inside,
+            else => matches
+        }
+    })
 }
 
 /**
@@ -447,7 +401,7 @@ const get_bytes = (bytes: [&]u8, place: u64, size: u64): u64 {
     word
 }
 
-/** Whether values of a type are worked out yet: numbers, bools and runes. */
+/** Whether values of a type fit in one register: numbers, bools and runes. */
 const is_scalar = (store: types.t, found: type_id): bool {
     match (store.kind_of(found)) {
         integer(parts) => parts.bits <= 64,
@@ -2998,6 +2952,17 @@ test "a value worked out before is read by a later run" {
         |"
 
     std.check.equal(worked_out(source), "word = \"world\"\nlength = 5\nfirst = \"w\"\n")?
+}
+
+test "a string with code in its braces is worked out, and one without is text already" {
+    let source =
+        |"
+        | const word = "hello world"[6..11]
+        | const shown = "\{word\}"
+        | const written = "world"
+        |"
+
+    std.check.equal(worked_out(source), "word = \"world\"\nshown = \"world\"\n")?
 }
 
 test "a variable of a file starts as a value worked out when the program is built" {

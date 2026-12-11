@@ -243,13 +243,14 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With 0.1.0 as the seed, what 0.2.0 adds is held back:
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With 0.2.0 as the seed, what 0.2.1 adds is held back:
 
-- `const` parameters, so no generics written in Ruka and no `std.map` in the compiler
-- reflection, `const if`, `const for`, building types, `$error` and the other prelude functions 0.2.0 adds
-- the spellings of 0.2.0: `$` for the prelude, `&t`, `[&]t` and `[_]`. The source writes `@`, `ref(t)`, `[..]t` for a dynamic array and `[]t` for a view, as do the samples on this page. Once 0.2.0 is the seed, the source is converted and those spellings change meaning, as the [roadmap](./roadmap.md) says.
+- `[]t` for a dynamic array, which 0.2.0 reads as a view. The source writes `[..]t`, until 0.2.1 is the seed
+- a type written where a value goes, as `?t` or `t!e`, other than a name or a call
+- `$caller()`
+- a `const` argument left out where only a result, `t!e`, or a function's type decides it
 
-A part of `std` the tool does not use is not held back, since the seed builds with the `std` of its own release: `std.map` and `std.set` are written with generics.
+A part of `std` is not held back, since the seed builds with the `std` of its own release: `std.check.equal` uses `$caller()`, and `std.files` leaves out a `const` argument that a result decides.
 
 **Not used until the compiler has them:**
 
@@ -259,9 +260,7 @@ A part of `std` the tool does not use is not held back, since the seed builds wi
 - comprehensions
 - the Bloom and Root extensions
 
-The types the prelude provides with a parameter, such as `[..]t`, `?t`, `t!e` and `ref(t)`, are known to the compiler directly.
-
-Without generics, the compiler writes the few tables it needs by hand, each for one key and value type. They are replaced by `std.map` once 0.2.0 is the seed.
+The types the prelude provides with a parameter, such as `[]t`, `?t`, `t!e` and `&t`, are known to the compiler directly. The tables the compiler searches by a key are a `std.map` or a `std.set`.
 
 ## The low-level layer
 

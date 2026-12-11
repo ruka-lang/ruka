@@ -3114,10 +3114,7 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
     if (not evaluate.is_data(self.store, held_as)) return self.left_to_program(id, value)
 
     // A string written out is already text in the program, which needs no run.
-    match (self.tree.nodes[value]) {
-        string_literal(parts) => return self.left_to_program(id, value),
-        else => {}
-    }
+    if (self.is_only_text(value)) return self.left_to_program(id, value)
 
     if (evaluate.is_scalar(self.store, held_as)) {
         if (some(number) = self.fold(value)) {
@@ -3158,6 +3155,25 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
         },
         evaluate.outcome.left_out => self.left_to_program(id, value)
     }
+}
+
+/** Whether a node is a string with no code in its braces. */
+const is_only_text (self: checker) = (value: node_id): bool {
+    let parts = match (self.tree.nodes[value]) {
+        string_literal(written) => written,
+        else => return false
+    }
+
+    for (part in self.tree.children(parts)) {
+        let is_text = match (self.tree.nodes[part]) {
+            string_text(literal) => true,
+            else => false
+        }
+
+        if (not is_text) return false
+    }
+
+    true
 }
 
 /** Keeps the value a constant, or the first value a variable, was worked out to. */
@@ -5338,48 +5354,15 @@ const only_local_type (var self: checker) = (receiver: node_id): type_id {
  * one, as types are not values when the program runs.
  */
 const is_compile_time_only = (store: types.t, found: type_id): bool {
-    var seen = std.set(type_id).empty()
-
-    holds_type(store, found, var seen)
-}
-
-/** Whether a type holds a type, where `seen` holds the types already being asked about. */
-const holds_type = (store: types.t, found: type_id, var seen: std.set(type_id)): bool {
-    if (seen.has(found)) return false
-
-    seen.add(found)
-
-    match (store.kind_of(found)) {
-        meta(inner) => true,
-        type_kind.type_value => true,
-        option(inner) => holds_type(store, inner, var seen),
-        result(parts) => holds_type(store, parts.value, var seen) or holds_type(store, parts.error, var seen),
-        dynamic_array(element) or view(element) => holds_type(store, element, var seen),
-        fixed_array(parts) => holds_type(store, parts.element, var seen),
-        // A function that takes or gives a type is run only while the program is built.
-        function(parts) => {
-            for (parameter in store.parameters_of(parts.parameters)) {
-                if (holds_type(store, parameter, var seen)) return true
-            }
-
-            holds_type(store, parts.result, var seen)
-        },
-        record_of(place) => {
-            for (part in store.fields_of(found)) {
-                if (holds_type(store, part.field_type, var seen)) return true
-            }
-
-            false
-        },
-        variant_of(place) => {
-            for (part in store.tags_of(found)) {
-                if (holds_type(store, part.payload, var seen)) return true
-            }
-
-            false
-        },
-        else => false
-    }
+    // A function that takes or gives a type is run only while the program is built,
+    // so a function's parts are searched too.
+    store.has_part(found, (part: type_kind): types.search_step {
+        match (part) {
+            meta(inner) => matches,
+            type_kind.type_value => matches,
+            else => look_inside
+        }
+    })
 }
 
 /** Which parameters of a function literal are `const`, in order. */
@@ -5640,7 +5623,7 @@ const check_generic_call (var self: checker) = (
         }
     }
 
-    if (not is_known) {
+    if (not is_known or has_unknown_type(arguments)) {
         for (argument in passed) self.check_argument(argument, expectation.anything)
 
         return types.unknown_type
@@ -5811,6 +5794,12 @@ const check_inferred_call (var self: checker) = (
     }
 
     if (arguments.len() != parameters.len() - taken_parameters.len()) {
+        if (some(function) = trailing) self.check(function, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    if (has_unknown_type(arguments)) {
         if (some(function) = trailing) self.check(function, expectation.anything)
 
         return types.unknown_type
@@ -6067,6 +6056,31 @@ const solve (var self: checker) = (
             reference(target) => self.solve(home, parameters, inner, target, is_defaulting, var solved),
             else => {}
         },
+        result_type(written) => match (self.store.kind_of(top)) {
+            result(sides) => {
+                self.solve(home, parameters, written.value, sides.value, is_defaulting, var solved)
+
+                if (some(error) = written.error) {
+                    self.solve(home, parameters, error, sides.error, is_defaulting, var solved)
+                }
+            },
+            else => {}
+        },
+        function_type(written) => match (self.store.kind_of(top)) {
+            function(shape) => {
+                let taken = self.store.parameters_of(shape.parameters)
+                let annotations = home.children(written.parameters)
+
+                if (taken.len() != annotations.len()) return
+
+                for (place in 0..taken.len()) {
+                    self.solve(home, parameters, annotations[place], taken[place], is_defaulting, var solved)
+                }
+
+                self.solve(home, parameters, written.result, shape.result, is_defaulting, var solved)
+            },
+            else => {}
+        },
         else => {}
     }
 }
@@ -6133,6 +6147,7 @@ const argument_at_compile_time (var self: checker) = (
                     }
                 }
             },
+            type_kind.unknown => none,
             else => {
                 self.fail(value, "the argument for {name} must be a type")
 
@@ -6189,6 +6204,23 @@ const instance_of (var self: checker) = (
     }
 
     self.make_instance(generic, arguments, call)
+}
+
+/**
+ * Whether one of a call's `const` arguments is a type that could not be worked out,
+ * which has been reported. An instance made of it could not be built.
+ */
+const has_unknown_type = (arguments: [&]compile_time_argument): bool {
+    for (argument in arguments) {
+        let is_unknown = match (argument) {
+            of_type(found) => found == types.unknown_type,
+            of_value(held) => false
+        }
+
+        if (is_unknown) return true
+    }
+
+    false
 }
 
 /** Whether two sets of `const` arguments are the same: types by their ids, values by their bytes. */
@@ -7168,16 +7200,16 @@ const type_from (var self: checker) = (id: node_id): type_id {
 }
 
 /**
- * The type a call makes where a type is written. Only `raw.ptr(t)` is such a call
- * so far; the types that Ruka code builds wait on compile-time functions.
+ * The type a call makes where a type is written: one of the prelude or of `raw`, as
+ * `$int(n)` and `raw.ptr(t)` are, or what a function that gives a type builds.
  */
 const built_type (var self: checker) = (
     id: node_id,
     callee: node_id,
     arguments: node_range
 ): type_id {
-    // `ref(t)` is a handle to a value of the type in its parentheses, and
-    // `range(t)` a range of values of it.
+    // `range(t)` is a range of values of the type in its parentheses. `ref(t)` is
+    // reported as the spelling of `&t` before 0.2.1.
     match (self.tree.nodes[callee]) {
         named_type(path) => {
             let text = self.text_of(path.first)
@@ -7334,7 +7366,7 @@ const check_reference (var self: checker) = (
         none => return types.unknown_type
     }
 
-    // Where a `ref` of a type is wanted, the value is checked as one of that type.
+    // Where a shared reference to a type is wanted, the value is checked as one of that type.
     let expected = self.wanted_type(wanted) or types.unknown_type
 
     let inner_wanted = match (self.store.kind_of(self.resolve(expected))) {
@@ -9131,7 +9163,7 @@ const field_of_type (var self: checker) = (
         else => {}
     }
 
-    // A field or a method of a `ref` is that of the value it is a handle to.
+    // A field or a method of a shared reference is that of the value it is a handle to.
     match (self.store.kind_of(target_type)) {
         reference(held) => {
             target_type = self.resolve(held)
@@ -9928,9 +9960,9 @@ const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id
 }
 
 /**
- * What the runtime provides to `std.host`: the two functions that take a value of
- * any type, which nothing written in Ruka can name until it has generics. Every
- * other function of the layer under std is written in `std/host.ruka`.
+ * What the runtime provides to `std.host`: `write`, which takes a value of any type
+ * and shows it from a description of the type. Every other function of the layer
+ * under std is written in `std/host.ruka`.
  */
 const host_member (var self: checker) = (id: node_id, text: string): type_id {
     if (text == "write") {
@@ -9948,27 +9980,33 @@ const host_member (var self: checker) = (id: node_id, text: string): type_id {
     types.unknown_type
 }
 
-/** Something named through the layer of raw memory, as `raw.ptr` is. */
-const raw_member (var self: checker) = (id: node_id, text: string): type_id {
-    let listed: [..]types.raw_member = {
-        types.raw_member.pointer_type,
-        types.raw_member.outside,
-        types.raw_member.from_address,
-        types.raw_member.items,
-        types.raw_member.bytes,
-        types.raw_member.address_of,
-        types.raw_member.text,
-        types.raw_member.view
+/** What is said beside a name the layer of raw memory does not have. */
+const raw_help = "it has {raw_names()}"
+
+/** The names of everything the layer of raw memory provides, as a sentence lists them. */
+const raw_names = (): string {
+    var listed = ""
+    let last = types.raw_members.len() - 1
+
+    for (place in 0..types.raw_members.len()) {
+        let between = if (place == 0) "" else if (place == last) " and " else ", "
+
+        listed = "{listed}{between}{types.raw_name(types.raw_members[place])}"
     }
 
-    for (one in listed) {
+    listed
+}
+
+/** Something named through the layer of raw memory, as `raw.ptr` is. */
+const raw_member (var self: checker) = (id: node_id, text: string): type_id {
+    for (one in types.raw_members) {
         if (types.raw_name(one) == text) return self.store.add(type_kind.raw_member(one))
     }
 
     self.fail_with_help(
         id,
         "raw has nothing named {text}",
-        "it has ptr, extern, from_address, items, bytes, address_of, text and view"
+        raw_help
     )
 
     types.unknown_type
@@ -12934,6 +12972,74 @@ test "the mistakes of leaving out a const argument" {
             "this function takes 3 arguments, but 1 was given\n" +
             "nothing in this call decides count, so it is given as an argument\n"
     )?
+}
+
+test "a left-out const argument is worked out from a result and from a function" {
+    let source =
+        |"
+        | const passed_on = (const t: type, outcome: t!string): t!int \{
+        |     let value = outcome catch (message) \{
+        |         return err(message.len())
+        |     \}
+        |
+        |     ok(value)
+        | \}
+        |
+        | const changed = (const t: type, const u: type, value: t, change: (t) -> u): u \{
+        |     change(value)
+        | \}
+        |
+        | const last = (const u: type, make: (int) -> u): u \{
+        |     make(0)
+        | \}
+        |
+        | const length = (text: string): int \{
+        |     text.len()
+        | \}
+        |
+        | const half = (number: int): f64 \{
+        |     0.5
+        | \}
+        |
+        | const f = (outcome: u8!string, nothing: void!string) \{
+        |     let first: u8!int = passed_on(outcome)
+        |     let second: void!int = passed_on(nothing)
+        |     let third = changed("abc", length)
+        |     let fourth = last(half)
+        |     let fifth: int = third
+        |     let sixth: f64 = fourth
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a const argument worked out from a mistake makes no instance" {
+    let source =
+        |"
+        | const keep = (const t: type, value: t): t \{
+        |     value
+        | \}
+        |
+        | const f = () \{
+        |     let _ = keep(missing(1))
+        |     let _ = keep(absent, 1)
+        | \}
+        |"
+
+    let found = file(parse.file(source))
+    var made = 0
+
+    for (one in found.declarations) {
+        let name = found.types.names.text(one.name)
+
+        if (name.len() > 5 and name[0..5] == "keep(") {
+            made = made + 1
+        }
+    }
+
+    std.check.equal(messages_of(found), "nothing here is named missing\nnothing here is named absent\n")?
+    std.check.equal(made, 0)?
 }
 
 test "a record literal passed where a const parameter's type is inferred is a record of its own fields" {

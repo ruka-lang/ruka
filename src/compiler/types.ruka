@@ -21,19 +21,6 @@ const type_range = record {
     length: u32
 }
 
-/**
- * What a type is. A type that is made of other types holds their ids.
- *
- * - `unknown`: a type that could not be worked out. An error has said so already, and
- *   nothing more is reported about a value of this type.
- * - `nothing` and `no_return`: `void` and `never`.
- * - `boolean`, `character` and `text`: `bool`, `rune` and `string`.
- * - `record_of` and `variant_of`: a record or a variant, known by the place of its
- *   definition in the table's `records` or `variants`.
- * - `meta`: the type of a type written as a value. It holds the type that was written,
- *   since the checker has to know which type a name such as `u8` stands for.
- * - `variable`: a type the checker has yet to work out, known by its number.
- */
 /** What the layer of raw memory provides to be called. */
 const raw_member = variant {
     /** `raw.ptr(t)`: the type of a pointer to a `t`. */
@@ -47,6 +34,18 @@ const raw_member = variant {
     /** `raw.text(bytes, length)`: a string over bytes that are already there. */
     text,
     /** `raw.view(items, count)`: a view over items that are already there. */
+    view
+}
+
+/** Everything the layer of raw memory provides. */
+const raw_members = [_]raw_member{
+    pointer_type,
+    outside,
+    from_address,
+    items,
+    bytes,
+    address_of,
+    text,
     view
 }
 
@@ -64,6 +63,19 @@ const raw_name = (found: raw_member): string {
     }
 }
 
+/**
+ * What a type is. A type that is made of other types holds their ids.
+ *
+ * - `unknown`: a type that could not be worked out. An error has said so already, and
+ *   nothing more is reported about a value of this type.
+ * - `nothing` and `no_return`: `void` and `never`.
+ * - `boolean`, `character` and `text`: `bool`, `rune` and `string`.
+ * - `record_of` and `variant_of`: a record or a variant, known by the place of its
+ *   definition in the table's `records` or `variants`.
+ * - `meta`: the type of a type written as a value. It holds the type that was written,
+ *   since the checker has to know which type a name such as `u8` stands for.
+ * - `variable`: a type the checker has yet to work out, known by its number.
+ */
 const kind = variant {
     unknown,
     nothing,
@@ -105,7 +117,7 @@ const kind = variant {
      */
     pointer: type_id,
     /**
-     * A `ref(t)`: a handle to a value of this type that every copy of the handle
+     * A `&t`: a handle to a value of this type that every copy of the handle
      * shares. It is stored as the address of the value, and is never empty.
      */
     reference: type_id,
@@ -421,6 +433,59 @@ const fields_of (self: t) = (id: type_id): [..]field {
     }
 }
 
+/** What a search through a type does at each type it meets: stop, go on into its parts, or leave them. */
+const search_step = variant {
+    matches,
+    look_inside,
+    pass_over
+}
+
+/**
+ * Whether a type, or one it is made of at any depth, is one that `look` gives
+ * `matches` for. `look` is asked of each type once, and the parts of one it passes
+ * over are not searched. What a pointer or a shared reference leads to is not a part.
+ */
+const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
+    var waiting: [..]type_id = {from}
+    var seen = std.set(type_id).empty()
+
+    while (some(next) = waiting.pop()) {
+        if (seen.has(next)) continue
+
+        seen.add(next)
+
+        match (look(self.kind_of(next))) {
+            matches => return true,
+            pass_over => continue,
+            look_inside => {}
+        }
+
+        match (self.kind_of(next)) {
+            option(inner) => waiting.push(inner),
+            result(parts) => {
+                waiting.push(parts.value)
+                waiting.push(parts.error)
+            },
+            dynamic_array(element) or view(element) => waiting.push(element),
+            fixed_array(parts) => waiting.push(parts.element),
+            function(parts) => {
+                for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
+
+                waiting.push(parts.result)
+            },
+            record_of(place) => {
+                for (part in self.fields_of(next)) waiting.push(part.field_type)
+            },
+            variant_of(place) => {
+                for (part in self.tags_of(next)) waiting.push(part.payload)
+            },
+            else => {}
+        }
+    }
+
+    false
+}
+
 /** The field of a record with this name. */
 const find_field (self: t) = (id: type_id, name: name_id): ?field {
     for (found in self.fields_of(id)) {
@@ -664,6 +729,40 @@ test "a function type is found again by its parameters and result" {
     std.check.equal(table.print(first), "(int, string) -> bool")?
 }
 
+test "a type is searched through the parts it is made of, and no further than asked" {
+    var table = t.new()
+
+    let views = table.add(kind.view(int_type))
+    let holder = table.new_record(table.names.intern("holder"))
+    let takes_views = table.function({views}, void_type)
+
+    // The record holds itself, so a search that went round it would never end.
+    table.set_fields(holder, {
+        plain_field(table.names.intern("next"), table.add(kind.option(holder))),
+        plain_field(table.names.intern("call"), takes_views)
+    })
+
+    let is_view = (found: kind): search_step {
+        match (found) {
+            view(element) => matches,
+            else => look_inside
+        }
+    }
+
+    let is_view_outside_functions = (found: kind): search_step {
+        match (found) {
+            view(element) => matches,
+            function(parts) => pass_over,
+            else => look_inside
+        }
+    }
+
+    std.check.equal(table.has_part(views, is_view), true)?
+    std.check.equal(table.has_part(int_type, is_view), false)?
+    std.check.equal(table.has_part(holder, is_view), true)?
+    std.check.equal(table.has_part(holder, is_view_outside_functions), false)?
+}
+
 test "the prelude's types are found by name" {
     var table = t.new()
 
@@ -752,6 +851,11 @@ test "a variant has its tags" {
     std.check.equal(table.find_tag(shape, x_of(table)), none)?
     std.check.equal(table.describe(shape), "a shape")?
     std.check.equal(table.print(inline), "variant \{circle: f64, empty\}")?
+}
+
+/** A field that is not private and has no value of its own, for these tests. */
+private plain_field = (name: name_id, field_type: type_id): field {
+    {name, field_type, is_private = false, initial = none, home = 0}
 }
 
 /** A name that is no tag of the variants in these tests. */
