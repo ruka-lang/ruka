@@ -65,10 +65,10 @@ After the release, 0.2.1 raises the seed and uses what 0.2.0 added in the tool's
 Linux, while the backend is still small, so that the collector and tasks are built for every target from the start. The [plan](./plans/0.3.0.md) has the details.
 
 - **The last spellings.** With 0.2.1 as the seed, the source writes `[]T` for every dynamic array, and `[..]T` becomes the range.
-- **Targets:** `ruka build --target` and `ruka test --target`, for `aarch64-macos`, `aarch64-linux` and `x86_64-linux`.
+- **Targets:** `ruka build --target`, for `aarch64-macos`, `aarch64-linux` and `x86_64-linux`.
 - **An ELF writer** beside the Mach-O one. A Linux program links glibc, as a macOS one links libSystem.
 - **A Linux layer** under `std.host` and the runtime, picked with `const if` on `$target()`, so that code above them does not know which system it is on.
-- **aarch64 Linux** with the aarch64 emitter, then **an x86-64 emitter** beside it, from the same linear form.
+- **aarch64 Linux** with the aarch64 emitter, then **x86-64 Linux.** One emitter writes simple steps, which each processor's own part turns into instructions.
 - **Releases for the three targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on each. The first Linux toolchains are built by the macOS one, since there is no Linux seed before them.
 
 ### 0.4.0: the garbage collector, `local` and `move`

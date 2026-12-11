@@ -99,7 +99,7 @@ const rounded = (amount: int, step: int): int {
 }
 
 /** Adds a number as `count` bytes, lowest byte first, as the machine holds it. */
-const put = (var bytes: [..]u8, value: int, count: int) {
+const put = (var bytes: []u8, value: int, count: int) {
     let bits: u64 = $cast(value)
 
     for (place in 0..count) {
@@ -110,7 +110,7 @@ const put = (var bytes: [..]u8, value: int, count: int) {
 }
 
 /** Adds a number as `count` bytes, highest byte first, as the signature holds them. */
-const put_big = (var bytes: [..]u8, value: int, count: int) {
+const put_big = (var bytes: []u8, value: int, count: int) {
     let bits: u64 = $cast(value)
 
     for (place in 0..count) {
@@ -121,7 +121,7 @@ const put_big = (var bytes: [..]u8, value: int, count: int) {
 }
 
 /** Adds text, followed by zeroes up to `size` bytes in all. */
-const put_text = (var bytes: [..]u8, text: string, size: int) {
+const put_text = (var bytes: []u8, text: string, size: int) {
     for (place in 0..text.len()) {
         bytes.push(text[place])
     }
@@ -132,7 +132,7 @@ const put_text = (var bytes: [..]u8, text: string, size: int) {
 }
 
 /** Adds zeroes until there are `size` bytes. */
-const pad_to = (var bytes: [..]u8, size: int) {
+const pad_to = (var bytes: []u8, size: int) {
     while (bytes.len() < size) {
         bytes.push(0)
     }
@@ -143,7 +143,7 @@ const pad_to = (var bytes: [..]u8, size: int) {
  * segment the loader makes read-only once it has filled it, and otherwise zero.
  */
 const put_segment = (
-    var bytes: [..]u8,
+    var bytes: []u8,
     name: string,
     address: int,
     memory_size: int,
@@ -170,8 +170,8 @@ const put_segment = (
 }
 
 /** The instructions of the entry point, which calls the function at `main_start`. */
-const entry_words = (place: int, main_start: int, gives_code: bool): [..]u32 {
-    var words: [..]u32 = {}
+const entry_words = (place: int, main_start: int, gives_code: bool): []u32 {
+    var words: []u32 = {}
 
     words.push(arm.encode(arm.code.push_frame, 0))
     words.push(arm.encode(arm.code.frame_pointer, 0))
@@ -203,7 +203,7 @@ const starts_of = (image: emit.image): std.map(string, int) {
 
 /** An executable up to where its signature goes, which is all the signature covers. */
 const unsigned = record {
-    bytes: [..]u8,
+    bytes: []u8,
     /** How many bytes the segment that is executed takes, which the signature says. */
     text_size: int,
     signature_size: int
@@ -219,7 +219,7 @@ const executable = (
     entry: string,
     name: string,
     gives_code: bool
-): [..]u8!string {
+): []u8!string {
     var made = lay_out(image, entry, name, gives_code)?
     var bytes = made.bytes
     let signature_offset = bytes.len()
@@ -274,7 +274,7 @@ const lay_out = (
     let code_start = code_offset + extra_size
 
     // Every call is finished now that every function has its place.
-    var words: [..]u32 = {}
+    var words: []u32 = {}
 
     for (word in image.words) {
         words.push(word)
@@ -421,7 +421,7 @@ const lay_out = (
     let signature_size = rounded(wrapper_size + hashes_offset + page_count * 32, 16)
     let link_size = table_size + strings_size + signature_size
 
-    var bytes: [..]u8 = {}
+    var bytes: []u8 = {}
 
     // The header: a 64-bit Mach-O file for arm64 that is an executable.
     put(var bytes, 0xfeedfacf, 4)
@@ -626,8 +626,8 @@ const lay_out = (
 
 /** The bytes of the segment the loader fixes, and where in each of its pages the first fixup is. */
 const shared = record {
-    bytes: [..]u8,
-    page_starts: [..]int
+    bytes: []u8,
+    page_starts: []int
 }
 
 /**
@@ -641,12 +641,12 @@ const shared = record {
  * of four bytes on the next one in its page is, which is none for the last.
  */
 const shared_segment = (image: emit.image, slots_size: int, constant_start: int, size: int): shared {
-    var bytes: [..]u8 = {}
+    var bytes: []u8 = {}
 
     pad_to(var bytes, size)
 
     // Which words of the segment hold a pointer to fix.
-    var is_fixed: [..]bool = {}
+    var is_fixed: []bool = {}
 
     for (0..size / 8) {
         is_fixed.push(false)
@@ -672,7 +672,7 @@ const shared_segment = (image: emit.image, slots_size: int, constant_start: int,
     }
 
     // Each fixup is linked to the one before it in its page.
-    var page_starts: [..]int = {}
+    var page_starts: []int = {}
 
     for (0..size / page_size) {
         page_starts.push(no_start)
@@ -701,7 +701,7 @@ const shared_segment = (image: emit.image, slots_size: int, constant_start: int,
 }
 
 /** Writes a word over the eight bytes at `place`, the lowest byte first. */
-const put_at = (var bytes: [..]u8, place: int, word: u64) {
+const put_at = (var bytes: []u8, place: int, word: u64) {
     for (index in 0..8) {
         let shift: u64 = $cast(index * 8)
 
@@ -733,8 +733,8 @@ const fixups_table = (
     has_shared: bool,
     shared_offset: int,
     page_starts: [&]int
-): [..]u8 {
-    var bytes: [..]u8 = {}
+): []u8 {
+    var bytes: []u8 = {}
 
     let starts_offset = 0x20
     let segment_starts = starts_offset + rounded(4 + segment_count * 4, 8)
@@ -801,7 +801,7 @@ const fixups_table = (
  * SHA-256 of each page, in a wrapper that holds only it. Its numbers are stored
  * highest byte first.
  */
-const put_signature = (var bytes: [..]u8, name: string, text_size: int, page_count: int) {
+const put_signature = (var bytes: []u8, name: string, text_size: int, page_count: int) {
     let signed_size = bytes.len()
     let hashes_offset = directory_size + name.len() + 1
     let directory_length = hashes_offset + page_count * 32
@@ -872,7 +872,7 @@ private read = (bytes: [&]u8, place: int, count: int): int {
 }
 
 /** The executable of a file on its own, which runs its `main`. */
-private built = (source: string, gives_code: bool): [..]u8!string {
+private built = (source: string, gives_code: bool): []u8!string {
     let made = lower.program({check.file(parse.file(source))})
 
     executable(emit.program(made.program).assemble(), "_main", "test", gives_code)
@@ -983,7 +983,7 @@ private printing = (): emit.image {
     let letter = arm.code.move_wide({target = 0, value = 65, shift = 0, keeps_rest = false})
     let given = arm.code.move_wide({target = 0, value = 7, shift = 0, keeps_rest = false})
 
-    let lines: [..]emit.line = {
+    let lines: []emit.line = {
         emit.line.code(arm.code.push_frame),
         emit.line.code(arm.code.frame_pointer),
         emit.line.code(letter),

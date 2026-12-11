@@ -54,9 +54,9 @@ const first_capacity: u64 = 4
 const value = record {
     held_as: type_id,
     /** The value's own bytes, then the blocks it reaches, as a data block of the linear form has them. */
-    bytes: [..]u8,
+    bytes: []u8,
     /** Where the pointers are in `bytes`, each written as how far into `bytes` it points. */
-    pointers: [..]u64 = {}
+    pointers: []u64 = {}
 }
 
 /**
@@ -65,7 +65,7 @@ const value = record {
  */
 const failure = record {
     message: string,
-    calls: [..]string
+    calls: []string
 }
 
 /**
@@ -99,7 +99,7 @@ const exit = variant {
 /** A function being run, and the address of each of its temporaries. */
 const frame = record {
     function: function_id,
-    places: [..]u64
+    places: []u64
 }
 
 /** Everything a run changes as it goes. */
@@ -107,14 +107,14 @@ const machine = record {
     program: linear.program,
     layouts: layout.t,
     /** Memory: an address is a place in it. The first word is never handed out. */
-    memory: [..]u8,
+    memory: []u8,
     /** How many bytes of memory are in use. */
     used: u64,
     steps: u64,
     /** How many steps the run may take. */
     limit: u64,
     /** The functions being run, the outermost first. */
-    calls: [..]function_id,
+    calls: []function_id,
     stopped: ?stop,
     /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
     runtime_functions: std.map(string, function_id),
@@ -229,7 +229,7 @@ const is_data = (store: types.t, found: type_id): bool {
  */
 const capture (var self: machine) = (held_as: type_id, address: u64): ?value {
     let size = self.size_of(held_as)
-    var bytes: [..]u8 = {}
+    var bytes: []u8 = {}
 
     for (place in 0..size) {
         bytes.push(self.memory[address + place])
@@ -384,7 +384,7 @@ const capture_block (var self: machine) = (var captured: value, pointer: u64, fr
 }
 
 /** Writes a word into bytes at `place`, the lowest byte first. */
-const set_bytes = (var bytes: [..]u8, place: u64, word: u64) {
+const set_bytes = (var bytes: []u8, place: u64, word: u64) {
     for (index in 0..8) {
         bytes[place + index] = (word >> (8 * index)).truncate(u8)
     }
@@ -467,7 +467,7 @@ const from_whole = (store: types.t, held_as: type_id, number: i64): value {
     var layouts = layout.new(store)
     let size = layouts.of(held_as).size
     let word = number.truncate(u64)
-    var bytes: [..]u8 = {}
+    var bytes: []u8 = {}
 
     for (place in 0..size) {
         bytes.push((word >> (8 * place)).truncate(u8))
@@ -500,8 +500,8 @@ const print_value = (store: types.t, found: value): string {
 const known = variant {
     whole: i64,
     text: string,
-    items: [..]known,
-    parts: [..]known,
+    items: []known,
+    parts: []known,
     tagged: record {
         tag: u32,
         payload: ?known
@@ -546,7 +546,7 @@ const point_to = (var made: value, place: u64, target: u64) {
 }
 
 /** Writes the low `size` bytes of a word at `place`. */
-const put_word = (var bytes: [..]u8, place: u64, word: u64, size: u64) {
+const put_word = (var bytes: []u8, place: u64, word: u64, size: u64) {
     for (index in 0..size) {
         bytes[place + index] = (word >> (8 * index)).truncate(u8)
     }
@@ -711,7 +711,7 @@ const decode_part = (
         text => {
             let from = get_bytes(bytes, place, 8)
             let length = get_bytes(bytes, place + 8, 8)
-            var copied: [..]u8 = {}
+            var copied: []u8 = {}
 
             for (index in 0..length) {
                 copied.push(bytes[from + index])
@@ -734,7 +734,7 @@ const decode_part = (
         },
         fixed_array(parts) => decode_items(store, var layouts, bytes, parts.element, place, parts.length),
         record_of(number) => {
-            var each: [..]known = {}
+            var each: []known = {}
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
@@ -792,7 +792,7 @@ const decode_items = (
     from: u64,
     count: u64
 ): ?known {
-    var each: [..]known = {}
+    var each: []known = {}
     let size = layouts.of(element).size
 
     for (index in 0..count) {
@@ -806,7 +806,7 @@ const decode_items = (
 const text_of_value = (found: value): string {
     let from = get_bytes(found.bytes, 0, 8)
     let length = get_bytes(found.bytes, 8, 8)
-    var copied: [..]u8 = {}
+    var copied: []u8 = {}
 
     for (index in 0..length) {
         copied.push(found.bytes[from + index])
@@ -827,7 +827,7 @@ const print_part = (
         text => {
             let from = get_bytes(bytes, place, 8)
             let length = get_bytes(bytes, place + 8, 8)
-            var copied: [..]u8 = {}
+            var copied: []u8 = {}
 
             for (index in 0..length) {
                 copied.push(bytes[from + index])
@@ -1071,7 +1071,7 @@ const new_machine = (
 ): machine {
     let panic_function = runtime_functions.get("runtime.panic")
 
-    var memory: [..]u8 = {}
+    var memory: []u8 = {}
 
     for (0..8) {
         memory.push(0)
@@ -1103,7 +1103,7 @@ const is_stopped (self: machine) = (): bool {
 const fail (var self: machine) = (message: string) {
     if (self.is_stopped()) return
 
-    var calls: [..]string = {}
+    var calls: []string = {}
     var place = self.calls.len()
 
     while (place > 1) {
@@ -1265,7 +1265,7 @@ const call (var self: machine) = (
     if (function.blocks.len() == 0) return self.leave_out()
 
     let base = self.used
-    var places: [..]u64 = {}
+    var places: []u64 = {}
 
     self.calls.push(callee)
 
@@ -2337,7 +2337,7 @@ const read_text (var self: machine) = (running: frame, given: operand): string {
 
     let address = self.read_word(held, 8)
     let length = self.read_word(held + 8, 8)
-    var bytes: [..]u8 = {}
+    var bytes: []u8 = {}
 
     for (place in 0..length) {
         bytes.push(self.memory[address + place])

@@ -55,9 +55,9 @@ const tagged = record {
 /** The layouts worked out so far, each at its type's own number. */
 const t = record {
     types: types.t,
-    known: [..]?layout,
+    known: []?layout,
     /** The fields of each record in the order written, once they are placed. */
-    known_fields: [..]?[..]placed
+    known_fields: []?[]placed
 }
 
 /** The size and alignment of a pointer, and of a word. */
@@ -160,7 +160,7 @@ const work_out (var self: t) = (id: type_id): layout {
  * pointers, so the search stops at them.
  */
 const holds (self: t) = (from: type_id, target: type_id): bool {
-    var waiting: [..]type_id = {from}
+    var waiting: []type_id = {from}
     var seen = std.set(type_id).empty()
 
     while (waiting.len() > 0) {
@@ -206,14 +206,14 @@ const part_of (var self: t) = (owner: type_id, part: type_id): placed {
 }
 
 /** Where each field of a record is, in the order the fields were written. */
-const fields_of (var self: t) = (owner: type_id): [..]placed {
+const fields_of (var self: t) = (owner: type_id): []placed {
     while (self.known_fields.len() <= owner) {
         self.known_fields.push(none)
     }
 
     if (some(found) = self.known_fields[owner]) return found
 
-    var parts: [..]placed = {}
+    var parts: []placed = {}
 
     for (one in self.types.fields_of(owner)) {
         parts.push(self.part_of(owner, one.field_type))
@@ -266,8 +266,8 @@ const record_layout (var self: t) = (owner: type_id): layout {
  * The type of what each tag holds, in the order of the tags. An option is `none`
  * then `some`, and a result is `ok` then `err`, as Lower numbers them.
  */
-const payloads_of (self: t) = (owner: type_id): [..]type_id {
-    var found: [..]type_id = {}
+const payloads_of (self: t) = (owner: type_id): []type_id {
+    var found: []type_id = {}
 
     match (self.types.kind_of(owner)) {
         option(inner) => {
@@ -469,7 +469,7 @@ test "strings, arrays and functions are pointers, and a fixed array is its items
     let source =
         |"
         | const a = "text"
-        | const b: [..]u8 = \{\}
+        | const b: []u8 = \{\}
         | const c: [5]u16 = $fill(0)
         | const d = (items: [&]u8, action: (int) -> int) \{\}
         |"
@@ -559,7 +559,7 @@ test "an option is a flag and a value, unless the value is a pointer" {
     let source =
         |"
         | const a: ?int = none
-        | const b: ?[..]int = none
+        | const b: ?[]int = none
         | const c: ?u8 = none
         |"
 
@@ -601,7 +601,7 @@ test "a result is stored as a variant of ok and err" {
 test "a part that holds the type it is in is stored in a heap block" {
     let source =
         |"
-        | const node = record \{value: u8, next: ?node, others: [..]node\}
+        | const node = record \{value: u8, next: ?node, others: []node\}
         | const tree = variant \{leaf: int, both: pair\}
         | const pair = record \{left: tree, right: tree, depth: u8\}
         |"

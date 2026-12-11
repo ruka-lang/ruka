@@ -156,7 +156,7 @@ const field = record {
 /** What a record is: its name, unless it was written inline, and its fields. */
 const record_definition = record {
     name: ?name_id,
-    fields: [..]field
+    fields: []field
 }
 
 /** A tag of a variant. A tag that holds nothing has the payload `void`. */
@@ -170,7 +170,7 @@ const tag = record {
 /** What a variant is: its name, unless it was written inline, and its tags. */
 const variant_definition = record {
     name: ?name_id,
-    tags: [..]tag,
+    tags: []tag,
     /** The integer type its tags are stored as, when it gives them values. */
     backing: ?type_id
 }
@@ -180,14 +180,14 @@ const variant_definition = record {
  * no other type has.
  */
 const t = record {
-    kinds: [..]kind,
+    kinds: []kind,
     /** The types of the kinds that hold a run of them. */
-    lists: [..]type_id,
+    lists: []type_id,
     keys: std.map(string, type_id),
     /** The names of the program: of its declarations, fields and tags. */
     names: names.t,
-    records: [..]record_definition,
-    variants: [..]variant_definition
+    records: []record_definition,
+    variants: []variant_definition
 }
 
 /** The types every table starts with, at these places. */
@@ -245,9 +245,9 @@ const key_of (self: t) = (made: kind): string {
         floating(bits) => "f{bits}",
         option(inner) => "?{inner}",
         result(parts) => "{parts.value}!{parts.error}",
-        dynamic_array(element) => "[..]{element}",
+        dynamic_array(element) => "[]{element}",
         fixed_array(parts) => "[{parts.length}]{parts.element}",
-        view(element) => "[]{element}",
+        view(element) => "[&]{element}",
         function(parts) => {
             var key = "("
 
@@ -259,7 +259,7 @@ const key_of (self: t) = (made: kind): string {
         },
         record_of(place) => "record#{place}",
         variant_of(place) => "variant#{place}",
-        range_of(element) => "range {element}",
+        range_of(element) => "[..]{element}",
         module(place) => "module {place}",
         pointer(target) => "pointer {target}",
         reference(target) => "reference {target}",
@@ -303,7 +303,7 @@ const integer (var self: t) = (bits: u16, is_signed: bool): type_id {
 }
 
 /** The type of a function with these parameters and this result. */
-const function (var self: t) = (parameters: [..]type_id, result: type_id): type_id {
+const function (var self: t) = (parameters: []type_id, result: type_id): type_id {
     let start = self.lists.len()
 
     for (parameter in parameters) self.lists.push(parameter)
@@ -337,7 +337,7 @@ const new_record (var self: t) = (name: name_id): type_id {
 }
 
 /** Gives a record its fields. */
-const set_fields (var self: t) = (id: type_id, fields: [..]field) {
+const set_fields (var self: t) = (id: type_id, fields: []field) {
     match (self.kinds[id]) {
         record_of(place) => {
             self.records[place].fields = fields.clone()
@@ -350,7 +350,7 @@ const set_fields (var self: t) = (id: type_id, fields: [..]field) {
  * The record written inline with these fields. Two inline records with the same
  * field names and types, in the same order, are the same type.
  */
-const inline_record (var self: t) = (fields: [..]field): type_id {
+const inline_record (var self: t) = (fields: []field): type_id {
     self.built_record(none, fields)
 }
 
@@ -358,7 +358,7 @@ const inline_record (var self: t) = (fields: [..]field): type_id {
  * The record with this name, or none for an inline one, and these fields, which is
  * the same type each time it is asked for with the same ones.
  */
-const built_record (var self: t) = (name: ?name_id, fields: [..]field): type_id {
+const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
     var key = match (name) {
         some(found) => "record {self.names.text(found)} \{",
         none => "record \{"
@@ -383,7 +383,7 @@ const new_variant (var self: t) = (name: name_id): type_id {
 }
 
 /** Gives a variant its tags and its backing type. */
-const set_tags (var self: t) = (id: type_id, tags: [..]tag, backing: ?type_id) {
+const set_tags (var self: t) = (id: type_id, tags: []tag, backing: ?type_id) {
     match (self.kinds[id]) {
         variant_of(place) => {
             self.variants[place].tags = tags.clone()
@@ -394,7 +394,7 @@ const set_tags (var self: t) = (id: type_id, tags: [..]tag, backing: ?type_id) {
 }
 
 /** The variant written inline with these tags. */
-const inline_variant (var self: t) = (tags: [..]tag, backing: ?type_id): type_id {
+const inline_variant (var self: t) = (tags: []tag, backing: ?type_id): type_id {
     self.built_variant(none, tags, backing)
 }
 
@@ -402,7 +402,7 @@ const inline_variant (var self: t) = (tags: [..]tag, backing: ?type_id): type_id
  * The variant with this name, or none for an inline one, and these tags, which is
  * the same type each time it is asked for with the same ones.
  */
-const built_variant (var self: t) = (name: ?name_id, tags: [..]tag, backing: ?type_id): type_id {
+const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type_id): type_id {
     var key = match (name) {
         some(found) => "variant {self.names.text(found)} \{",
         none => "variant \{"
@@ -424,8 +424,8 @@ const built_variant (var self: t) = (name: ?name_id, tags: [..]tag, backing: ?ty
 }
 
 /** The fields of a record, or none for any other type. */
-const fields_of (self: t) = (id: type_id): [..]field {
-    let nothing: [..]field = {}
+const fields_of (self: t) = (id: type_id): []field {
+    let nothing: []field = {}
 
     match (self.kinds[id]) {
         record_of(place) => self.records[place].fields,
@@ -446,7 +446,7 @@ const search_step = variant {
  * over are not searched. What a pointer or a shared reference leads to is not a part.
  */
 const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
-    var waiting: [..]type_id = {from}
+    var waiting: []type_id = {from}
     var seen = std.set(type_id).empty()
 
     while (some(next) = waiting.pop()) {
@@ -496,8 +496,8 @@ const find_field (self: t) = (id: type_id, name: name_id): ?field {
 }
 
 /** The tags of a variant, or none for any other type. */
-const tags_of (self: t) = (id: type_id): [..]tag {
-    let nothing: [..]tag = {}
+const tags_of (self: t) = (id: type_id): []tag {
+    let nothing: []tag = {}
 
     match (self.kinds[id]) {
         variant_of(place) => self.variants[place].tags,
@@ -611,7 +611,7 @@ const print (self: t) = (id: type_id): string {
             some(name) => self.names.text(name),
             none => self.print_inline_variant(self.variants[place].tags)
         },
-        range_of(element) => "range(" + self.print(element) + ")",
+        range_of(element) => "[..]" + self.print(element),
         module(place) => "file",
         pointer(target) => "raw.ptr(" + self.print(target) + ")",
         reference(target) => "&" + self.print(target),
@@ -628,7 +628,7 @@ const print (self: t) = (id: type_id): string {
 }
 
 /** A record type that was written inline. */
-const print_inline_record (self: t) = (fields: [..]field): string {
+const print_inline_record (self: t) = (fields: []field): string {
     var printed = "record \{"
 
     for (place in 0..fields.len()) {
@@ -644,7 +644,7 @@ const print_inline_record (self: t) = (fields: [..]field): string {
 }
 
 /** A variant type that was written inline. */
-const print_inline_variant (self: t) = (tags: [..]tag): string {
+const print_inline_variant (self: t) = (tags: []tag): string {
     var printed = "variant \{"
 
     for (place in 0..tags.len()) {
@@ -808,7 +808,7 @@ test "a named record is its own type and an inline one is its fields" {
     let point = table.new_record(table.names.intern("point"))
     let other = table.new_record(table.names.intern("point"))
 
-    let fields: [..]field = {{
+    let fields: []field = {{
         name = x,
         field_type = int_type,
         is_private = false,
@@ -838,7 +838,7 @@ test "a variant has its tags" {
     let empty = table.names.intern("empty")
     let shape = table.new_variant(table.names.intern("shape"))
 
-    let tags: [..]tag = {
+    let tags: []tag = {
         {name = circle, payload = float_type},
         {name = empty, payload = void_type}
     }

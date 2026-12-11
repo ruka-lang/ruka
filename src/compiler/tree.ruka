@@ -108,7 +108,7 @@ const node = variant {
         name: ?token_id,
         value: node_id
     },
-    /** The array type in front of a literal, as in `[..]u8 \{1, 2\}`. */
+    /** The array type in front of a literal, as in `[]u8 \{1, 2\}`. */
     array_prefix: record {
         is_dynamic: bool,
         length: ?node_id,
@@ -225,6 +225,8 @@ const node = variant {
     option_type: node_id,
     /** `&T`, a shared reference. */
     reference_type: node_id,
+    /** `[..]T`, the type of a range of values of `T`. */
+    range_type: node_id,
     /** `async T`, a task. */
     task_type: node_id,
     /** `!T` leaves the error type to be worked out; `T!E` writes it. */
@@ -232,7 +234,7 @@ const node = variant {
         value: node_id,
         error: ?node_id
     },
-    /** `[]T` is dynamic, as `[..]T` still is until 0.3.0, `[n]T` has a length, and `[&]T` is a view. */
+    /** `[]T` is dynamic, `[n]T` has a length, and `[&]T` is a view. */
     array_type: record {
         is_dynamic: bool,
         length: ?node_id,
@@ -292,14 +294,14 @@ const node = variant {
  */
 const t = record {
     source: string,
-    tokens: [..]token.t,
-    nodes: [..]node,
+    tokens: []token.t,
+    nodes: []node,
     /** The span of each node, at the node's own place. */
-    spans: [..]span,
+    spans: []span,
     /** The children of the nodes that have a run of them. */
-    lists: [..]node_id,
+    lists: []node_id,
     root: node_id,
-    errors: [..]error.t
+    errors: []error.t
 }
 
 /**
@@ -467,6 +469,7 @@ const copy (var self: t) = (id: node_id): node_id {
         member_type(parts) => node.member_type({target = self.copy(parts.target), name = parts.name}),
         option_type(inner) => node.option_type(self.copy(inner)),
         reference_type(inner) => node.reference_type(self.copy(inner)),
+        range_type(inner) => node.range_type(self.copy(inner)),
         task_type(inner) => node.task_type(self.copy(inner)),
         result_type(parts) => {
             let value = self.copy(parts.value)
@@ -543,7 +546,7 @@ const copy_optional (var self: t) = (id: ?node_id): ?node_id {
 
 /** Copies a run of children, then adds the run of their copies to `lists`. */
 const copy_run (var self: t) = (run: node_range): node_range {
-    var copies: [..]node_id = {}
+    var copies: []node_id = {}
 
     for (child in self.children(run)) {
         copies.push(self.copy(child))
@@ -1036,6 +1039,7 @@ const print_node (self: t) = (id: node_id): string {
         member_type(parts) => "{self.print_node(parts.target)}.{self.token_text(parts.name)}",
         option_type(inner) => "?" + self.print_node(inner),
         reference_type(inner) => "&" + self.print_node(inner),
+        range_type(inner) => "[..]" + self.print_node(inner),
         task_type(inner) => "async " + self.print_node(inner),
         result_type(parts) => match (parts.error) {
             some(found) => self.print_node(parts.value) + "!" + self.print_node(found),
