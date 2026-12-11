@@ -1,0 +1,1309 @@
+/*!
+ * The x86-64 part: turns the steps Emit writes into x86-64 instructions, encodes
+ * them, and finishes them once Write has placed everything.
+ *
+ * Arguments come in `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`, and a result goes
+ * back in `rax` and `rdx`, as C's do on Linux. The registers steps work in are
+ * `r10` to `r15` and `rbx`. There are not enough for each register a step names to
+ * have its own, so the three a long copy counts in also carry a called function's
+ * address, what it captured, and the address of a large result, which the steps
+ * allow. `rax`, `rcx` and `rdx` are this part's own within a step: a division works
+ * in `rax` and `rdx`, a shift counts in `cl`, and a few steps need a register more.
+ * None of them holds an argument or a result while a step that works in it is done.
+ *
+ * Every instruction that reaches something outside its function ends with the 32
+ * bits of how far on what it reaches is, from the end of the instruction. That is
+ * the place an image notes for it, and the place it is finished at.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+const assembled = $import("image.ruka")
+const names = $import("../names.ruka")
+const steps = $import("steps.ruka")
+const x86 = $import("x86_64.ruka")
+
+const code = x86.code
+const condition = x86.condition
+const operation = x86.operation
+const register = steps.register
+const single = x86.single
+const shift_kind = x86.shift_kind
+
+/** What Emit has to know of the processor. */
+const machine: steps.machine = {
+    arguments = 6,
+    float_arguments = 8,
+    largest_frame = 0x7FFF0000
+}
+
+/** How many bytes a slot for the address of an outside function is. */
+const slot_size = 8
+
+/** One line of a function: a place a jump goes to, or an instruction. */
+const line = variant {
+    label: x86.label,
+    code: code
+}
+
+/** What a program holds besides its code and its texts, which is passed on to Write as it is. */
+const data = record {
+    data_size: u64,
+    constant: []u8,
+    constant_pointers: []u64
+}
+
+/** The instructions of the function being turned into them, so far. */
+const writer = record {
+    lines: []line,
+    /** The next label that no step of the function uses, for jumps within one step. */
+    next_label: x86.label
+}
+
+/** The registers of this part's own. */
+const rax = x86.rax
+const rcx = x86.rcx
+const rdx = x86.rdx
+
+/** The registers for numbers with a fraction that this part works in within a step. */
+const float_spare: x86.float_register = 15
+const float_other: x86.float_register = 14
+
+/** The register each of the registers steps name is. */
+const held_in = (found: register): x86.register {
+    match (found) {
+        register.first => 10,
+        register.second => 11,
+        register.third => 3,
+        register.fourth => 12,
+        register.copy_from => 13,
+        register.copy_to => 14,
+        register.copy_end => 15,
+        register.callee => 13,
+        register.environment => 14,
+        register.result_address => 15,
+        argument(place) => argument_register(place),
+        given(place) => if (place == 0) rax else rdx,
+        register.stack => x86.rsp,
+        register.frame => x86.rbp
+    }
+}
+
+/** The register an argument is passed in, by its place. */
+const argument_register = (place: u8): x86.register {
+    if (place == 0) return 7
+    if (place == 1) return 6
+    if (place == 2) return rdx
+    if (place == 3) return rcx
+    if (place == 4) return 8
+
+    9
+}
+
+/** The register each of the registers for numbers with a fraction is. */
+const float_held_in = (found: steps.float_register): x86.float_register {
+    match (found) {
+        steps.float_register.first => 8,
+        steps.float_register.second => 9,
+        argument(place) => place,
+        steps.float_register.given => 0
+    }
+}
+
+/** The condition the flags of a comparison of two whole numbers are tested for. */
+const condition_of = (found: steps.condition): condition {
+    match (found) {
+        steps.condition.equal => condition.equal,
+        steps.condition.not_equal => condition.not_equal,
+        steps.condition.signed_less => condition.signed_less,
+        steps.condition.signed_less_equal => condition.signed_less_equal,
+        steps.condition.signed_greater => condition.signed_greater,
+        steps.condition.signed_greater_equal => condition.signed_greater_equal,
+        steps.condition.unsigned_less => condition.unsigned_less,
+        steps.condition.unsigned_less_equal => condition.unsigned_less_equal,
+        steps.condition.unsigned_greater => condition.unsigned_greater,
+        steps.condition.unsigned_greater_equal => condition.unsigned_greater_equal
+    }
+}
+
+/** The instruction of two registers an operation is, for those that are one. */
+const operation_of = (found: steps.operation): operation {
+    match (found) {
+        steps.operation.subtract => operation.subtract,
+        steps.operation.multiply => operation.multiply,
+        steps.operation.bit_and => operation.bit_and,
+        steps.operation.bit_or => operation.bit_or,
+        steps.operation.bit_xor => operation.bit_xor,
+        else => operation.add
+    }
+}
+
+/** Whether an operation gives the same with its two sides swapped. */
+const is_commutative = (found: operation): bool {
+    found != operation.subtract
+}
+
+/** The instruction that does an operation on two numbers with a fraction. */
+const float_operation_of = (found: steps.float_operation): x86.float_operation {
+    match (found) {
+        steps.float_operation.add => x86.float_operation.add,
+        steps.float_operation.subtract => x86.float_operation.subtract,
+        steps.float_operation.multiply => x86.float_operation.multiply,
+        steps.float_operation.divide => x86.float_operation.divide
+    }
+}
+
+/** The label a step jumps to, if it jumps. */
+const jumped_to = (found: steps.step): ?x86.label {
+    match (found) {
+        jump(target) => some(target),
+        compare_jump(parts) => some(parts.to),
+        checked(parts) => some(parts.otherwise),
+        negate(parts) => parts.otherwise,
+        whole_from_float(parts) => some(parts.otherwise),
+        else => none
+    }
+}
+
+/** The label after the last that a function's steps place or jump to. */
+const first_free_label = (found: steps.routine): x86.label {
+    var next: x86.label = 0
+
+    for (one in found.lines) {
+        let used = match (one) {
+            label(target) => target,
+            step(wanted) => jumped_to(wanted) or continue
+        }
+
+        if (used >= next) {
+            next = used + 1
+        }
+    }
+
+    next
+}
+
+/** The instructions a function's steps become, with its labels where they were. */
+const instructions_of = (found: steps.routine): []line {
+    var made: writer = {lines = {}, next_label = first_free_label(found)}
+
+    for (one in found.lines) {
+        match (one) {
+            label(target) => made.lines.push(line.label(target)),
+            step(wanted) => made.write(wanted)
+        }
+    }
+
+    made.lines
+}
+
+/** Adds an instruction to the function. */
+const add (var self: writer) = (made: code) {
+    self.lines.push(line.code(made))
+}
+
+/** Adds a place a jump goes to. */
+const place_label (var self: writer) = (target: x86.label) {
+    self.lines.push(line.label(target))
+}
+
+/** A label for a jump within one step. */
+const new_label (var self: writer) = (): x86.label {
+    let made = self.next_label
+
+    self.next_label = made + 1
+
+    made
+}
+
+/** Puts what one register holds in another, unless it is there already. */
+const copy (var self: writer) = (target: x86.register, source: x86.register) {
+    if (target != source) self.add(code.copy({target, source}))
+}
+
+/**
+ * Works out `left` and `right` into `target`. The machine's instruction writes over
+ * what it reads first, so `left` is put in `target` first, unless `target` is
+ * `right`, which would be written over before it is read: then the two sides are
+ * swapped where that gives the same, and otherwise `right` is kept in `rax`.
+ */
+const write_two (var self: writer) = (
+    what: operation,
+    target: x86.register,
+    left: x86.register,
+    right: x86.register
+) {
+    if (target == left) return self.add(code.two({operation = what, target, source = right}))
+
+    if (target == right) {
+        if (is_commutative(what)) {
+            return self.add(code.two({operation = what, target, source = left}))
+        }
+
+        self.copy(rax, right)
+        self.copy(target, left)
+
+        return self.add(code.two({operation = what, target, source = rax}))
+    }
+
+    self.copy(target, left)
+    self.add(code.two({operation = what, target, source = right}))
+}
+
+/** Divides `left` by `right` in `rax` and `rdx`: the quotient is left in `rax`, the remainder in `rdx`. */
+const write_divide (var self: writer) = (left: x86.register, right: x86.register, is_signed: bool) {
+    self.copy(rax, left)
+
+    if (is_signed) {
+        self.add(code.extend_sign)
+        self.add(code.one({operation = single.signed_divide, operand = right}))
+    } else {
+        self.add(code.two({operation = operation.bit_xor, target = rdx, source = rdx}))
+        self.add(code.one({operation = single.divide, operand = right}))
+    }
+}
+
+/** Shifts `left` by the count in `right`, into `target`. The count goes in `cl` first. */
+const write_shift (var self: writer) = (
+    kind: shift_kind,
+    target: x86.register,
+    left: x86.register,
+    right: x86.register
+) {
+    self.copy(rcx, right)
+    self.copy(target, left)
+    self.add(code.shift({kind, target}))
+}
+
+/** Writes an operation of two whole numbers that keeps the lowest 64 bits. */
+const write_arithmetic (var self: writer) = (
+    what: steps.operation,
+    target: x86.register,
+    left: x86.register,
+    right: x86.register
+) {
+    match (what) {
+        steps.operation.signed_divide => {
+            self.write_divide(left, right, true)
+            self.copy(target, rax)
+        },
+        steps.operation.unsigned_divide => {
+            self.write_divide(left, right, false)
+            self.copy(target, rax)
+        },
+        steps.operation.shift_left => self.write_shift(shift_kind.left, target, left, right),
+        steps.operation.shift_right => self.write_shift(shift_kind.right, target, left, right),
+        steps.operation.shift_right_signed =>
+            self.write_shift(shift_kind.right_signed, target, left, right),
+        else => self.write_two(operation_of(what), target, left, right)
+    }
+}
+
+/** Writes arithmetic that jumps to `otherwise` when its result does not fit 64 bits. */
+const write_checked (var self: writer) = (
+    what: steps.checked_operation,
+    is_signed: bool,
+    target: x86.register,
+    left: x86.register,
+    right: x86.register,
+    otherwise: x86.label
+) {
+    // An unsigned sum that does not fit carries out of the top, and an unsigned
+    // difference below zero borrows, which are both the carry.
+    let did_not_fit = if (is_signed) condition.overflowed else condition.unsigned_less
+
+    match (what) {
+        steps.checked_operation.add => self.write_two(operation.add, target, left, right),
+        steps.checked_operation.subtract => self.write_two(operation.subtract, target, left, right),
+        steps.checked_operation.multiply => {
+            if (is_signed) {
+                self.write_two(operation.multiply, target, left, right)
+            } else {
+                // The whole product is in `rdx` and `rax`, and the machine notes when
+                // `rdx` is not zero.
+                self.copy(rax, left)
+                self.add(code.one({operation = single.multiply_wide, operand = right}))
+                self.copy(target, rax)
+
+                return self.add(code.jump_if({condition = condition.overflowed, target = otherwise}))
+            }
+        }
+    }
+
+    self.add(code.jump_if({condition = did_not_fit, target = otherwise}))
+}
+
+/** Compares a register with another, or with a small number, which sets the flags. */
+const compare (var self: writer) = (left: x86.register, right: steps.compared) {
+    match (right) {
+        register(other) => self.add(code.compare({left, right = held_in(other)})),
+        number(value) => self.add(code.compare_number({left, amount = $cast(value)}))
+    }
+}
+
+/** Puts 1 in a whole register when a condition of the flags holds, and 0 when not. */
+const set_whole (var self: writer) = (target: x86.register, found: condition) {
+    self.add(code.set({target, condition = found}))
+    self.add(code.widen_byte({target, source = target}))
+}
+
+/**
+ * Compares two numbers with a fraction and puts the answer in a register. The
+ * machine compares as it compares unsigned numbers, and notes that one was not a
+ * number with the flag of parity, so equal needs that flag clear too, and not equal
+ * holds when it is set. Less is greater with the two swapped, so that a comparison
+ * with what is not a number is false.
+ */
+const write_float_compare (var self: writer) = (
+    target: x86.register,
+    found: steps.float_condition,
+    left: x86.float_register,
+    right: x86.float_register,
+    is_double: bool
+) {
+    let is_swapped = found == steps.float_condition.less or found == steps.float_condition.less_equal
+
+    self.add(code.float_compare({
+        left = if (is_swapped) right else left,
+        right = if (is_swapped) left else right,
+        is_double
+    }))
+
+    match (found) {
+        steps.float_condition.equal => {
+            self.set_whole(target, condition.equal)
+            self.set_whole(rax, condition.ordered)
+            self.add(code.two({operation = operation.bit_and, target, source = rax}))
+        },
+        steps.float_condition.not_equal => {
+            self.set_whole(target, condition.not_equal)
+            self.set_whole(rax, condition.unordered)
+            self.add(code.two({operation = operation.bit_or, target, source = rax}))
+        },
+        steps.float_condition.less => self.set_whole(target, condition.unsigned_greater),
+        steps.float_condition.greater => self.set_whole(target, condition.unsigned_greater),
+        else => self.set_whole(target, condition.unsigned_greater_equal)
+    }
+}
+
+/**
+ * Works out two numbers with a fraction into `target`, as `write_two` does whole
+ * numbers.
+ */
+const write_float_two (var self: writer) = (
+    what: x86.float_operation,
+    target: x86.float_register,
+    left: x86.float_register,
+    right: x86.float_register,
+    is_double: bool
+) {
+    if (target == left) {
+        return self.add(code.float_two({operation = what, target, source = right, is_double}))
+    }
+
+    let swaps = what == x86.float_operation.add or what == x86.float_operation.multiply
+
+    if (target == right and swaps) {
+        return self.add(code.float_two({operation = what, target, source = left, is_double}))
+    }
+
+    var source = right
+
+    if (target == right) {
+        self.add(code.float_copy({target = float_spare, source = right}))
+        source = float_spare
+    }
+
+    self.add(code.float_copy({target, source = left}))
+    self.add(code.float_two({operation = what, target, source, is_double}))
+}
+
+/**
+ * The nearest number with a fraction to a whole number without a sign. One below
+ * 2^63 is taken as it is. A larger one is halved first, keeping its lowest bit so
+ * that it rounds as the whole number does, and doubled after.
+ */
+const write_float_from_unsigned (var self: writer) = (
+    target: x86.float_register,
+    source: x86.register,
+    is_double: bool
+) {
+    let is_large = self.new_label()
+    let done = self.new_label()
+
+    self.add(code.compare_number({left = source, amount = 0}))
+    self.add(code.jump_if({condition = condition.signed_less, target = is_large}))
+    self.add(code.float_from_whole({target, source, is_double}))
+    self.add(code.jump(done))
+    self.place_label(is_large)
+    self.copy(rax, source)
+    self.add(code.shift_by({kind = shift_kind.right, target = rax, amount = 1}))
+    self.add(code.move_number({target = rdx, value = 1}))
+    self.add(code.two({operation = operation.bit_and, target = rdx, source}))
+    self.add(code.two({operation = operation.bit_or, target = rax, source = rdx}))
+    self.add(code.float_from_whole({target, source = rax, is_double}))
+    self.add(code.float_two({operation = x86.float_operation.add, target, source = target, is_double}))
+    self.place_label(done)
+}
+
+/** The bits of 2^63 as a number with a fraction, of either size. */
+const two_to_63 = (is_double: bool): u64 {
+    if (is_double) 0x43E0000000000000 else 0x5F000000
+}
+
+/** The least number 64 bits hold with a sign, which is what the machine gives for one that does not fit. */
+const least_whole: u64 = 0x8000000000000000
+
+/**
+ * A number with its fraction dropped, which jumps to `otherwise` when it is not a
+ * number or does not fit. The machine gives the least signed number for one that
+ * does not fit, which is also what a number that does fit may be: that one is
+ * changed back, and fits only when it comes back the same.
+ */
+const write_whole_from_signed (var self: writer) = (
+    target: x86.register,
+    source: x86.float_register,
+    is_double: bool,
+    otherwise: x86.label
+) {
+    let done = self.new_label()
+
+    self.add(code.whole_from_float({target, source, is_double}))
+    self.add(code.move_number({target = rax, value = least_whole}))
+    self.add(code.compare({left = target, right = rax}))
+    self.add(code.jump_if({condition = condition.not_equal, target = done}))
+    self.add(code.float_from_whole({target = float_spare, source = target, is_double}))
+    self.add(code.float_compare({left = float_spare, right = source, is_double}))
+    self.add(code.jump_if({condition = condition.unordered, target = otherwise}))
+    self.add(code.jump_if({condition = condition.not_equal, target = otherwise}))
+    self.place_label(done)
+}
+
+/**
+ * A number with its fraction dropped, as a whole number without a sign. One below
+ * 2^63 is changed as a signed number is, and is not below zero unless it did not
+ * fit or was not a number. A larger one has 2^63 taken away first, and put back
+ * after as the top bit.
+ */
+const write_whole_from_unsigned (var self: writer) = (
+    target: x86.register,
+    source: x86.float_register,
+    is_double: bool,
+    otherwise: x86.label
+) {
+    let is_large = self.new_label()
+    let done = self.new_label()
+
+    self.add(code.move_number({target = rax, value = two_to_63(is_double)}))
+    self.add(code.float_move({target = float_spare, source = rax, to_float = true, is_double}))
+    self.add(code.float_compare({left = source, right = float_spare, is_double}))
+    self.add(code.jump_if({condition = condition.unsigned_greater_equal, target = is_large}))
+    self.add(code.whole_from_float({target, source, is_double}))
+    self.add(code.compare_number({left = target, amount = 0}))
+    self.add(code.jump_if({condition = condition.signed_less, target = otherwise}))
+    self.add(code.jump(done))
+    self.place_label(is_large)
+    self.add(code.float_copy({target = float_other, source}))
+
+    self.add(code.float_two({
+        operation = x86.float_operation.subtract,
+        target = float_other,
+        source = float_spare,
+        is_double
+    }))
+
+    self.add(code.whole_from_float({target, source = float_other, is_double}))
+    self.add(code.compare_number({left = target, amount = 0}))
+    self.add(code.jump_if({condition = condition.signed_less, target = otherwise}))
+    self.add(code.flip_bit({target, bit = 63}))
+    self.place_label(done)
+}
+
+/** Writes the instructions of one step. */
+const write (var self: writer) = (found: steps.step) {
+    match (found) {
+        enter(frame) => {
+            self.add(code.push_frame)
+            self.add(code.frame_pointer)
+
+            if (frame > 0) self.add(code.adjust_stack({amount = frame, makes_room = true}))
+        },
+        leave(frame) => {
+            if (frame > 0) self.add(code.adjust_stack({amount = frame, makes_room = false}))
+
+            self.add(code.pop_frame)
+            self.add(code.give)
+        },
+        number(parts) => self.add(code.move_number({target = held_in(parts.target), value = parts.value})),
+        copy(parts) => self.copy(held_in(parts.target), held_in(parts.source)),
+        arithmetic(parts) => self.write_arithmetic(
+            parts.operation,
+            held_in(parts.target),
+            held_in(parts.left),
+            held_in(parts.right)
+        ),
+        checked(parts) => self.write_checked(
+            parts.operation,
+            parts.is_signed,
+            held_in(parts.target),
+            held_in(parts.left),
+            held_in(parts.right),
+            parts.otherwise
+        ),
+        remainder(parts) => {
+            let left = held_in(register.first)
+
+            self.write_divide(left, held_in(register.second), parts.is_signed)
+            self.copy(left, rdx)
+        },
+        negate(parts) => {
+            let target = held_in(parts.target)
+
+            self.copy(target, held_in(parts.source))
+            self.add(code.one({operation = single.negate, operand = target}))
+
+            // Only the least number has no negative that fits, and the machine notes it.
+            if (some(otherwise) = parts.otherwise) {
+                self.add(code.jump_if({condition = condition.overflowed, target = otherwise}))
+            }
+        },
+        invert(parts) => {
+            let target = held_in(parts.target)
+
+            self.copy(target, held_in(parts.source))
+            self.add(code.one({operation = single.invert, operand = target}))
+        },
+        shift_right_by(parts) => {
+            let target = held_in(parts.target)
+
+            self.copy(target, held_in(parts.source))
+            self.add(code.shift_by({kind = shift_kind.right, target, amount = parts.amount}))
+        },
+        // The bits that go are pushed out of the top, and what is left brought back.
+        narrow(parts) => {
+            let held = held_in(parts.held)
+            let amount = 64 - parts.bits
+            let back = if (parts.is_signed) shift_kind.right_signed else shift_kind.right
+
+            self.add(code.shift_by({kind = shift_kind.left, target = held, amount}))
+            self.add(code.shift_by({kind = back, target = held, amount}))
+        },
+        compare_set(parts) => {
+            self.compare(held_in(parts.left), parts.right)
+            self.set_whole(held_in(parts.target), condition_of(parts.condition))
+        },
+        compare_jump(parts) => {
+            self.compare(held_in(parts.left), parts.right)
+            self.add(code.jump_if({condition = condition_of(parts.condition), target = parts.to}))
+        },
+        load(parts) => self.add(code.load({
+            target = held_in(parts.target),
+            base = held_in(parts.base),
+            offset = parts.offset,
+            size = parts.size,
+            is_signed = parts.is_signed
+        })),
+        store(parts) => self.add(code.store({
+            source = held_in(parts.source),
+            base = held_in(parts.base),
+            offset = parts.offset,
+            size = parts.size
+        })),
+        store_zero(parts) => self.add(code.store_zero({
+            base = held_in(parts.base),
+            offset = parts.offset,
+            size = parts.size
+        })),
+        address(parts) => self.add(code.address({
+            target = held_in(parts.target),
+            base = held_in(parts.base),
+            offset = parts.offset
+        })),
+        function_address(parts) => self.add(code.function_address({
+            target = held_in(parts.target),
+            name = parts.name
+        })),
+        text_address(parts) => self.add(code.text_address({
+            target = held_in(parts.target),
+            text = parts.text
+        })),
+        variable_address(parts) => self.add(code.data_address({
+            target = held_in(parts.target),
+            offset = parts.offset
+        })),
+        constant_address(parts) => self.add(code.constant_address({
+            target = held_in(parts.target),
+            offset = parts.offset
+        })),
+        call(symbol) => self.add(code.call(symbol)),
+        call_outside(symbol) => self.add(code.call_outside(symbol)),
+        steps.step.call_value => self.add(code.call_register(held_in(register.callee))),
+        to_float(parts) => self.add(code.float_move({
+            target = float_held_in(parts.target),
+            source = held_in(parts.source),
+            to_float = true,
+            is_double = parts.is_double
+        })),
+        from_float(parts) => self.add(code.float_move({
+            target = held_in(parts.target),
+            source = float_held_in(parts.source),
+            to_float = false,
+            is_double = parts.is_double
+        })),
+        float_arithmetic(parts) => self.write_float_two(
+            float_operation_of(parts.operation),
+            float_held_in(parts.target),
+            float_held_in(parts.left),
+            float_held_in(parts.right),
+            parts.is_double
+        ),
+        // The sign is the top bit, which is turned round in a general register.
+        float_negate(parts) => {
+            let is_double = parts.is_double
+            let sign: u8 = if (is_double) 63 else 31
+
+            self.add(code.float_move({
+                target = rax,
+                source = float_held_in(parts.source),
+                to_float = false,
+                is_double
+            }))
+
+            self.add(code.flip_bit({target = rax, bit = sign}))
+
+            self.add(code.float_move({
+                target = float_held_in(parts.target),
+                source = rax,
+                to_float = true,
+                is_double
+            }))
+        },
+        float_compare_set(parts) => self.write_float_compare(
+            held_in(parts.target),
+            parts.condition,
+            float_held_in(parts.left),
+            float_held_in(parts.right),
+            parts.is_double
+        ),
+        float_resize(parts) => self.add(code.float_resize({
+            target = float_held_in(parts.target),
+            source = float_held_in(parts.source),
+            to_double = parts.to_double
+        })),
+        float_from_whole(parts) => {
+            let target = float_held_in(parts.target)
+            let source = held_in(parts.source)
+
+            if (parts.is_signed) {
+                self.add(code.float_from_whole({target, source, is_double = parts.is_double}))
+            } else {
+                self.write_float_from_unsigned(target, source, parts.is_double)
+            }
+        },
+        whole_from_float(parts) => {
+            let target = held_in(parts.target)
+            let source = float_held_in(parts.source)
+
+            if (parts.is_signed) {
+                self.write_whole_from_signed(target, source, parts.is_double, parts.otherwise)
+            } else {
+                self.write_whole_from_unsigned(target, source, parts.is_double, parts.otherwise)
+            }
+        },
+        jump(target) => self.add(code.jump(target)),
+        steps.step.stop => self.add(code.trap)
+    }
+}
+
+/** Writes 32 bits at a place, lowest byte first. */
+const set_32 = (var bytes: []u8, place: int, value: int) {
+    let bits = x86.distance_bits(value)
+
+    for (index in 0..4) {
+        let shift: u64 = $cast(index * 8)
+
+        bytes[place + index] = ((bits >> shift) & 0xFF).truncate(u8)
+    }
+}
+
+/** What an instruction reaches that is finished later, and the place of what it is told. */
+const pending = variant {
+    nothing,
+    call: string,
+    address_of: string,
+    text: u32,
+    data: u64,
+    constant: u64,
+    outside: string
+}
+
+/** What an instruction reaches, when that is outside its own function. */
+const pending_of = (made: code): pending {
+    match (made) {
+        call(symbol) => pending.call(symbol),
+        function_address(parts) => pending.address_of(parts.name),
+        text_address(parts) => pending.text(parts.text),
+        data_address(parts) => pending.data(parts.offset),
+        constant_address(parts) => pending.constant(parts.offset),
+        call_outside(symbol) => pending.outside(symbol),
+        else => pending.nothing
+    }
+}
+
+/**
+ * Encodes every function, from its steps. A jump inside a function is finished
+ * here, since both of its ends are in the function. What reaches outside it is left
+ * for Write, noted at the place of its last four bytes.
+ */
+const assemble = (routines: []steps.routine, texts: []string, held: data): assembled.t {
+    var bytes: []u8 = {}
+    var symbols: []assembled.symbol = {}
+    var fixups: []assembled.fixup = {}
+    var text: []u8 = {}
+    var text_starts: []u32 = {}
+    var text_fixups: []assembled.reach = {}
+    var outside = names.t.new()
+    var outside_fixups: []assembled.outside_fixup = {}
+    var data_fixups: []assembled.reach = {}
+    var constant_fixups: []assembled.reach = {}
+
+    for (found in texts) {
+        text_starts.push($cast(text.len()))
+
+        for (place in 0..found.len()) {
+            text.push(found[place])
+        }
+    }
+
+    for (found in routines) {
+        let lines = instructions_of(found)
+        let start = bytes.len()
+
+        symbols.push({name = found.symbol, start = $cast(start)})
+
+        // Each instruction is as long whatever it reaches, so where each label is is
+        // known before any is encoded. A label takes no room.
+        var places: []int = {}
+        var length = 0
+
+        for (one in lines) {
+            match (one) {
+                label(target) => {
+                    while (places.len() <= target) {
+                        places.push(0)
+                    }
+
+                    places[target] = length
+                },
+                code(made) => {
+                    length = length + x86.encode(made, 0).len()
+                }
+            }
+        }
+
+        var at = 0
+
+        for (one in lines) {
+            let made = match (one) {
+                code(written) => written,
+                label(target) => continue
+            }
+
+            let size = x86.encode(made, 0).len()
+            let end = at + size
+
+            let distance = match (made) {
+                jump(target) => places[target] - end,
+                jump_if(parts) => places[parts.target] - end,
+                else => 0
+            }
+
+            // Only an instruction that reaches something has a field to note, and it
+            // is at least that long.
+            let reaches = pending_of(made)
+            let field: u32 = if (reaches == pending.nothing) 0 else $cast(start + end - 4)
+
+            match (reaches) {
+                call(symbol) => fixups.push({place = field, symbol, takes_address = false}),
+                address_of(symbol) => fixups.push({place = field, symbol, takes_address = true}),
+                text(number) => text_fixups.push({
+                    place = field,
+                    offset = text_starts[number],
+                    is_page = false
+                }),
+                data(offset) => data_fixups.push({place = field, offset = $cast(offset), is_page = false}),
+                constant(offset) => constant_fixups.push({
+                    place = field,
+                    offset = $cast(offset),
+                    is_page = false
+                }),
+                outside(symbol) => outside_fixups.push({
+                    place = field,
+                    outside = outside.intern(symbol),
+                    is_page = false
+                }),
+                pending.nothing => {}
+            }
+
+            for (byte in x86.encode(made, distance)) bytes.push(byte)
+
+            at = end
+        }
+    }
+
+    {
+        code = bytes,
+        symbols,
+        fixups,
+        text,
+        text_fixups,
+        outside = outside.texts,
+        outside_fixups,
+        data_size = held.data_size,
+        data_fixups,
+        constant = held.constant,
+        constant_pointers = held.constant_pointers,
+        constant_fixups
+    }
+}
+
+/**
+ * The code of an image, each instruction that waited for a place finished now that
+ * everything has one: its last four bytes are how far on from its end what it
+ * reaches is.
+ */
+const finished = (image: assembled.t, places: assembled.places): []u8!string {
+    let starts = image.starts()
+    var made = image.code.clone()
+
+    for (found in image.fixups) {
+        let target = match (starts.get(found.symbol)) {
+            some(start) => start,
+            none => return err("a call is to {found.symbol}, which is not in the program")
+        }
+
+        let place: int = found.place
+
+        set_32(var made, place, target - (place + 4))
+    }
+
+    for (found in image.outside_fixups) {
+        let place: int = found.place
+        let wanted = places.slots + $cast(int, found.outside) * slot_size
+
+        set_32(var made, place, wanted - (places.code + place + 4))
+    }
+
+    finish_all(var made, image.text_fixups, places.code, places.text)
+    finish_all(var made, image.constant_fixups, places.code, places.constant)
+    finish_all(var made, image.data_fixups, places.code, places.data)
+
+    ok(made)
+}
+
+/** Finishes the instructions that reach one kind of thing, all of which starts at `start`. */
+const finish_all = (var made: []u8, reaches: [&]assembled.reach, code_start: int, start: int) {
+    for (found in reaches) {
+        let place: int = found.place
+        let wanted = start + $cast(int, found.offset)
+
+        set_32(var made, place, wanted - (code_start + place + 4))
+    }
+}
+
+/** The bytes of some instructions, one after another, with the calls in them going nowhere. */
+const bytes_of = (instructions: [&]code): []u8 {
+    var bytes: []u8 = {}
+
+    for (made in instructions) {
+        for (byte in x86.encode(made, 0)) bytes.push(byte)
+    }
+
+    bytes
+}
+
+/** The registers C's `main` must give back as it found them, which Ruka's functions work in. */
+const kept_for_c: [5]x86.register = {3, 12, 13, 14, 15}
+
+/**
+ * The code of the function the system calls as C's `main`, which calls the
+ * program's own. It is at `place` and the program's at `main_start`, both in bytes.
+ * The registers C expects back are kept on the stack, with eight bytes more so that
+ * the stack is on 16 at the call.
+ */
+const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
+    var before: []code = {code.push_frame, code.frame_pointer}
+
+    for (kept in kept_for_c) before.push(code.push(kept))
+
+    before.push(code.adjust_stack({amount = 8, makes_room = true}))
+
+    var bytes = bytes_of(before)
+    let call = x86.encode(code.call(""), 0)
+    let call_end = place + bytes.len() + call.len()
+
+    for (byte in x86.encode(code.call(""), main_start - call_end)) bytes.push(byte)
+
+    var after: []code = {}
+
+    // A `main` that gives nothing ends the program with the code for success.
+    if (not gives_code) after.push(code.move_number({target = rax, value = 0}))
+
+    after.push(code.adjust_stack({amount = 8, makes_room = false}))
+
+    var place_back = kept_for_c.len()
+
+    while (place_back > 0) {
+        place_back = place_back - 1
+        after.push(code.pop(kept_for_c[place_back]))
+    }
+
+    after.push(code.pop_frame)
+    after.push(code.give)
+
+    for (byte in bytes_of(after)) bytes.push(byte)
+
+    bytes
+}
+
+/**
+ * The code a program for Linux starts at. The kernel leaves how many arguments there
+ * are at the stack pointer and the arguments above it, and the loader what to call
+ * when the program ends in `rdx`. These go to glibc's `__libc_start_main`, with the
+ * function it is to call as `main`, and with the top of the stack as its seventh
+ * argument, on the stack. It does not come back. `at` is where the first of these
+ * is, `main_at` where that function is, and `slot_at` where the slot of glibc's is,
+ * all in bytes from the program's start.
+ */
+const start_code = (at: int, main_at: int, slot_at: int): []u8 {
+    // There is no frame before this one, which a zero says.
+    var bytes = bytes_of({
+        code.two({operation = operation.bit_xor, target = x86.rbp, source = x86.rbp}),
+        code.copy({target = 9, source = rdx}),
+        code.pop(6),
+        code.copy({target = rdx, source = x86.rsp}),
+        code.align_stack,
+        code.push(rax),
+        code.push(x86.rsp),
+        code.two({operation = operation.bit_xor, target = 8, source = 8}),
+        code.two({operation = operation.bit_xor, target = rcx, source = rcx})
+    })
+
+    let main_end = at + bytes.len() + 7
+
+    for (byte in x86.encode(code.function_address({target = 7, name = ""}), main_at - main_end)) {
+        bytes.push(byte)
+    }
+
+    let slot_end = at + bytes.len() + 6
+
+    for (byte in x86.encode(code.call_outside(""), slot_at - slot_end)) bytes.push(byte)
+    for (byte in x86.encode(code.trap, 0)) bytes.push(byte)
+
+    bytes
+}
+
+/** One function as assembly: its symbol, then its labels and the instructions its steps become. */
+const print_routine = (found: steps.routine): string {
+    var printed = found.symbol + ":"
+
+    for (one in instructions_of(found)) {
+        printed = printed + match (one) {
+            label(target) => "\n" + x86.print_label(target) + ":",
+            code(made) => "\n    " + x86.print(made)
+        }
+    }
+
+    printed
+}
+
+/** A function of these steps, for the tests below. */
+private routine_of = (made: [&]steps.step): steps.routine {
+    var lines: []steps.line = {}
+
+    for (one in made) lines.push(steps.line.step(one))
+
+    {symbol = "_f", lines}
+}
+
+test "a function's frame is made, and taken down as it returns" {
+    std.check.equal(
+        print_routine(routine_of({steps.step.enter(32), steps.step.leave(32)})),
+        "_f:\n" +
+            "    push rbp\n" +
+            "    mov rbp, rsp\n" +
+            "    sub rsp, 32\n" +
+            "    add rsp, 32\n" +
+            "    pop rbp\n" +
+            "    ret"
+    )?
+}
+
+test "arithmetic writes over what it reads first, so that is put in place before it" {
+    let of = (what: steps.operation, target: register, left: register, right: register): steps.step {
+        steps.step.arithmetic({operation = what, target, left, right})
+    }
+
+    std.check.equal(
+        print_routine(routine_of({
+            of(steps.operation.add, register.first, register.first, register.second),
+            of(steps.operation.subtract, register.third, register.first, register.second),
+            of(steps.operation.multiply, register.second, register.first, register.second),
+            of(steps.operation.subtract, register.second, register.first, register.second)
+        })),
+        "_f:\n" +
+            "    add r10, r11\n" +
+            "    mov rbx, r10\n" +
+            "    sub rbx, r11\n" +
+            "    imul r11, r10\n" +
+            "    mov rax, r11\n" +
+            "    mov r11, r10\n" +
+            "    sub r11, rax"
+    )?
+}
+
+test "a division works in rax and rdx, and a shift counts in cl" {
+    let of = (what: steps.operation): steps.step {
+        steps.step.arithmetic({
+            operation = what,
+            target = register.first,
+            left = register.first,
+            right = register.second
+        })
+    }
+
+    std.check.equal(
+        print_routine(routine_of({
+            of(steps.operation.signed_divide),
+            of(steps.operation.unsigned_divide),
+            steps.step.remainder({is_signed = true}),
+            of(steps.operation.shift_right_signed)
+        })),
+        "_f:\n" +
+            "    mov rax, r10\n" +
+            "    cqo\n" +
+            "    idiv r11\n" +
+            "    mov r10, rax\n" +
+            "    mov rax, r10\n" +
+            "    xor rdx, rdx\n" +
+            "    div r11\n" +
+            "    mov r10, rax\n" +
+            "    mov rax, r10\n" +
+            "    cqo\n" +
+            "    idiv r11\n" +
+            "    mov r10, rdx\n" +
+            "    mov rcx, r11\n" +
+            "    sar r10, cl"
+    )?
+}
+
+test "checked arithmetic jumps on the overflow of a signed result, and the carry of another" {
+    let of = (what: steps.checked_operation, is_signed: bool): steps.step {
+        steps.step.checked({
+            operation = what,
+            is_signed,
+            target = register.first,
+            left = register.first,
+            right = register.second,
+            otherwise = 0
+        })
+    }
+
+    let found = print_routine(routine_of({
+        of(steps.checked_operation.add, true),
+        of(steps.checked_operation.subtract, false),
+        of(steps.checked_operation.multiply, true),
+        of(steps.checked_operation.multiply, false)
+    }))
+
+    std.check.equal(
+        found,
+        "_f:\n" +
+            "    add r10, r11\n" +
+            "    jo L0\n" +
+            "    sub r10, r11\n" +
+            "    jb L0\n" +
+            "    imul r10, r11\n" +
+            "    jo L0\n" +
+            "    mov rax, r10\n" +
+            "    mul r11\n" +
+            "    mov r10, rax\n" +
+            "    jo L0"
+    )?
+}
+
+test "a comparison sets a whole register, and a narrow value is cut to its width" {
+    std.check.equal(
+        print_routine(routine_of({
+            steps.step.compare_set({
+                target = register.first,
+                condition = steps.condition.unsigned_less,
+                left = register.first,
+                right = steps.compared.number(-3)
+            }),
+            steps.step.narrow({held = register.second, bits = 8, is_signed = true})
+        })),
+        "_f:\n" +
+            "    cmp r10, -3\n" +
+            "    setb r10b\n" +
+            "    movzx r10, r10b\n" +
+            "    shl r11, 56\n" +
+            "    sar r11, 56"
+    )?
+}
+
+test "arguments and results are in C's registers, and a large result's address in r15" {
+    std.check.equal(
+        print_routine(routine_of({
+            steps.step.copy({target = register.argument(0), source = register.first}),
+            steps.step.copy({target = register.argument(3), source = register.argument(5)}),
+            steps.step.copy({target = register.first, source = register.given(1)}),
+            steps.step.copy({target = register.result_address, source = register.given(0)}),
+            steps.step.call_value
+        })),
+        "_f:\n" +
+            "    mov rdi, r10\n" +
+            "    mov rcx, r9\n" +
+            "    mov r10, rdx\n" +
+            "    mov r15, rax\n" +
+            "    call r13"
+    )?
+}
+
+test "numbers with a fraction are compared so that one that is not a number is unequal" {
+    let of = (found: steps.float_condition): steps.step {
+        steps.step.float_compare_set({
+            target = register.first,
+            condition = found,
+            left = steps.float_register.first,
+            right = steps.float_register.second,
+            is_double = true
+        })
+    }
+
+    std.check.equal(
+        print_routine(routine_of({of(steps.float_condition.equal), of(steps.float_condition.less)})),
+        "_f:\n" +
+            "    ucomisd xmm8, xmm9\n" +
+            "    sete r10b\n" +
+            "    movzx r10, r10b\n" +
+            "    setnp al\n" +
+            "    movzx rax, al\n" +
+            "    and r10, rax\n" +
+            "    ucomisd xmm9, xmm8\n" +
+            "    seta r10b\n" +
+            "    movzx r10, r10b"
+    )?
+}
+
+test "a number with a fraction is negated by its sign bit, and changed to a whole number with a check" {
+    std.check.equal(
+        print_routine(routine_of({
+            steps.step.float_negate({
+                target = steps.float_register.first,
+                source = steps.float_register.second,
+                is_double = false
+            }),
+            steps.step.whole_from_float({
+                target = register.first,
+                source = steps.float_register.first,
+                is_signed = true,
+                is_double = true,
+                otherwise = 0
+            })
+        })),
+        "_f:\n" +
+            "    movd eax, xmm9\n" +
+            "    btc rax, 31\n" +
+            "    movd xmm8, eax\n" +
+            "    cvttsd2si r10, xmm8\n" +
+            "    movabs rax, 9223372036854775808\n" +
+            "    cmp r10, rax\n" +
+            "    jne L1\n" +
+            "    cvtsi2sd xmm15, r10\n" +
+            "    ucomisd xmm15, xmm8\n" +
+            "    jp L0\n" +
+            "    jne L0\n" +
+            "L1:"
+    )?
+}
+
+/** An image of one function, of these steps after the label 0, for the tests below. */
+private image_of = (made: [&]steps.step): assembled.t {
+    var lines: []steps.line = {steps.line.label(0)}
+
+    for (one in made) lines.push(steps.line.step(one))
+
+    let found: steps.routine = {symbol = "_f", lines}
+
+    assemble({found}, {"hi"}, {data_size = 8, constant = {}, constant_pointers = {}})
+}
+
+test "a jump within a function is finished, and what reaches out of it is noted at its last four bytes" {
+    let image = image_of({
+        steps.step.call("_g"),
+        steps.step.jump(0),
+        steps.step.call_outside("putchar"),
+        steps.step.text_address({target = register.first, text = 0}),
+        steps.step.variable_address({target = register.first, offset = 0}),
+        steps.step.stop
+    })
+
+    // A call, a jump, a call through a slot, and two addresses.
+    std.check.equal(image.code.len(), 5 + 5 + 6 + 7 + 7 + 2)?
+    std.check.equal(image.fixups[0].place, 1)?
+    std.check.equal(image.outside_fixups[0].place, 12)?
+    std.check.equal(image.text_fixups[0].place, 19)?
+    std.check.equal(image.data_fixups[0].place, 26)?
+
+    // The jump goes back to the start, ten bytes before its end.
+    std.check.equal(image.code[5], 0xE9)?
+    std.check.equal(assembled.word_at(image.code, 6), 0xFFFFFFF6)?
+}
+
+test "what reaches out of its function is finished with how far on what it reaches is" {
+    var image = image_of({
+        steps.step.call("_f"),
+        steps.step.call_outside("putchar"),
+        steps.step.text_address({target = register.first, text = 0})
+    })
+
+    let made = finished(image, {code = 0x100, text = 0x200, slots = 0x300, constant = 0, data = 0})!
+
+    // The call is to the function's own start, five bytes back from its end.
+    std.check.equal(assembled.word_at(made, 1), 0xFFFFFFFB)?
+
+    // The slot is at 0x300, and the call through it ends at 0x100 + 11.
+    std.check.equal(assembled.word_at(made, 7), 0x300 - 0x10B)?
+
+    // The text is at 0x200, and the instruction that takes its address ends at 0x100 + 18.
+    std.check.equal(assembled.word_at(made, 14), 0x200 - 0x112)?
+}
+
+test "C's main keeps the registers C expects back, and calls the program's own" {
+    let made = main_code(100, 0, false)
+
+    // The call ends after two bytes of frame, seven of pushes and seven of room.
+    let call_end = 100 + 1 + 3 + 1 + 2 + 2 + 2 + 2 + 7 + 5
+
+    std.check.equal(made[call_end - 5 - 100], 0xE8)?
+    let to_main = x86.distance_bits(0 - call_end).truncate(u32)
+
+    std.check.equal(assembled.word_at(made, call_end - 4 - 100), to_main)?
+    std.check.equal(made[made.len() - 1], 0xC3)?
+}
+
+test "a program for Linux on x86-64 starts by handing itself to glibc" {
+    let made = start_code(0x1000, 0x800, 0x3000)
+
+    // It ends by calling glibc through its slot, and stops if that comes back.
+    let call_end = made.len() - 2
+
+    std.check.equal(made[call_end - 6], 0xFF)?
+    std.check.equal(made[call_end - 5], 0x15)?
+    std.check.equal(assembled.word_at(made, call_end - 4), $cast(u32, 0x3000 - (0x1000 + call_end)))?
+    std.check.equal(made[made.len() - 2], 0x0F)?
+    std.check.equal(made[made.len() - 1], 0x0B)?
+}

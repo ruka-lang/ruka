@@ -17,15 +17,17 @@
  *
  * The program starts at a few instructions that hand it to glibc, which sets itself
  * up, calls the function it is given as C's `main`, and ends the program with what
- * that gives.
+ * that gives. What differs between aarch64 and x86-64 is the processor's part's to
+ * give: those instructions, C's `main`, and how an instruction is finished.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-11
  */
 
 const std = $import("std")
-const aarch64 = $import("../emit/aarch64_part.ruka")
+const aarch64_part = $import("../emit/aarch64_part.ruka")
 const arm = $import("../emit/aarch64.ruka")
+const x86_64_part = $import("../emit/x86_64_part.ruka")
 const assembled = $import("../emit/image.ruka")
 const {pad_to, put, put_at, put_text, read_at, rounded} = $import("bytes.ruka")
 const check = $import("../check.ruka")
@@ -33,7 +35,10 @@ const emit = $import("../emit/emit.ruka")
 const lower = $import("../lower.ruka")
 const parse = $import("../parse.ruka")
 
-/** The largest page a Linux for aarch64 uses. No two segments share one in memory. */
+/**
+ * The largest page a Linux for aarch64 uses, which is more than x86-64's. No two
+ * segments share one in memory.
+ */
 const page_size = 0x10000
 
 /** Where the program is loaded. What is below it is left empty to catch null pointers. */
@@ -65,14 +70,24 @@ const may_execute = 1
 const may_write = 2
 const may_read = 4
 
-/** What the file says of the processor it is for. */
-const machine: int = 183
+/** What differs in the file between one processor and another. */
+const processor_parts = record {
+    /** What the file says of the processor it is for. */
+    machine: int,
+    /** The program that loads this one. */
+    loader: string,
+    /** The kind of fixup that writes the address of a function in a slot. */
+    slot_relocation: int
+}
 
-/** The program that loads this one. */
-const loader = "/lib/ld-linux-aarch64.so.1"
+/** What the file holds for a processor. */
+const parts_of = (processor: arch): processor_parts {
+    if (processor == x86_64) {
+        return {machine = 62, loader = "/lib64/ld-linux-x86-64.so.2", slot_relocation = 6}
+    }
 
-/** The kind of fixup that writes the address of a function in a slot. */
-const slot_relocation = 1025
+    {machine = 183, loader = "/lib/ld-linux-aarch64.so.1", slot_relocation = 1025}
+}
 
 /** Adds the header of a segment, which is as far into memory as `address` says. */
 const put_segment = (
@@ -117,11 +132,12 @@ const read_only = (
     image: assembled.t,
     outside: [&]string,
     address: int,
-    slots: int
+    slots: int,
+    parts: processor_parts
 ): tables {
     var bytes: []u8 = {}
 
-    put_text(var bytes, loader, rounded(loader.len() + 1, 8))
+    put_text(var bytes, parts.loader, rounded(parts.loader.len() + 1, 8))
 
     // Nothing is looked up in the program, so its table of symbols has no chains.
     // It still says how many symbols there are, the first of which is no symbol.
@@ -167,7 +183,7 @@ const read_only = (
 
     for (place in 0..outside.len()) {
         put(var bytes, base_address + slots + place * arm.slot_size, 8)
-        put(var bytes, slot_relocation, 4)
+        put(var bytes, parts.slot_relocation, 4)
         put(var bytes, place + 1, 4)
         put(var bytes, 0, 8)
     }
@@ -233,7 +249,15 @@ const put_told = (var bytes: []u8, what: int, value: int) {
  * The bytes of an executable that runs the function called `entry`. Its exit code is
  * what the function gives when `gives_code` is set, and otherwise zero.
  */
-const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!string {
+const executable = (
+    image: assembled.t,
+    entry: string,
+    gives_code: bool,
+    processor: arch
+): []u8!string {
+    let parts = parts_of(processor)
+    let is_x86 = processor == x86_64
+
     let entry_at = match (image.starts().get(entry)) {
         some(found) => found,
         none => return err("the program has no function named {entry[1..entry.len()]}")
@@ -246,11 +270,19 @@ const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!s
 
     // After the program's functions come the one glibc calls as `main`, and then
     // where the program starts.
-    let main_place = image.words.len()
-    let main_code = aarch64.main_words(main_place, entry_at, gives_code)
-    let main_start = code_start + main_place * 4
-    let program_start = main_start + main_code.len() * 4
-    let text_start = program_start + aarch64.start_count * 4
+    let main_place = image.code.len()
+    let main_code =
+        if (is_x86) x86_64_part.main_code(main_place, entry_at, gives_code)
+        else aarch64_part.main_code(main_place, entry_at, gives_code)
+
+    let main_start = code_start + main_place
+    let program_start = main_start + main_code.len()
+
+    // The code a program starts at is as long wherever it is.
+    let start_size =
+        if (is_x86) x86_64_part.start_code(0, 0, 0).len() else aarch64_part.start_code(0, 0, 0).len()
+
+    let text_start = program_start + start_size
     let code_end = text_start + image.text.len()
 
     // Each segment is so many pages further on in memory than it is in the file.
@@ -258,35 +290,36 @@ const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!s
     // follows from it.
     let read_start = rounded(code_end, 16)
     let read_address = read_start + page_size
-    let read_size = read_only(image, outside, 0, 0).bytes.len()
+    let read_size = read_only(image, outside, 0, 0, parts).bytes.len()
     let write_start = rounded(read_start + read_size, 16)
     let write_address = write_start + 2 * page_size
     let slots = write_address + told_count * told_size
     let write_size = told_count * told_size + outside.len() * arm.slot_size
-    let found = read_only(image, outside, read_address, slots)
+    let found = read_only(image, outside, read_address, slots, parts)
 
     // What the loader closes once it has filled it ends on a page, and the variables
     // are after that.
     let data_start = rounded(write_address + write_size, page_size)
     let data_size: int = $cast(image.data_size)
 
-    let words = arm.finished(image, {
+    let places: assembled.places = {
         code = code_start,
         text = text_start,
         slots,
         constant = read_address + found.constant,
         data = data_start
-    })?
+    }
 
-    let start_code = aarch64.start_words(
-        program_start,
-        main_start,
-        slots + image.outside.len() * arm.slot_size
-    )
+    let code = if (is_x86) x86_64_part.finished(image, places)? else arm.finished(image, places)?
+    let starter_slot = slots + image.outside.len() * arm.slot_size
+
+    let start_code =
+        if (is_x86) x86_64_part.start_code(program_start, main_start, starter_slot)
+        else aarch64_part.start_code(program_start, main_start, starter_slot)
 
     var bytes: []u8 = {}
 
-    put_header(var bytes, program_start)
+    put_header(var bytes, program_start, parts.machine)
 
     // PT_PHDR: the headers of the segments, themselves.
     let headers_size = segment_count * segment_size
@@ -294,7 +327,7 @@ const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!s
     put_segment(var bytes, 6, may_read, header_size, header_size, headers_size, headers_size, 8)
 
     // PT_INTERP: the loader's name, which the tables start with.
-    let loader_size = loader.len() + 1
+    let loader_size = parts.loader.len() + 1
 
     put_segment(var bytes, 3, may_read, read_start, read_address, loader_size, loader_size, 1)
 
@@ -361,9 +394,9 @@ const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!s
     // PT_GNU_STACK: the stack is not executed.
     put_segment(var bytes, 0x6474e551, may_read | may_write, 0, -base_address, 0, 0, 16)
 
-    for (word in words) put(var bytes, word, 4)
-    for (word in main_code) put(var bytes, word, 4)
-    for (word in start_code) put(var bytes, word, 4)
+    for (one in code) bytes.push(one)
+    for (one in main_code) bytes.push(one)
+    for (one in start_code) bytes.push(one)
     for (one in image.text) bytes.push(one)
 
     pad_to(var bytes, read_start)
@@ -380,7 +413,7 @@ const executable = (image: assembled.t, entry: string, gives_code: bool): []u8!s
 }
 
 /** Adds the header of the file. `program_start` is where the program starts. */
-const put_header = (var bytes: []u8, program_start: int) {
+const put_header = (var bytes: []u8, program_start: int, machine: int) {
     // A 64-bit file that holds its numbers lowest byte first.
     put(var bytes, 0x7f, 1)
     put_text(var bytes, "ELF", 3)
@@ -476,7 +509,7 @@ private text_at = (bytes: [&]u8, place: int): string {
 private built = (source: string): []u8 {
     let made = lower.program({check.file(parse.file(source))})
 
-    executable(emit.program(made.program).assemble(), "_main", true)!
+    executable(emit.program(made.program).assemble(), "_main", true, aarch64)!
 }
 
 /** A program with a function from outside, a text, a value worked out, and a variable. */
@@ -554,7 +587,7 @@ test "the loader is named, and told of the libraries and of each function from o
     let symbols = told_of(bytes, 6)! - shift
     let relocations = told_of(bytes, 7)! - shift
 
-    std.check.equal(text_at(bytes, segment_at(bytes, 1).file_offset), loader)?
+    std.check.equal(text_at(bytes, segment_at(bytes, 1).file_offset), "/lib/ld-linux-aarch64.so.1")?
     std.check.equal(text_at(bytes, names + told_of(bytes, 1)!), "libc.so.6")?
 
     // The first symbol is none, and no name has C's underscore of macOS in front.
@@ -567,14 +600,14 @@ test "the loader is named, and told of the libraries and of each function from o
     let slots = segment_at(bytes, 4).address + told_count * told_size
 
     std.check.equal(read(bytes, relocations, 8), base_address + slots)?
-    std.check.equal(read(bytes, relocations + 8, 4), slot_relocation)?
+    std.check.equal(read(bytes, relocations + 8, 4), 1025)?
     std.check.equal(read(bytes, relocations + 12, 4), 1)?
     std.check.equal(read(bytes, relocations + relocation_size, 8), base_address + slots + 8)?
 }
 
 test "a pointer in a value that was worked out is to where the value is loaded" {
     let image: assembled.t = {
-        words = {arm.encode(arm.code.give, 0)},
+        code = aarch64_part.bytes_of({arm.encode(arm.code.give, 0)}),
         symbols = {{name = "_main", start = 0}},
         fixups = {},
         text = {},
@@ -587,7 +620,7 @@ test "a pointer in a value that was worked out is to where the value is loaded" 
         constant_pointers = {0}
     }
 
-    let bytes = executable(image, "_main", true)!
+    let bytes = executable(image, "_main", true, aarch64)!
     let reading = segment_at(bytes, 3)
     let place = reading.file_offset + reading.file_size - 16
 
@@ -600,7 +633,7 @@ test "a program for Linux must have the function it starts in" {
     let made = lower.program({check.file(parse.file("const f = () \{\}"))})
 
     std.check.equal(
-        executable(emit.program(made.program).assemble(), "_main", true),
+        executable(emit.program(made.program).assemble(), "_main", true, aarch64),
         err("the program has no function named main")
     )?
 }

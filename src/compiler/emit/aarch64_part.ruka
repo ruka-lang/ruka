@@ -586,7 +586,7 @@ const write_store (var self: writer) = (
  * of its ends are in the function; a call is left for Write, as a fixup.
  */
 const assemble = (routines: []steps.routine, texts: []string, held: data): assembled.t {
-    var words: []u32 = {}
+    var bytes: []u8 = {}
     var symbols: []assembled.symbol = {}
     var fixups: []assembled.fixup = {}
     var text: []u8 = {}
@@ -607,7 +607,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
     for (found in routines) {
         let lines = instructions_of(found)
-        let start = words.len()
+        let start = bytes.len()
 
         symbols.push({name = found.symbol, start = $cast(start)})
 
@@ -644,7 +644,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 jump_on_zero(parts) => places[parts.target] - place,
                 call(wanted) => {
                     fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         symbol = wanted,
                         takes_address = false
                     })
@@ -653,7 +653,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 function_address(parts) => {
                     fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         symbol = parts.name,
                         takes_address = true
                     })
@@ -662,7 +662,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 text_page(parts) => {
                     text_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         offset = text_starts[parts.text],
                         is_page = true
                     })
@@ -671,7 +671,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 outside_page(parts) => {
                     outside_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         outside = outside.intern(parts.name),
                         is_page = true
                     })
@@ -680,7 +680,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 outside_address(parts) => {
                     outside_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         outside = outside.intern(parts.name),
                         is_page = false
                     })
@@ -689,7 +689,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 text_in_page(parts) => {
                     text_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         offset = text_starts[parts.text],
                         is_page = false
                     })
@@ -698,7 +698,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 data_page(parts) => {
                     data_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
                         is_page = true
                     })
@@ -707,7 +707,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 data_in_page(parts) => {
                     data_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
                         is_page = false
                     })
@@ -716,7 +716,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 constant_page(parts) => {
                     constant_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
                         is_page = true
                     })
@@ -725,7 +725,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 constant_in_page(parts) => {
                     constant_fixups.push({
-                        place = $cast(start + place),
+                        place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
                         is_page = false
                     })
@@ -735,13 +735,13 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 else => 0
             }
 
-            words.push(arm.encode(made, distance))
+            assembled.push_word(var bytes, arm.encode(made, distance))
             place = place + 1
         }
     }
 
     {
-        words,
+        code = bytes,
         symbols,
         fixups,
         text,
@@ -757,16 +757,15 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 }
 
 /**
- * The instructions of the function the system calls as C's `main`, which calls the
- * program's own. It is at `place` and the program's at `main_start`, both counted in
- * instructions.
+ * The code of the function the system calls as C's `main`, which calls the
+ * program's own. It is at `place` and the program's at `main_start`, both in bytes.
  */
-const main_words = (place: int, main_start: int, gives_code: bool): []u32 {
+const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
     var words: []u32 = {}
 
     words.push(arm.encode(code.push_frame, 0))
     words.push(arm.encode(code.frame_pointer, 0))
-    words.push(arm.encode(code.call(""), main_start - (place + 2)))
+    words.push(arm.encode(code.call(""), (main_start - (place + 8)) / 4))
 
     // A `main` that gives nothing ends the program with the code for success.
     if (not gives_code) {
@@ -778,21 +777,30 @@ const main_words = (place: int, main_start: int, gives_code: bool): []u32 {
     words.push(arm.encode(code.pop_frame, 0))
     words.push(arm.encode(code.give, 0))
 
-    words
+    bytes_of(words)
 }
 
-/** How many instructions `start_words` gives. */
-const start_count = 13
+/** Instructions as the bytes they are held in. */
+const bytes_of = (words: [&]u32): []u8 {
+    var bytes: []u8 = {}
+
+    for (word in words) assembled.push_word(var bytes, word)
+
+    bytes
+}
+
+/** How many bytes `start_code` gives. */
+const start_size = 52
 
 /**
- * The instructions a program for Linux starts at. The kernel leaves how many
- * arguments there are at the stack pointer and the arguments above it, and the
- * loader what to call when the program ends in `x0`. These go to glibc's
- * `__libc_start_main`, with the function it is to call as `main`. It does not come
- * back. `at` is where the first of these is, `main_at` where that function is, and
- * `slot_at` where the slot of glibc's is, all in bytes from the program's start.
+ * The code a program for Linux starts at. The kernel leaves how many arguments
+ * there are at the stack pointer and the arguments above it, and the loader what to
+ * call when the program ends in `x0`. These go to glibc's `__libc_start_main`, with
+ * the function it is to call as `main`. It does not come back. `at` is where the
+ * first of these is, `main_at` where that function is, and `slot_at` where the slot
+ * of glibc's is, all in bytes from the program's start.
  */
-const start_words = (at: int, main_at: int, slot_at: int): []u32 {
+const start_code = (at: int, main_at: int, slot_at: int): []u8 {
     let page = arm.reach_page_size
     let address_place = 6
     let slot_place = 9
@@ -831,7 +839,7 @@ const start_words = (at: int, main_at: int, slot_at: int): []u32 {
         arm.encode(code.trap, 0)
     }
 
-    made
+    bytes_of(made)
 }
 
 /** One function as assembly: its symbol, then its labels and the instructions its steps become. */
@@ -932,14 +940,16 @@ test "what a closure captured is stored far off without losing it" {
 
 test "a program for Linux starts by handing itself to glibc" {
     // `main` is five instructions before, and the slot is in the third page on.
-    let words = start_words(0x1014, 0x1000, 0x4018)
+    let made = start_code(0x1014, 0x1000, 0x4018)
 
-    std.check.equal(words.len(), start_count)?
+    std.check.equal(made.len(), start_size)?
 
     let expected: []u32 = {
         0xd280001d, 0xd280001e, 0xaa0003e5, 0xf94003e1, 0x910023e2, 0x910003e6, 0x10fffea0,
         0xd2800003, 0xd2800004, 0xf0000010, 0xf9400e10, 0xd63f0200, 0xd4200020
     }
 
-    for (place in 0..words.len()) std.check.equal(words[place], expected[place])?
+    for (place in 0..expected.len()) {
+        std.check.equal(assembled.word_at(made, place * 4), expected[place])?
+    }
 }

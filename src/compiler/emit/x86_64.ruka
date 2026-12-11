@@ -128,6 +128,12 @@ const code = variant {
     push_frame,
     /** Takes it back, which undoes `push_frame`. */
     pop_frame,
+    /** Puts a register on the stack, eight bytes below what was last put there. */
+    push: register,
+    /** Takes the last eight bytes put on the stack into a register. */
+    pop: register,
+    /** Moves the stack pointer down to the nearest multiple of 16. */
+    align_stack,
     /** Makes the frame pointer the stack pointer, which starts a frame. */
     frame_pointer,
     /** Moves the stack pointer down by `amount` bytes to make room, or back up. */
@@ -178,6 +184,11 @@ const code = variant {
         left: register,
         amount: i32
     },
+    /** Turns round one bit of a register, counted from its lowest. */
+    flip_bit: record {
+        target: register,
+        bit: u8
+    },
     /** Puts 1 in the lowest byte of a register when the condition holds, and 0 when not. */
     set: record {
         target: register,
@@ -203,6 +214,12 @@ const code = variant {
     /** Writes the lowest 1, 2, 4 or 8 bytes of a register to memory. */
     store: record {
         source: register,
+        base: register,
+        offset: u64,
+        size: u64
+    },
+    /** Writes zero to 1, 2, 4 or 8 bytes of memory. */
+    store_zero: record {
         base: register,
         offset: u64,
         size: u64
@@ -256,6 +273,11 @@ const code = variant {
         source: register,
         to_float: bool,
         is_double: bool
+    },
+    /** Puts what one register for numbers with a fraction holds in another too. */
+    float_copy: record {
+        target: float_register,
+        source: float_register
     },
     /** Works out `target` and `source`, into `target`. */
     float_two: record {
@@ -432,6 +454,9 @@ const print = (found: code): string {
         code.push_frame => "push rbp",
         code.pop_frame => "pop rbp",
         code.frame_pointer => "mov rbp, rsp",
+        push(source) => "push {names_64[source]}",
+        pop(target) => "pop {names_64[target]}",
+        code.align_stack => "and rsp, -16",
         adjust_stack(parts) => {
             let word = if (parts.makes_room) "sub" else "add"
 
@@ -447,6 +472,7 @@ const print = (found: code): string {
         shift_by(parts) => "{print_shift(parts.kind)} {names_64[parts.target]}, {parts.amount}",
         compare(parts) => "cmp {names_64[parts.left]}, {names_64[parts.right]}",
         compare_number(parts) => "cmp {names_64[parts.left]}, {parts.amount}",
+        flip_bit(parts) => "btc {names_64[parts.target]}, {parts.bit}",
         set(parts) => "set{print_condition(parts.condition)} {names_8[parts.target]}",
         widen_byte(parts) => "movzx {names_64[parts.target]}, {names_8[parts.source]}",
         load(parts) => {
@@ -465,6 +491,7 @@ const print = (found: code): string {
 
             "mov {place}, {print_register(parts.source, parts.size)}"
         },
+        store_zero(parts) => "mov {print_size(parts.size)} {print_place(parts.base, parts.offset)}, 0",
         address(parts) => "lea {names_64[parts.target]}, {print_place(parts.base, parts.offset)}",
         function_address(parts) => "lea {names_64[parts.target]}, [rip + {parts.name}]",
         text_address(parts) => "lea {names_64[parts.target]}, [rip + text{parts.text}]",
@@ -483,6 +510,7 @@ const print = (found: code): string {
                 "{word} {print_register(parts.target, width)}, {print_float(parts.source)}"
             }
         },
+        float_copy(parts) => "movaps {print_float(parts.target)}, {print_float(parts.source)}",
         float_two(parts) => {
             let word = print_float_operation(parts.operation, parts.is_double)
 
@@ -622,6 +650,17 @@ const only = (bytes: [&]u8): []u8 {
     bytes.clone()
 }
 
+/** An instruction of one byte that names its register in its lowest three bits. */
+const one_byte = (opcode: u8, named: register): []u8 {
+    var bytes: []u8 = {}
+
+    if (named >= 8) bytes.push(rex_base | 0x01)
+
+    bytes.push(opcode + (named & 7))
+
+    bytes
+}
+
 /** An instruction of a register and another, or a number that picks the instruction. */
 const on_register = (is_wide: bool, field: u8, target: register, opcode: [&]u8): []u8 {
     instruction(
@@ -737,6 +776,9 @@ const encode = (found: code, distance: int): []u8 {
         code.push_frame => only({0x55}),
         code.pop_frame => only({0x5D}),
         code.frame_pointer => only({0x48, 0x89, 0xE5}),
+        push(source) => one_byte(0x50, source),
+        pop(target) => one_byte(0x58, target),
+        code.align_stack => only({0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF}),
         adjust_stack(parts) => {
             var bytes = on_register(true, if (parts.makes_room) 5 else 0, rsp, {0x81})
 
@@ -779,6 +821,13 @@ const encode = (found: code, distance: int): []u8 {
             let amount: int = parts.amount
 
             put_32(var bytes, distance_bits(amount))
+
+            bytes
+        },
+        flip_bit(parts) => {
+            var bytes = on_register(true, 7, parts.target, {0x0F, 0xBA})
+
+            bytes.push(parts.bit)
 
             bytes
         },
@@ -830,6 +879,35 @@ const encode = (found: code, distance: int): []u8 {
 
             on_memory(0, parts.size == 8, false, source, base, offset, {0x89})
         },
+        store_zero(parts) => {
+            let base = parts.base
+            let offset = parts.offset
+
+            // The number written after the place is as wide as what it is written to, but
+            // for 8 bytes, which take 4 that are made up to 8 by their sign.
+            if (parts.size == 1) {
+                var bytes = on_memory(0, false, false, 0, base, offset, {0xC6})
+
+                bytes.push(0)
+
+                return bytes
+            }
+
+            if (parts.size == 2) {
+                var bytes = on_memory(narrow_prefix, false, false, 0, base, offset, {0xC7})
+
+                bytes.push(0)
+                bytes.push(0)
+
+                return bytes
+            }
+
+            var bytes = on_memory(0, parts.size == 8, false, 0, base, offset, {0xC7})
+
+            put_32(var bytes, 0)
+
+            bytes
+        },
         address(parts) => on_memory(0, true, false, parts.target, parts.base, parts.offset, {0x8D}),
         function_address(parts) => address_relative(parts.target, distance),
         text_address(parts) => address_relative(parts.target, distance),
@@ -845,6 +923,7 @@ const encode = (found: code, distance: int): []u8 {
 
             on_floats(narrow_prefix, parts.is_double, fraction, general, {0x0F, opcode})
         },
+        float_copy(parts) => on_floats(0, false, parts.target, parts.source, {0x0F, 0x28}),
         float_two(parts) => on_floats(
             size_prefix(parts.is_double),
             false,
@@ -909,6 +988,54 @@ test "the frame's instructions are encoded" {
         {0x48, 0x81, 0xC4, 0x70, 0x11, 0x01, 0x00},
         "add rsp, 70000"
     )?
+}
+
+test "registers are put on the stack and taken back, and the stack is aligned" {
+    encoded_as(code.push(3), 0, {0x53}, "push rbx")?
+    encoded_as(code.push(12), 0, {0x41, 0x54}, "push r12")?
+    encoded_as(code.pop(15), 0, {0x41, 0x5F}, "pop r15")?
+    encoded_as(code.pop(6), 0, {0x5E}, "pop rsi")?
+    encoded_as(code.align_stack, 0, {0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF}, "and rsp, -16")?
+}
+
+test "zero is written to memory by its size, and a bit is turned round" {
+    let of_zero = (base: register, offset: u64, size: u64): code {
+        code.store_zero({base, offset, size})
+    }
+
+    encoded_as(
+        of_zero(rsp, 8, 8),
+        0,
+        {0x48, 0xC7, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        "mov qword ptr [rsp + 8], 0"
+    )?
+
+    encoded_as(
+        of_zero(10, 4, 4),
+        0,
+        {0x41, 0xC7, 0x82, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        "mov dword ptr [r10 + 4], 0"
+    )?
+
+    encoded_as(
+        of_zero(rax, 2, 2),
+        0,
+        {0x66, 0xC7, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00},
+        "mov word ptr [rax + 2], 0"
+    )?
+
+    encoded_as(
+        of_zero(rsp, 0, 1),
+        0,
+        {0xC6, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00},
+        "mov byte ptr [rsp], 0"
+    )?
+
+    encoded_as(code.flip_bit({target = rax, bit = 63}), 0, {0x48, 0x0F, 0xBA, 0xF8, 0x3F}, "btc rax, 63")?
+    encoded_as(code.flip_bit({target = 10, bit = 31}), 0, {0x49, 0x0F, 0xBA, 0xFA, 0x1F}, "btc r10, 31")?
+
+    encoded_as(code.float_copy({target = 1, source = 2}), 0, {0x0F, 0x28, 0xCA}, "movaps xmm1, xmm2")?
+    encoded_as(code.float_copy({target = 14, source = 8}), 0, {0x45, 0x0F, 0x28, 0xF0}, "movaps xmm14, xmm8")?
 }
 
 test "a number is put in a register with all 64 of its bits" {
