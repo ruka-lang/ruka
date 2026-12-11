@@ -26,7 +26,7 @@
 const std = $import("std")
 const arm = $import("../emit/aarch64.ruka")
 const assembled = $import("../emit/image.ruka")
-const binary = $import("bytes.ruka")
+const {pad_to, put, put_at, put_big, put_text, read_at, rounded} = $import("bytes.ruka")
 const check = $import("../check.ruka")
 const emit = $import("../emit/emit.ruka")
 const lower = $import("../lower.ruka")
@@ -101,19 +101,19 @@ const put_segment = (
     flags: int
 ) {
     // LC_SEGMENT_64
-    binary.put(var bytes, 0x19, 4)
-    binary.put(var bytes, segment_size + section_count * section_size, 4)
-    binary.put_text(var bytes, name, 16)
-    binary.put(var bytes, address, 8)
-    binary.put(var bytes, memory_size, 8)
-    binary.put(var bytes, file_offset, 8)
-    binary.put(var bytes, file_size, 8)
+    put(var bytes, 0x19, 4)
+    put(var bytes, segment_size + section_count * section_size, 4)
+    put_text(var bytes, name, 16)
+    put(var bytes, address, 8)
+    put(var bytes, memory_size, 8)
+    put(var bytes, file_offset, 8)
+    put(var bytes, file_size, 8)
 
     // The most the memory may be allowed, and what it is allowed at the start.
-    binary.put(var bytes, protection, 4)
-    binary.put(var bytes, protection, 4)
-    binary.put(var bytes, section_count, 4)
-    binary.put(var bytes, flags, 4)
+    put(var bytes, protection, 4)
+    put(var bytes, protection, 4)
+    put(var bytes, section_count, 4)
+    put(var bytes, flags, 4)
 }
 
 /** The instructions of the entry point, which calls the function at `main_start`. */
@@ -159,10 +159,10 @@ const executable = (
     var made = lay_out(image, entry, name, gives_code)?
     var bytes = made.bytes
     let signature_offset = bytes.len()
-    let page_count = binary.rounded(signature_offset, signed_page_size) / signed_page_size
+    let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
 
     put_signature(var bytes, name, made.text_size, page_count)
-    binary.pad_to(var bytes, signature_offset + made.signature_size)
+    pad_to(var bytes, signature_offset + made.signature_size)
 
     ok(bytes)
 }
@@ -212,12 +212,12 @@ const lay_out = (
 
     // The texts follow the code, and the slots are the page after it.
     let text_start = code_start + (entry_place + entry_code.len()) * 4
-    let text_size = binary.rounded(text_start + image.text.len(), page_size)
+    let text_size = rounded(text_start + image.text.len(), page_size)
 
     // The values worked out while the program was built are after the slots.
     let slots_size = if (has_outside) page_size else 0
     let constant_start = text_size + slots_size
-    let constant_size = binary.rounded(image.constant.len(), page_size)
+    let constant_size = rounded(image.constant.len(), page_size)
     let shared_size = slots_size + constant_size
     let link_offset = text_size + shared_size
 
@@ -243,50 +243,50 @@ const lay_out = (
     // which the system provides, so they take none of the file: what follows them
     // is that much further on in memory than it is in the file.
     let data_bytes: int = $cast(image.data_size)
-    let data_size = binary.rounded(data_bytes, page_size)
+    let data_size = rounded(data_bytes, page_size)
 
-    let table_size = binary.rounded(table.len(), 8)
+    let table_size = rounded(table.len(), 8)
 
     let symbols_offset = link_offset + table_size
     let signature_offset = symbols_offset + strings_size
-    let page_count = binary.rounded(signature_offset, signed_page_size) / signed_page_size
+    let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
     let hashes_offset = directory_size + name.len() + 1
-    let signature_size = binary.rounded(wrapper_size + hashes_offset + page_count * 32, 16)
+    let signature_size = rounded(wrapper_size + hashes_offset + page_count * 32, 16)
     let link_size = table_size + strings_size + signature_size
 
     var bytes: []u8 = {}
 
     // The header: a 64-bit Mach-O file for arm64 that is an executable.
-    binary.put(var bytes, 0xfeedfacf, 4)
-    binary.put(var bytes, 0x0100000c, 4)
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, 2, 4)
-    binary.put(var bytes, command_count + extra_commands, 4)
-    binary.put(var bytes, code_start - header_size, 4)
+    put(var bytes, 0xfeedfacf, 4)
+    put(var bytes, 0x0100000c, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 2, 4)
+    put(var bytes, command_count + extra_commands, 4)
+    put(var bytes, code_start - header_size, 4)
 
     // It has no undefined symbols, is loaded by dyld, and may be loaded anywhere.
-    binary.put(var bytes, 0x00200085, 4)
-    binary.put(var bytes, 0, 4)
+    put(var bytes, 0x00200085, 4)
+    put(var bytes, 0, 4)
 
     put_segment(var bytes, "__PAGEZERO", 0, base_address, 0, 0, 0, 0, 0)
 
     // Read and execute.
     put_segment(var bytes, "__TEXT", base_address, text_size, 0, text_size, 5, 1, 0)
 
-    binary.put_text(var bytes, "__text", 16)
-    binary.put_text(var bytes, "__TEXT", 16)
-    binary.put(var bytes, base_address + code_start, 8)
-    binary.put(var bytes, words.len() * 4, 8)
-    binary.put(var bytes, code_start, 4)
+    put_text(var bytes, "__text", 16)
+    put_text(var bytes, "__TEXT", 16)
+    put(var bytes, base_address + code_start, 8)
+    put(var bytes, words.len() * 4, 8)
+    put(var bytes, code_start, 4)
 
     // Aligned to 4 bytes, and holding only instructions.
-    binary.put(var bytes, 2, 4)
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, 0x80000400, 4)
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, 0, 4)
+    put(var bytes, 2, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0x80000400, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, 0, 4)
 
     if (has_shared) {
         // Read and write, until the loader has fixed what is in it and closes it.
@@ -304,37 +304,37 @@ const lay_out = (
     }
 
     if (has_outside) {
-        binary.put_text(var bytes, "__got", 16)
-        binary.put_text(var bytes, "__DATA_CONST", 16)
-        binary.put(var bytes, base_address + text_size, 8)
-        binary.put(var bytes, image.outside.len() * arm.slot_size, 8)
-        binary.put(var bytes, text_size, 4)
+        put_text(var bytes, "__got", 16)
+        put_text(var bytes, "__DATA_CONST", 16)
+        put(var bytes, base_address + text_size, 8)
+        put(var bytes, image.outside.len() * arm.slot_size, 8)
+        put(var bytes, text_size, 4)
 
         // Aligned to 8 bytes, and holding addresses of what is outside the program.
-        binary.put(var bytes, 3, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0x6, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
+        put(var bytes, 3, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0x6, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
     }
 
     if (has_constant) {
-        binary.put_text(var bytes, "__const", 16)
-        binary.put_text(var bytes, "__DATA_CONST", 16)
-        binary.put(var bytes, base_address + constant_start, 8)
-        binary.put(var bytes, image.constant.len(), 8)
-        binary.put(var bytes, constant_start, 4)
+        put_text(var bytes, "__const", 16)
+        put_text(var bytes, "__DATA_CONST", 16)
+        put(var bytes, base_address + constant_start, 8)
+        put(var bytes, image.constant.len(), 8)
+        put(var bytes, constant_start, 4)
 
         // Aligned to 8 bytes, and plain data.
-        binary.put(var bytes, 3, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
+        put(var bytes, 3, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
     }
 
     if (has_data) {
@@ -351,20 +351,20 @@ const lay_out = (
             0
         )
 
-        binary.put_text(var bytes, "__bss", 16)
-        binary.put_text(var bytes, "__DATA", 16)
-        binary.put(var bytes, base_address + link_offset, 8)
-        binary.put(var bytes, data_bytes, 8)
-        binary.put(var bytes, 0, 4)
+        put_text(var bytes, "__bss", 16)
+        put_text(var bytes, "__DATA", 16)
+        put(var bytes, base_address + link_offset, 8)
+        put(var bytes, data_bytes, 8)
+        put(var bytes, 0, 4)
 
         // Aligned to 8 bytes, and zeros that are not in the file.
-        binary.put(var bytes, 3, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0x1, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, 0, 4)
+        put(var bytes, 3, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0x1, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
+        put(var bytes, 0, 4)
     }
 
     // Read only.
@@ -372,7 +372,7 @@ const lay_out = (
         var bytes,
         "__LINKEDIT",
         base_address + link_offset + data_size,
-        binary.rounded(link_size, page_size),
+        rounded(link_size, page_size),
         link_offset,
         link_size,
         1,
@@ -381,68 +381,68 @@ const lay_out = (
     )
 
     // LC_DYLD_CHAINED_FIXUPS: the addresses the loader must fill in.
-    binary.put(var bytes, 0x80000034, 4)
-    binary.put(var bytes, fixups_command_size, 4)
-    binary.put(var bytes, link_offset, 4)
-    binary.put(var bytes, table_size, 4)
+    put(var bytes, 0x80000034, 4)
+    put(var bytes, fixups_command_size, 4)
+    put(var bytes, link_offset, 4)
+    put(var bytes, table_size, 4)
 
     // LC_SYMTAB: no symbols, and a table of names that holds none.
-    binary.put(var bytes, 0x2, 4)
-    binary.put(var bytes, symbols_command_size, 4)
-    binary.put(var bytes, symbols_offset, 4)
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, symbols_offset, 4)
-    binary.put(var bytes, strings_size, 4)
+    put(var bytes, 0x2, 4)
+    put(var bytes, symbols_command_size, 4)
+    put(var bytes, symbols_offset, 4)
+    put(var bytes, 0, 4)
+    put(var bytes, symbols_offset, 4)
+    put(var bytes, strings_size, 4)
 
     // LC_DYSYMTAB: how the symbols are grouped, which is not at all.
-    binary.put(var bytes, 0xb, 4)
-    binary.put(var bytes, dynamic_symbols_command_size, 4)
-    binary.pad_to(var bytes, bytes.len() + dynamic_symbols_command_size - 8)
+    put(var bytes, 0xb, 4)
+    put(var bytes, dynamic_symbols_command_size, 4)
+    pad_to(var bytes, bytes.len() + dynamic_symbols_command_size - 8)
 
     // LC_LOAD_DYLINKER: the program that loads this one.
-    binary.put(var bytes, 0xe, 4)
-    binary.put(var bytes, loader_command_size, 4)
-    binary.put(var bytes, 12, 4)
-    binary.put_text(var bytes, "/usr/lib/dyld", loader_command_size - 12)
+    put(var bytes, 0xe, 4)
+    put(var bytes, loader_command_size, 4)
+    put(var bytes, 12, 4)
+    put_text(var bytes, "/usr/lib/dyld", loader_command_size - 12)
 
     // LC_BUILD_VERSION: for macOS 11.0 or later, the first to run on this machine.
-    binary.put(var bytes, 0x32, 4)
-    binary.put(var bytes, version_command_size, 4)
-    binary.put(var bytes, 1, 4)
-    binary.put(var bytes, 0x000b0000, 4)
-    binary.put(var bytes, 0x000b0000, 4)
-    binary.put(var bytes, 0, 4)
+    put(var bytes, 0x32, 4)
+    put(var bytes, version_command_size, 4)
+    put(var bytes, 1, 4)
+    put(var bytes, 0x000b0000, 4)
+    put(var bytes, 0x000b0000, 4)
+    put(var bytes, 0, 4)
 
     // LC_MAIN: where the program starts, as an offset in the file.
-    binary.put(var bytes, 0x80000028, 4)
-    binary.put(var bytes, entry_command_size, 4)
-    binary.put(var bytes, code_start + entry_place * 4, 8)
-    binary.put(var bytes, 0, 8)
+    put(var bytes, 0x80000028, 4)
+    put(var bytes, entry_command_size, 4)
+    put(var bytes, code_start + entry_place * 4, 8)
+    put(var bytes, 0, 8)
 
     // LC_LOAD_DYLIB: the system library, which every program must link.
-    binary.put(var bytes, 0xc, 4)
-    binary.put(var bytes, library_command_size, 4)
-    binary.put(var bytes, 24, 4)
-    binary.put(var bytes, 2, 4)
-    binary.put(var bytes, 0x00010000, 4)
-    binary.put(var bytes, 0x00010000, 4)
-    binary.put_text(var bytes, "/usr/lib/libSystem.B.dylib", library_command_size - 24)
+    put(var bytes, 0xc, 4)
+    put(var bytes, library_command_size, 4)
+    put(var bytes, 24, 4)
+    put(var bytes, 2, 4)
+    put(var bytes, 0x00010000, 4)
+    put(var bytes, 0x00010000, 4)
+    put_text(var bytes, "/usr/lib/libSystem.B.dylib", library_command_size - 24)
 
     // LC_CODE_SIGNATURE
-    binary.put(var bytes, 0x1d, 4)
-    binary.put(var bytes, signature_command_size, 4)
-    binary.put(var bytes, signature_offset, 4)
-    binary.put(var bytes, signature_size, 4)
+    put(var bytes, 0x1d, 4)
+    put(var bytes, signature_command_size, 4)
+    put(var bytes, signature_offset, 4)
+    put(var bytes, signature_size, 4)
 
     for (word in words) {
-        binary.put(var bytes, word, 4)
+        put(var bytes, word, 4)
     }
 
     for (one in image.text) {
         bytes.push(one)
     }
 
-    binary.pad_to(var bytes, text_size)
+    pad_to(var bytes, text_size)
 
     for (one in shared.bytes) {
         bytes.push(one)
@@ -452,7 +452,7 @@ const lay_out = (
         bytes.push(one)
     }
 
-    binary.pad_to(var bytes, signature_offset)
+    pad_to(var bytes, signature_offset)
 
     ok({bytes, text_size, signature_size})
 }
@@ -476,7 +476,7 @@ const shared = record {
 const shared_segment = (image: assembled.t, slots_size: int, constant_start: int, size: int): shared {
     var bytes: []u8 = {}
 
-    binary.pad_to(var bytes, size)
+    pad_to(var bytes, size)
 
     // Which words of the segment hold a pointer to fix.
     var is_fixed: []bool = {}
@@ -488,7 +488,7 @@ const shared_segment = (image: assembled.t, slots_size: int, constant_start: int
     for (place in 0..image.outside.len()) {
         let wanted: u64 = $cast(place)
 
-        binary.put_at(var bytes, place * arm.slot_size, bind_bit | wanted)
+        put_at(var bytes, place * arm.slot_size, bind_bit | wanted)
         is_fixed[place] = true
     }
 
@@ -500,7 +500,7 @@ const shared_segment = (image: assembled.t, slots_size: int, constant_start: int
         let place = slots_size + $cast(int, pointer)
         let target: u64 = $cast(constant_start)
 
-        binary.put_at(var bytes, place, target + binary.read_at(bytes, place))
+        put_at(var bytes, place, target + read_at(bytes, place))
         is_fixed[place / 8] = true
     }
 
@@ -522,7 +522,7 @@ const shared_segment = (image: assembled.t, slots_size: int, constant_start: int
         if (last >= 0 and last / page_size == page) {
             let steps: u64 = $cast((place - last) / 4)
 
-            binary.put_at(var bytes, last, binary.read_at(bytes, last) | (steps << next_shift))
+            put_at(var bytes, last, read_at(bytes, last) | (steps << next_shift))
         } else {
             page_starts[page] = place % page_size
         }
@@ -548,60 +548,60 @@ const fixups_table = (
     var bytes: []u8 = {}
 
     let starts_offset = 0x20
-    let segment_starts = starts_offset + binary.rounded(4 + segment_count * 4, 8)
+    let segment_starts = starts_offset + rounded(4 + segment_count * 4, 8)
     let segment_starts_size = 22 + page_starts.len() * 2
 
     let imports_offset =
-        if (has_shared) binary.rounded(segment_starts + segment_starts_size, 4)
+        if (has_shared) rounded(segment_starts + segment_starts_size, 4)
         else starts_offset + 4 + segment_count * 4
 
     let names_offset = imports_offset + outside.len() * 4
 
     // The header: where the segments, the functions and their names are.
-    binary.put(var bytes, 0, 4)
-    binary.put(var bytes, starts_offset, 4)
-    binary.put(var bytes, imports_offset, 4)
-    binary.put(var bytes, names_offset, 4)
-    binary.put(var bytes, outside.len(), 4)
-    binary.put(var bytes, 1, 4)
-    binary.put(var bytes, 0, 4)
-    binary.pad_to(var bytes, starts_offset)
+    put(var bytes, 0, 4)
+    put(var bytes, starts_offset, 4)
+    put(var bytes, imports_offset, 4)
+    put(var bytes, names_offset, 4)
+    put(var bytes, outside.len(), 4)
+    put(var bytes, 1, 4)
+    put(var bytes, 0, 4)
+    pad_to(var bytes, starts_offset)
 
-    binary.put(var bytes, segment_count, 4)
+    put(var bytes, segment_count, 4)
 
     for (index in 0..segment_count) {
-        binary.put(var bytes, if (has_shared and index == 2) segment_starts - starts_offset else 0, 4)
+        put(var bytes, if (has_shared and index == 2) segment_starts - starts_offset else 0, 4)
     }
 
     // The third segment: pages of plain 64-bit pointers, with where each page's first is.
     if (has_shared) {
-        binary.pad_to(var bytes, segment_starts)
-        binary.put(var bytes, segment_starts_size, 4)
-        binary.put(var bytes, page_size, 2)
-        binary.put(var bytes, 6, 2)
-        binary.put(var bytes, shared_offset, 8)
-        binary.put(var bytes, 0, 4)
-        binary.put(var bytes, page_starts.len(), 2)
+        pad_to(var bytes, segment_starts)
+        put(var bytes, segment_starts_size, 4)
+        put(var bytes, page_size, 2)
+        put(var bytes, 6, 2)
+        put(var bytes, shared_offset, 8)
+        put(var bytes, 0, 4)
+        put(var bytes, page_starts.len(), 2)
 
         for (start in page_starts) {
-            binary.put(var bytes, start, 2)
+            put(var bytes, start, 2)
         }
     }
 
-    binary.pad_to(var bytes, imports_offset)
+    pad_to(var bytes, imports_offset)
 
     // Each function is in the first library, and its name is so far into the names.
     var name_place = 1
 
     for (found in outside) {
-        binary.put(var bytes, 1 + name_place * 512, 4)
+        put(var bytes, 1 + name_place * 512, 4)
         name_place = name_place + found.len() + 1
     }
 
     bytes.push(0)
 
     for (found in outside) {
-        binary.put_text(var bytes, found, found.len() + 1)
+        put_text(var bytes, found, found.len() + 1)
     }
 
     bytes
@@ -618,42 +618,42 @@ const put_signature = (var bytes: []u8, name: string, text_size: int, page_count
     let directory_length = hashes_offset + page_count * 32
 
     // The wrapper: an embedded signature with one part, the code directory.
-    binary.put_big(var bytes, 0xfade0cc0, 4)
-    binary.put_big(var bytes, wrapper_size + directory_length, 4)
-    binary.put_big(var bytes, 1, 4)
-    binary.put_big(var bytes, 0, 4)
-    binary.put_big(var bytes, wrapper_size, 4)
+    put_big(var bytes, 0xfade0cc0, 4)
+    put_big(var bytes, wrapper_size + directory_length, 4)
+    put_big(var bytes, 1, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, wrapper_size, 4)
 
-    binary.put_big(var bytes, 0xfade0c02, 4)
-    binary.put_big(var bytes, directory_length, 4)
-    binary.put_big(var bytes, 0x20400, 4)
+    put_big(var bytes, 0xfade0c02, 4)
+    put_big(var bytes, directory_length, 4)
+    put_big(var bytes, 0x20400, 4)
 
     // Signed ad hoc, by the linker.
-    binary.put_big(var bytes, 0x20002, 4)
-    binary.put_big(var bytes, hashes_offset, 4)
-    binary.put_big(var bytes, directory_size, 4)
-    binary.put_big(var bytes, 0, 4)
-    binary.put_big(var bytes, page_count, 4)
-    binary.put_big(var bytes, signed_size, 4)
+    put_big(var bytes, 0x20002, 4)
+    put_big(var bytes, hashes_offset, 4)
+    put_big(var bytes, directory_size, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, page_count, 4)
+    put_big(var bytes, signed_size, 4)
 
     // Each hash is 32 bytes of SHA-256, over a page of 2^12 bytes.
-    binary.put_big(var bytes, 32, 1)
-    binary.put_big(var bytes, 2, 1)
-    binary.put_big(var bytes, 0, 1)
-    binary.put_big(var bytes, 12, 1)
-    binary.put_big(var bytes, 0, 4)
-    binary.put_big(var bytes, 0, 4)
-    binary.put_big(var bytes, 0, 4)
-    binary.put_big(var bytes, 0, 4)
-    binary.put_big(var bytes, 0, 8)
+    put_big(var bytes, 32, 1)
+    put_big(var bytes, 2, 1)
+    put_big(var bytes, 0, 1)
+    put_big(var bytes, 12, 1)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 4)
+    put_big(var bytes, 0, 8)
 
     // The segment that is executed: where it is, how long, and that it is the
     // program's own.
-    binary.put_big(var bytes, 0, 8)
-    binary.put_big(var bytes, text_size, 8)
-    binary.put_big(var bytes, 1, 8)
+    put_big(var bytes, 0, 8)
+    put_big(var bytes, text_size, 8)
+    put_big(var bytes, 1, 8)
 
-    binary.put_text(var bytes, name, name.len() + 1)
+    put_text(var bytes, name, name.len() + 1)
 
     for (page in 0..page_count) {
         let start = page * signed_page_size

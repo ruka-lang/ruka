@@ -127,8 +127,9 @@ const declaration = record {
      */
     runs_when_built: bool = false,
     /**
-     * For a name taken out of a file that is a function with a `const` parameter,
-     * as `count_as` is in `const \{count_as\} = $import("counter.ruka")`: that function.
+     * For another name of a function, as `add` is in `const add = math.add` and in
+     * `const \{add\} = $import("math.ruka")`: that function. A use of the name refers
+     * to the function itself.
      */
     stands_for: ?declaration_id = none,
     /** For an instance: the first node of the copy of the tree it was checked as. */
@@ -2815,6 +2816,19 @@ const is_function (self: checker) = (id: declaration_id): bool {
     }
 }
 
+/** Whether a declaration is a constant whose value is only a name, or a path of them. */
+const may_be_second_name (self: checker) = (id: declaration_id): bool {
+    if (self.declarations[id].is_mutable) return false
+
+    let value = self.value_of(id) or return false
+
+    match (value) {
+        name(literal) => true,
+        field(parts) => true,
+        else => false
+    }
+}
+
 /**
  * Whether a declaration may be used while it is being checked: a function may call
  * itself, and a record or variant may hold itself.
@@ -2890,6 +2904,10 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
                         "{text} is a variable of another file, and cannot be taken out of it",
                         "import the file under a name, and read the variable through that name"
                     )
+                }
+
+                if (self.is_function(taken) or self.is_outside(taken)) {
+                    self.declarations[id].stands_for = some(taken)
                 }
             }
 
@@ -3084,6 +3102,16 @@ const check_declaration (var self: checker) = (id: declaration_id) {
         self.unify(declared, made_type)
         self.define(parts.value, made)
         self.node_types[parts.value] = made_type
+    } else if (self.may_be_second_name(id)) {
+        // A function with a `const` parameter is not a value, but may be given
+        // another name as any function may.
+        let outer_called = self.called
+
+        self.called = some(parts.value)
+        self.unify(declared, self.check(parts.value, wanted))
+        self.called = outer_called
+
+        self.declarations[id].stands_for = self.function_named(parts.value)
     } else {
         self.unify(declared, self.check(parts.value, wanted))
     }
@@ -3127,7 +3155,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 const work_out (var self: checker) = (id: declaration_id, value: node_id) {
     let declared = self.declarations[id]
 
-    if (not declared.is_file_level or declared.whole != none) return
+    if (not declared.is_file_level or declared.whole != none or declared.stands_for != none) return
 
     if (self.is_function(id) or self.may_refer_to_itself(id)) return self.left_to_program(id, value)
 
@@ -3729,7 +3757,7 @@ const check_string (var self: checker) = (parts: node_range): type_id {
 const type_of_declaration (var self: checker) = (id: node_id, found: declaration_id): type_id {
     self.require(found)
 
-    if (self.declarations[found].is_generic or self.declarations[found].stands_for != none) {
+    if (self.declarations[self.stood_for(found)].is_generic) {
         // The call it is the callee of makes an instance of it.
         if (self.called == some(id)) return types.unknown_type
 
@@ -3769,6 +3797,9 @@ const check_name (var self: checker) = (
         self.note_capture(found)
 
         let declared = self.type_of_declaration(id, found)
+
+        // What a name stands for is known once the name has been checked.
+        self.references[id] = some(self.stood_for(found))
 
         // A constant that is a whole number is a number written here.
         if (some(value) = self.declarations[found].folded) {
@@ -4301,7 +4332,7 @@ const check_call (var self: checker) = (
     // A function with a `const` parameter reached through a path, a type or a
     // value, as `std.check.equal`, `bag(int).from` or `made.label` are.
     if (some(found) = self.references[callee]) {
-        let generic = self.declarations[found].stands_for or found
+        let generic = self.stood_for(found)
 
         if (self.local_generic_of(generic) != none or self.generic_literal(generic) != none) {
             return self.check_generic_call(id, callee, generic, given, trailing, wanted)
@@ -4544,7 +4575,18 @@ const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
 
     let name = self.store.names.text(declared.name)
 
-    for (place in 0..given.len()) {
+    // A method named through its type, or by another name, is given the value it is
+    // called on in front of what is written as its parameters.
+    let taken = match (self.store.kind_of(self.resolve(self.node_types[callee]))) {
+        function(shape) => $cast(int, shape.parameters.length),
+        else => parameters.len()
+    }
+
+    let first = if (taken > parameters.len()) 1 else 0
+
+    for (given_place in first..given.len()) {
+        let place = given_place - first
+
         if (place >= parameters.len()) return
 
         let is_changed = match (home.nodes[parameters[place]]) {
@@ -4553,7 +4595,7 @@ const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
             else => false
         }
 
-        let is_marked = match (self.tree.nodes[given[place]]) {
+        let is_marked = match (self.tree.nodes[given[given_place]]) {
             argument(shape) => match (shape.mode) {
                 some(word) => self.text_of(word) == "var",
                 none => false
@@ -4563,7 +4605,7 @@ const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
 
         if (is_changed and not is_marked) {
             self.fail_with_help(
-                given[place],
+                given[given_place],
                 "{name} changes this argument, so it is marked var",
                 "write var before it"
             )
@@ -4571,7 +4613,7 @@ const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
 
         if (is_marked and not is_changed) {
             self.fail_with_help(
-                given[place],
+                given[given_place],
                 "{name} does not change this argument",
                 "remove var"
             )
@@ -5529,10 +5571,7 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
 
             self.require(found)
 
-            if (some(generic) = self.declarations[found].stands_for) return some(generic)
-            if (self.generic_literal(found) == none) return none
-
-            some(found)
+            self.generic_named(found)
         },
         field(parts) => {
             let literal = match (self.tree.nodes[parts.target]) {
@@ -5565,10 +5604,7 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
             self.require(found)
 
             if (path.names == 1) {
-                if (some(generic) = self.declarations[found].stands_for) return some(generic)
-                if (self.generic_literal(found) == none) return none
-
-                return some(found)
+                return self.generic_named(found)
             }
 
             let home = match (self.store.kind_of(self.resolve(self.declarations[found].declared_type))) {
@@ -5591,17 +5627,64 @@ const generic_member (var self: checker) = (id: node_id, home: file_id, text: st
 
     let found = self.units[home].file_names.get(name)?
 
-    // A name taken out of another file stands for the function it names there.
     self.require(found)
 
-    if (some(generic) = self.declarations[found].stands_for) return some(generic)
-    if (self.generic_literal(found) == none) return none
+    let generic = self.generic_named(found)?
 
     if (self.declarations[found].is_private and home != self.current) {
         self.fail(id, "{text} is private to {self.units[home].path}")
     }
 
-    some(found)
+    some(generic)
+}
+
+/** The function with a `const` parameter that a declaration is, or is another name of. */
+const generic_named (self: checker) = (id: declaration_id): ?declaration_id {
+    let found = self.stood_for(id)
+
+    if (self.generic_literal(found) == none) none else some(found)
+}
+
+/** The function a declaration is another name of, or the declaration itself. */
+const stood_for (self: checker) = (id: declaration_id): declaration_id {
+    self.declarations[id].stands_for or id
+}
+
+/**
+ * The function that a constant's value names, once the value has been checked, or
+ * `none` when it names none. A method named on a value is bound to that value, and
+ * is not the function itself.
+ */
+const function_named (self: checker) = (value: node_id): ?declaration_id {
+    match (self.tree.nodes[value]) {
+        name(literal) => {},
+        field(parts) => match (self.store.kind_of(self.resolve(self.node_types[parts.target]))) {
+            module(home) => {},
+            meta(owner) => {},
+            else => return none
+        },
+        else => return none
+    }
+
+    let found = self.references[value]?
+
+    if (self.is_function(found) or self.is_outside(found)) some(found) else none
+}
+
+/** Whether a declaration is a function from outside, as `raw.extern(name)` gives one. */
+const is_outside (self: checker) = (id: declaration_id): bool {
+    let declared = self.declarations[id]
+    let value = self.value_of(id) or return false
+
+    let called = match (value) {
+        call(parts) => parts.callee,
+        else => return false
+    }
+
+    match (self.store.kind_of(self.units[declared.file].node_types[called])) {
+        raw_member(which) => which == types.raw_member.outside,
+        else => false
+    }
 }
 
 /**
@@ -7448,8 +7531,8 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
     var found_type = types.unknown_type
 
     if (some(found) = self.lookup(self.store.names.intern(text))) {
-        self.references[id] = some(found)
         found_type = self.resolve(self.type_of_declaration(id, found))
+        self.references[id] = some(self.stood_for(found))
     } else if (some(found) = self.prelude_type(text)) {
         found_type = self.store.add(type_kind.meta(found))
     } else {
@@ -9942,9 +10025,11 @@ const module_member (var self: checker) = (id: node_id, home: file_id, text: str
         return types.unknown_type
     }
 
-    self.references[id] = some(found)
+    let declared = self.type_of_declaration(id, found)
 
-    self.type_of_declaration(id, found)
+    self.references[id] = some(self.stood_for(found))
+
+    declared
 }
 
 /** Records the file being checked as the home of a named record or variant, unless it has one. */
@@ -13328,6 +13413,62 @@ test "a range needs both ends, but in a slice, and its parts are not fields" {
         "a range needs both of its ends here\n" +
             "[..]int has no field or method named start\n" +
             "a range needs both of its ends here\n"
+    )?
+}
+
+test "another name of a function is held to what the function takes" {
+    let tools =
+        |"
+        | const bump = (var count: int) \{
+        |     count = count + 1
+        | \}
+        |
+        | const add = (first: int, second: int): int \{
+        |     first + second
+        | \}
+        |
+        | private hidden = add
+        |
+        | const first = (const t: type, items: [&]t): t \{
+        |     items[0]
+        | \}
+        |"
+
+    let main =
+        |"
+        | const tools = $import("tools.ruka")
+        | const \{bump as raise\} = $import("tools.ruka")
+        |
+        | const bump = tools.bump
+        | const add = tools.add
+        | const first = tools.first
+        | const hidden = tools.hidden
+        | const one = other
+        | const other = one
+        |
+        | const f = () \{
+        |     var count = 1
+        |
+        |     bump(count)
+        |     raise(count)
+        |     add(var count, 2)
+        |     add(1)
+        |
+        |     let held = first
+        | \}
+        |"
+
+    let checked = check_sources({"main.ruka", main, "tools.ruka", tools})
+
+    std.check.equal(
+        messages_of(checked[0]),
+        "hidden is private to tools.ruka\n" +
+            "one depends on itself\n" +
+            "bump changes this argument, so it is marked var\n" +
+            "bump changes this argument, so it is marked var\n" +
+            "add does not change this argument\n" +
+            "this function takes 2 arguments, but 1 was given\n" +
+            "first has a const parameter, so it is called with its const arguments, and is not a value\n"
     )?
 }
 
