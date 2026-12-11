@@ -398,18 +398,32 @@ test "$error is not reported where nothing keeps it or reaches it" {
     std.check.equal(chosen_width, 16)?
 }
 
-test "$target gives what the program is built for, and $location where it is written" {
+test "$target gives what the program is built for, which is the machine it runs on" {
     let built_for = $target()
+
+    // Every Linux has this folder, and macOS does not.
+    let is_on_linux = match (std.files.list("/proc/self")) {
+        ok(found) => true,
+        err(why) => false
+    }
+
+    std.check.equal(built_for.os == linux, is_on_linux)?
+    std.check.equal(built_for.os == macos, not is_on_linux)?
+
+    // `const if` picks by the same answer.
+    const if ($target().os == linux) {
+        std.check.equal(is_on_linux, true)?
+    } else {
+        std.check.equal(is_on_linux, false)?
+        std.check.equal(built_for.arch == aarch64, true)?
+    }
+}
+
+test "$location gives where it is written" {
     let place = $location()
 
-    std.check.equal(built_for.os == macos, true)?
-    std.check.equal(built_for.arch == aarch64, true)?
     std.check.equal(place.file, "tests/language/compile_time.ruka")?
-    std.check.equal(place.line, 403)?
-
-    const if ($target().os == linux) {
-        std.check.equal(1, 2)?
-    }
+    std.check.equal(place.line, 423)?
 }
 
 /** A note, read from a file when the program is built. */

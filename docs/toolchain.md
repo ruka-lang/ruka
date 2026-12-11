@@ -584,7 +584,7 @@ The file is an ELF executable (`src/compiler/write/elf.ruka`), loaded at 4 MB, a
 - **Functions from outside are named with no version,** so a program is not tied to the glibc of one release. It names `libc.so.6`, and `libm.so.6`, which has `pow`. It is tried on glibc 2.31 and on a current one.
 - **A program starts at a few instructions** (`start_words` in the aarch64 part) that call glibc's `__libc_start_main` with the arguments the kernel left on the stack and the function that is C's `main`, which is the one macOS programs have. glibc sets itself up, calls it, and ends the program with the code it gives.
 - **C's names have no underscore in front** here, as they have on macOS, so Emit names a function from outside as it is declared, and the Mach-O writer adds the underscore.
-- **`scripts/linux.sh target command`** runs a command in a container of that target, with `--oldest` for the older glibc.
+- **`scripts/linux.sh target command`** runs a command in a container of that target, with `--oldest` for the older glibc, and `scripts/test-linux.sh` runs the tests there (see [Tests](#tests)).
 
 ## The linear form
 
@@ -767,6 +767,8 @@ lsp
 ```
 
 `ruka test compiler` runs one section, and `ruka test compiler/scan` one file.
+
+**On Linux,** `scripts/test-linux.sh aarch64-linux [section[/file]]` runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/aarch64-linux`, beside links to this source's `std` and runtime, and that tool builds and runs the tests on glibc 2.31 and on a current glibc. There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
 
 ### Language tests
 

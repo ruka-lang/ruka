@@ -3,14 +3,14 @@
 # Runs a command on Linux, in a Docker container, with this repository where it is
 # here. Docker must be running.
 #
-# usage: scripts/linux.sh [--oldest] <target> <command> [argument…]
+# usage: scripts/linux.sh [--oldest | --current] <target> <command> [argument…]
 #
 # The target is `aarch64-linux` or `x86_64-linux`. One that is not this machine's
 # processor is emulated, and is slow. The command is run in the folder this is run
 # from, which must be in the repository.
 #
 # With `--oldest` the container has the oldest glibc a program must run with (2.31),
-# and otherwise a current one.
+# and with `--current`, or neither, a current one.
 #
 # Author: Devon James Webb <clake.dw@gmail.com>
 # Created: 2026-12-11
@@ -18,17 +18,20 @@
 set -eu
 
 usage() {
-    echo "usage: scripts/linux.sh [--oldest] <target> <command> [argument…]" >&2
+    echo "usage: scripts/linux.sh [--oldest | --current] <target> <command> [argument…]" >&2
     exit 2
 }
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
 image=debian:stable-slim
 
-if [ "${1:-}" = "--oldest" ]; then
-    image=debian:11-slim
-    shift
-fi
+case "${1:-}" in
+    --oldest)
+        image=debian:11-slim
+        shift
+        ;;
+    --current) shift ;;
+esac
 
 [ $# -ge 2 ] || usage
 
