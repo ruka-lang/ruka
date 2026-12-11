@@ -520,6 +520,8 @@ L1:
     brk #1
 ```
 
+**The x86-64 instructions** are values in the same way (`src/compiler/emit/x86_64.ruka`), printed in Intel's order as LLVM prints them, and are used by no step yet. Each is in one form, so the length of an instruction never depends on what it reaches: a place in memory has a 32-bit offset, a number all 64 of its bits, and a jump or a call a 32-bit distance, counted from the end of the instruction. The tests give each instruction's bytes and its text, and the bytes were checked by giving them to LLVM's disassembler, which printed the same text.
+
 - **A frame is the temporaries' slots,** widest first, made up to a multiple of 16 bytes. A slot is found by its offset from the stack pointer.
 - **`x9` to `x12` are the working registers.** An instruction of the linear form loads what it reads into them and stores its result; nothing stays in a register between two instructions.
 - **A value far from its base is reached in two steps.** An instruction reads, writes or adds at most 4095 bytes from a register. A frame of many values, or a large record, puts things further off, so the whole units of 4096 are added first, into `x17`, or into `x16` when what is stored is in `x17`, and the rest is the offset; the stack pointer is moved in the same two steps. A frame may be up to 4095 units of 4096 bytes.
