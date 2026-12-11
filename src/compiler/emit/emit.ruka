@@ -1,6 +1,6 @@
 /*!
  * Emit: turns the linear form into steps, which the part for the processor a program
- * is built for turns into its instructions. aarch64 is the only one so far.
+ * is built for turns into its instructions: aarch64's or x86-64's.
  *
  * Every temporary has a slot in its function's stack frame. An instruction of the
  * linear form loads what it reads into registers, works on them, and stores its
@@ -28,7 +28,8 @@
  */
 
 const std = $import("std")
-const aarch64 = $import("aarch64_part.ruka")
+const aarch64_part = $import("aarch64_part.ruka")
+const x86_64_part = $import("x86_64_part.ruka")
 const assembled = $import("image.ruka")
 const check = $import("../check.ruka")
 const describe = $import("../describe.ruka")
@@ -59,6 +60,8 @@ const failure = record {
 
 /** What emitting a program gives. */
 const t = record {
+    /** The processor whose part turns the steps into instructions. */
+    processor: arch,
     routines: []steps.routine,
     /** Each text the program has written out, once, at the number it is known by. */
     texts: []string,
@@ -90,6 +93,8 @@ const range_message = "a range is outside the array or string it is taken from"
 /** Everything emitting changes as it goes. */
 const emitter = record {
     program: linear.program,
+    /** What the processor the program is built for passes in registers, and its largest frame. */
+    machine: steps.machine,
     /** The symbol each function is called by, at the function's own number. */
     symbols: []string,
     layouts: layout.t,
@@ -135,8 +140,10 @@ const emitter = record {
     constant_starts: []u64
 }
 
-/** What the processor the program is built for passes in registers, and its largest frame. */
-const machine = aarch64.machine
+/** What Emit has to know of a processor. */
+const machine_of = (processor: arch): steps.machine {
+    if (processor == x86_64) x86_64_part.machine else aarch64_part.machine
+}
 
 /** The registers an instruction works in. None holds a value between instructions. */
 const first = register.first
@@ -180,9 +187,10 @@ const symbols_of = (lowered: linear.program): []string {
 }
 
 /** An emitter for a program, with none of its functions emitted yet. */
-const new_emitter = (lowered: linear.program): emitter {
+const new_emitter = (lowered: linear.program, processor: arch): emitter {
     var state: emitter = {
         program = lowered,
+        machine = machine_of(processor),
         symbols = symbols_of(lowered),
         layouts = layout.new(lowered.types),
         texts = names.t.new(),
@@ -265,9 +273,14 @@ const new_emitter = (lowered: linear.program): emitter {
     state
 }
 
-/** Emits every function of a program. */
+/** Emits every function of a program, for aarch64. */
 const program = (lowered: linear.program): t {
-    var state = new_emitter(lowered)
+    program_for(lowered, aarch64)
+}
+
+/** Emits every function of a program, for a processor. */
+const program_for = (lowered: linear.program, processor: arch): t {
+    var state = new_emitter(lowered, processor)
     var routines: []steps.routine = {}
     var errors: []failure = {}
 
@@ -286,6 +299,7 @@ const program = (lowered: linear.program): t {
     }
 
     {
+        processor,
         routines,
         texts = state.texts.texts,
         data_size = state.data_size,
@@ -301,8 +315,8 @@ const program = (lowered: linear.program): t {
  * the part of a library the program does not use, is left out, and so is whatever
  * in it could not be emitted. A test is never the entry.
  */
-const reached_from = (lowered: linear.program, entry: string): t {
-    var state = new_emitter(lowered)
+const reached_from = (lowered: linear.program, entry: string, processor: arch): t {
+    var state = new_emitter(lowered, processor)
     var routines: []steps.routine = {}
     var errors: []failure = {}
 
@@ -335,6 +349,7 @@ const reached_from = (lowered: linear.program, entry: string): t {
     }
 
     {
+        processor,
         routines,
         texts = state.texts.texts,
         data_size = state.data_size,
@@ -358,8 +373,8 @@ const surveyed = record {
  * tests uses this to leave out the tests that reach something not handled yet,
  * and still run the rest.
  */
-const survey = (lowered: linear.program): surveyed {
-    var state = new_emitter(lowered)
+const survey = (lowered: linear.program, processor: arch): surveyed {
+    var state = new_emitter(lowered, processor)
     var problems: []?string = {}
     var calls: [][]linear.function_id = {}
 
@@ -784,7 +799,7 @@ const place_slots (var self: emitter) = () {
     // The stack pointer is always a multiple of 16.
     self.frame = layout.rounded(offset, 16)
 
-    if (self.frame > machine.largest_frame) {
+    if (self.frame > self.machine.largest_frame) {
         self.fail("it has more values than one stack frame holds")
     }
 }
@@ -1114,8 +1129,8 @@ const passed_on_stack (var self: emitter) = (arguments: []operand): u64 {
 
         let needed = self.registers_for(held_as)
 
-        if (next + needed > machine.arguments) {
-            next = machine.arguments
+        if (next + needed > self.machine.arguments) {
+            next = self.machine.arguments
             passed = passed + needed * layout.word
         } else {
             next = next + needed
@@ -1137,6 +1152,7 @@ const room_for_passing (var self: emitter) = (): u64 {
             let passed: u64 = match (one) {
                 call(parts) => self.passed_on_stack(parts.arguments),
                 call_value(parts) => self.passed_on_stack(parts.arguments),
+                call_runtime(parts) => self.passed_on_stack(parts.arguments),
                 else => 0
             }
 
@@ -1188,12 +1204,12 @@ const take_arguments (var self: emitter) = () {
 
         // An argument that no register was left for is above the frame, where the
         // caller put it, and is brought into the working registers first.
-        if (next + needed > machine.arguments) {
+        if (next + needed > self.machine.arguments) {
             let from: location = {base = register.frame, offset = above_frame + passed}
 
             low = first
             high = second
-            next = machine.arguments
+            next = self.machine.arguments
             passed = passed + needed * layout.word
 
             self.load_word(from, low)
@@ -1276,7 +1292,7 @@ const emit_call (var self: emitter) = (
         // for those, which are counted apart. The program's own take the bits of
         // one in a general register, like any other number.
         if (is_outside and self.is_float(held_as)) {
-            if (next_float >= machine.float_arguments) {
+            if (next_float >= self.machine.float_arguments) {
                 self.fail("it passes a function from outside more arguments than registers hold")
 
                 return
@@ -1291,7 +1307,7 @@ const emit_call (var self: emitter) = (
 
         // An argument that no register is left for goes through the working
         // registers to the bottom of the frame, where the callee looks for it.
-        let is_passed = next + needed > machine.arguments
+        let is_passed = next + needed > self.machine.arguments
         let low = if (is_passed) first else register.argument(next)
         let high = if (is_passed) second else register.argument(next + 1)
 
@@ -1329,7 +1345,7 @@ const emit_call (var self: emitter) = (
             self.store_word(high, {base = register.stack, offset = passed + layout.word})
         }
 
-        next = machine.arguments
+        next = self.machine.arguments
         passed = passed + needed * layout.word
     }
 
@@ -2540,7 +2556,15 @@ const emit_convert (var self: emitter) = (
 
 /** The program as the machine reads it, with what Write needs to place and finish it. */
 const assemble (self: t) = (): assembled.t {
-    aarch64.assemble(self.routines, self.texts, {
+    if (self.processor == x86_64) {
+        return x86_64_part.assemble(self.routines, self.texts, {
+            data_size = self.data_size,
+            constant = self.constant,
+            constant_pointers = self.constant_pointers
+        })
+    }
+
+    aarch64_part.assemble(self.routines, self.texts, {
         data_size = self.data_size,
         constant = self.constant,
         constant_pointers = self.constant_pointers
@@ -2556,7 +2580,11 @@ const print (self: t) = (): string {
             printed = printed + "\n\n"
         }
 
-        printed = printed + aarch64.print_routine(found)
+        let routine =
+            if (self.processor == x86_64) x86_64_part.print_routine(found)
+            else aarch64_part.print_routine(found)
+
+        printed = printed + routine
     }
 
     for (place in 0..self.texts.len()) {
@@ -2967,7 +2995,7 @@ test "a function is encoded, with its branches finished and its calls left to fi
             "    910083ff\n" +
             "    a8c17bfd\n" +
             "    d65f03c0\n" +
-            "call at 29: _add"
+            "call at 116: _add"
     )?
 }
 
@@ -3410,6 +3438,59 @@ test "a field that holds its own record is a pointer to where it is kept" {
     )?
 }
 
+/**
+ * The assembly of `main`, for x86-64, of a program whose `main` calls a function
+ * of the runtime's with seven arguments: as the runtime is called when `by_runtime`
+ * is set, and otherwise as any function is.
+ */
+private seven_arguments = (by_runtime: bool): string {
+    let source =
+        |"
+        | const wide = (a: int, b: int, c: int, d: int, e: int, f: int, g: int): int \{
+        |     a + g
+        | \}
+        |
+        | const main = (): int \{
+        |     wide(1, 2, 3, 4, 5, 6, 7)
+        | \}
+        |"
+
+    var made = lower.program({check.file(parse.file(source))}).program
+
+    made.functions[0].name = "runtime.wide"
+
+    if (by_runtime) {
+        for (place in 0..made.functions[1].blocks.len()) {
+            var instructions = made.functions[1].blocks[place].instructions
+
+            for (index in 0..instructions.len()) {
+                match (instructions[index]) {
+                    call(parts) => {
+                        instructions[index] = linear.instruction.call_runtime({
+                            target = parts.target,
+                            name = "wide",
+                            arguments = parts.arguments
+                        })
+                    },
+                    else => {}
+                }
+            }
+
+            made.functions[1].blocks[place].instructions = instructions
+        }
+    }
+
+    let found = program_for(made, x86_64)
+
+    x86_64_part.print_routine(found.routines[1])
+}
+
+test "a call to the runtime keeps room for the arguments it passes on the stack" {
+    let by_runtime = seven_arguments(true)
+
+    std.check.equal(by_runtime, seven_arguments(false))?
+}
+
 test "an argument that no register is left for is passed on the stack" {
     let source =
         |"
@@ -3729,7 +3810,13 @@ test "an image names each function from outside once, and where it is reached fr
         steps.line.step(step.call_outside("_putchar"))
     }
 
-    let made: t = {routines = {{symbol = "_main", lines}}, texts = {}, data_size = 0, errors = {}}
+    let made: t = {
+        processor = aarch64,
+        routines = {{symbol = "_main", lines}},
+        texts = {},
+        data_size = 0,
+        errors = {}
+    }
 
     std.check.equal(
         made.assemble().print(),
@@ -3744,11 +3831,11 @@ test "an image names each function from outside once, and where it is reached fr
             "    f9400210\n" +
             "    d63f0200\n" +
             "outside at 0: the page of the slot of _putchar\n" +
-            "outside at 1: the slot of _putchar\n" +
-            "outside at 3: the page of the slot of _exit\n" +
-            "outside at 4: the slot of _exit\n" +
-            "outside at 6: the page of the slot of _putchar\n" +
-            "outside at 7: the slot of _putchar"
+            "outside at 4: the slot of _putchar\n" +
+            "outside at 12: the page of the slot of _exit\n" +
+            "outside at 16: the slot of _exit\n" +
+            "outside at 24: the page of the slot of _putchar\n" +
+            "outside at 28: the slot of _putchar"
     )?
 
     std.check.equal(made.assemble().outside.len(), 2)?
@@ -4009,7 +4096,7 @@ test "a program is emitted from its entry: what nothing reaches is left out" {
         |"
 
     let made = lower.program({check.file(parse.file(source))})
-    let found = reached_from(made.program, "main")
+    let found = reached_from(made.program, "main", aarch64)
 
     std.check.equal(found.errors.len(), 0)?
     std.check.equal(found.routines.len(), 2)?
@@ -4049,11 +4136,11 @@ test "a value that is printed goes to the runtime in a box that says what it is"
         {path = "runtime:root.ruka", tree = parse.file(runtime)}
     }))
 
-    let found = reached_from(made.program, "main")
+    let found = reached_from(made.program, "main", aarch64)
 
     std.check.equal(found.routines.len(), 5)?
     std.check.equal(
-        aarch64.print_routine(found.routines[0]),
+        aarch64_part.print_routine(found.routines[0]),
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
@@ -4122,12 +4209,12 @@ test "an array that grows is a pointer: its items and length are read through it
         {path = "runtime:root.ruka", tree = parse.file(runtime)}
     }))
 
-    let found = reached_from(made.program, "main")
+    let found = reached_from(made.program, "main", aarch64)
 
     std.check.equal(found.errors.len(), 0)?
 
     std.check.equal(
-        aarch64.print_routine(found.routines[0]),
+        aarch64_part.print_routine(found.routines[0]),
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
@@ -4334,7 +4421,7 @@ test "a function as a value is the address of its code, and is called through it
     std.check.equal(found.errors.len(), 0)?
 
     std.check.equal(
-        aarch64.print_routine(found.routines[1]) + "\n" + aarch64.print_routine(found.routines[2]),
+        aarch64_part.print_routine(found.routines[1]) + "\n" + aarch64_part.print_routine(found.routines[2]),
         "_apply:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
@@ -4389,7 +4476,7 @@ test "a survey says which functions cannot be built, and what each calls" {
         |"
 
     let made = lower.program({check.file(parse.file(source))})
-    let found = survey(made.program)
+    let found = survey(made.program, aarch64)
 
     std.check.equal(
         found.problems[0],

@@ -24,7 +24,7 @@
  */
 
 const std = $import("std")
-const aarch64 = $import("../emit/aarch64_part.ruka")
+const aarch64_part = $import("../emit/aarch64_part.ruka")
 const arm = $import("../emit/aarch64.ruka")
 const assembled = $import("../emit/image.ruka")
 const {pad_to, put, put_at, put_big, put_text, read_at, rounded} = $import("bytes.ruka")
@@ -188,11 +188,11 @@ const lay_out = (
 
     let code_start = code_offset + extra_size
 
-    let entry_place = image.words.len()
-    let entry_code = aarch64.main_words(entry_place, main_start, gives_code)
+    let entry_place = image.code.len()
+    let entry_code = aarch64_part.main_code(entry_place, main_start, gives_code)
 
     // The texts follow the code, and the slots are the page after it.
-    let text_start = code_start + (entry_place + entry_code.len()) * 4
+    let text_start = code_start + entry_place + entry_code.len()
     let text_size = rounded(text_start + image.text.len(), page_size)
 
     // The values worked out while the program was built are after the slots.
@@ -204,7 +204,7 @@ const lay_out = (
 
     // Every instruction is finished now that everything has its place. The variables
     // of files come after the slots and the values.
-    var words = arm.finished(image, {
+    var code = arm.finished(image, {
         code = code_start,
         text = text_start,
         slots = text_size,
@@ -212,8 +212,8 @@ const lay_out = (
         data = link_offset
     })?
 
-    for (word in entry_code) {
-        words.push(word)
+    for (one in entry_code) {
+        code.push(one)
     }
 
     let shared = shared_segment(image, slots_size, constant_start, shared_size)
@@ -257,7 +257,7 @@ const lay_out = (
     put_text(var bytes, "__text", 16)
     put_text(var bytes, "__TEXT", 16)
     put(var bytes, base_address + code_start, 8)
-    put(var bytes, words.len() * 4, 8)
+    put(var bytes, code.len(), 8)
     put(var bytes, code_start, 4)
 
     // Aligned to 4 bytes, and holding only instructions.
@@ -397,7 +397,7 @@ const lay_out = (
     // LC_MAIN: where the program starts, as an offset in the file.
     put(var bytes, 0x80000028, 4)
     put(var bytes, entry_command_size, 4)
-    put(var bytes, code_start + entry_place * 4, 8)
+    put(var bytes, code_start + entry_place, 8)
     put(var bytes, 0, 8)
 
     // LC_LOAD_DYLIB: the system library, which every program must link.
@@ -415,8 +415,8 @@ const lay_out = (
     put(var bytes, signature_offset, 4)
     put(var bytes, signature_size, 4)
 
-    for (word in words) {
-        put(var bytes, word, 4)
+    for (one in code) {
+        bytes.push(one)
     }
 
     for (one in image.text) {
@@ -715,21 +715,21 @@ test "the entry point calls main, and a call is finished with where its target i
     let bytes = executable(image, "_main", "test", false)!
     let call_place: int = image.fixups[0].place
     let main_start: int = image.symbols[1].start
-    let entry_place = image.words.len()
+    let entry_place = image.code.len()
 
     // `main` calls `seven`, which is at the start, so the call goes back.
     std.check.equal(
-        read(bytes, code_offset + call_place * 4, 4),
-        arm.encode(arm.code.call(""), 0 - call_place)
+        read(bytes, code_offset + call_place, 4),
+        arm.encode(arm.code.call(""), (0 - call_place) / 4)
     )?
 
     // The entry point's third instruction calls `main`, then clears the result.
     std.check.equal(
-        read(bytes, code_offset + (entry_place + 2) * 4, 4),
-        arm.encode(arm.code.call(""), main_start - (entry_place + 2))
+        read(bytes, code_offset + entry_place + 8, 4),
+        arm.encode(arm.code.call(""), (main_start - (entry_place + 8)) / 4)
     )?
 
-    std.check.equal(read(bytes, code_offset + (entry_place + 3) * 4, 4), 0xd2800000)?
+    std.check.equal(read(bytes, code_offset + entry_place + 12, 4), 0xd2800000)?
 }
 
 test "a program without the entry function is an error" {
@@ -753,7 +753,7 @@ test "a text is after the code, and the instructions that reach it are finished"
     let bytes = executable(image, "_main", "test", true)!
 
     // The entry point is five instructions, and the text follows it.
-    let text_start = code_offset + (image.words.len() + 5) * 4
+    let text_start = code_offset + image.code.len() + 5 * 4
     let place: int = image.text_fixups[0].place
 
     std.check.equal(bytes[text_start], 'h')?
@@ -761,12 +761,12 @@ test "a text is after the code, and the instructions that reach it are finished"
 
     // So small a program is all in one page, so the page is this one.
     std.check.equal(
-        read(bytes, code_offset + place * 4, 4),
+        read(bytes, code_offset + place, 4),
         arm.encode(arm.code.text_page({target = 9, text = 0}), 0)
     )?
 
     std.check.equal(
-        read(bytes, code_offset + (place + 1) * 4, 4),
+        read(bytes, code_offset + place + 4, 4),
         arm.encode(arm.code.text_in_page({target = 9, text = 0}), text_start)
     )?
 }
@@ -783,6 +783,7 @@ private printing = (): assembled.t {
     }
 
     let made: emit.t = {
+        processor = aarch64,
         routines = {{symbol = "_main", lines}},
         texts = {},
         data_size = 0,
@@ -880,12 +881,12 @@ test "the variables of files are a segment of zeros that the program may write t
     let reached: int = image.data_fixups[0].place
 
     std.check.equal(
-        read(bytes, code_start + reached * 4, 4),
+        read(bytes, code_start + reached, 4),
         arm.encode(arm.code.data_page({target = 9, offset = 0}), 4)
     )?
 
     std.check.equal(
-        read(bytes, code_start + (reached + 1) * 4, 4),
+        read(bytes, code_start + reached + 4, 4),
         arm.encode(arm.code.data_in_page({target = 9, offset = 0}), 8)
     )?
 
@@ -946,8 +947,10 @@ test "a value worked out when the program is built is data, with each pointer in
     let place: int = image.constant_fixups[0].place
     let code_start = code_offset + segment_size + section_size
 
+    let pages_on = page_size / 4096 - (code_start + place) / 4096
+
     std.check.equal(
-        read(bytes, code_start + place * 4, 4),
-        arm.encode(arm.code.constant_page({target = 9, offset = 0}), page_size / 4096 - (code_start + place * 4) / 4096)
+        read(bytes, code_start + place, 4),
+        arm.encode(arm.code.constant_page({target = 9, offset = 0}), pages_on)
     )?
 }

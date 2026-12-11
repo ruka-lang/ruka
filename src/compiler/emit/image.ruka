@@ -12,7 +12,7 @@
 
 const std = $import("std")
 
-/** Where a function's code starts in an image, counted in instructions. */
+/** Where a function's code starts in an image, in bytes. */
 const symbol = record {
     name: string,
     start: u32
@@ -21,6 +21,9 @@ const symbol = record {
 /**
  * A call that could not be finished, because where its target is was not known.
  * The instruction at `place` is encoded as a call that goes nowhere.
+ *
+ * Every place in an image is in bytes from the start of its code. Which byte of an
+ * instruction it is is the processor's to say, and its part finishes the instruction.
  */
 const fixup = record {
     place: u32,
@@ -58,7 +61,8 @@ const outside_fixup = record {
  * another, with what Write needs in order to place them and finish their calls.
  */
 const t = record {
-    words: []u32,
+    /** The instructions, encoded. */
+    code: []u8,
     symbols: []symbol,
     fixups: []fixup,
     /** The bytes of every text the program has written out, one after another. */
@@ -102,7 +106,7 @@ const places = record {
     data: int
 }
 
-/** Where each symbol's code starts, counted in instructions. The first of a name counts. */
+/** Where each symbol's code starts, in bytes. The first of a name counts. */
 const starts (self: t) = (): std.map(string, int) {
     var found = std.map(string, int).empty()
 
@@ -111,6 +115,37 @@ const starts (self: t) = (): std.map(string, int) {
     }
 
     found
+}
+
+/** The four bytes at a place, as a number, lowest byte first. */
+const word_at = (code: [&]u8, place: int): u32 {
+    var word: u32 = 0
+
+    for (index in 0..4) {
+        let byte: u32 = code[place + 3 - index]
+
+        word = (word << 8) | byte
+    }
+
+    word
+}
+
+/** Writes a number as the four bytes at a place, lowest byte first. */
+const set_word = (var code: []u8, place: int, word: u32) {
+    for (index in 0..4) {
+        let shift: u32 = $cast(index * 8)
+
+        code[place + index] = ((word >> shift) & 0xFF).truncate(u8)
+    }
+}
+
+/** Adds a number as four bytes, lowest byte first. */
+const push_word = (var code: []u8, word: u32) {
+    for (index in 0..4) {
+        let shift: u32 = $cast(index * 8)
+
+        code.push(((word >> shift) & 0xFF).truncate(u8))
+    }
 }
 
 /** A word as the eight digits it is written with in base 16. */
@@ -130,7 +165,10 @@ const hex = (word: u32): string {
     printed
 }
 
-/** An image as text: each function's words under its symbol, then the calls to finish. */
+/**
+ * An image as text: each function's code under its symbol, four bytes to a line, read
+ * as a number as aarch64 reads an instruction, then what is left to finish.
+ */
 const print (self: t) = (): string {
     var printed = ""
 
@@ -139,7 +177,7 @@ const print (self: t) = (): string {
 
         let end =
             if (place + 1 < self.symbols.len()) self.symbols[place + 1].start
-            else self.words.len()
+            else self.code.len()
 
         if (place > 0) {
             printed = printed + "\n"
@@ -147,8 +185,11 @@ const print (self: t) = (): string {
 
         printed = printed + found.name + ":"
 
-        for (at in found.start..end) {
-            printed = printed + "\n    " + hex(self.words[at])
+        var at: int = found.start
+
+        while (at + 4 <= end) {
+            printed = printed + "\n    " + hex(word_at(self.code, at))
+            at = at + 4
         }
     }
 

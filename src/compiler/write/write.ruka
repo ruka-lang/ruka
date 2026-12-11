@@ -8,15 +8,18 @@
 
 const std = $import("std")
 const assembled = $import("../emit/image.ruka")
+const check = $import("../check.ruka")
 const elf = $import("elf.ruka")
+const emit = $import("../emit/emit.ruka")
+const lower = $import("../lower.ruka")
 const macho = $import("macho.ruka")
+const parse = $import("../parse.ruka")
 const targets = $import("../target.ruka")
 
 /**
  * The bytes of an executable for `built_for` that runs the function called `entry`.
  * Its exit code is what the function gives when `gives_code` is set, and otherwise
- * zero. `name` is what the program is called. A target there is no writer for yet
- * is an error.
+ * zero. `name` is what the program is called.
  */
 const executable = (
     built_for: targets.t,
@@ -26,28 +29,36 @@ const executable = (
     gives_code: bool
 ): []u8!string {
     if (built_for.os == macos) return macho.executable(image, entry, name, gives_code)
-    if (built_for.arch == aarch64) return elf.executable(image, entry, gives_code)
-
-    err("programs for {built_for.name()} are not built yet")
+    elf.executable(image, entry, gives_code, built_for.arch)
 }
 
-test "a program for a target there is no writer for is an error" {
-    let nothing: assembled.t = {
-        words = {},
-        symbols = {},
-        fixups = {},
-        text = {},
-        text_fixups = {},
-        outside = {},
-        outside_fixups = {},
-        data_size = 0,
-        data_fixups = {}
-    }
+/** The executable of a program that gives 42, built for a target. */
+private built_for_target = (name: string): []u8 {
+    let source = "const main = (): int \{\n    42\n\}"
+    let made = lower.program({check.file(parse.file(source))})
+    let built_for = targets.named(name)!
+    let image = emit.program_for(made.program, built_for.arch).assemble()
 
-    let built_for = targets.named("x86_64-linux")!
+    executable(built_for, image, "_main", "test", true)!
+}
 
-    std.check.equal(
-        executable(built_for, nothing, "_main", "test", true),
-        err("programs for x86_64-linux are not built yet")
-    )?
+/** Two bytes of a file as a number, lowest first. */
+private two_bytes = (bytes: [&]u8, place: int): int {
+    let low: int = bytes[place]
+    let high: int = bytes[place + 1]
+
+    high * 256 + low
+}
+
+test "each target is written in its system's format, for its processor" {
+    let for_macos = built_for_target("aarch64-macos")
+    let for_arm_linux = built_for_target("aarch64-linux")
+    let for_x86_linux = built_for_target("x86_64-linux")
+
+    // Mach-O's magic number, then ELF's, with the number of the processor.
+    std.check.equal(for_macos[0..4].clone(), {0xcf, 0xfa, 0xed, 0xfe})?
+    std.check.equal(for_arm_linux[0..4].clone(), {0x7f, 'E', 'L', 'F'})?
+    std.check.equal(two_bytes(for_arm_linux, 18), 183)?
+    std.check.equal(for_x86_linux[0..4].clone(), {0x7f, 'E', 'L', 'F'})?
+    std.check.equal(two_bytes(for_x86_linux, 18), 62)?
 }

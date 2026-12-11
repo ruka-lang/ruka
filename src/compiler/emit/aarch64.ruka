@@ -908,12 +908,12 @@ const finish_slot = (unfinished: u32, from: int, wanted: int, is_page: bool): u3
 }
 
 /**
- * The instructions of an image, each one that waited for a place finished now that
+ * The code of an image, each instruction that waited for a place finished now that
  * everything has one.
  */
-const finished = (image: assembled.t, places: assembled.places): []u32!string {
+const finished = (image: assembled.t, places: assembled.places): []u8!string {
     let starts = image.starts()
-    var words = image.words.clone()
+    var code_bytes = image.code.clone()
 
     for (found in image.fixups) {
         let target = match (starts.get(found.symbol)) {
@@ -923,43 +923,53 @@ const finished = (image: assembled.t, places: assembled.places): []u32!string {
 
         let place: int = found.place
 
+        // How far is counted in instructions, of four bytes each.
+        let distance = (target - place) / 4
+
         if (not found.takes_address) {
-            words[place] = encode(code.call(found.symbol), target - place)
+            assembled.set_word(var code_bytes, place, encode(code.call(found.symbol), distance))
 
             continue
         }
 
-        if (target - place >= address_reach or place - target > address_reach) {
+        if (distance >= address_reach or 0 - distance > address_reach) {
             return err("the address of {found.symbol} is taken too far from it")
         }
 
-        let taken_in: register = $cast(words[place] & 31)
+        let taken_in: register = $cast(assembled.word_at(code_bytes, place) & 31)
         let taken = code.function_address({target = taken_in, name = found.symbol})
 
-        words[place] = encode(taken, target - place)
+        assembled.set_word(var code_bytes, place, encode(taken, distance))
     }
 
     for (found in image.outside_fixups) {
-        let from = places.code + $cast(int, found.place) * 4
+        let place: int = found.place
+        let from = places.code + place
         let wanted = places.slots + $cast(int, found.outside) * slot_size
+        let unfinished = assembled.word_at(code_bytes, place)
 
-        words[found.place] = finish_slot(words[found.place], from, wanted, found.is_page)
+        assembled.set_word(var code_bytes, place, finish_slot(unfinished, from, wanted, found.is_page))
     }
 
-    finish_all(var words, image.text_fixups, places.code, places.text)
-    finish_all(var words, image.constant_fixups, places.code, places.constant)
-    finish_all(var words, image.data_fixups, places.code, places.data)
+    finish_all(var code_bytes, image.text_fixups, places.code, places.text)
+    finish_all(var code_bytes, image.constant_fixups, places.code, places.constant)
+    finish_all(var code_bytes, image.data_fixups, places.code, places.data)
 
-    ok(words)
+    ok(code_bytes)
 }
 
 /** Finishes the instructions that reach one kind of thing, all of which starts at `start`. */
-const finish_all = (var words: []u32, reaches: [&]assembled.reach, code_start: int, start: int) {
+const finish_all = (var code_bytes: []u8, reaches: [&]assembled.reach, code_start: int, start: int) {
     for (found in reaches) {
-        let from = code_start + $cast(int, found.place) * 4
+        let place: int = found.place
+        let wanted = start + $cast(int, found.offset)
+        let unfinished = assembled.word_at(code_bytes, place)
 
-        words[found.place] =
-            finish_reach(words[found.place], from, start + $cast(int, found.offset), found.is_page)
+        assembled.set_word(
+            var code_bytes,
+            place,
+            finish_reach(unfinished, code_start + place, wanted, found.is_page)
+        )
     }
 }
 
