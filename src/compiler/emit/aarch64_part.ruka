@@ -756,6 +756,84 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
     }
 }
 
+/**
+ * The instructions of the function the system calls as C's `main`, which calls the
+ * program's own. It is at `place` and the program's at `main_start`, both counted in
+ * instructions.
+ */
+const main_words = (place: int, main_start: int, gives_code: bool): []u32 {
+    var words: []u32 = {}
+
+    words.push(arm.encode(code.push_frame, 0))
+    words.push(arm.encode(code.frame_pointer, 0))
+    words.push(arm.encode(code.call(""), main_start - (place + 2)))
+
+    // A `main` that gives nothing ends the program with the code for success.
+    if (not gives_code) {
+        let clear = code.move_wide({target = 0, value = 0, shift = 0, keeps_rest = false})
+
+        words.push(arm.encode(clear, 0))
+    }
+
+    words.push(arm.encode(code.pop_frame, 0))
+    words.push(arm.encode(code.give, 0))
+
+    words
+}
+
+/** How many instructions `start_words` gives. */
+const start_count = 13
+
+/**
+ * The instructions a program for Linux starts at. The kernel leaves how many
+ * arguments there are at the stack pointer and the arguments above it, and the
+ * loader what to call when the program ends in `x0`. These go to glibc's
+ * `__libc_start_main`, with the function it is to call as `main`. It does not come
+ * back. `at` is where the first of these is, `main_at` where that function is, and
+ * `slot_at` where the slot of glibc's is, all in bytes from the program's start.
+ */
+const start_words = (at: int, main_at: int, slot_at: int): []u32 {
+    let page = arm.reach_page_size
+    let address_place = 6
+    let slot_place = 9
+
+    // There is no frame and no caller before this one, which zeroes say.
+    let made: []u32 = {
+        arm.encode(code.move_wide({target = 29, value = 0, shift = 0, keeps_rest = false}), 0),
+        arm.encode(code.move_wide({target = 30, value = 0, shift = 0, keeps_rest = false}), 0),
+        arm.encode(code.three({
+            operation = operation.bit_or,
+            target = 5,
+            left = arm.zero,
+            right = 0
+        }), 0),
+        arm.encode(code.load({
+            target = 1,
+            base = arm.stack,
+            offset = 0,
+            size = 8,
+            is_signed = false
+        }), 0),
+        arm.encode(code.address({target = 2, base = arm.stack, offset = 8}), 0),
+        arm.encode(code.address({target = 6, base = arm.stack, offset = 0}), 0),
+        arm.encode(
+            code.function_address({target = 0, name = ""}),
+            (main_at - at) / 4 - address_place
+        ),
+        arm.encode(code.move_wide({target = 3, value = 0, shift = 0, keeps_rest = false}), 0),
+        arm.encode(code.move_wide({target = 4, value = 0, shift = 0, keeps_rest = false}), 0),
+        arm.encode(
+            code.outside_page({target = callee, name = ""}),
+            slot_at / page - (at + slot_place * 4) / page
+        ),
+        arm.encode(code.outside_address({target = callee, name = ""}), slot_at % page),
+        arm.encode(code.call_register(callee), 0),
+        arm.encode(code.trap, 0)
+    }
+
+    made
+}
+
 /** One function as assembly: its symbol, then its labels and the instructions its steps become. */
 const print_routine = (found: steps.routine): string {
     var printed = found.symbol + ":"
@@ -850,4 +928,18 @@ test "what a closure captured is stored far off without losing it" {
             "    add x16, sp, #1, lsl #12\n" +
             "    str x17, [x16, #8]"
     )?
+}
+
+test "a program for Linux starts by handing itself to glibc" {
+    // `main` is five instructions before, and the slot is in the third page on.
+    let words = start_words(0x1014, 0x1000, 0x4018)
+
+    std.check.equal(words.len(), start_count)?
+
+    let expected: []u32 = {
+        0xd280001d, 0xd280001e, 0xaa0003e5, 0xf94003e1, 0x910023e2, 0x910003e6, 0x10fffea0,
+        0xd2800003, 0xd2800004, 0xf0000010, 0xf9400e10, 0xd63f0200, 0xd4200020
+    }
+
+    for (place in 0..words.len()) std.check.equal(words[place], expected[place])?
 }

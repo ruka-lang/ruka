@@ -24,6 +24,7 @@
  */
 
 const std = $import("std")
+const aarch64 = $import("../emit/aarch64_part.ruka")
 const arm = $import("../emit/aarch64.ruka")
 const assembled = $import("../emit/image.ruka")
 const {pad_to, put, put_at, put_big, put_text, read_at, rounded} = $import("bytes.ruka")
@@ -117,27 +118,6 @@ const put_segment = (
     put(var bytes, flags, 4)
 }
 
-/** The instructions of the entry point, which calls the function at `main_start`. */
-const entry_words = (place: int, main_start: int, gives_code: bool): []u32 {
-    var words: []u32 = {}
-
-    words.push(arm.encode(arm.code.push_frame, 0))
-    words.push(arm.encode(arm.code.frame_pointer, 0))
-    words.push(arm.encode(arm.code.call(""), main_start - (place + 2)))
-
-    // A `main` that gives nothing ends the program with the code for success.
-    if (not gives_code) {
-        let clear = arm.code.move_wide({target = 0, value = 0, shift = 0, keeps_rest = false})
-
-        words.push(arm.encode(clear, 0))
-    }
-
-    words.push(arm.encode(arm.code.pop_frame, 0))
-    words.push(arm.encode(arm.code.give, 0))
-
-    words
-}
-
 /** An executable up to where its signature goes, which is all the signature covers. */
 const unsigned = record {
     bytes: []u8,
@@ -209,7 +189,7 @@ const lay_out = (
     let code_start = code_offset + extra_size
 
     let entry_place = image.words.len()
-    let entry_code = entry_words(entry_place, main_start, gives_code)
+    let entry_code = aarch64.main_words(entry_place, main_start, gives_code)
 
     // The texts follow the code, and the slots are the page after it.
     let text_start = code_start + (entry_place + entry_code.len()) * 4
@@ -596,13 +576,14 @@ const fixups_table = (
 
     for (found in outside) {
         put(var bytes, 1 + name_place * 512, 4)
-        name_place = name_place + found.len() + 1
+        name_place = name_place + found.len() + 2
     }
 
     bytes.push(0)
 
+    // C's names have an underscore in front on this system.
     for (found in outside) {
-        put_text(var bytes, found, found.len() + 1)
+        put_text(var bytes, "_" + found, found.len() + 2)
     }
 
     bytes
@@ -795,8 +776,8 @@ private printing = (): assembled.t {
     let lines: []steps.line = {
         steps.line.step(steps.step.enter(0)),
         steps.line.step(steps.step.number({target = steps.register.argument(0), value = 65})),
-        steps.line.step(steps.step.call_outside("_putchar")),
-        steps.line.step(steps.step.call_outside("_getpid")),
+        steps.line.step(steps.step.call_outside("putchar")),
+        steps.line.step(steps.step.call_outside("getpid")),
         steps.line.step(steps.step.number({target = steps.register.given(0), value = 7})),
         steps.line.step(steps.step.leave(0))
     }
