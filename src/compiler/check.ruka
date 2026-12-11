@@ -4122,6 +4122,9 @@ const check_binary (var self: checker) = (
             let left_type = operands.left
             let right_type = operands.right
 
+            // Any two types may be compared: they are the same type, or they are not.
+            if (self.is_type(left_type) and self.is_type(right_type)) return types.bool_type
+
             self.join(id, symbol, left_type, right_type)
 
             types.bool_type
@@ -4202,6 +4205,14 @@ const check_binary (var self: checker) = (
     }
 }
 
+/** Whether a value of this type is itself a type that is known, as `u8` is. */
+const is_type (self: checker) = (id: type_id): bool {
+    match (self.store.kind_of(self.resolve(id))) {
+        meta(inner) => true,
+        else => false
+    }
+}
+
 /** Whether values of a type can be compared with `<`: numbers, runes and strings. */
 const is_ordered (self: checker) = (id: type_id): bool {
     let top = self.resolve(id)
@@ -4241,8 +4252,6 @@ const check_call (var self: checker) = (
                 if (text == "some" or text == "ok" or text == "err") {
                     return self.check_constructor(id, text, given, wanted)
                 }
-
-                if (text == "ref" or text == "range") return self.check_type_call(id, text, given)
 
                 if (some(made) = self.check_tag_call(id, text, given, wanted)) return made
             }
@@ -7228,24 +7237,6 @@ const built_type (var self: checker) = (
     callee: node_id,
     arguments: node_range
 ): type_id {
-    // `ref(t)` and `range(t)` are reported, as the spellings of `&t` before 0.2.1
-    // and of `[..]t` before 0.3.0.
-    match (self.tree.nodes[callee]) {
-        named_type(path) => {
-            let text = self.text_of(path.first)
-
-            if (path.names == 1 and (text == "ref" or text == "range")) {
-                let found = self.check_type_call(id, text, self.tree.children(arguments))
-
-                return match (self.store.kind_of(found)) {
-                    meta(inner) => inner,
-                    else => types.unknown_type
-                }
-            }
-        },
-        else => {}
-    }
-
     if (some(generic) = self.generic_callee(callee)) {
         let given = self.tree.children(arguments)
         let made = self.resolve(self.check_generic_call(id, callee, generic, given, none, expectation.anything))
@@ -7323,48 +7314,6 @@ const built_type (var self: checker) = (
         type_kind.unknown => types.unknown_type,
         else => self.not_handled(id)
     }
-}
-
-/**
- * Reports `ref(t)` or `range(t)`, as the types of a shared reference and of a range
- * were written before `&t` and `[..]t`, and gives the type that was meant, so that
- * nothing after it is reported again.
- */
-const check_type_call (var self: checker) = (id: node_id, text: string, given: [&]node_id): type_id {
-    let value = match (self.one_value(id, text, given)) {
-        some(found) => found,
-        none => return types.unknown_type
-    }
-
-    let found = self.resolve(self.check(value, expectation.anything))
-
-    let inner = match (self.store.kind_of(found)) {
-        meta(held) => held,
-        type_kind.unknown => return types.unknown_type,
-        else => {
-            if (text == "ref") {
-                self.fail(id, "a shared reference is made with $ref(value), and its type is written &t")
-            } else {
-                self.fail(id, "a range is written a..b, and its type is written [..]t")
-            }
-
-            return types.unknown_type
-        }
-    }
-
-    if (text == "ref") {
-        let made = self.store.add(type_kind.reference(inner))
-
-        self.fail(id, "a shared reference is written {self.store.print(made)}")
-
-        return self.store.add(type_kind.meta(made))
-    }
-
-    let made = self.store.add(type_kind.range_of(inner))
-
-    self.fail(id, "a range is written {self.store.print(made)}")
-
-    self.store.add(type_kind.meta(made))
 }
 
 /**
@@ -9718,8 +9667,19 @@ const check_bound (var self: checker) = (id: node_id): type_id {
     found
 }
 
-/** Checks `from..to` as a value: a range of the type its ends have. */
+/**
+ * Checks `from..to` as a value: a range of the type its ends have. An end is left
+ * out only in a slice or a pattern, which say what the end then is.
+ */
 const check_range (var self: checker) = (id: node_id, from: ?node_id, to: ?node_id): type_id {
+    if (from == none or to == none) {
+        self.fail_with_help(
+            id,
+            "a range needs both of its ends here",
+            "an end is left out only in a slice or a pattern"
+        )
+    }
+
     var element = types.unknown_type
 
     if (some(first) = from) {
@@ -13299,32 +13259,48 @@ test "a function that gives a type builds one, named by its call" {
     )?
 }
 
-test "[..]t is a range, $ref makes a shared reference, and range and ref are no longer taken" {
+test "[..]t is a range and $ref makes a shared reference, and ref and range name nothing" {
     let source =
         |"
         | const point = record \{x: int\}
         |
-        | const before = ref(point)
-        |
         | const f = (given: &point, steps: [..]int): int \{
         |     let named = $ref(point, \{x = 3\})
         |     let counted: [..]u8 = 1..4
-        |     let before: range(u8) = 1..4
-        |     let made = range(1)
-        |     let old = ref(point \{x = 4\})
         |     let _ = $ref(int, "text")
         |
         |     given.x + named.x
+        | \}
+        |
+        | const old = (given: ref(point), steps: range(int)) \{\}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "expected an int, found a string\n" +
+            "there is no type named ref\n" +
+            "there is no type named range\n"
+    )?
+}
+
+test "a range needs both ends, but in a slice, and its parts are not fields" {
+    let source =
+        |"
+        | const f = (items: []int) \{
+        |     let tail = items[1..]
+        |     let open = 1..
+        |     let steps = 1..4
+        |     let first = steps.start
+        |
+        |     for (step in ..3) \{\}
         | \}
         |"
 
     std.check.equal(
         messages(source),
-        "a shared reference is written &point\n" +
-            "a range is written [..]u8\n" +
-            "a range is written a..b, and its type is written [..]t\n" +
-            "a shared reference is made with $ref(value), and its type is written &t\n" +
-            "expected an int, found a string\n"
+        "a range needs both of its ends here\n" +
+            "[..]int has no field or method named start\n" +
+            "a range needs both of its ends here\n"
     )?
 }
 
