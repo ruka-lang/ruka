@@ -1,0 +1,90 @@
+name: Check
+
+# What a pull request and a release both check. On macOS the tool builds itself from
+# the seed and passes its tests, and what a release holds is packed for every
+# target. Then each Linux machine takes the toolchain packed for it, passes the same
+# tests with it, builds the tool from it to the same bytes, and installs its release.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    # Before 0.3.0 the seed is published for macOS alone, so the toolchains for
+    # Linux are built here, which gives the same bytes as building them on Linux.
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    # With no bin/ruka in a fresh checkout, the build starts from the published
+    # seed, and succeeds only if the tool builds itself twice to the same bytes.
+    - name: Build
+      run: scripts/build.sh
+
+    - name: Test
+      run: bin/ruka test
+
+    - name: Pack
+      run: scripts/package.sh
+
+    # What was packed for macOS is installed with rukaup into a folder of its own,
+    # and used to build a program.
+    - name: Check that what was packed installs
+      run: scripts/check-release.sh
+
+    - name: Pass on what was packed
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist
+        path: dist/
+        if-no-files-found: error
+
+  linux:
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: ubuntu-24.04-arm
+          target: aarch64-linux
+        - runner: ubuntu-24.04
+          target: x86_64-linux
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Take what was packed
+      uses: actions/download-artifact@v4
+      with:
+        name: dist
+        path: dist
+
+    # An artifact keeps no file modes, so rukaup is made runnable again. The tool in
+    # the archive keeps its own.
+    - name: Take the tool packed for this machine
+      run: |
+        chmod +x dist/rukaup-*
+        mkdir -p bin
+        tar -xzf dist/ruka-*-${{ matrix.target }}.tar.gz bin/ruka
+        cp bin/ruka "$RUNNER_TEMP/packed"
+
+    - name: Test
+      run: bin/ruka test
+
+    # The tool builds itself as it does on any machine, then once more from the
+    # path the macOS job built it from, which is put in the program, and the two
+    # must be the same byte for byte.
+    - name: Build
+      run: |
+        scripts/build.sh
+        bin/ruka build src/main.ruka
+
+        if ! cmp -s .ruka/build/main "$RUNNER_TEMP/packed"; then
+          echo "what the tool built of itself here is not what the macOS job packed" >&2
+          exit 1
+        fi
+
+    - name: Check that what was packed installs
+      run: scripts/check-release.sh

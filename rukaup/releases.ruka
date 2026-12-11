@@ -18,8 +18,18 @@ const version = record {
     patch: int
 }
 
-/** The machines a toolchain is published for. There is one so far. */
-const platform = "aarch64-macos"
+/** The machines a toolchain is published for, each as a processor and a system. */
+const platforms: [3]string = {"aarch64-macos", "aarch64-linux", "x86_64-linux"}
+
+/**
+ * The machine this `rukaup` was built for, which is the one it runs on, and so the
+ * one whose toolchains it fetches.
+ */
+const platform = (): string {
+    let built_for = $target()
+
+    "{built_for.arch}-{built_for.os}"
+}
 
 /** Where the newest release is described, as JSON that holds its tag. */
 const latest_address = "https://api.github.com/repos/ruka-lang/ruka/releases/latest"
@@ -80,9 +90,9 @@ const is_newer = (one: version, other: version): bool {
     one.patch > other.patch
 }
 
-/** The name of the file that holds a version's toolchain. */
-const archive_name = (found: version): string {
-    "ruka-{show(found)}-{platform}.tar.gz"
+/** The name of the file that holds a version's toolchain for a platform. */
+const archive_name = (found: version, for_platform: string): string {
+    "ruka-{show(found)}-{for_platform}.tar.gz"
 }
 
 /** Where a file of a version's release is fetched from, below `downloads`. */
@@ -156,16 +166,36 @@ test "a version is newer by its first number that differs" {
     std.check.equal(is_newer({major = 1, minor = 0, patch = 1}, high), true)?
 }
 
-test "the files of a release are named by its version and found under its tag" {
+test "the files of a release are named by its version and platform, and found under its tag" {
     let found: version = {major = 0, minor = 1, patch = 0}
 
-    std.check.equal(archive_name(found), "ruka-0.1.0-aarch64-macos.tar.gz")?
+    std.check.equal(archive_name(found, "aarch64-macos"), "ruka-0.1.0-aarch64-macos.tar.gz")?
+    std.check.equal(archive_name(found, "x86_64-linux"), "ruka-0.1.0-x86_64-linux.tar.gz")?
 
     std.check.equal(
-        address_of(downloads_address, found, archive_name(found)),
+        address_of(downloads_address, found, archive_name(found, "aarch64-linux")),
         "https://github.com/ruka-lang/ruka/releases/download/v0.1.0/" +
-            "ruka-0.1.0-aarch64-macos.tar.gz"
+            "ruka-0.1.0-aarch64-linux.tar.gz"
     )?
+}
+
+test "rukaup fetches for the platform it was built for, which is one there are releases for" {
+    var is_released = false
+
+    for (one in platforms) {
+        if (one == platform()) {
+            is_released = true
+        }
+    }
+
+    std.check.equal(is_released, true)?
+
+    // Only Linux has a /proc, which says which of the two systems this is.
+    let is_linux = std.files.list("/proc") catch (_) {
+        return std.check.equal(platform(), "aarch64-macos")
+    }
+
+    std.check.equal(platform().len() > 6 and platform()[platform().len() - 6..] == "-linux", true)?
 }
 
 test "the newest release is read from its description" {

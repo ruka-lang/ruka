@@ -1,7 +1,9 @@
 #!/bin/sh
-# Checks that what `scripts/package.sh` packed can be installed and used: `rukaup`
-# installs the toolchain from `dist/` into a folder of its own, as it would from a
-# published release, and the `ruka` it installed builds and runs a program.
+# Checks that what `scripts/package.sh` packed for this machine can be installed
+# and used: `rukaup` installs the toolchain from `dist/` into a folder of its own,
+# as it would from a published release, and the `ruka` it installed builds and runs
+# a program. On Linux, run it on each of the two machines, or in Docker with
+# `scripts/linux.sh`, where `curl` must be installed first.
 #
 # Nothing outside a temporary folder is touched, and nothing is fetched from the
 # network: `rukaup` is pointed at `dist/` in place of the published releases.
@@ -14,12 +16,23 @@
 set -eu
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
-platform="aarch64-macos"
+
+case "$(uname -sm)" in
+    "Darwin arm64") platform=aarch64-macos ;;
+    "Linux aarch64") platform=aarch64-linux ;;
+    "Linux x86_64") platform=x86_64-linux ;;
+    *)
+        echo "there are no releases for $(uname -s) on $(uname -m)" >&2
+
+        exit 1
+        ;;
+esac
+
 version=$(sed -n 's/^const number = "\(.*\)"$/\1/p' "$repository/src/version.ruka")
 manager="$repository/dist/rukaup-$platform"
 
 if [ ! -x "$manager" ]; then
-    echo "there is nothing packed in dist/: pack it with scripts/package.sh" >&2
+    echo "there is no rukaup for $platform in dist/: pack it with scripts/package.sh" >&2
 
     exit 1
 fi

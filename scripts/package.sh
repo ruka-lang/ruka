@@ -1,12 +1,17 @@
 #!/bin/sh
-# Packs what a release of Ruka holds into `dist/` at the top of the repository:
+# Packs what a release of Ruka holds into `dist/` at the top of the repository,
+# for each target there are releases for:
 #
-#     ruka-<version>-aarch64-macos.tar.gz          the toolchain: bin/ruka, std/, runtime/
-#     ruka-<version>-aarch64-macos.tar.gz.sha256   its SHA-256, as `shasum` writes one
-#     rukaup-aarch64-macos                         the toolchain manager
+#     ruka-<version>-<target>.tar.gz          the toolchain: bin/ruka, std/, runtime/
+#     ruka-<version>-<target>.tar.gz.sha256   its SHA-256, as `shasum` writes one
+#     rukaup-<target>                         the toolchain manager
 #
-# The version is the one in `src/version.ruka`. The `ruka` that is packed is the
-# one in `bin/`, so build it first with `scripts/build.sh`.
+# The targets are aarch64-macos, aarch64-linux and x86_64-linux. `bin/ruka` builds
+# every one of them, on whatever machine this runs on, since the compiler gives the
+# same bytes on any machine. Each tool is built from `src/main.ruka`, written so,
+# which is how a machine of that target builds the tool to compare it with this
+# one. The version is the one in `src/version.ruka`, so build `bin/ruka` first with
+# `scripts/build.sh`.
 #
 # Usage: scripts/package.sh
 #
@@ -16,7 +21,7 @@
 set -eu
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
-platform="aarch64-macos"
+targets="aarch64-macos aarch64-linux x86_64-linux"
 version=$(sed -n 's/^const number = "\(.*\)"$/\1/p' "$repository/src/version.ruka")
 
 if [ -z "$version" ]; then
@@ -26,7 +31,7 @@ if [ -z "$version" ]; then
 fi
 
 if [ ! -x "$repository/bin/ruka" ]; then
-    echo "there is no bin/ruka to pack: build it with scripts/build.sh" >&2
+    echo "there is no bin/ruka to pack with: build it with scripts/build.sh" >&2
 
     exit 1
 fi
@@ -40,28 +45,45 @@ if [ "$built" != "ruka $version" ]; then
     exit 1
 fi
 
+# macOS has `shasum`, and Linux `sha256sum`, which write the same lines.
+if command -v shasum > /dev/null; then
+    checksum="shasum -a 256"
+else
+    checksum="sha256sum"
+fi
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/ruka-package-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 distribution="$repository/dist"
-archive="ruka-$version-$platform.tar.gz"
 
 rm -rf "$distribution"
-mkdir -p "$distribution" "$work/toolchain/bin"
+mkdir -p "$distribution"
 
-# The toolchain is the three folders at the top of the archive, with nothing above
-# them, so it unpacks straight into the folder a version is kept in.
-cp "$repository/bin/ruka" "$work/toolchain/bin/ruka"
-cp -R "$repository/std" "$work/toolchain/std"
-cp -R "$repository/runtime" "$work/toolchain/runtime"
-tar -czf "$distribution/$archive" -C "$work/toolchain" bin std runtime
+for target in $targets; do
+    archive="ruka-$version-$target.tar.gz"
+    toolchain="$work/$target/toolchain"
+    manager="$work/$target/manager"
 
-(cd "$distribution" && shasum -a 256 "$archive" > "$archive.sha256")
+    mkdir -p "$toolchain/bin" "$manager"
 
-# `ruka build` leaves the program under the folder it is run from.
-mkdir -p "$work/manager"
-(cd "$work/manager" && "$repository/bin/ruka" build "$repository/rukaup/main.ruka")
-cp "$work/manager/.ruka/build/main" "$distribution/rukaup-$platform"
+    # `ruka build` leaves a program for a target under the folder it is run from,
+    # in a folder of the target's name.
+    (cd "$repository" && bin/ruka build --target "$target" src/main.ruka)
+    cp "$repository/.ruka/build/$target/main" "$toolchain/bin/ruka"
 
-echo "packed ruka $version for $platform into $distribution:"
+    # The toolchain is the three folders at the top of the archive, with nothing
+    # above them, so it unpacks straight into the folder a version is kept in. What
+    # macOS keeps beside a file is left out, which Linux's `tar` warns of.
+    cp -R "$repository/std" "$toolchain/std"
+    cp -R "$repository/runtime" "$toolchain/runtime"
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$distribution/$archive" -C "$toolchain" bin std runtime
+
+    (cd "$distribution" && $checksum "$archive" > "$archive.sha256")
+
+    (cd "$manager" && "$repository/bin/ruka" build --target "$target" "$repository/rukaup/main.ruka")
+    cp "$manager/.ruka/build/$target/main" "$distribution/rukaup-$target"
+done
+
+echo "packed ruka $version for $targets into $distribution:"
 ls "$distribution"
