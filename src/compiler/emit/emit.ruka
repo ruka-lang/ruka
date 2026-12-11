@@ -1,5 +1,5 @@
 /*!
- * Emit: turns the linear form into aarch64 instructions.
+ * Emit: turns the linear form into the instructions of a processor, aarch64 so far.
  *
  * Every temporary has a slot in its function's stack frame. An instruction of the
  * linear form loads what it reads into registers, works on them, and stores its
@@ -27,16 +27,17 @@
  */
 
 const std = $import("std")
-const arm = $import("arm.ruka")
-const check = $import("check.ruka")
-const describe = $import("describe.ruka")
-const float_bits = $import("float_bits.ruka")
-const layout = $import("layout.ruka")
-const linear = $import("linear.ruka")
-const names = $import("names.ruka")
-const lower = $import("lower.ruka")
-const parse = $import("parse.ruka")
-const types = $import("types.ruka")
+const arm = $import("aarch64.ruka")
+const assembled = $import("image.ruka")
+const check = $import("../check.ruka")
+const describe = $import("../describe.ruka")
+const float_bits = $import("../float_bits.ruka")
+const layout = $import("../layout.ruka")
+const linear = $import("../linear.ruka")
+const names = $import("../names.ruka")
+const lower = $import("../lower.ruka")
+const parse = $import("../parse.ruka")
+const types = $import("../types.ruka")
 
 const code = arm.code
 const condition = arm.condition
@@ -76,82 +77,6 @@ const t = record {
     /** The values worked out while the program was built, one after another, as `constant` in an image. */
     constant: []u8 = {},
     constant_pointers: []u64 = {}
-}
-
-/** Where a function's code starts in an image, counted in instructions. */
-const symbol = record {
-    name: string,
-    start: u32
-}
-
-/**
- * A call that could not be finished, because where its target is was not known.
- * The instruction at `place` is encoded as a call that goes nowhere.
- */
-const fixup = record {
-    place: u32,
-    symbol: string,
-    /** Whether the instruction takes the function's address, and does not call it. */
-    takes_address: bool
-}
-
-/**
- * An instruction that could not be finished, because where a text is was not
- * known: the one that takes its page, or the one that adds its place in the page.
- */
-const text_fixup = record {
-    place: u32,
-    /** Where the text starts among the bytes of every text. */
-    offset: u32,
-    is_page: bool
-}
-
-/**
- * An instruction that could not be finished, because where the slot of a function
- * from outside is was not known: the one that takes the slot's page, or the one
- * that reads the slot.
- */
-const outside_fixup = record {
-    place: u32,
-    /** Which of the image's outside functions it is. */
-    outside: u32,
-    is_page: bool
-}
-
-/**
- * The instructions of a program as the machine reads them, one function after
- * another, with what Write needs in order to place them and finish their calls.
- */
-const image = record {
-    words: []u32,
-    symbols: []symbol,
-    fixups: []fixup,
-    /** The bytes of every text the program has written out, one after another. */
-    text: []u8,
-    text_fixups: []text_fixup,
-    /** The symbol of each function from outside that the program calls, once. */
-    outside: []string,
-    outside_fixups: []outside_fixup,
-    /** How many bytes the variables of the program's files take, which start as zeros. */
-    data_size: u64,
-    /**
-     * The instructions that reach a variable of a file, which are finished as those
-     * that reach a text are. `offset` is where the variable is among the variables.
-     */
-    data_fixups: []text_fixup,
-    /**
-     * The values worked out while the program was built, one after another, each at
-     * a place that is a whole word. Each place in `constant_pointers` holds a
-     * pointer, written as how far into `constant` it points, which Write moves on
-     * to where `constant` is when the program is loaded.
-     */
-    constant: []u8 = {},
-    constant_pointers: []u64 = {},
-    /**
-     * The instructions that reach a value in `constant`, which are finished as those
-     * that reach a text are. `offset` is where the value is in `constant`.
-     */
-    constant_fixups: []text_fixup = {}
 }
 
 /**
@@ -2721,17 +2646,17 @@ const emit_convert (var self: emitter) = (
  * Encodes every function. A branch inside a function is finished here, since both
  * of its ends are in the function; a call is left for Write, as a fixup.
  */
-const assemble (self: t) = (): image {
+const assemble (self: t) = (): assembled.t {
     var words: []u32 = {}
-    var symbols: []symbol = {}
-    var fixups: []fixup = {}
+    var symbols: []assembled.symbol = {}
+    var fixups: []assembled.fixup = {}
     var text: []u8 = {}
     var text_starts: []u32 = {}
-    var text_fixups: []text_fixup = {}
+    var text_fixups: []assembled.reach = {}
     var outside = names.t.new()
-    var outside_fixups: []outside_fixup = {}
-    var data_fixups: []text_fixup = {}
-    var constant_fixups: []text_fixup = {}
+    var outside_fixups: []assembled.outside_fixup = {}
+    var data_fixups: []assembled.reach = {}
+    var constant_fixups: []assembled.reach = {}
 
     for (found in self.texts) {
         text_starts.push($cast(text.len()))
@@ -2889,68 +2814,6 @@ const assemble (self: t) = (): image {
         constant_pointers = self.constant_pointers,
         constant_fixups
     }
-}
-
-/** A word as the eight digits it is written with in base 16. */
-const hex = (word: u32): string {
-    let digits = "0123456789abcdef"
-    var printed = ""
-    var shift: u32 = 32
-
-    while (shift > 0) {
-        shift = shift - 4
-
-        let digit = (word >> shift) & 15
-
-        printed = printed + digits[digit..digit + 1]
-    }
-
-    printed
-}
-
-/** An image as text: each function's words under its symbol, then the calls to finish. */
-const print_image (self: image) = (): string {
-    var printed = ""
-
-    for (place in 0..self.symbols.len()) {
-        let found = self.symbols[place]
-
-        let end =
-            if (place + 1 < self.symbols.len()) self.symbols[place + 1].start
-            else self.words.len()
-
-        if (place > 0) {
-            printed = printed + "\n"
-        }
-
-        printed = printed + found.name + ":"
-
-        for (at in found.start..end) {
-            printed = printed + "\n    " + hex(self.words[at])
-        }
-    }
-
-    for (found in self.fixups) {
-        printed = printed + "\ncall at {found.place}: {found.symbol}"
-    }
-
-    for (found in self.text_fixups) {
-        let wanted = if (found.is_page) "the page of" else "the place in its page of"
-
-        printed = printed + "\ntext at {found.place}: {wanted} byte {found.offset}"
-    }
-
-    if (self.text.len() > 0) {
-        printed = printed + "\ntext: {self.text.len()} bytes"
-    }
-
-    for (found in self.outside_fixups) {
-        let wanted = if (found.is_page) "the page of the slot of" else "the slot of"
-
-        printed = printed + "\noutside at {found.place}: {wanted} {self.outside[found.outside]}"
-    }
-
-    printed
 }
 
 /** One function as assembly: its symbol, then its labels and instructions. */
@@ -3343,7 +3206,7 @@ test "a function is encoded, with its branches finished and its calls left to fi
     let made = lower.program({check.file(parse.file(source))})
 
     std.check.equal(
-        program(made.program).assemble().print_image(),
+        program(made.program).assemble().print(),
         "_add:\n" +
             "    a9bf7bfd\n" +
             "    910003fd\n" +
@@ -4156,7 +4019,7 @@ test "an image names each function from outside once, and where it is reached fr
     let made: t = {routines = {{symbol = "_main", lines}}, texts = {}, data_size = 0, errors = {}}
 
     std.check.equal(
-        made.assemble().print_image(),
+        made.assemble().print(),
         "_main:\n" +
             "    90000010\n" +
             "    f9400210\n" +

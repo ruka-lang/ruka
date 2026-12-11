@@ -1,0 +1,51 @@
+/*!
+ * Write: lays a program out as an executable file, in the format of the system it
+ * is built for.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+const assembled = $import("../emit/image.ruka")
+const macho = $import("macho.ruka")
+const targets = $import("../target.ruka")
+
+/**
+ * The bytes of an executable for `built_for` that runs the function called `entry`.
+ * Its exit code is what the function gives when `gives_code` is set, and otherwise
+ * zero. `name` is what the program is called. A target there is no writer for yet
+ * is an error.
+ */
+const executable = (
+    built_for: targets.t,
+    image: assembled.t,
+    entry: string,
+    name: string,
+    gives_code: bool
+): []u8!string {
+    if (built_for.os == macos) return macho.executable(image, entry, name, gives_code)
+
+    err("programs for {built_for.name()} are not built yet")
+}
+
+test "a program for a target there is no writer for is an error" {
+    let nothing: assembled.t = {
+        words = {},
+        symbols = {},
+        fixups = {},
+        text = {},
+        text_fixups = {},
+        outside = {},
+        outside_fixups = {},
+        data_size = 0,
+        data_fixups = {}
+    }
+
+    let built_for = targets.named("aarch64-linux")!
+
+    std.check.equal(
+        executable(built_for, nothing, "_main", "test", true),
+        err("programs for aarch64-linux are not built yet")
+    )?
+}

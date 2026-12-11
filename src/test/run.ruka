@@ -18,11 +18,12 @@
 
 const std = $import("std")
 const check = $import("../compiler/check.ruka")
-const emit = $import("../compiler/emit.ruka")
+const emit = $import("../compiler/emit/emit.ruka")
 const load = $import("../compiler/load.ruka")
 const lower = $import("../compiler/lower.ruka")
-const write = $import("../compiler/write.ruka")
+const write = $import("../compiler/write/write.ruka")
 const runner = $import("runner.ruka")
+const targets = $import("../compiler/target.ruka")
 
 /** Where the program of a run of tests is written, in the folder the run is in. */
 const program_folder = ".ruka/build"
@@ -280,8 +281,11 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
 
     also.push(load.runtime_root)
 
+    // Tests are run as they are built, so they are built for this machine.
+    let machine = targets.this_machine()
+
     // The tests are under the folder the tool runs in, which is what they may read below.
-    let every = check.program_within(load.program(wanted[0].path, also, read), "")
+    let every = check.program_within(load.program(wanted[0].path, also, read), "", machine)
     let lowered = lower.program(every)
     var faults: []?string = {}
     var files: []runner.tested_file = {}
@@ -330,7 +334,7 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
 
     let entry = "_" + runner.name
 
-    let bytes = write.executable(code.assemble(), entry, "tests", true) catch (message) {
+    let bytes = write.executable(machine, code.assemble(), entry, "tests", true) catch (message) {
         std.console.error.println("the tests are not built: {message}")
         std.process.exit(1)
     }

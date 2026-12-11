@@ -11,6 +11,7 @@
  */
 
 const std = $import("std")
+const assembled = $import("image.ruka")
 
 /**
  * A general register, by its number: 0 to 30. The number 31 is the stack pointer
@@ -26,6 +27,15 @@ const frame: register = 29
 
 /** The stack pointer, where an instruction takes the register an address starts from. */
 const stack: register = 31
+
+/** How many instructions on or back the address of a function can be taken from. */
+const address_reach = 262144
+
+/** How many bytes the pages are that an instruction counts in to reach an address. */
+const reach_page_size = 4096
+
+/** How many bytes a slot for the address of an outside function is. */
+const slot_size = 8
 
 /** What a conditional instruction tests, of the flags the last comparison left. */
 const condition = variant {
@@ -864,6 +874,92 @@ const encode = (found: code, distance: int): u32 {
         call(symbol) => 0x94000000 | distance_bits(distance, 26),
         code.give => 0xD65F03C0,
         code.trap => 0xD4200020
+    }
+}
+
+/**
+ * An instruction that reaches something, finished with where that is. `unfinished`
+ * says which register it works in. `from` is where the instruction is and `wanted`
+ * where what it reaches is, both in bytes from where the program is put.
+ *
+ * A page here is the 4096 bytes an instruction counts in, whatever size the pages
+ * of the system are.
+ */
+const finish_reach = (unfinished: u32, from: int, wanted: int, is_page: bool): u32 {
+    let target: register = $cast(unfinished & 31)
+
+    if (is_page) {
+        encode(
+            code.text_page({target, text = 0}),
+            wanted / reach_page_size - from / reach_page_size
+        )
+    } else {
+        encode(code.text_in_page({target, text = 0}), wanted % reach_page_size)
+    }
+}
+
+/** The instruction that reads a slot, finished as `finish_reach` finishes one that adds. */
+const finish_slot = (unfinished: u32, from: int, wanted: int, is_page: bool): u32 {
+    if (is_page) return finish_reach(unfinished, from, wanted, true)
+
+    let target: register = $cast(unfinished & 31)
+
+    encode(code.outside_address({target, name = ""}), wanted % reach_page_size)
+}
+
+/**
+ * The instructions of an image, each one that waited for a place finished now that
+ * everything has one.
+ */
+const finished = (image: assembled.t, places: assembled.places): []u32!string {
+    let starts = image.starts()
+    var words = image.words.clone()
+
+    for (found in image.fixups) {
+        let target = match (starts.get(found.symbol)) {
+            some(start) => start,
+            none => return err("a call is to {found.symbol}, which is not in the program")
+        }
+
+        let place: int = found.place
+
+        if (not found.takes_address) {
+            words[place] = encode(code.call(found.symbol), target - place)
+
+            continue
+        }
+
+        if (target - place >= address_reach or place - target > address_reach) {
+            return err("the address of {found.symbol} is taken too far from it")
+        }
+
+        let taken_in: register = $cast(words[place] & 31)
+        let taken = code.function_address({target = taken_in, name = found.symbol})
+
+        words[place] = encode(taken, target - place)
+    }
+
+    for (found in image.outside_fixups) {
+        let from = places.code + $cast(int, found.place) * 4
+        let wanted = places.slots + $cast(int, found.outside) * slot_size
+
+        words[found.place] = finish_slot(words[found.place], from, wanted, found.is_page)
+    }
+
+    finish_all(var words, image.text_fixups, places.code, places.text)
+    finish_all(var words, image.constant_fixups, places.code, places.constant)
+    finish_all(var words, image.data_fixups, places.code, places.data)
+
+    ok(words)
+}
+
+/** Finishes the instructions that reach one kind of thing, all of which starts at `start`. */
+const finish_all = (var words: []u32, reaches: [&]assembled.reach, code_start: int, start: int) {
+    for (found in reaches) {
+        let from = code_start + $cast(int, found.place) * 4
+
+        words[found.place] =
+            finish_reach(words[found.place], from, start + $cast(int, found.offset), found.is_page)
     }
 }
 
