@@ -234,6 +234,8 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 **The seed is a release.** A clone has no `bin/ruka`, so the first build fetches one: the `ruka` of a release of the repository, named in `scripts/build.sh`. The release's archive is checked against the SHA-256 published with it. The seed builds the first program with the `std` and the runtime of its own release, and the programs after it with those of the source being built, since this source's `std` may use what only the new compiler knows, as `std.map` does. `scripts/build.sh --from-seed` starts from the seed whatever is in `bin/`, which is how the pull request check and the release build.
 
+**On Linux,** the seed is the release's toolchain for the machine, which there is none of before 0.3.0. Until then a Linux machine builds from a `bin/ruka` that the macOS tool built for it with `ruka build --target`. `scripts/test-linux.sh` checks this in Docker: from a copy of the source with that tool at `bin/ruka`, `scripts/build.sh` builds the tool twice to the same bytes. The tool then builds itself once more from `src/main.ruka`, as the macOS tool built it, and the two must be the same byte for byte, since the compiler gives the same output on any machine. A path to the source is written into the program as it is given, so the two builds name it the same way.
+
 **Releases are the chain.** Each release is built from the one before it, so every `ruka` can be built again from the first seed forward. That first seed is the release `seed-1`, a lone `ruka` published before there were versions, which built 0.1.0. No release is ever deleted.
 
 **The source keeps to what the seed compiles.** A language feature the compiler has just learned cannot be used in the tool's own source, or in the parts of `std` and the runtime it uses, until a release that knows it is the seed. A new part of `std` that the tool does not use may use it at once, since the seed is given its own `std`. So a feature lands in two steps: the compiler learns it and is released, the seed in the script is raised to that release, and only then does the tool's source use it. A release is therefore always cut from a commit that builds from the seed before it, which the release's own build checks.
@@ -768,7 +770,7 @@ lsp
 
 `ruka test compiler` runs one section, and `ruka test compiler/scan` one file.
 
-**On Linux,** `scripts/test-linux.sh aarch64-linux [section[/file]]` runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/aarch64-linux`, beside links to this source's `std` and runtime, and that tool builds and runs the tests on glibc 2.31 and on a current glibc. There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
+**On Linux,** `scripts/test-linux.sh aarch64-linux [section[/file]]` runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/aarch64-linux`, beside links to this source's `std` and runtime, and that tool builds and runs the tests on glibc 2.31 and on a current glibc. With no section it then builds itself there (see [Building the tool](#building-the-tool)). There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
 
 ### Language tests
 
