@@ -91,24 +91,26 @@ tmp/                what running language servers keep, which is theirs and not 
 
 - **One version is in use for the user.** `current` is a link to its toolchain, and `current/bin` is on the `PATH`, so `ruka` is that toolchain's and finds the `std` beside it as any `ruka` does. The link is written from the folder it is in, so the folder may be moved. A version for one package is not chosen yet: that waits for packages.
 - **Only versions are released.** There is no nightly. A version is three numbers, as in `0.1.0`, and `rukaup` takes it with or without a `v`.
-- **It fetches with `curl` and unpacks with `tar`,** which every Mac has, since `std` has no networking. The newest version is read from GitHub's description of the latest release, with `std.json`.
+- **It fetches with `curl` and unpacks with `tar`,** since `std` has no networking. Each is looked for along the `PATH`, as a shell looks for it, since each system keeps them in its own folders; an empty folder in the `PATH` is passed over, and a place that holds no such program is too, whether the system says so when it starts it or by the exit code 127 after. The newest version is read from GitHub's description of the latest release, with `std.json`.
+- **It fetches the toolchains of the machine it was built for,** from `$target()`, so there is a `rukaup` for each target.
 - **A toolchain that does not match its checksum is not installed,** and a step that fails leaves nothing behind.
 - **`RUKAUP_LATEST` and `RUKAUP_DOWNLOADS`** name other addresses to fetch from: a copy of the releases kept elsewhere, or a folder of them as `file://` addresses, which is how `rukaup` is tried without the network.
 
 ### Releases
 
-The version is in `src/version.ruka`, and nowhere else. A release is a GitHub release of the repository tagged with the version and a `v`, as in `v0.1.0`, that holds:
+The version is in `src/version.ruka`, and nowhere else. A release is a GitHub release of the repository tagged with the version and a `v`, as in `v0.1.0`, that holds three files for each target, `aarch64-macos`, `aarch64-linux` and `x86_64-linux`:
 
 | File | Holds |
 | --- | --- |
-| `ruka-0.1.0-aarch64-macos.tar.gz` | the toolchain: `bin/ruka`, `std/` and `runtime/`, with no folder above them |
-| `ruka-0.1.0-aarch64-macos.tar.gz.sha256` | its SHA-256, as `shasum` writes one |
-| `rukaup-aarch64-macos` | the toolchain manager |
+| `ruka-0.1.0-aarch64-linux.tar.gz` | the toolchain: `bin/ruka`, `std/` and `runtime/`, with no folder above them |
+| `ruka-0.1.0-aarch64-linux.tar.gz.sha256` | its SHA-256, as `shasum` writes one |
+| `rukaup-aarch64-linux` | the toolchain manager |
 
-- **`scripts/package.sh`** packs these into `dist/` from the `bin/ruka` that was built.
-- **`scripts/check-release.sh`** has `rukaup` install what was packed into a folder of its own, builds and runs a program with the `ruka` it installed, and removes it again. The pull request check runs both.
-- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tool is built from the seed and tested, the tag is checked against `src/version.ruka`, and the three files are published.
-- **`install.sh`** at the top of the repository is the first install: it fetches `rukaup` from the latest release into `~/.ruka/bin`, and runs `rukaup install`. Running it again fetches a newer `rukaup`; `rukaup` does not update itself yet.
+- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool and `rukaup` for each with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka`, written so, which is how a machine of the target builds it to compare. What macOS keeps beside a file is left out of the archives.
+- **`scripts/check-release.sh`** has the `rukaup` for this machine install what was packed for it into a folder of its own, builds and runs a program with the `ruka` it installed, and removes it again.
+- **The pull request check** (`.github/workflows/test.yml`) and the release share their jobs (`.github/workflows/check.yml`). On macOS, the tool is built from the seed and tested, everything is packed and the macOS release is checked, and `dist/` is passed on. Then on each of GitHub's Linux runners, `ubuntu-24.04-arm` and `ubuntu-24.04`, the toolchain packed for it runs the tests, builds the tool with `scripts/build.sh`, builds `src/main.ruka` once more to the bytes it was packed as, and its release is checked.
+- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tag is checked against `src/version.ruka`, every target is checked as a pull request is, and only then are all nine files published.
+- **`install.sh`** at the top of the repository is the first install: it picks the `rukaup` for the machine by `uname`, fetches it from the latest release into `~/.ruka/bin`, and runs `rukaup install`. It refuses a machine there is no release for. Running it again fetches a newer `rukaup`; `rukaup` does not update itself yet.
 
 ## Packages
 

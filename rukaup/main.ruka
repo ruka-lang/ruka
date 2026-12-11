@@ -13,7 +13,9 @@
  * `current/bin` is on the `PATH`, so `ruka` is the one in the toolchain in use,
  * and finds the `std` beside it as any `ruka` does.
  *
- * A release is fetched with `curl` and unpacked with `tar`, which every Mac has.
+ * A release is fetched with `curl` and unpacked with `tar`, which are looked for
+ * along the `PATH`, as a shell looks for them, since each system keeps them in its
+ * own folders.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-08
@@ -24,9 +26,57 @@ const releases = $import("releases.ruka")
 const sha256 = $import("../src/compiler/sha256.ruka")
 const toolchain = $import("../src/version.ruka")
 
-/** Where the two programs `rukaup` runs are on a Mac. */
-const curl = "/usr/bin/curl"
-const tar = "/usr/bin/tar"
+/** Where programs are looked for when there is no `PATH`. */
+const usual_folders = "/usr/bin:/bin"
+
+/**
+ * Where a program of this name is looked for, in order: in each folder that
+ * `folders`, as `PATH` is written, names. An empty folder is passed over, where a
+ * shell would take it as the current one, so that only a folder named is searched.
+ */
+const places_of = (name: string, folders: string): []string {
+    var places: []string = {}
+    var start = 0
+
+    for (place in 0..=folders.len()) {
+        if (place < folders.len() and folders[place] != ':') continue
+
+        if (place > start) {
+            places.push(folders[start..place] + "/" + name)
+        }
+
+        start = place + 1
+    }
+
+    places
+}
+
+/**
+ * The exit code a program that could not be started is given, where the system
+ * starts it and only then finds nothing to run, as some do. A shell gives the same
+ * code for a command it did not find, and neither `curl` nor `tar` gives it.
+ */
+const not_started = 127
+
+/**
+ * Runs the first program of this name that starts, in the folders `folders` names
+ * as `PATH` is written, and gives its exit code. A place that holds no such program
+ * fails to start, and the next is tried.
+ */
+const run_along = (name: string, folders: string, arguments: [&]string): int!string {
+    for (place in places_of(name, folders)) {
+        if (ok(code) = std.process.run(place, arguments)) {
+            if (code != not_started) return ok(code)
+        }
+    }
+
+    err("{name} was not found in any folder of PATH, and rukaup needs it")
+}
+
+/** Runs the first program of this name along the `PATH` that starts, as `run_along` does. */
+const run_found = (name: string, arguments: [&]string): int!string {
+    run_along(name, std.process.variable("PATH") or usual_folders, arguments)
+}
 
 /** Where `rukaup` keeps things, and where it fetches from. */
 const settings = record {
@@ -170,9 +220,7 @@ const fetch = (address: string, into: string): void!string {
         "--fail", "--silent", "--show-error", "--location", "--output", into, address
     }
 
-    let code = std.process.run(curl, given) catch (why) {
-        return err("{curl} could not be run: {reason(why)}")
-    }
+    let code = run_found("curl", given)?
 
     if (code != 0) return err("{address} could not be fetched")
 
@@ -205,7 +253,7 @@ const newest = (found: settings): releases.version!string {
  */
 const install = (found: settings, wanted: releases.version): void!string {
     let shown = releases.show(wanted)
-    let name = releases.archive_name(wanted)
+    let name = releases.archive_name(wanted, releases.platform())
     let folder = found.home + "/downloads"
     let archive = folder + "/" + name
     let sum_file = archive + ".sha256"
@@ -217,7 +265,7 @@ const install = (found: settings, wanted: releases.version): void!string {
     std.console.out.println("fetching ruka {shown}")
 
     fetch(releases.address_of(found.downloads, wanted, name), archive) catch (why) {
-        return err("{why}; is {shown} a version that is released for {releases.platform}?")
+        return err("{why}; is {shown} a version that is released for {releases.platform()}?")
     }
 
     fetch(releases.address_of(found.downloads, wanted, name + ".sha256"), sum_file)?
@@ -255,8 +303,12 @@ const install = (found: settings, wanted: releases.version): void!string {
         return err("the folder {target} could not be made: {reason(why)}")
     }
 
-    let unpacked = std.process.run(tar, {"-xzf", archive, "-C", target}) catch (why) {
-        return err("{tar} could not be run: {reason(why)}")
+    let unpacked = run_found("tar", {"-xzf", archive, "-C", target}) catch (why) {
+        let removed_archive = std.files.remove(archive)
+
+        remove_folder(target)
+
+        return err(why)
     }
 
     let removed = std.files.remove(archive)
@@ -487,4 +539,26 @@ const main = () {
         std.console.error.println("rukaup: " + why)
         std.process.exit(1)
     }
+}
+
+test "a program is looked for in each folder of PATH, in order" {
+    let expected: []string = {"/usr/local/bin/tar", "/usr/bin/tar", "/bin/tar"}
+
+    std.check.equal(places_of("tar", "/usr/local/bin:/usr/bin:/bin"), expected)?
+}
+
+test "an empty folder in PATH is passed over, and an end with a slash is kept as it is" {
+    let expected: []string = {"/opt/tools//curl", "/bin/curl"}
+
+    std.check.equal(places_of("curl", ":/opt/tools/::/bin:"), expected)?
+    std.check.equal(places_of("curl", "").len(), 0)?
+}
+
+test "the first program of the name that starts is run, and a folder without it is passed over" {
+    std.check.equal(run_along("true", "/no/such/folder:/usr/bin:/bin", {}), ok(0))?
+
+    std.check.equal(
+        run_along("no-such-program", "/no/such/folder", {}),
+        err("no-such-program was not found in any folder of PATH, and rukaup needs it")
+    )?
 }
