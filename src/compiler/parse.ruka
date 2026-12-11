@@ -1408,6 +1408,17 @@ const closing_parenthesis_is_followed_by_arrow (self: parser) = (): bool {
     false
 }
 
+/** Parses the type of a parameter in a function type, after `var` if the function changes it. */
+const parse_parameter_type (var self: parser) = (): node_id {
+    let start = self.here()
+
+    if (not self.accept(kind.keyword_var)) return self.parse_type()
+
+    let inner = self.parse_type()
+
+    self.add(node.var_parameter_type(inner), start, self.previous_end())
+}
+
 /** Parses what starts with `(` in a type: a function type, or a type in parentheses. */
 const parse_parenthesised_type (var self: parser) = (): node_id {
     let start = self.here()
@@ -1426,7 +1437,7 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
     self.index = self.index + 1
 
     while (not self.at(kind.right_parenthesis) and not self.at(kind.end)) {
-        parameters.push(self.parse_type())
+        parameters.push(self.parse_parameter_type())
 
         if (not self.accept(kind.comma)) break
     }
@@ -2835,6 +2846,10 @@ test "types as they are written" {
     std.check.equal(
         printed_file("const a: (int, string) -> ?bool = b"),
         "(const a: (int, string) -> ?bool b)"
+    )?
+    std.check.equal(
+        printed_file("const a: (var int, var []u8, string) -> void = b"),
+        "(const a: (var int, var []u8, string) -> void b)"
     )?
     std.check.equal(printed_file("const a: (int) = b"), "(const a: int b)")?
     std.check.equal(

@@ -105,6 +105,11 @@ const kind = variant {
         parameters: type_range,
         result: type_id
     },
+    /**
+     * A parameter that its function changes, as the first of `(var int, int) -> void`
+     * is. It is only ever among the parameters of a function: a value is never of it.
+     */
+    var_parameter: type_id,
     record_of: u32,
     variant_of: u32,
     /** A range of values of this type, as `0..10` is. */
@@ -275,6 +280,7 @@ const key_of (self: t) = (made: kind): string {
 
             key + ")->{parts.result}"
         },
+        var_parameter(inner) => "var {inner}",
         record_of(place) => "record#{place}",
         variant_of(place) => "variant#{place}",
         range_of(element) => "[..]{element}",
@@ -342,9 +348,25 @@ const function (var self: t) = (parameters: []type_id, result: type_id): type_id
     id
 }
 
-/** The types of a function's parameters. */
+/** The types of a function's parameters, where one it changes is a `var_parameter`. */
 const parameters_of (self: t) = (run: type_range): [&]type_id {
     self.lists[run.start..run.start + run.length]
+}
+
+/** The type of what a parameter takes, whether or not its function changes it. */
+const taken_by (self: t) = (parameter: type_id): type_id {
+    match (self.kinds[parameter]) {
+        var_parameter(inner) => inner,
+        else => parameter
+    }
+}
+
+/** Whether a parameter is one its function changes. */
+const is_changed (self: t) = (parameter: type_id): bool {
+    match (self.kinds[parameter]) {
+        var_parameter(inner) => true,
+        else => false
+    }
 }
 
 /** A new record with this name and no fields yet. Each named record is its own type. */
@@ -499,6 +521,7 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
             dynamic_array(element) or view(element) => waiting.push(element),
             fixed_array(parts) => waiting.push(parts.element),
             range_of(element) => waiting.push(element),
+            var_parameter(inner) => waiting.push(inner),
             function(parts) => {
                 for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
 
@@ -639,6 +662,7 @@ const print (self: t) = (id: type_id): string {
 
             printed + ") -> " + self.print(parts.result)
         },
+        var_parameter(inner) => "var " + self.print(inner),
         record_of(place) => match (self.records[place].name) {
             some(name) => self.names.text(name),
             none => self.print_inline_record(self.records[place].fields)
@@ -763,6 +787,11 @@ test "a function type is found again by its parameters and result" {
     std.check.equal(table.lists.len(), lists_after)?
     std.check.equal(table.function({int_type}, bool_type) == first, false)?
     std.check.equal(table.print(first), "(int, string) -> bool")?
+
+    let changes = table.function({table.add(kind.var_parameter(int_type)), string_type}, bool_type)
+
+    std.check.equal(changes == first, false)?
+    std.check.equal(table.print(changes), "(var int, string) -> bool")?
 }
 
 test "a type is searched through the parts it is made of, and no further than asked" {
