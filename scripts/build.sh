@@ -31,7 +31,18 @@ set -eu
 # release is published, so the source may use what its compiler knows.
 seed_version="0.2.1"
 seed_release="v$seed_version"
-seed_archive="ruka-$seed_version-aarch64-macos.tar.gz"
+
+# The seed is the release's toolchain for this machine. Before 0.3.0 there is one
+# for macOS alone, so a Linux machine is given a `bin/ruka` that the macOS tool
+# built for it.
+case "$(uname -sm)" in
+    "Darwin arm64") machine=aarch64-macos ;;
+    "Linux aarch64") machine=aarch64-linux ;;
+    "Linux x86_64") machine=x86_64-linux ;;
+    *) machine=unknown ;;
+esac
+
+seed_archive="ruka-$seed_version-$machine.tar.gz"
 seed_address="https://github.com/ruka-lang/ruka/releases/download/$seed_release/$seed_archive"
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
@@ -77,7 +88,14 @@ fetch_seed() {
     fetch "$seed_address" "$work/fetched/$seed_archive"
     fetch "$seed_address.sha256" "$work/fetched/$seed_archive.sha256"
 
-    if ! (cd "$work/fetched" && shasum -a 256 -c "$seed_archive.sha256" > /dev/null); then
+    # macOS has `shasum`, and Linux `sha256sum`, which read the same lines.
+    checksum="shasum -a 256"
+
+    if ! command -v shasum > /dev/null; then
+        checksum=sha256sum
+    fi
+
+    if ! (cd "$work/fetched" && $checksum -c "$seed_archive.sha256" > /dev/null); then
         echo "the seed that was fetched is not the one that was published:" >&2
         echo "$seed_archive does not match its SHA-256" >&2
 
