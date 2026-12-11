@@ -32,6 +32,7 @@ const emit = $import("../emit/emit.ruka")
 const lower = $import("../lower.ruka")
 const parse = $import("../parse.ruka")
 const sha256 = $import("../sha256.ruka")
+const steps = $import("../emit/steps.ruka")
 
 /** The size of a page of memory on the machine, which every segment is a number of. */
 const page_size = 0x4000
@@ -791,22 +792,13 @@ test "a text is after the code, and the instructions that reach it are finished"
 
 /** A program that prints a letter through `libSystem` and ends with the code 7. */
 private printing = (): assembled.t {
-    let letter = arm.code.move_wide({target = 0, value = 65, shift = 0, keeps_rest = false})
-    let given = arm.code.move_wide({target = 0, value = 7, shift = 0, keeps_rest = false})
-
-    let lines: []emit.line = {
-        emit.line.code(arm.code.push_frame),
-        emit.line.code(arm.code.frame_pointer),
-        emit.line.code(letter),
-        emit.line.code(arm.code.outside_page({target = 16, name = "_putchar"})),
-        emit.line.code(arm.code.outside_address({target = 16, name = "_putchar"})),
-        emit.line.code(arm.code.call_register(16)),
-        emit.line.code(arm.code.outside_page({target = 16, name = "_getpid"})),
-        emit.line.code(arm.code.outside_address({target = 16, name = "_getpid"})),
-        emit.line.code(arm.code.call_register(16)),
-        emit.line.code(given),
-        emit.line.code(arm.code.pop_frame),
-        emit.line.code(arm.code.give)
+    let lines: []steps.line = {
+        steps.line.step(steps.step.enter(0)),
+        steps.line.step(steps.step.number({target = steps.register.argument(0), value = 65})),
+        steps.line.step(steps.step.call_outside("_putchar")),
+        steps.line.step(steps.step.call_outside("_getpid")),
+        steps.line.step(steps.step.number({target = steps.register.given(0), value = 7})),
+        steps.line.step(steps.step.leave(0))
     }
 
     let made: emit.t = {
