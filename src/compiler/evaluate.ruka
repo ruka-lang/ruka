@@ -18,7 +18,6 @@ const tree = $import("tree.ruka")
 const float_bits = $import("float_bits.ruka")
 const layout = $import("layout.ruka")
 const linear = $import("linear.ruka")
-const names = $import("names.ruka")
 const lower = $import("lower.ruka")
 const compile_time_files = $import("compile_time_files.ruka")
 const parse = $import("parse.ruka")
@@ -118,8 +117,7 @@ const machine = record {
     calls: [..]function_id,
     stopped: ?stop,
     /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
-    runtime_names: names.t,
-    runtime_at: [..]function_id,
+    runtime_functions: std.map(string, function_id),
     /** The runtime's `panic`, which a run does itself, since it prints. */
     panic_function: ?function_id
 }
@@ -164,7 +162,7 @@ const run = (lowered: lower.t, lowering: lower.lowerer, limit: u64): outcome {
 
     if (not is_data(lowered.program.types, result)) return outcome.left_out
 
-    var running = new_machine(lowered.program, limit, lowering.runtime_names, lowering.runtime_at)
+    var running = new_machine(lowered.program, limit, lowering.runtime_functions)
     let size = running.size_of(result)
     let target = running.allocate(size)
     let outside: frame = {function = entry, places = {}}
@@ -189,18 +187,16 @@ const run = (lowered: lower.t, lowering: lower.lowerer, limit: u64): outcome {
  * which every copy of the value shares.
  */
 const holds_handle = (store: types.t, found: type_id): bool {
-    var seen: [..]type_id = {}
+    var seen = std.set(type_id).empty()
 
     holds_handle_within(store, found, var seen)
 }
 
 /** Whether a type holds a handle, where `seen` holds the types already being asked about. */
-const holds_handle_within = (store: types.t, found: type_id, var seen: [..]type_id): bool {
-    for (one in seen) {
-        if (one == found) return false
-    }
+const holds_handle_within = (store: types.t, found: type_id, var seen: std.set(type_id)): bool {
+    if (seen.has(found)) return false
 
-    seen.push(found)
+    seen.add(found)
 
     match (store.kind_of(found)) {
         dynamic_array(element) or view(element) => true,
@@ -232,18 +228,16 @@ const holds_handle_within = (store: types.t, found: type_id, var seen: [..]type_
  * what they point at.
  */
 const is_data = (store: types.t, found: type_id): bool {
-    var seen: [..]type_id = {}
+    var seen = std.set(type_id).empty()
 
     is_data_within(store, found, var seen)
 }
 
 /** Whether a type is data, where `seen` holds the types already being asked about. */
-const is_data_within = (store: types.t, found: type_id, var seen: [..]type_id): bool {
-    for (one in seen) {
-        if (one == found) return true
-    }
+const is_data_within = (store: types.t, found: type_id, var seen: std.set(type_id)): bool {
+    if (seen.has(found)) return true
 
-    seen.push(found)
+    seen.add(found)
 
     match (store.kind_of(found)) {
         integer(parts) => parts.bits <= 64,
@@ -1114,18 +1108,14 @@ const decimal_bits = (written: string): u64 {
 
 /**
  * A machine with nothing in its memory, that runs functions of `program`, whose
- * runtime has the functions `runtime_names` names, at the places `runtime_at` gives.
+ * runtime has the functions `runtime_functions` gives the places of, by name.
  */
 const new_machine = (
     program: linear.program,
     limit: u64,
-    runtime_names: names.t,
-    runtime_at: [..]function_id
+    runtime_functions: std.map(string, function_id)
 ): machine {
-    let panic_function = match (runtime_names.find("runtime.panic")) {
-        some(found) => some(runtime_at[found]),
-        none => none
-    }
+    let panic_function = runtime_functions.get("runtime.panic")
 
     var memory: [..]u8 = {}
 
@@ -1142,8 +1132,7 @@ const new_machine = (
         limit,
         calls = {},
         stopped = none,
-        runtime_names,
-        runtime_at,
+        runtime_functions,
         panic_function
     }
 }
@@ -1661,8 +1650,8 @@ const call_runtime (var self: machine) = (
     // A value in a box carries a description of its type, which a run does not make yet.
     if (name == "box" or name == "text_of") return self.stopped_with_left_out()
 
-    match (self.runtime_names.find("runtime." + linear.declared_name(name))) {
-        some(found) => self.call(running, self.runtime_at[found], arguments, place_of(running, target)),
+    match (self.runtime_functions.get("runtime." + linear.declared_name(name))) {
+        some(found) => self.call(running, found, arguments, place_of(running, target)),
         none => return self.stopped_with_left_out()
     }
 

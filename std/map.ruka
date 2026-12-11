@@ -17,29 +17,34 @@ const first_size = 8
 
 /** A hash with one more byte mixed into it. */
 private mix_byte = (hash: u64, byte: u8): u64 {
-    (hash ^ $cast(u64, byte)).wrapping_mul(hash_prime)
+    (hash ^ $cast(u64, byte)) *% hash_prime
 }
 
-/** A hash with the eight bytes of a word mixed into it, the lowest first. */
+/**
+ * A hash with a word mixed into it whole. The place of a key is read from the low
+ * bits of its hash, so `place_for` folds the high bits into them.
+ */
 private mix_word = (hash: u64, word: u64): u64 {
-    var mixed = hash
-
-    for (place in 0..8) {
-        mixed = mix_byte(mixed, (word >> $cast(u64, place * 8)).truncate(u8))
-    }
-
-    mixed
+    (hash ^ word) *% hash_prime
 }
 
-/** A hash with the bytes of a text mixed into it, and then its length. */
+/**
+ * A hash with the bytes of a text mixed into it, and then its length. Each map
+ * hashes every key it is given, so the loop is written out, without a call per byte.
+ */
 private mix_text = (hash: u64, text: string): u64 {
     var mixed = hash
 
     for (place in 0..text.len()) {
-        mixed = mix_byte(mixed, text[place])
+        mixed = (mixed ^ $cast(u64, text[place])) *% hash_prime
     }
 
     mix_word(mixed, $cast(text.len()))
+}
+
+/** The place a hash starts its search at, in a table of `size` places, a power of two. */
+private place_for = (hash: u64, size: int): int {
+    $cast((hash ^ (hash >> 32)) & $cast(u64, size - 1))
 }
 
 /** Whether a type declares something by this name, as an integer declares `is_signed`. */
@@ -212,7 +217,7 @@ const map = (const key: type, const value: type): type {
 
         if (size == 0) return none
 
-        var at: int = $cast(hash & $cast(u64, size - 1))
+        var at = place_for(hash, size)
 
         // The table always has an empty place, so the search ends.
         while (true) {
@@ -261,7 +266,7 @@ const map = (const key: type, const value: type): type {
         }
 
         let size = self.held.places.len()
-        var at: int = $cast(hash & $cast(u64, size - 1))
+        var at = place_for(hash, size)
 
         while (true) {
             match (self.held.places[at]) {
@@ -292,7 +297,7 @@ const map = (const key: type, const value: type): type {
         for (one in old) {
             match (one) {
                 used(found) => {
-                    var at: int = $cast(found.hash & $cast(u64, size - 1))
+                    var at = place_for(found.hash, size)
 
                     while (places[at] != place.empty) {
                         at = if (at + 1 == size) 0 else at + 1

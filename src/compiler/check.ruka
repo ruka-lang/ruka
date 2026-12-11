@@ -165,22 +165,10 @@ const instance_call = record {
  * `const if` takes, if it takes one, or the copy of a `const for`'s body for each
  * item, in order. Lower builds these, and nothing else of them.
  */
-const compile_time_choice = record {
-    node: node_id,
-    branches: [..]node_id
-}
 
 /** The name an `$field` reads, which is known when the program is built, by its node. */
-const named_field = record {
-    node: node_id,
-    name: string
-}
 
 /** What a prelude function that reads a file gave when the program was built, by its node. */
-const worked_value = record {
-    node: node_id,
-    value: evaluate.value
-}
 
 /**
  * A function with a `const` parameter declared in a function, beside the type it
@@ -192,11 +180,10 @@ const local_generic = record {
     visible: [..]declaration_id
 }
 
-/** What a `const` parameter of an instance stands for, by the node of the copy it is at. */
-const parameter_argument = record {
+/** A node of a file: what the tables of nodes the checker fills are kept by. */
+const node_place = record {
     file: file_id,
-    parameter: node_id,
-    argument: compile_time_argument
+    node: node_id
 }
 
 /**
@@ -288,11 +275,11 @@ const t = record {
     /** What the functions of every file checked with this one captured. */
     captures: [..]capture,
     /** What each `const if` and `const for` of the file was worked out to. */
-    chosen: [..]compile_time_choice = {},
+    chosen: std.map(node_id, [..]node_id) = std.map(node_id, [..]node_id).empty(),
     /** The name each `$field` of the file reads, by its node. */
-    named_fields: [..]named_field = {},
+    named_fields: std.map(node_id, string) = std.map(node_id, string).empty(),
     /** What each `$read_file`, `$list_dir` and `$embed` of the file gave, by its node. */
-    worked_out: [..]worked_value = {},
+    worked_out: std.map(node_id, evaluate.value) = std.map(node_id, evaluate.value).empty(),
     errors: [..]error.t
 }
 
@@ -304,6 +291,8 @@ const unit = record {
     found_types: [..]type_id,
     references: [..]?declaration_id,
     file_level: [..]declaration_id,
+    /** The first declaration at the top of the file with each name. */
+    file_names: std.map(name_id, declaration_id),
     tests: [..]node_id,
     unattached: [..]declaration_id,
     /**
@@ -312,16 +301,10 @@ const unit = record {
      * are those after the one before it, up to its own.
      */
     items: [..]node_id = {},
-    chosen: [..]compile_time_choice = {},
-    named_fields: [..]named_field = {},
-    worked_out: [..]worked_value = {},
+    chosen: std.map(node_id, [..]node_id) = std.map(node_id, [..]node_id).empty(),
+    named_fields: std.map(node_id, string) = std.map(node_id, string).empty(),
+    worked_out: std.map(node_id, evaluate.value) = std.map(node_id, evaluate.value).empty(),
     errors: [..]error.t
-}
-
-/** The file a named record or variant is declared in. */
-const type_home = record {
-    made: type_id,
-    file: file_id
 }
 
 /**
@@ -330,9 +313,12 @@ const type_home = record {
  */
 const checker = record {
     units: [..]unit,
+    /** The place of each file in `units`, by its path. */
+    unit_paths: std.map(string, file_id),
     /** The file being checked. */
     current: file_id,
-    homes: [..]type_home,
+    /** The file each named record or variant is declared in. */
+    homes: std.map(type_id, file_id),
     tree: tree.t,
     store: types.t,
     node_types: [..]type_id,
@@ -340,10 +326,14 @@ const checker = record {
     references: [..]?declaration_id,
     declarations: [..]declaration,
     captures: [..]capture,
+    /** The same captures, to tell quickly whether one is noted already. */
+    noted_captures: std.set(capture),
     /** The functions around the place being checked, innermost last. */
     enclosures: [..]enclosure,
     /** The declarations at the top of the file, which every function can see. */
     file_level: [..]declaration_id,
+    /** The first of those with each name, which the name finds. */
+    file_names: std.map(name_id, declaration_id),
     /** The parameters and locals in scope, innermost last. */
     visible: [..]declaration_id,
     /** What is known of each type variable, at the variable's own number. */
@@ -362,6 +352,10 @@ const checker = record {
     tests: [..]node_id,
     /** The methods and the associated functions and constants of the file's types. */
     members: [..]member,
+    /** The place in `members` of the first member of each type by its name. */
+    member_places: std.map(member_key, int),
+    /** The place in `members` of the member each declaration declares. */
+    declared_members: std.map(declaration_id, int),
     /** The declarations with a receiver that have yet to be given to their type. */
     unattached: [..]declaration_id,
     /** The type of `self` in the method being checked, if it is one. */
@@ -373,21 +367,21 @@ const checker = record {
     compile_time_loop_at: int = -1,
     /** How many branches of a `const if`, or bodies of a `const for`, are being checked. */
     kept_depth: int = 0,
-    /** The functions with a `const` parameter declared in functions, with what they see. */
-    local_generics: [..]local_generic = {},
-    /** The members declared in functions before their turn, with the others beside them. */
-    members_ahead: [..]declared_member = {},
+    /** The functions with a `const` parameter declared in functions, with what they see, by declaration. */
+    local_generics: std.map(declaration_id, local_generic),
+    /** The members declared in functions before their turn, with the others beside them, by node. */
+    members_ahead: std.map(node_id, declared_member),
     /** The function at the top of a file whose body is being checked. */
     checking: ?declaration_id = none,
     /**
      * What each `const if` and `const for` of the file being checked was worked out
      * to, and which reading of an expression that parses two ways was taken.
      */
-    chosen: [..]compile_time_choice = {},
+    chosen: std.map(node_id, [..]node_id) = std.map(node_id, [..]node_id).empty(),
     /** Whether the left of a `t!e` being checked gave a value, not a type. */
     bang_left_was_value: bool = false,
-    named_fields: [..]named_field = {},
-    worked_out: [..]worked_value = {},
+    named_fields: std.map(node_id, string) = std.map(node_id, string).empty(),
+    worked_out: std.map(node_id, evaluate.value) = std.map(node_id, evaluate.value).empty(),
     /**
      * Whether what is being checked is deferred code, outside any function written
      * in it. The loops counted are then only those of the deferred code.
@@ -429,7 +423,8 @@ const checker = record {
     instances: [..]instance = {},
     /** The calls that made the instances being checked, the latest last. */
     making: [..]instance_call = {},
-    parameter_arguments: [..]parameter_argument = {}
+    /** What each `const` parameter of an instance stands for, by the node of the copy it is at. */
+    parameter_arguments: std.map(node_place, compile_time_argument)
 }
 
 /** Checks the one file `parsed` is the tree of, on its own. */
@@ -498,6 +493,7 @@ const enter (var self: checker) = (id: file_id) {
     self.found_types = found.found_types
     self.references = found.references
     self.file_level = found.file_level
+    self.file_names = found.file_names
     self.tests = found.tests
     self.unattached = found.unattached
     self.chosen = found.chosen
@@ -528,18 +524,29 @@ const new_checker = (files: [&]load.source_file): checker {
             found_types,
             references,
             file_level = {},
+            file_names = std.map(name_id, declaration_id).empty(),
             tests = {},
             unattached = {},
             errors = {}
         })
     }
 
+    var unit_paths = std.map(string, file_id).empty()
+
+    for (place in 0..units.len()) {
+        if (not unit_paths.has(units[place].path)) unit_paths.set(units[place].path, $cast(place))
+    }
+
     let first = units[0]
 
     {
         units,
+        unit_paths,
         current = 0,
-        homes = {},
+        homes = std.map(type_id, file_id).empty(),
+        local_generics = std.map(declaration_id, local_generic).empty(),
+        members_ahead = std.map(node_id, declared_member).empty(),
+        parameter_arguments = std.map(node_place, compile_time_argument).empty(),
         tree = first.tree,
         store = types.t.new(),
         node_types = first.node_types,
@@ -547,8 +554,10 @@ const new_checker = (files: [&]load.source_file): checker {
         references = first.references,
         declarations = {},
         captures = {},
+        noted_captures = std.set(capture).empty(),
         enclosures = {},
         file_level = first.file_level,
+        file_names = first.file_names,
         visible = {},
         bindings = {},
         origins = {},
@@ -557,6 +566,8 @@ const new_checker = (files: [&]load.source_file): checker {
         spans = {},
         tests = first.tests,
         members = {},
+        member_places = std.map(member_key, int).empty(),
+        declared_members = std.map(declaration_id, int).empty(),
         unattached = first.unattached,
         chosen = first.chosen,
         named_fields = first.named_fields,
@@ -835,7 +846,7 @@ const check_compile_if (var self: checker) = (id: node_id, first: node_id, wante
         none => types.void_type
     }
 
-    self.chosen.push({node = id, branches})
+    self.chosen.set(id, branches)
 
     found
 }
@@ -928,7 +939,7 @@ const check_compile_for (var self: checker) = (
         copies.push(copied)
     }
 
-    self.chosen.push({node = id, branches = copies})
+    self.chosen.set(id, copies)
 
     types.void_type
 }
@@ -2472,11 +2483,16 @@ const lookup (self: checker) = (name: name_id): ?declaration_id {
         }
     }
 
-    for (found in self.file_level) {
-        if (self.declarations[found].name == name) return some(found)
-    }
+    self.file_names.get(name)
+}
 
-    none
+/** Adds a declaration at the top of the file being checked. The first with a name is the one its name finds. */
+const add_file_level (var self: checker) = (made: declaration_id) {
+    let name = self.declarations[made].name
+
+    self.file_level.push(made)
+
+    if (not self.file_names.has(name)) self.file_names.set(name, made)
 }
 
 /**
@@ -2614,7 +2630,7 @@ const declare_at_top (var self: checker) = (
     let declared_type = self.fresh(binding.free, some(name_node))
     let made = self.declare(source, name_node, name, declared_type, false, true)
 
-    self.file_level.push(made)
+    self.add_file_level(made)
 
     some(made)
 }
@@ -2646,7 +2662,7 @@ const declare_parts (var self: checker) = (
 
     let whole: declaration_id = $cast(self.declarations.len() - 1)
 
-    self.file_level.push(whole)
+    self.add_file_level(whole)
 
     for (one in self.tree.children(items)) {
         // `part as name` takes the part under another name.
@@ -2975,7 +2991,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
         let made_type = self.store.add(type_kind.meta(made))
 
-        self.homes.push({made, file = self.current})
+        self.add_home(made)
 
         self.unify(declared, made_type)
         self.define(parts.value, made)
@@ -3672,18 +3688,11 @@ const note_capture (var self: checker) = (found: declaration_id) {
     for (around in self.enclosures) {
         if (around.floor <= place) continue
 
-        var is_noted = false
+        let made = capture {file = self.current, literal = around.literal, declared = found}
 
-        for (noted in self.captures) {
-            if (noted.file != self.current or noted.literal != around.literal) continue
-
-            if (noted.declared == found) {
-                is_noted = true
-            }
-        }
-
-        if (not is_noted) {
-            self.captures.push({file = self.current, literal = around.literal, declared = found})
+        if (not self.noted_captures.has(made)) {
+            self.noted_captures.add(made)
+            self.captures.push(made)
         }
     }
 }
@@ -4307,7 +4316,9 @@ const check_file_read (var self: checker) = (id: node_id, name: string, given: [
     }
 
     match (read) {
-        worked_out(found) => self.worked_out.push({node = id, value = evaluate.encode(self.store, made, found)}),
+        worked_out(found) => {
+            if (not self.worked_out.has(id)) self.worked_out.set(id, evaluate.encode(self.store, made, found))
+        },
         failed(message) => self.fail(id, message)
     }
 
@@ -4639,7 +4650,7 @@ const check_named_field (var self: checker) = (id: node_id, given: [&]node_id): 
         }
     }
 
-    self.named_fields.push({node = id, name = text})
+    self.named_fields.set(id, text)
 
     let target_type = self.resolve(self.check(target, expectation.anything))
 
@@ -5172,7 +5183,7 @@ const check_local_type (var self: checker) = (id: node_id) {
 
     let made_type = self.store.add(type_kind.meta(made))
 
-    self.homes.push({made, file = self.current})
+    self.add_home(made)
 
     let declared = self.declare(id, parts.pattern, name, made_type, false, false)
 
@@ -5223,18 +5234,16 @@ const only_local_type (var self: checker) = (receiver: node_id): type_id {
  * one, as types are not values when the program runs.
  */
 const is_compile_time_only = (store: types.t, found: type_id): bool {
-    var seen: [..]type_id = {}
+    var seen = std.set(type_id).empty()
 
     holds_type(store, found, var seen)
 }
 
 /** Whether a type holds a type, where `seen` holds the types already being asked about. */
-const holds_type = (store: types.t, found: type_id, var seen: [..]type_id): bool {
-    for (one in seen) {
-        if (one == found) return false
-    }
+const holds_type = (store: types.t, found: type_id, var seen: std.set(type_id)): bool {
+    if (seen.has(found)) return false
 
-    seen.push(found)
+    seen.add(found)
 
     match (store.kind_of(found)) {
         meta(inner) => true,
@@ -5420,23 +5429,19 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
 const generic_member (var self: checker) = (id: node_id, home: file_id, text: string): ?declaration_id {
     let name = self.store.names.intern(text)
 
-    for (found in self.units[home].file_level) {
-        if (self.declarations[found].name != name) continue
+    let found = self.units[home].file_names.get(name)?
 
-        // A name taken out of another file stands for the function it names there.
-        self.require(found)
+    // A name taken out of another file stands for the function it names there.
+    self.require(found)
 
-        if (some(generic) = self.declarations[found].stands_for) return some(generic)
-        if (self.generic_literal(found) == none) return none
+    if (some(generic) = self.declarations[found].stands_for) return some(generic)
+    if (self.generic_literal(found) == none) return none
 
-        if (self.declarations[found].is_private and home != self.current) {
-            self.fail(id, "{text} is private to {self.units[home].path}")
-        }
-
-        return some(found)
+    if (self.declarations[found].is_private and home != self.current) {
+        self.fail(id, "{text} is private to {self.units[home].path}")
     }
 
-    none
+    some(found)
 }
 
 /**
@@ -6112,7 +6117,7 @@ const make_instance (var self: checker) = (
     for (parameter in parameters) {
         if (not is_const_parameter(self.tree, parameter)) continue
 
-        self.parameter_arguments.push({file = self.current, parameter, argument = arguments[place]})
+        self.parameter_arguments.set({file = self.current, node = parameter}, arguments[place])
         place = place + 1
     }
 
@@ -6162,11 +6167,7 @@ const make_instance (var self: checker) = (
 
 /** What is kept of a function with a `const` parameter declared in a function, if it is one. */
 const local_generic_of (self: checker) = (found: declaration_id): ?local_generic {
-    for (one in self.local_generics) {
-        if (one.declaration == found) return some(one)
-    }
-
-    none
+    self.local_generics.get(found)
 }
 
 /**
@@ -6247,7 +6248,7 @@ const built_by (var self: checker) = (
                 let named = self.store.new_record(name)
 
                 self.store.set_fields(named, self.store.fields_of(inner))
-                self.homes.push({made = named, file = self.current})
+                self.add_home(named)
 
                 return named
             }
@@ -6265,7 +6266,7 @@ const built_by (var self: checker) = (
                 let named = self.store.new_variant(name)
 
                 self.store.set_tags(named, definition.tags, definition.backing)
-                self.homes.push({made = named, file = self.current})
+                self.add_home(named)
 
                 return named
             }
@@ -6374,11 +6375,7 @@ const check_local_member (var self: checker) = (
 
 /** A member declared in a function that was declared before its turn, if this one was. */
 const declared_ahead_of (self: checker) = (id: node_id): ?declared_member {
-    for (one in self.members_ahead) {
-        if (one.node == id) return some(one)
-    }
-
-    none
+    self.members_ahead.get(id)
 }
 
 /** Whether a statement declares a method or an associated function of a type. */
@@ -6419,7 +6416,7 @@ const declare_ahead (var self: checker) = (id: node_id) {
         }
     }
 
-    self.members_ahead.push(found)
+    if (not self.members_ahead.has(found.node)) self.members_ahead.set(found.node, found)
 }
 
 /**
@@ -6490,8 +6487,8 @@ const declare_local_member (var self: checker) = (
         for (one in self.visible) seen.push(one)
 
         self.declarations[made].is_generic = true
-        self.local_generics.push({declaration = made, visible = seen})
-        self.members.push({owner, name = member_name, declaration = made, takes_self = false, changes_self = false})
+        if (not self.local_generics.has(made)) self.local_generics.set(made, {declaration = made, visible = seen})
+        self.add_member({owner, name = member_name, declaration = made, takes_self = false, changes_self = false})
 
         return some({
             node = id,
@@ -6517,7 +6514,7 @@ const declare_local_member (var self: checker) = (
         return none
     }
 
-    self.members.push({owner, name = member_name, declaration = made, takes_self, changes_self})
+    self.add_member({owner, name = member_name, declaration = made, takes_self, changes_self})
 
     some({node = id, declaration = made, owner, signature, takes_self, changes_self, skips_body = false})
 }
@@ -6555,7 +6552,7 @@ const check_local_constant (var self: checker) = (
         return
     }
 
-    self.members.push({owner, name = member_name, declaration = made, takes_self = false, changes_self = false})
+    self.add_member({owner, name = member_name, declaration = made, takes_self = false, changes_self = false})
 }
 
 /**
@@ -6738,13 +6735,7 @@ const declare_const_parameter (var self: checker) = (id: node_id) {
         else => return
     }
 
-    var given: ?compile_time_argument = none
-
-    for (found in self.parameter_arguments) {
-        if (found.file == self.current and found.parameter == id) {
-            given = some(found.argument)
-        }
-    }
+    let given = self.parameter_arguments.get({file = self.current, node = id})
 
     let held_as = match (given) {
         some(argument) => match (argument) {
@@ -6884,7 +6875,7 @@ const check_either_reading (var self: checker) = (
     self.bang_left_was_value = outer_left
 
     if (not is_value) {
-        self.chosen.push({node = id, branches = {as_type}})
+        self.chosen.set(id, {as_type})
 
         return made
     }
@@ -6893,7 +6884,7 @@ const check_either_reading (var self: checker) = (
         self.errors.pop()
     }
 
-    self.chosen.push({node = id, branches = {as_value}})
+    self.chosen.set(id, {as_value})
     self.check(as_value, wanted)
 }
 
@@ -8565,22 +8556,38 @@ const member = record {
     changes_self: bool
 }
 
+/** What a member of a type is found by: the type and its name. */
+const member_key = record {
+    owner: type_id,
+    name: name_id
+}
+
+/**
+ * Adds a member, and where it is by its type and name and by its declaration. The
+ * first member with a key is the one found by it, as it was when they were searched.
+ */
+const add_member (var self: checker) = (made: member) {
+    let place = self.members.len()
+    let key = member_key {owner = made.owner, name = made.name}
+
+    self.members.push(made)
+
+    if (not self.member_places.has(key)) self.member_places.set(key, place)
+    if (not self.declared_members.has(made.declaration)) self.declared_members.set(made.declaration, place)
+}
+
 /** The member of a type with this name. */
 const find_member (self: checker) = (owner: type_id, name: name_id): ?member {
-    for (found in self.members) {
-        if (found.owner == owner and found.name == name) return some(found)
-    }
+    let place = self.member_places.get({owner, name})?
 
-    none
+    some(self.members[place])
 }
 
 /** The member a declaration declares, if it has a receiver. */
 const member_for (self: checker) = (id: declaration_id): ?member {
-    for (found in self.members) {
-        if (found.declaration == id) return some(found)
-    }
+    let place = self.declared_members.get(id)?
 
-    none
+    some(self.members[place])
 }
 
 /**
@@ -8667,7 +8674,7 @@ const attach_members (var self: checker) = () {
             continue
         }
 
-        self.members.push({owner, name, declaration = id, takes_self, changes_self})
+        self.add_member({owner, name, declaration = id, takes_self, changes_self})
     }
 }
 
@@ -9348,7 +9355,7 @@ const check_record_literal (var self: checker) = (
     given: [&]node_id,
     target: type_id
 ): type_id {
-    var seen: [..]name_id = {}
+    var seen = std.set(name_id).empty()
 
     for (one in given) {
         let parts = match (self.tree.nodes[one]) {
@@ -9368,19 +9375,11 @@ const check_record_literal (var self: checker) = (
 
         let text = self.text_of(literal)
         let name = self.store.names.intern(text)
-        var is_repeated = false
-
-        for (earlier in seen) {
-            if (earlier == name) {
-                is_repeated = true
-            }
-        }
-
-        if (is_repeated) {
+        if (seen.has(name)) {
             self.fail(one, "the field {text} is given twice")
         }
 
-        seen.push(name)
+        seen.add(name)
 
         match (self.store.find_field(target, name)) {
             some(found) => {
@@ -9410,15 +9409,7 @@ const check_record_literal (var self: checker) = (
     var hides_one = false
 
     for (expected in self.store.fields_of(target)) {
-        var is_given = expected.initial != none
-
-        for (name in seen) {
-            if (name == expected.name) {
-                is_given = true
-            }
-        }
-
-        if (is_given) continue
+        if (expected.initial != none or seen.has(expected.name)) continue
 
         missing.push(self.store.names.text(expected.name))
 
@@ -9669,11 +9660,7 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
 
     let target = load.resolve(importer, written)
 
-    for (place in 0..self.units.len()) {
-        if (self.units[place].path == target) {
-            return self.store.add(type_kind.module($cast(place)))
-        }
-    }
+    if (some(place) = self.unit_paths.get(target)) return self.store.add(type_kind.module(place))
 
     self.fail(id, "there is no file at {target}")
 
@@ -9688,32 +9675,34 @@ const module_member (var self: checker) = (id: node_id, home: file_id, text: str
     let name = self.store.names.intern(text)
     let path = self.units[home].path
 
-    for (found in self.units[home].file_level) {
-        if (self.declarations[found].name != name) continue
-
-        if (self.declarations[found].is_private and home != self.current) {
-            self.fail(id, "{text} is private to {path}")
+    let found = match (self.units[home].file_names.get(name)) {
+        some(declared) => declared,
+        none => {
+            self.fail(id, "{path} declares nothing named {text}")
 
             return types.unknown_type
         }
-
-        self.references[id] = some(found)
-
-        return self.type_of_declaration(id, found)
     }
 
-    self.fail(id, "{path} declares nothing named {text}")
+    if (self.declarations[found].is_private and home != self.current) {
+        self.fail(id, "{text} is private to {path}")
 
-    types.unknown_type
+        return types.unknown_type
+    }
+
+    self.references[id] = some(found)
+
+    self.type_of_declaration(id, found)
+}
+
+/** Records the file being checked as the home of a named record or variant, unless it has one. */
+const add_home (var self: checker) = (made: type_id) {
+    if (not self.homes.has(made)) self.homes.set(made, self.current)
 }
 
 /** The file a named record or variant is declared in. */
 const home_of (self: checker) = (owner: type_id): ?file_id {
-    for (found in self.homes) {
-        if (found.made == owner) return some(found.file)
-    }
-
-    none
+    self.homes.get(owner)
 }
 
 /** Whether a field of `owner` cannot be used here: a private one of another file. */

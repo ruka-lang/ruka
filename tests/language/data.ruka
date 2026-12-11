@@ -268,3 +268,38 @@ test "a ref is passed as a handle, and is shown as what it holds" {
     std.check.equal("{shared}", "&point \{x = 3.0, y = 2.0\}")?
 }
 
+
+/** Three words, too large for registers, so a value of it is passed by its address. */
+const triple = record {
+    first: int,
+    second: int,
+    third: int
+}
+
+/** The sum of the three. */
+const sum (self: triple) = (): int {
+    self.first + self.second + self.third
+}
+
+/** Changes `into` while it reads `from`, which may be the same value. */
+const swap_ends = (var into: triple, from: triple) {
+    into.first = from.third
+    into.third = from.first
+}
+
+test "a large value is passed by its address, and a call that may change it is given a copy" {
+    var made = triple {first = 1, second = 2, third = 3}
+
+    swap_ends(var made, made)
+
+    let summed = made.sum
+    let first_of = (given: triple): int {
+        given.first
+    }
+
+    std.check.equal(made.first, 3)?
+    std.check.equal(made.third, 1)?
+    std.check.equal(made.sum(), 6)?
+    std.check.equal(summed(), 6)?
+    std.check.equal(first_of(made), 3)?
+}

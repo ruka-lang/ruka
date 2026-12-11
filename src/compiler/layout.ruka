@@ -63,6 +63,12 @@ const t = record {
 /** The size and alignment of a pointer, and of a word. */
 const word: u64 = 8
 
+/**
+ * How many bytes a value may be and still be passed in registers. A larger one is
+ * passed by its address, and the function it is passed to reads it there.
+ */
+const largest_in_registers: u64 = 16
+
 /** Layouts for the types of a table, with none worked out yet. */
 const new = (table: types.t): t {
     {types = table, known = {}, known_fields = {}}
@@ -155,24 +161,15 @@ const work_out (var self: t) = (id: type_id): layout {
  */
 const holds (self: t) = (from: type_id, target: type_id): bool {
     var waiting: [..]type_id = {from}
-    var seen: [..]type_id = {}
+    var seen = std.set(type_id).empty()
 
     while (waiting.len() > 0) {
         let next = waiting.pop()!
 
         if (next == target) return true
+        if (seen.has(next)) continue
 
-        var is_seen = false
-
-        for (one in seen) {
-            if (one == next) {
-                is_seen = true
-            }
-        }
-
-        if (is_seen) continue
-
-        seen.push(next)
+        seen.add(next)
 
         match (self.types.kind_of(next)) {
             record_of(place) => {

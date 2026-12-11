@@ -203,8 +203,7 @@ const emitter = record {
      * with each name. This is how what the runtime provides is found: its functions
      * are named `runtime.` and then the name they are declared with.
      */
-    known: names.t,
-    known_at: [..]linear.function_id,
+    known: std.map(string, linear.function_id),
     /** What the program says when the check being emitted fails. */
     failing: string,
     /** Where each failed check goes, once some check has needed it. */
@@ -253,7 +252,7 @@ const register_arguments: register = 8
 const result_address: register = 8
 
 /** How many bytes a value may be and still be passed in registers. */
-const largest_in_registers: u64 = 16
+const largest_in_registers = layout.largest_in_registers
 
 /** A place in memory: so many bytes above the address a register holds. */
 const location = record {
@@ -267,17 +266,17 @@ const location = record {
  * has the function's number added.
  */
 const symbols_of = (lowered: linear.program): [..]string {
-    var taken = names.t.new()
+    var taken = std.set(string).empty()
     var symbols: [..]string = {}
 
     for (place in 0..lowered.functions.len()) {
         var made = "_" + lowered.functions[place].name
 
-        if (taken.find(made) != none) {
+        if (taken.has(made)) {
             made = made + ".{place}"
         }
 
-        taken.intern(made)
+        taken.add(made)
         symbols.push(made)
     }
 
@@ -304,8 +303,7 @@ const new_emitter = (lowered: linear.program): emitter {
         frame = 0,
         result_slot = 0,
         next_label = 0,
-        known = names.t.new(),
-        known_at = {},
+        known = std.map(string, linear.function_id).empty(),
         failing = overflow_message,
         stops = {},
         is_reached = {},
@@ -361,11 +359,9 @@ const new_emitter = (lowered: linear.program): emitter {
     }
 
     for (place in 0..lowered.functions.len()) {
-        let name = state.known.intern(lowered.functions[place].name)
+        let name = lowered.functions[place].name
 
-        if (name == state.known_at.len()) {
-            state.known_at.push($cast(place))
-        }
+        if (not state.known.has(name)) state.known.set(name, $cast(place))
 
         state.is_reached.push(false)
     }
@@ -602,10 +598,7 @@ const new_label (var self: emitter) = (): arm.label {
 
 /** The function of the runtime that is declared with a name, if the program has it. */
 const runtime_function (self: emitter) = (name: string): ?linear.function_id {
-    match (self.known.find("runtime." + name)) {
-        some(found) => some(self.known_at[found]),
-        none => none
-    }
+    self.known.get("runtime." + name)
 }
 
 /**
@@ -3612,50 +3605,47 @@ test "a record too large for registers is passed and given back by its address" 
         "_pass:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #32\n" +
+            "    sub sp, sp, #48\n" +
             "    str x8, [sp]\n" +
-            "    ldr x12, [x0]\n" +
-            "    str x12, [sp, #8]\n" +
-            "    ldr x12, [x0, #8]\n" +
-            "    str x12, [sp, #16]\n" +
-            "    ldr x12, [x0, #16]\n" +
-            "    str x12, [sp, #24]\n" +
+            "    str x0, [sp, #8]\n" +
             "L0:\n" +
+            "    ldr x10, [sp, #8]\n" +
+            "    ldr x12, [x10]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x12, [x10, #8]\n" +
+            "    str x12, [sp, #24]\n" +
+            "    ldr x12, [x10, #16]\n" +
+            "    str x12, [sp, #32]\n" +
             "    ldr x10, [sp]\n" +
-            "    ldr x12, [sp, #8]\n" +
-            "    str x12, [x10]\n" +
             "    ldr x12, [sp, #16]\n" +
-            "    str x12, [x10, #8]\n" +
+            "    str x12, [x10]\n" +
             "    ldr x12, [sp, #24]\n" +
+            "    str x12, [x10, #8]\n" +
+            "    ldr x12, [sp, #32]\n" +
             "    str x12, [x10, #16]\n" +
-            "    add sp, sp, #32\n" +
+            "    add sp, sp, #48\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "\n" +
             "_use:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #80\n" +
-            "    ldr x12, [x0]\n" +
-            "    str x12, [sp]\n" +
-            "    ldr x12, [x0, #8]\n" +
-            "    str x12, [sp, #8]\n" +
-            "    ldr x12, [x0, #16]\n" +
-            "    str x12, [sp, #16]\n" +
+            "    sub sp, sp, #64\n" +
+            "    str x0, [sp]\n" +
             "L0:\n" +
-            "    add x0, sp, #0\n" +
-            "    add x8, sp, #24\n" +
+            "    ldr x0, [sp]\n" +
+            "    add x8, sp, #8\n" +
             "    bl _pass\n" +
+            "    ldr x12, [sp, #8]\n" +
+            "    str x12, [sp, #32]\n" +
+            "    ldr x12, [sp, #16]\n" +
+            "    str x12, [sp, #40]\n" +
             "    ldr x12, [sp, #24]\n" +
             "    str x12, [sp, #48]\n" +
-            "    ldr x12, [sp, #32]\n" +
-            "    str x12, [sp, #56]\n" +
-            "    ldr x12, [sp, #40]\n" +
-            "    str x12, [sp, #64]\n" +
-            "    ldr x9, [sp, #64]\n" +
-            "    str x9, [sp, #72]\n" +
-            "    ldr x0, [sp, #72]\n" +
-            "    add sp, sp, #80\n" +
+            "    ldr x9, [sp, #48]\n" +
+            "    str x9, [sp, #56]\n" +
+            "    ldr x0, [sp, #56]\n" +
+            "    add sp, sp, #64\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
     )?
@@ -4013,42 +4003,44 @@ test "a part of a fixed array is checked, then is where it starts and how many i
         "_rest:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #80\n" +
-            "    ldr x12, [x0]\n" +
-            "    str x12, [sp]\n" +
-            "    ldr x12, [x0, #8]\n" +
-            "    str x12, [sp, #8]\n" +
-            "    ldr x12, [x0, #16]\n" +
-            "    str x12, [sp, #16]\n" +
-            "    str x1, [sp, #24]\n" +
+            "    sub sp, sp, #96\n" +
+            "    str x0, [sp]\n" +
+            "    str x1, [sp, #8]\n" +
             "L0:\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x12, [x10]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x12, [x10, #8]\n" +
+            "    str x12, [sp, #24]\n" +
+            "    ldr x12, [x10, #16]\n" +
+            "    str x12, [sp, #32]\n" +
             "    movz x9, #3\n" +
-            "    str x9, [sp, #32]\n" +
-            "    ldr x9, [sp, #24]\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x9, [sp, #8]\n" +
             "    movz x10, #3\n" +
             "    cmp x9, x10\n" +
             "    b.hi L1\n" +
-            "    ldr x9, [sp, #32]\n" +
+            "    ldr x9, [sp, #40]\n" +
             "    cmp x10, x9\n" +
             "    b.hi L1\n" +
-            "    add x9, sp, #0\n" +
-            "    ldr x10, [sp, #24]\n" +
+            "    add x9, sp, #16\n" +
+            "    ldr x10, [sp, #8]\n" +
             "    movz x11, #8\n" +
             "    mul x10, x10, x11\n" +
             "    add x9, x9, x10\n" +
             "    movz x10, #3\n" +
-            "    ldr x11, [sp, #24]\n" +
+            "    ldr x11, [sp, #8]\n" +
             "    sub x10, x10, x11\n" +
-            "    str x9, [sp, #40]\n" +
-            "    str x10, [sp, #48]\n" +
-            "    ldr x12, [sp, #40]\n" +
-            "    str x12, [sp, #56]\n" +
+            "    str x9, [sp, #48]\n" +
+            "    str x10, [sp, #56]\n" +
             "    ldr x12, [sp, #48]\n" +
             "    str x12, [sp, #64]\n" +
-            "    ldr x9, [sp, #64]\n" +
-            "    str x9, [sp, #72]\n" +
-            "    ldr x0, [sp, #72]\n" +
-            "    add sp, sp, #80\n" +
+            "    ldr x12, [sp, #56]\n" +
+            "    str x12, [sp, #72]\n" +
+            "    ldr x9, [sp, #72]\n" +
+            "    str x9, [sp, #80]\n" +
+            "    ldr x0, [sp, #80]\n" +
+            "    add sp, sp, #96\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "L1:\n" +

@@ -12,94 +12,39 @@ const std = $import("std")
 const name_id = u32
 
 /**
- * The names seen so far. Looking one up hashes its text into `slots`, an open table
- * that is kept at most half full.
+ * The names seen so far, and the id of each by its text. Both are handles, and
+ * neither is set again once made, so every copy of a table is the same table.
  */
 const t = record {
     texts: [..]string,
-    /** Each slot is empty, written 0, or holds a name's id plus one. */
-    slots: [..]u32
+    ids: std.map(string, name_id)
 }
-
-/** How many slots a new table has. A table's size is doubled when it is half full. */
-const first_size = 64
 
 /** An empty table. */
 const new (t) = (): t {
-    {texts = {}, slots = empty_slots(first_size)}
-}
-
-/** `size` empty slots. */
-const empty_slots = (size: int): [..]u32 {
-    var slots: [..]u32 = {}
-
-    for (0..size) slots.push(0)
-
-    slots
-}
-
-/** A number made from the bytes of `text`, the same for the same text (FNV-1a). */
-const hash = (text: string): u32 {
-    var value: u32 = 2166136261
-
-    for (index in 0..text.len()) {
-        value = (value ^ text[index]) *% 16777619
-    }
-
-    value
-}
-
-/** The slot that holds `text`, or the empty slot where it belongs. */
-const slot_of (self: t) = (text: string): int {
-    let code: int = $cast(hash(text))
-    var place = code % self.slots.len()
-
-    while (self.slots[place] != 0 and self.texts[self.slots[place] - 1] != text) {
-        place = (place + 1) % self.slots.len()
-    }
-
-    place
+    {texts = {}, ids = std.map(string, name_id).empty()}
 }
 
 /** The id of `text`, which is added to the table if it is new. */
 const intern (var self: t) = (text: string): name_id {
-    let place = self.slot_of(text)
-    if (self.slots[place] != 0) return self.slots[place] - 1
+    if (some(found) = self.ids.get(text)) return found
+
+    let id: name_id = $cast(self.texts.len())
 
     self.texts.push(text)
-
-    let id: name_id = $cast(self.texts.len() - 1)
-    self.slots[place] = id + 1
-
-    if (self.texts.len() * 2 > self.slots.len()) {
-        self.grow()
-    }
+    self.ids.set(text, id)
 
     id
 }
 
 /** The id of `text` if it is in the table. */
 const find (self: t) = (text: string): ?name_id {
-    let slot = self.slots[self.slot_of(text)]
-    if (slot == 0) return none
-
-    some(slot - 1)
+    self.ids.get(text)
 }
 
 /** The text of a name. */
 const text (self: t) = (id: name_id): string {
     self.texts[id]
-}
-
-/** Doubles the number of slots and puts every name in its new place. */
-const grow (var self: t) = () {
-    self.slots = empty_slots(self.slots.len() * 2)
-
-    for (index in 0..self.texts.len()) {
-        let place = self.slot_of(self.texts[index])
-
-        self.slots[place] = $cast(index + 1)
-    }
 }
 
 test "a name has one id however often it is seen" {
@@ -121,7 +66,7 @@ test "a name is found only once it is in the table" {
     std.check.equal(names.find("other"), none)?
 }
 
-test "the table grows and keeps every name" {
+test "the table keeps every name, however many there are" {
     var names = t.new()
     var ids: [..]name_id = {}
 
@@ -132,5 +77,5 @@ test "the table grows and keeps every name" {
         std.check.equal(names.intern("name_{index}"), ids[index])?
     }
 
-    std.check.equal(names.slots.len() >= 400, true)?
+    std.check.equal(names.texts.len(), 200)?
 }

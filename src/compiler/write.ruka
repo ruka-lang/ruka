@@ -190,13 +190,15 @@ const entry_words = (place: int, main_start: int, gives_code: bool): [..]u32 {
     words
 }
 
-/** Where a symbol's code starts in an image, counted in instructions. */
-const find = (image: emit.image, name: string): ?int {
+/** Where each symbol's code starts in an image, counted in instructions. The first of a name counts. */
+const starts_of = (image: emit.image): std.map(string, int) {
+    var starts = std.map(string, int).empty()
+
     for (found in image.symbols) {
-        if (found.name == name) return some(found.start)
+        if (not starts.has(found.name)) starts.set(found.name, found.start)
     }
 
-    none
+    starts
 }
 
 /** An executable up to where its signature goes, which is all the signature covers. */
@@ -240,7 +242,9 @@ const lay_out = (
     name: string,
     gives_code: bool
 ): unsigned!string {
-    let main_start = match (find(image, entry)) {
+    let starts = starts_of(image)
+
+    let main_start = match (starts.get(entry)) {
         some(found) => found,
         none => return err("the program has no function named {entry[1..entry.len()]}")
     }
@@ -277,7 +281,7 @@ const lay_out = (
     }
 
     for (found in image.fixups) {
-        let target = match (find(image, found.symbol)) {
+        let target = match (starts.get(found.symbol)) {
             some(start) => start,
             none => return err("a call is to {found.symbol}, which is not in the program")
         }

@@ -21,7 +21,6 @@ const error = $import("error.ruka")
 const evaluate = $import("evaluate.ruka")
 const layout = $import("layout.ruka")
 const linear = $import("linear.ruka")
-const names = $import("names.ruka")
 const load = $import("load.ruka")
 const parse = $import("parse.ruka")
 const token = $import("token.ruka")
@@ -109,8 +108,7 @@ const lowerer = record {
      * The records and variants asked about so far, and for each whether any part of
      * it is kept in a heap block because it holds the type it is part of.
      */
-    asked_owners: [..]type_id,
-    owners_box: [..]bool,
+    owners_box: std.map(type_id, bool),
     /** What the functions written inside others carry with them, in every file. */
     captures: [..]check.capture,
     /** Whether a function written inside the declaration's own names it. */
@@ -139,11 +137,11 @@ const lowerer = record {
     found_types: [..]type_id,
     references: [..]?declaration_id,
     /** What each `const if` and `const for` of the file being lowered was worked out to. */
-    chosen: [..]check.compile_time_choice = {},
+    chosen: std.map(node_id, [..]node_id) = std.map(node_id, [..]node_id).empty(),
     /** The name each `$field` of the file being lowered reads. */
-    named_fields: [..]check.named_field = {},
+    named_fields: std.map(node_id, string) = std.map(node_id, string).empty(),
     /** What each `$read_file`, `$list_dir` and `$embed` of the file being lowered gave. */
-    worked_out: [..]check.worked_value = {},
+    worked_out: std.map(node_id, evaluate.value) = std.map(node_id, evaluate.value).empty(),
     /** The function being built. */
     temporaries: [..]type_id,
     blocks: [..]linear.block,
@@ -153,6 +151,14 @@ const lowerer = record {
      */
     self_holder: ?temporary,
     self_is_address: bool,
+    /** The layouts of the types, for what is passed by its address. */
+    layouts: layout.t,
+    /**
+     * The temporaries of the function being built that hold the address of a value
+     * nothing changes while it runs: a plain parameter or `self` too large for
+     * registers. Such an address is passed on as it is, with no copy.
+     */
+    read_only_holders: [..]temporary,
     /** The type the function being built gives, which `?` gives early. */
     result_type: type_id,
     /** The block instructions are being added to. */
@@ -188,8 +194,7 @@ const lowerer = record {
      */
     is_for_runs: bool = false,
     /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
-    runtime_names: names.t,
-    runtime_at: [..]function_id = {},
+    runtime_functions: std.map(string, function_id),
     /** The values worked out while the program was built that its functions read. */
     data: [..]linear.data_block = {},
     /** The block of data each constant's value is, at the constant's own place, once it has one. */
@@ -288,8 +293,7 @@ const place_from (var self: lowerer) = (start: int) {
         let name = self.name_of($cast(id))
 
         if (name.len() > 8 and name[0..8] == "runtime.") {
-            self.runtime_names.intern(name)
-            self.runtime_at.push($cast(place))
+            if (not self.runtime_functions.has(name)) self.runtime_functions.set(name, $cast(place))
         }
 
         let home = self.files[self.declarations[id].file]
@@ -309,9 +313,7 @@ const place_from (var self: lowerer) = (start: int) {
 
 /** The function of the runtime that a call of the runtime by `name` reaches, if there is one. */
 const runtime_function (self: lowerer) = (name: string): ?function_id {
-    let found = self.runtime_names.find("runtime." + linear.declared_name(name))?
-
-    some(self.runtime_at[found])
+    self.runtime_functions.get("runtime." + linear.declared_name(name))
 }
 
 /**
@@ -739,8 +741,7 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         members = first.members,
         member_of,
         by_address,
-        asked_owners = {},
-        owners_box = {},
+        owners_box = std.map(type_id, bool).empty(),
         captures = first.captures,
         is_captured,
         variable_of,
@@ -767,13 +768,15 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         blocks = {},
         self_holder = none,
         self_is_address = false,
+        layouts = layout.new(first.types),
+        read_only_holders = {},
         result_type = types.void_type,
         current = 0,
         is_reachable = false,
         loops = {},
         deferred = {},
         body = none,
-        runtime_names = names.t.new(),
+        runtime_functions = std.map(string, function_id).empty(),
         members_seen = first.members.len(),
         captures_seen = first.captures.len()
     }
@@ -1040,10 +1043,10 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: [..]operand
                 } else if (written.mode != none) {
                     self.not_handled(one)
                 } else {
-                    given.push(self.lower(written.value))
+                    given.push(self.argument_value(written.value))
                 }
             },
-            else => given.push(self.lower(one))
+            else => given.push(self.argument_value(one))
         }
     }
 
@@ -1164,15 +1167,7 @@ const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text
  * of, or a value a type declares.
  */
 const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    var text: ?string = none
-
-    for (found in self.named_fields) {
-        if (found.node == id) {
-            text = some(found.name)
-        }
-    }
-
-    let name = text or return self.not_handled(id)
+    let name = self.named_fields.get(id) or return self.not_handled(id)
     let given = self.tree.children(arguments)
 
     let target = match (self.tree.nodes[given[0]]) {
@@ -1209,11 +1204,9 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
 
 /** Lowers the reading the checker took of an expression that parses two ways. */
 const lower_chosen_reading (var self: lowerer) = (id: node_id): operand {
-    for (found in self.chosen) {
-        if (found.node == id) return self.lower(found.branches[0])
-    }
+    let branches = self.chosen.get(id) or return self.not_handled(id)
 
-    self.not_handled(id)
+    self.lower(branches[0])
 }
 
 /**
@@ -1221,15 +1214,7 @@ const lower_chosen_reading (var self: lowerer) = (id: node_id): operand {
  * `const for` as the copy of its body for each item, one after another.
  */
 const lower_compile_time (var self: lowerer) = (id: node_id, inner: node_id): operand {
-    var branches: ?[..]node_id = none
-
-    for (found in self.chosen) {
-        if (found.node == id) {
-            branches = some(found.branches)
-        }
-    }
-
-    let taken = branches or return self.not_handled(id)
+    let taken = self.chosen.get(id) or return self.not_handled(id)
 
     match (self.tree.nodes[inner]) {
         if_expression(parts) => {
@@ -1362,7 +1347,7 @@ const behind (self: lowerer) = (found: type_id): type_id {
  */
 const receiver_value (var self: lowerer) = (target: node_id, changes_self: bool): operand {
     if (not self.is_reference(target)) {
-        return if (changes_self) self.lower_address(target) else self.lower(target)
+        return if (changes_self) self.lower_address(target) else self.argument_value(target)
     }
 
     let handle = self.lower(target)
@@ -1569,6 +1554,7 @@ const begin (var self: lowerer) = (result: type_id) {
     self.body = none
     self.self_holder = none
     self.self_is_address = false
+    self.read_only_holders = {}
     self.result_type = result
     self.start(self.new_block())
 }
@@ -1658,13 +1644,113 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
             is_handled = false
         }
 
-        let taken = if (is_changed) self.store.add(type_kind.pointer(held_type)) else held_type
+        // A value too large for registers is read where the caller has it, as a `var`
+        // parameter is. Nothing changes it there while the call runs: a caller that
+        // passes something the callee could change it through copies it first.
+        let is_address = is_changed or self.is_passed_by_address(held_type)
+        let taken = if (is_address) self.store.add(type_kind.pointer(held_type)) else held_type
+        let holder = self.new_temporary(taken)
 
-        self.temporary_of[found] = some(self.new_temporary(taken))
-        self.by_address[found] = is_changed
+        self.temporary_of[found] = some(holder)
+        self.by_address[found] = is_address
+
+        if (is_address and not is_changed) self.read_only_holders.push(holder)
     }
 
     is_handled
+}
+
+/** Whether a value of a type is too large for registers, and so is passed by its address. */
+const is_passed_by_address (var self: lowerer) = (found: type_id): bool {
+    self.layouts.of(found).size > layout.largest_in_registers
+}
+
+/**
+ * The arguments of a call as the function called takes them: a value too large for
+ * registers by its address. Where the call also passes an address, the function
+ * could change the value through it while reading it, so such a value is copied
+ * first and the copy's address is passed.
+ */
+const passed (var self: lowerer) = (arguments: [..]operand): [..]operand {
+    var passes_address = false
+
+    for (one in arguments) {
+        if (held(found) = one) {
+            if (self.is_address(found) and not self.is_read_only(found)) {
+                passes_address = true
+            }
+        }
+    }
+
+    var taken: [..]operand = {}
+
+    // Only a temporary holds a value that is not a number, a truth or nothing.
+    for (one in arguments) {
+        let found = match (one) {
+            held(place) => place,
+            else => {
+                taken.push(one)
+
+                continue
+            }
+        }
+
+        let held_type = self.temporaries[found]
+
+        if (not self.is_passed_by_address(held_type)) {
+            taken.push(one)
+
+            continue
+        }
+
+        let source = if (passes_address) self.copy_of(one, held_type) else found
+        let target = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+
+        self.add(instruction.address_of({target, source}))
+        taken.push(operand.held(target))
+    }
+
+    taken
+}
+
+/** Whether a temporary holds an address that nothing changes the value at while the function runs. */
+const is_read_only (self: lowerer) = (holder: temporary): bool {
+    for (one in self.read_only_holders) {
+        if (one == holder) return true
+    }
+
+    false
+}
+
+/**
+ * A plain argument: what is written, or, for a parameter or `self` held by an
+ * address that nothing changes the value at, that address, so that the value is
+ * not copied to be passed on.
+ */
+const argument_value (var self: lowerer) = (id: node_id): operand {
+    let holder = match (self.tree.nodes[id]) {
+        name(literal) => match (self.references[id]) {
+            some(found) => self.temporary_of[found],
+            none => none
+        },
+        node.self_value => self.self_holder,
+        else => none
+    }
+
+    if (some(found) = holder) {
+        if (self.is_read_only(found)) return operand.held(found)
+    }
+
+    self.lower(id)
+}
+
+/** A value in a new temporary of its own. */
+const copy_of (var self: lowerer) = (value: operand, held_type: type_id): temporary {
+    let target = self.new_temporary(held_type)
+
+    self.add(instruction.copy({target, source = value}))
+
+    target
 }
 
 /** A value in a new cell of its own, which outlives the function that made it. */
@@ -1796,6 +1882,7 @@ const lower_inner_function (var self: lowerer) = (
     let outer_body = self.body
     let outer_self = self.self_holder
     let outer_self_is_address = self.self_is_address
+    let outer_read_only = self.read_only_holders
     let outer_result = self.result_type
     let outer_current = self.current
     let outer_is_reachable = self.is_reachable
@@ -1836,12 +1923,15 @@ const lower_inner_function (var self: lowerer) = (
             let shape = self.members[place]
 
             if (shape.takes_self) {
-                let held_type =
-                    if (shape.changes_self) self.store.add(type_kind.pointer(shape.owner))
-                    else shape.owner
+                let is_address = shape.changes_self or self.is_passed_by_address(shape.owner)
+                let held_type = if (is_address) self.store.add(type_kind.pointer(shape.owner)) else shape.owner
 
-                self.self_holder = some(self.new_temporary(held_type))
-                self.self_is_address = shape.changes_self
+                let holder = self.new_temporary(held_type)
+
+                self.self_holder = some(holder)
+                self.self_is_address = is_address
+
+                if (is_address and not shape.changes_self) self.read_only_holders.push(holder)
                 parameter_count = parameter_count + 1
             }
         }
@@ -1898,6 +1988,7 @@ const lower_inner_function (var self: lowerer) = (
     self.body = outer_body
     self.self_holder = outer_self
     self.self_is_address = outer_self_is_address
+    self.read_only_holders = outer_read_only
     self.result_type = outer_result
     self.current = outer_current
     self.is_reachable = outer_is_reachable
@@ -1948,12 +2039,15 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
         let own = self.members[place]
 
         if (own.takes_self) {
-            let held_type =
-                if (own.changes_self) self.store.add(type_kind.pointer(own.owner))
-                else own.owner
+            let is_address = own.changes_self or self.is_passed_by_address(own.owner)
+            let held_type = if (is_address) self.store.add(type_kind.pointer(own.owner)) else own.owner
 
-            self.self_holder = some(self.new_temporary(held_type))
-            self.self_is_address = own.changes_self
+            let holder = self.new_temporary(held_type)
+
+            self.self_holder = some(holder)
+            self.self_is_address = is_address
+
+            if (is_address and not own.changes_self) self.read_only_holders.push(holder)
             parameter_count = 1
         }
     }
@@ -2392,9 +2486,7 @@ const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, own
  * the file it is written in and the folder compile-time code may read below.
  */
 const lower_file_read (var self: lowerer) = (id: node_id, text: string, arguments: node_range): operand {
-    for (found in self.worked_out) {
-        if (found.node == id) return self.value_operand(id, found.value)
-    }
+    if (some(found) = self.worked_out.get(id)) return self.value_operand(id, found)
 
     if (not self.is_for_runs) return self.not_handled(id)
 
@@ -2912,13 +3004,7 @@ const take_payload (var self: lowerer) = (subject: operand, owner: type_id, plac
  * so that asking about them again costs nothing.
  */
 const is_boxed (var self: lowerer) = (owner: type_id, part: type_id): bool {
-    var known: ?bool = none
-
-    for (place in 0..self.asked_owners.len()) {
-        if (self.asked_owners[place] == owner) {
-            known = some(self.owners_box[place])
-        }
-    }
+    var known = self.owners_box.get(owner)
 
     var layouts = layout.new(self.store)
 
@@ -2942,8 +3028,7 @@ const is_boxed (var self: lowerer) = (owner: type_id, part: type_id): bool {
             }
         }
 
-        self.asked_owners.push(owner)
-        self.owners_box.push(any)
+        self.owners_box.set(owner, any)
         known = some(any)
     }
 
@@ -3841,25 +3926,31 @@ const lower_method_value (var self: lowerer) = (
     var temporaries: [..]type_id = {}
     var arguments: [..]operand = {}
 
+    // What is too large for registers comes by its address, and is passed on so.
     for (one in self.store.parameters_of(shape.parameters)) {
-        temporaries.push(one)
+        temporaries.push(if (self.is_passed_by_address(one)) self.store.add(type_kind.pointer(one)) else one)
     }
 
     let count: u32 = $cast(temporaries.len())
     let cell: temporary = count
     let receiver: temporary = count + 1
 
+    // The cell holds the address of the value, which nothing changes, so a value
+    // too large for registers is passed as the cell, with no copy.
+    let passes_cell = self.is_passed_by_address(own.owner)
+
     temporaries.push(cell_type)
     temporaries.push(own.owner)
-    arguments.push(operand.held(receiver))
+    arguments.push(operand.held(if (passes_cell) cell else receiver))
 
     for (place in 0..count) {
         arguments.push(operand.held(place))
     }
 
-    var steps: [..]instruction = {
-        instruction.environment(cell),
-        instruction.load({target = receiver, source = operand.held(cell)})
+    var steps: [..]instruction = {instruction.environment(cell)}
+
+    if (not passes_cell) {
+        steps.push(instruction.load({target = receiver, source = operand.held(cell)}))
     }
 
     if (self.gives_value(shape.result)) {
@@ -4702,6 +4793,8 @@ const lower_call (var self: lowerer) = (
 
     self.lower_arguments(id, var given)
 
+    given = self.passed(given)
+
     let own = self.found_types[id]
 
     if (not self.gives_value(own)) {
@@ -5056,6 +5149,8 @@ const lower_value_call (var self: lowerer) = (
     var given: [..]operand = {}
 
     self.lower_arguments(id, var given)
+
+    given = self.passed(given)
 
     let own = self.found_types[id]
 
@@ -6006,6 +6101,63 @@ test "a method takes the value it is called on, or its address when it changes i
             "    call point.shift(t2, 3)\n" +
             "    t3 = call point.sum(t1)\n" +
             "    return t3"
+    )?
+}
+
+test "a value too large for registers is passed by its address, and copied only for a call that may change it" {
+    let source =
+        |"
+        | const big = record \{a: int, b: int, c: int\}
+        |
+        | const total (self: big) = (): int \{
+        |     self.a + self.c
+        | \}
+        |
+        | const swap_ends = (var into: big, from: big) \{
+        |     into.a = from.c
+        | \}
+        |
+        | const f = (): int \{
+        |     var made = big \{a = 1, b = 2, c = 3\}
+        |
+        |     swap_ends(var made, made)
+        |
+        |     made.total()
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function big.total(t0: raw.ptr(big)): int\n" +
+            "block0:\n" +
+            "    t2 = field_address t0, a\n" +
+            "    t1 = load t2\n" +
+            "    t4 = field_address t0, c\n" +
+            "    t3 = load t4\n" +
+            "    t5 = add checked t1, t3\n" +
+            "    return t5\n" +
+            "\n" +
+            "function swap_ends(t0: raw.ptr(big), t1: raw.ptr(big)): void\n" +
+            "block0:\n" +
+            "    t3 = field_address t1, c\n" +
+            "    t2 = load t3\n" +
+            "    t4 = field_address t0, a\n" +
+            "    store t4, t2\n" +
+            "    return\n" +
+            "\n" +
+            "function f(): int\n" +
+            "block0:\n" +
+            "    set_field t0, a, 1\n" +
+            "    set_field t0, b, 2\n" +
+            "    set_field t0, c, 3\n" +
+            "    t1 = copy t0\n" +
+            "    t2 = address_of t1\n" +
+            "    t3 = copy t1\n" +
+            "    t4 = address_of t3\n" +
+            "    call swap_ends(t2, t4)\n" +
+            "    t5 = address_of t1\n" +
+            "    t6 = call big.total(t5)\n" +
+            "    return t6"
     )?
 }
 

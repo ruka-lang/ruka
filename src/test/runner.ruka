@@ -78,8 +78,7 @@ private writer = record {
     number: temporary,
     answer: temporary,
     /** The temporary a test's result goes in, for each type of result met so far. */
-    result_types: [..]type_id,
-    result_holders: [..]temporary
+    result_holders: std.map(type_id, temporary)
 }
 
 /** A new temporary of a type. */
@@ -119,14 +118,11 @@ const print_line (var self: writer) = (text: string) {
 
 /** The temporary the result of a test goes in, which tests of one result type share. */
 const holder_of (var self: writer) = (result: type_id): temporary {
-    for (place in 0..self.result_types.len()) {
-        if (self.result_types[place] == result) return self.result_holders[place]
-    }
+    if (some(found) = self.result_holders.get(result)) return found
 
     let made = self.new_temporary(result)
 
-    self.result_types.push(result)
-    self.result_holders.push(made)
+    self.result_holders.set(result, made)
 
     made
 }
@@ -335,8 +331,7 @@ const with_runner = (
         box = 0,
         number = 0,
         answer = 0,
-        result_types = {},
-        result_holders = {}
+        result_holders = std.map(type_id, temporary).empty()
     }
 
     made.run = made.new_temporary(made.store.add(type_kind.pointer(types.uint_type)))

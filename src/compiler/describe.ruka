@@ -48,10 +48,10 @@ const type_kind = types.kind
 /** How many digits say where an entry is. */
 const place_digits = 6
 
-/** The entries written so far, and the type each one describes. */
+/** The entries written so far, and the number of the entry of each type described. */
 private describer = record {
     entries: [..]string,
-    described: [..]type_id,
+    described: std.map(type_id, u64),
     /** The first type met that cannot be described yet. */
     problem: ?type_id
 }
@@ -74,15 +74,13 @@ private place_of = (value: int): string {
 
 /** The number of the entry that describes a type, which is written if it is new. */
 const entry_of (var self: describer) = (var layouts: layout.t, found: type_id): u64 {
-    for (place in 0..self.described.len()) {
-        if (self.described[place] == found) return $cast(place)
-    }
+    if (some(place) = self.described.get(found)) return place
 
     // The entry has its number before it is written, so that a type that holds
     // itself can name its own entry.
     let place = self.entries.len()
 
-    self.described.push(found)
+    self.described.set(found, $cast(place))
     self.entries.push("")
     self.entries[place] = self.write(var layouts, found)
 
@@ -191,7 +189,7 @@ const cannot (var self: describer) = (found: type_id): string {
  * because it holds its owner.
  */
 const of = (var layouts: layout.t, root: type_id): string!type_id {
-    var state: describer = {entries = {}, described = {}, problem = none}
+    var state: describer = {entries = {}, described = std.map(type_id, u64).empty(), problem = none}
 
     state.entry_of(var layouts, root)
 

@@ -166,16 +166,14 @@ const variant_definition = record {
 }
 
 /**
- * The types seen so far. A type is found again through `keys`, which holds for each
- * type a short text that no other type has.
+ * The types seen so far. A type is found again through `keys`, by a short text that
+ * no other type has.
  */
 const t = record {
     kinds: [..]kind,
     /** The types of the kinds that hold a run of them. */
     lists: [..]type_id,
-    keys: names.t,
-    /** The type of each key, at the key's own place. */
-    by_key: [..]type_id,
+    keys: std.map(string, type_id),
     /** The names of the program: of its declarations, fields and tags. */
     names: names.t,
     records: [..]record_definition,
@@ -199,8 +197,7 @@ const new (t) = (): t {
     var table: t = {
         kinds = {},
         lists = {},
-        keys = names.t.new(),
-        by_key = {},
+        keys = std.map(string, type_id).empty(),
         names = names.t.new(),
         records = {},
         variants = {}
@@ -276,14 +273,12 @@ const add (var self: t) = (made: kind): type_id {
 
 /** The id of the type with this key, which is added as `made` if it is new. */
 const add_with_key (var self: t) = (text: string, made: kind): type_id {
-    let key = self.keys.intern(text)
-
-    if (key < self.by_key.len()) return self.by_key[key]
+    if (some(known) = self.keys.get(text)) return known
 
     self.kinds.push(made)
 
     let id: type_id = $cast(self.kinds.len() - 1)
-    self.by_key.push(id)
+    self.keys.set(text, id)
 
     id
 }
@@ -364,7 +359,7 @@ const built_record (var self: t) = (name: ?name_id, fields: [..]field): type_id 
         key = key + "{found.name}:{found.field_type},"
     }
 
-    if (some(known) = self.keys.find(key)) return self.by_key[known]
+    if (some(known) = self.keys.get(key)) return known
 
     self.records.push({name, fields})
 
@@ -412,7 +407,7 @@ const built_variant (var self: t) = (name: ?name_id, tags: [..]tag, backing: ?ty
         key = key + "as {stored}"
     }
 
-    if (some(known) = self.keys.find(key)) return self.by_key[known]
+    if (some(known) = self.keys.get(key)) return known
 
     self.variants.push({name, tags, backing})
 
