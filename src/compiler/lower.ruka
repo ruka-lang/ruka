@@ -987,6 +987,7 @@ const is_simple (self: lowerer) = (found: type_id): bool {
         variant_of(place) => true,
         option(inner) => true,
         result(parts) => true,
+        range_of(element) => true,
         type_kind.text => true,
         dynamic_array(element) => true,
         fixed_array(parts) => true,
@@ -2220,6 +2221,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
             parts.body
         ),
         data_literal(parts) => self.lower_literal(id, parts.items),
+        range_expression(parts) => self.lower_range(id, parts.from, parts.to, parts.is_inclusive),
         match_expression(parts) => self.lower_match(id, parts.subject, parts.arms),
         propagate(inner) => self.lower_propagate(inner, true),
         unwrap(inner) => self.lower_propagate(inner, false),
@@ -2616,6 +2618,33 @@ const lower_error (var self: lowerer) = (id: node_id, arguments: node_range): op
     operand.nothing
 }
 
+/** Lowers a range that is kept: each end made as wide as the wider one, and whether the last is in it. */
+const lower_range (var self: lowerer) = (
+    id: node_id,
+    from: ?node_id,
+    to: ?node_id,
+    is_inclusive: bool
+): operand {
+    let first = from or return self.not_handled(id)
+    let last = to or return self.not_handled(id)
+    let owner = self.found_types[id]
+
+    let element = match (self.store.kind_of(owner)) {
+        range_of(found) => found,
+        else => return self.not_handled(id)
+    }
+
+    let start = self.fit(first, self.lower(first), self.node_types[first], element)
+    let end = self.fit(last, self.lower(last), self.node_types[last], element)
+    let target = self.new_temporary(owner)
+
+    self.write_field(target, owner, 0, start)
+    self.write_field(target, owner, 1, end)
+    self.write_field(target, owner, 2, operand.truth(is_inclusive))
+
+    operand.held(target)
+}
+
 /**
  * Lowers a `for` loop. Over a range it counts from one end to the other; over an
  * array it counts through the places and reads each item. An item the pattern
@@ -2635,9 +2664,13 @@ const lower_for (var self: lowerer) = (
     var counted = types.int_type
     var start = operand.whole({magnitude = 0, is_negative = false})
     var limit = operand.nothing
-    var is_inclusive = false
     var source = operand.nothing
     var element: ?type_id = none
+
+    // Whether the limit is one of the numbers, where that is known here, and where
+    // a range that was kept says it.
+    var is_inclusive = false
+    var says_inclusive: ?temporary = none
 
     match (self.tree.nodes[iterable]) {
         range_expression(parts) => {
@@ -2658,15 +2691,30 @@ const lower_for (var self: lowerer) = (
 
             is_inclusive = parts.is_inclusive
         },
-        else => {
-            element = match (self.store.kind_of(iterable_type)) {
-                type_kind.text => return self.not_handled(iterable),
-                else => self.element_of(iterable_type)
+        else => match (self.store.kind_of(iterable_type)) {
+            range_of(found) => {
+                let kept = self.lower(iterable)
+                let first = self.new_temporary(found)
+                let last = self.new_temporary(found)
+                let flag = self.new_temporary(types.bool_type)
+
+                self.read_field(first, kept, iterable_type, 0)
+                self.read_field(last, kept, iterable_type, 1)
+                self.read_field(flag, kept, iterable_type, 2)
+
+                counted = found
+                start = operand.held(first)
+                limit = operand.held(last)
+                says_inclusive = some(flag)
+            },
+            type_kind.text => return self.not_handled(iterable),
+            else => {
+                element = self.element_of(iterable_type)
+
+                if (element == none) return self.not_handled(iterable)
+
+                source = self.lower(iterable)
             }
-
-            if (element == none) return self.not_handled(iterable)
-
-            source = self.lower(iterable)
         }
     }
 
@@ -2697,11 +2745,35 @@ const lower_for (var self: lowerer) = (
         right = limit
     }))
 
+    // A kept range that is not under its limit may still be at one that is in it.
+    var past = end
+
+    if (some(flag) = says_inclusive) {
+        past = self.new_block()
+    }
+
     self.leave(instruction.branch({
         condition = operand.held(goes_on),
         then = body_block,
-        otherwise = end
+        otherwise = past
     }))
+
+    if (some(flag) = says_inclusive) {
+        let at_limit_block = self.new_block()
+
+        self.start(past)
+        self.leave(instruction.branch({
+            condition = operand.held(flag),
+            then = at_limit_block,
+            otherwise = end
+        }))
+        self.start(at_limit_block)
+        self.leave(instruction.branch({
+            condition = self.is_at(counter, limit),
+            then = body_block,
+            otherwise = end
+        }))
+    }
 
     self.start(body_block)
 
@@ -2729,6 +2801,18 @@ const lower_for (var self: lowerer) = (
     self.leave(instruction.jump(step_block))
     self.start(step_block)
 
+    // The limit may be the largest number of its type, with none after it to count to.
+    if (is_inclusive or says_inclusive != none) {
+        let count_block = self.new_block()
+
+        self.leave(instruction.branch({
+            condition = self.is_at(counter, limit),
+            then = end,
+            otherwise = count_block
+        }))
+        self.start(count_block)
+    }
+
     self.add(instruction.binary({
         target = counter,
         operation = binary_operation.add,
@@ -2741,6 +2825,21 @@ const lower_for (var self: lowerer) = (
     self.start(end)
 
     operand.nothing
+}
+
+/** Whether a loop's counter is at its limit. */
+const is_at (var self: lowerer) = (counter: temporary, limit: operand): operand {
+    let is_equal = self.new_temporary(types.bool_type)
+
+    self.add(instruction.binary({
+        target = is_equal,
+        operation = binary_operation.equal,
+        mode = overflow.checked,
+        left = operand.held(counter),
+        right = limit
+    }))
+
+    operand.held(is_equal)
 }
 
 /** A character that was written, which is the number of its code point. */
@@ -4558,10 +4657,19 @@ const lower_binary (var self: lowerer) = (
     let left_type = self.node_types[left]
     let right_type = self.node_types[right]
 
-    // A value compared with a tag that holds nothing is a test of its tag.
     if (kind == token_kind.equal_equal or kind == token_kind.bang_equal) {
         let is_equal = kind == token_kind.equal_equal
 
+        // Whether two types are the same is known as the program is built.
+        match (self.store.kind_of(left_type)) {
+            meta(first) => match (self.store.kind_of(right_type)) {
+                meta(second) => return operand.truth((first == second) == is_equal),
+                else => {}
+            },
+            else => {}
+        }
+
+        // A value compared with a tag that holds nothing is a test of its tag.
         if (some(place) = self.written_tag(right, left_type)) {
             return self.has_tag(self.lower(left), place, is_equal)
         }
@@ -6831,11 +6939,11 @@ test "a for loop counts through a range or through the places of an array" {
             "    t5 = equal t4, 5\n" +
             "    branch t5, block5, block6\n" +
             "block3:\n" +
-            "    t2 = add checked t2, 1\n" +
-            "    jump block1\n" +
+            "    t7 = equal t2, 10\n" +
+            "    branch t7, block4, block7\n" +
             "block4:\n" +
-            "    t7 = constant 0\n" +
-            "    jump block7\n" +
+            "    t8 = constant 0\n" +
+            "    jump block8\n" +
             "block5:\n" +
             "    jump block3\n" +
             "block6:\n" +
@@ -6843,26 +6951,29 @@ test "a for loop counts through a range or through the places of an array" {
             "    t1 = copy t6\n" +
             "    jump block3\n" +
             "block7:\n" +
-            "    t8 = length t0\n" +
-            "    t9 = less t7, t8\n" +
-            "    branch t9, block8, block10\n" +
+            "    t2 = add checked t2, 1\n" +
+            "    jump block1\n" +
             "block8:\n" +
-            "    t10 = item_address t0, t7\n" +
-            "    t11 = load t10\n" +
-            "    t12 = tag t11\n" +
-            "    t13 = equal t12, 1\n" +
-            "    branch t13, block11, block9\n" +
+            "    t9 = length t0\n" +
+            "    t10 = less t8, t9\n" +
+            "    branch t10, block9, block11\n" +
             "block9:\n" +
-            "    t7 = add checked t7, 1\n" +
-            "    jump block7\n" +
+            "    t11 = item_address t0, t8\n" +
+            "    t12 = load t11\n" +
+            "    t13 = tag t12\n" +
+            "    t14 = equal t13, 1\n" +
+            "    branch t14, block12, block10\n" +
             "block10:\n" +
-            "    return t1\n" +
+            "    t8 = add checked t8, 1\n" +
+            "    jump block8\n" +
             "block11:\n" +
-            "    t14 = payload t11, some\n" +
-            "    t15 = copy t14\n" +
-            "    t16 = add checked t1, t15\n" +
-            "    t1 = copy t16\n" +
-            "    jump block9"
+            "    return t1\n" +
+            "block12:\n" +
+            "    t15 = payload t12, some\n" +
+            "    t16 = copy t15\n" +
+            "    t17 = add checked t1, t16\n" +
+            "    t1 = copy t17\n" +
+            "    jump block10"
     )?
 }
 

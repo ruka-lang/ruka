@@ -596,6 +596,20 @@ const show = (
         return
     }
 
+    // A range is shown as it is written. Its first end is where the range is.
+    if (kind == 'g') {
+        let held = number_at(description, place)
+        let last = number_at(description, held.next)
+        let inclusive = number_at(description, last.next)
+        let is_inclusive = unsigned_at(value.offset(inclusive.value), 1) == 1
+
+        show(out, description, held.value, value, true)
+        append(out, if (is_inclusive) "..=" else "..")
+        show(out, description, held.value, value.offset(last.value), true)
+
+        return
+    }
+
     if (kind == 'e') {
         let tag_size = number_at(description, place)
         let payload = number_at(description, tag_size.next)
@@ -788,6 +802,18 @@ const same = (
         }
 
         return true
+    }
+
+    if (kind == 'g') {
+        let held = number_at(description, place)
+        let last = number_at(description, held.next)
+        let inclusive = number_at(description, last.next)
+        let one = unsigned_at(first.offset(inclusive.value), 1)
+        let other = unsigned_at(second.offset(inclusive.value), 1)
+
+        if (one != other or not same(description, held.value, first, second)) return false
+
+        return same(description, held.value, first.offset(last.value), second.offset(last.value))
     }
 
     if (kind == 'e') {

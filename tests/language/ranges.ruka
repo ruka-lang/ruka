@@ -1,0 +1,125 @@
+/*!
+ * Ranges as values: kept in a name, passed, given back, compared and shown.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+
+const months = 1..=12
+
+const window = record {
+    title: string,
+    lines: [..]int
+}
+
+const total = (const t: type, steps: [..]t): int {
+    var sum = 0
+
+    for (step in steps) {
+        sum = sum + $cast(int, step)
+    }
+
+    sum
+}
+
+const around = (middle: int): [..]int {
+    middle - 1..=middle + 1
+}
+
+test "a range is kept in a name and looped over" {
+    let open = 1..4
+    let closed = 1..=4
+
+    std.check.equal(total(open), 6)?
+    std.check.equal(total(closed), 10)?
+    std.check.equal(total(around(5)), 15)?
+}
+
+test "a range in a var can be given another" {
+    var steps = 0..2
+
+    steps = 5..=6
+
+    std.check.equal(total(steps), 11)?
+}
+
+test "a range that holds nothing is not looped over" {
+    let empty = 4..4
+    let backward = 4..=1
+
+    std.check.equal(total(empty), 0)?
+    std.check.equal(total(backward), 0)?
+}
+
+test "the ends of a range are worked out once" {
+    var last = 3
+    let steps = 0..last
+
+    last = 10
+
+    std.check.equal(total(steps), 3)?
+}
+
+test "a range that ends at the largest value of its type stops there" {
+    let last: u8 = 255
+    let kept = 253..=last
+    var written = 0
+
+    for (step in 253..=last) {
+        written = written + $cast(int, step)
+    }
+
+    std.check.equal(written, 762)?
+    std.check.equal(total(kept), 762)?
+}
+
+test "the ends of a range may be of two widths" {
+    let first: u8 = 254
+    let last: u16 = 257
+    let steps = first..last
+
+    std.check.equal(total(steps), 765)?
+    std.check.equal("{$type_of(steps)}", "[..]u16")?
+}
+
+test "continue and break work in a loop over a kept range" {
+    let steps = 0..=9
+    var sum = 0
+
+    for (step in steps) {
+        if (step % 2 == 0) continue
+        if (step > 6) break
+
+        sum = sum + step
+    }
+
+    std.check.equal(sum, 9)?
+}
+
+test "a range is held by a constant, a record, an array and an option" {
+    let held = window {title = "top", lines = 2..5}
+    let several: [][..]int = {0..2, 3..=4}
+    let maybe: ?[..]int = 1..3
+
+    std.check.equal(total(months), 78)?
+    std.check.equal(total(held.lines), 9)?
+    std.check.equal(total(several[1]), 7)?
+    std.check.equal(total(maybe or 0..0), 3)?
+}
+
+test "two ranges are equal when they are written the same" {
+    let steps = 1..4
+
+    std.check.equal(steps == 1..4, true)?
+    std.check.equal(steps == 1..5, false)?
+    std.check.equal(steps == 1..=4, false)?
+}
+
+test "a range is shown as it is written" {
+    let held = window {title = "top", lines = 2..5}
+
+    std.check.equal("{1..4} {-1..=4}", "1..4 -1..=4")?
+    std.check.equal("{held}", "window \{title = \"top\", lines = 2..5\}")?
+}

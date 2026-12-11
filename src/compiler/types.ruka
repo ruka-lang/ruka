@@ -175,6 +175,13 @@ const variant_definition = record {
     backing: ?type_id
 }
 
+/** The names of the parts of a range, which only the compiler reads. */
+const range_names = record {
+    first: name_id,
+    last: name_id,
+    is_inclusive: name_id
+}
+
 /**
  * The types seen so far. A type is found again through `keys`, by a short text that
  * no other type has.
@@ -186,6 +193,8 @@ const t = record {
     keys: std.map(string, type_id),
     /** The names of the program: of its declarations, fields and tags. */
     names: names.t,
+    /** The names the parts of a range are kept under. */
+    range_parts: range_names,
     records: []record_definition,
     variants: []variant_definition
 }
@@ -204,11 +213,20 @@ const type_type: type_id = 9
 
 /** A table that holds the types every table starts with. */
 const new (t) = (): t {
+    var known = names.t.new()
+
+    let range_parts: range_names = {
+        first = known.intern("first"),
+        last = known.intern("last"),
+        is_inclusive = known.intern("is_inclusive")
+    }
+
     var table: t = {
         kinds = {},
         lists = {},
         keys = std.map(string, type_id).empty(),
-        names = names.t.new(),
+        names = known,
+        range_parts,
         records = {},
         variants = {}
     }
@@ -423,12 +441,24 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
     self.add_with_key(key, kind.variant_of($cast(self.variants.len() - 1)))
 }
 
-/** The fields of a record, or none for any other type. */
+/**
+ * The fields of a record, or none for any other type. A range is kept as a record
+ * is: its first end, its last end, and whether the last is in it.
+ */
 const fields_of (self: t) = (id: type_id): []field {
     let nothing: []field = {}
 
     match (self.kinds[id]) {
         record_of(place) => self.records[place].fields,
+        range_of(element) => {
+            let names = self.range_parts
+
+            {
+                {name = names.first, field_type = element, is_private = true, initial = none, home = 0},
+                {name = names.last, field_type = element, is_private = true, initial = none, home = 0},
+                {name = names.is_inclusive, field_type = bool_type, is_private = true, initial = none, home = 0}
+            }
+        },
         else => nothing
     }
 }
@@ -468,6 +498,7 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
             },
             dynamic_array(element) or view(element) => waiting.push(element),
             fixed_array(parts) => waiting.push(parts.element),
+            range_of(element) => waiting.push(element),
             function(parts) => {
                 for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
 
@@ -486,8 +517,13 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
     false
 }
 
-/** The field of a record with this name. */
+/** The field of a record with this name. The parts of a range are not fields. */
 const find_field (self: t) = (id: type_id, name: name_id): ?field {
+    match (self.kinds[id]) {
+        range_of(element) => return none,
+        else => {}
+    }
+
     for (found in self.fields_of(id)) {
         if (found.name == name) return some(found)
     }
