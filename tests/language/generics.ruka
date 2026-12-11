@@ -85,6 +85,18 @@ test "a const argument may be left out when the other arguments decide it" {
     std.check.equal(pair_first("left", "right"), "left")?
 }
 
+test "an argument given where a left-out const argument decided a view becomes a view" {
+    let names: [..]string = {"a", "b"}
+    let view: [&]string = names
+
+    std.check.equal(both_equal(view, {"a", "b"}), true)?
+    std.check.equal(both_equal(view, {"a"}), false)?
+}
+
+const both_equal = (const t: type, first: t, second: t): bool {
+    first == second
+}
+
 test "a const argument may be left out when where the result goes decides it" {
     var items: [..]i32 = empty()
 
@@ -150,4 +162,31 @@ test "a name read after a call where a type is written is a type the call's type
 
     std.check.equal(first, 250)?
     std.check.equal(held, -300)?
+}
+
+const labeller = record {
+    prefix: string
+}
+
+/** The value after the prefix, of whatever type it is. */
+const label (self: labeller) = (const t: type, value: t): string {
+    "{self.prefix}{value}"
+}
+
+/** Adds the value's text to the prefix. */
+const extend (var self: labeller) = (const t: type, value: t) {
+    self.prefix = self.prefix + "{value}"
+}
+
+test "a method with a const parameter is called on a value, with its const argument given or left out" {
+    var made = labeller {prefix = "n="}
+
+    std.check.equal(made.label(4), "n=4")?
+    std.check.equal(made.label(u8, 200), "n=200")?
+    std.check.equal(made.label("text"), "n=text")?
+
+    made.extend(1)
+    made.extend(true)
+
+    std.check.equal(made.prefix, "n=1true")?
 }

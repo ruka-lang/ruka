@@ -1,0 +1,80 @@
+/*!
+ * Language tests for `$caller()`: the place the function it is written in was
+ * called from.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-10
+ */
+
+const std = $import("std")
+
+/** Where this function was called from. */
+const called_from = (): record { file: string, line: u32 } {
+    $caller()
+}
+
+/** Where `called_from` was called from, when this function calls it. */
+const relayed = (): record { file: string, line: u32 } {
+    called_from()
+}
+
+/** Where a function with a `const` parameter was called from. */
+const generic_called_from = (const t: type, value: t): record { file: string, line: u32 } {
+    $caller()
+}
+
+const counter = record {
+    count: int
+}
+
+/** Where this method was called from. */
+const where_called (self: counter) = (): record { file: string, line: u32 } {
+    $caller()
+}
+
+/** Where this function was called from, worked out when the program is built. */
+const built_place = called_from()
+
+test "$caller gives the place a function was called from" {
+    let here = $location()
+    let found = called_from()
+    let again = called_from()
+
+    std.check.equal(found.file, "tests/language/caller.ruka")?
+    std.check.equal(found.line, here.line + 1)?
+    std.check.equal(again.line, here.line + 2)?
+}
+
+test "$caller gives the place a method or a function with a const parameter was called from" {
+    let here = $location()
+    let one = counter {count = 0}
+    let by_method = one.where_called()
+    let by_generic = generic_called_from(4)
+
+    std.check.equal(by_method.line, here.line + 2)?
+    std.check.equal(by_generic.line, here.line + 3)?
+}
+
+test "$caller is not passed on to a function called inside one that uses it" {
+    let found = relayed()
+
+    std.check.equal(found.line, 18)?
+}
+
+test "$caller gives the place a function became a value, when it is called through the value" {
+    let here = $location()
+    let as_value = called_from
+
+    std.check.equal(as_value().line, here.line + 1)?
+}
+
+test "$caller in a function written in another gives the place it is written" {
+    let here = $location()
+    let written = () { $caller() }
+
+    std.check.equal(written().line, here.line + 1)?
+}
+
+test "$caller gives the place a function was called from when the program is built" {
+    std.check.equal(built_place.line, 36)?
+}

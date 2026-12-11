@@ -6,7 +6,57 @@
  * Created: 2026-12-07
  */
 
-const host = $import("host.ruka")
+/**
+ * `ok` when `found` equals `expected`, and otherwise an error that shows both, and
+ * on its second line where the check is.
+ */
+const equal = (const t: type, found: t, expected: t): void!string {
+    if (found == expected) return ok(void)
 
-/** `ok` when `actual` equals `expected`, and otherwise an error that shows both. */
-const equal = host.check_equal
+    let place = $caller()
+
+    err("expected {shown(expected)}, found {shown(found)}\n{place.file}:{place.line}")
+}
+
+/** A value as it is written inside another: a string or a rune in its quotes. */
+private shown = (const t: type, value: t): string {
+    const if (t == string) {
+        return "\"{value}\""
+    }
+
+    const if (t == rune) {
+        return "'{value}'"
+    }
+
+    "{value}"
+}
+
+/** What a check said: its message when it failed, or `ok` when it passed. */
+private said = (outcome: void!string): string {
+    match (outcome) {
+        ok => "ok",
+        err(message) => message
+    }
+}
+
+test "equal passes for equal values, of any type" {
+    let names: [..]string = {"a", "b"}
+
+    equal(said(equal(4, 4)), "ok")?
+    equal(said(equal("text", "text")), "ok")?
+    equal(said(equal(names, {"a", "b"})), "ok")?
+    equal(said(equal(some('x'), some('x'))), "ok")?
+}
+
+test "equal says what was expected, what was found, and where the check is" {
+    let here = $location()
+    let numbers = said(equal(1, 2))
+    let texts = said(equal("found", "wanted"))
+    let runes = said(equal('a', 'b'))
+    let options = said(equal(some(1), none))
+
+    equal(numbers, "expected 2, found 1\n{here.file}:{here.line + 1}")?
+    equal(texts, "expected \"wanted\", found \"found\"\n{here.file}:{here.line + 2}")?
+    equal(runes, "expected 'b', found 'a'\n{here.file}:{here.line + 3}")?
+    equal(options, "expected none, found some(1)\n{here.file}:{here.line + 4}")?
+}

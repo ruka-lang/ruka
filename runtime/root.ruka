@@ -935,23 +935,6 @@ const main_failed = (box: raw.ptr(uint)): never {
     system_exit(panic_code)
 }
 
-/** What a box holds, as it is shown inside an array or a record: a string in quotes. */
-const text_inside_of = (box: raw.ptr(uint)): string {
-    let description: raw.ptr(u8) = raw.from_address(box.value)
-    let out = new_builder()
-
-    show(out, description, 0, box.offset(1).cast(raw.ptr(u8)), true)
-
-    built(out)
-}
-
-/** Whether a box holds a string. */
-const holds_text = (box: raw.ptr(uint)): bool {
-    let description: raw.ptr(u8) = raw.from_address(box.value)
-
-    description.offset(entry_place(description, 0)).value == 't'
-}
-
 /** Prints what a box holds to standard output, as `$print` does. */
 const print = (box: raw.ptr(uint)) {
     write_to(standard_output, text_of(box))
@@ -1387,29 +1370,6 @@ const reason_of = (code: i32): string {
     if (code == is_a_folder) return "is_directory"
 
     text_from_c(system_error_text(code))
-}
-/**
- * `host.check_equal`, behind `std.check.equal`: `ok` when the two values are equal,
- * and otherwise an error that says what was expected, what was found, and on its
- * second line where the check is. The two are of one type, and two values of one
- * type are equal when they are shown the same, so that is what is compared.
- */
-const host_check_equal = (
-    actual: raw.ptr(uint),
-    expected: raw.ptr(uint),
-    place: string
-): void!string {
-    // Most checks compare two strings, which need not be shown to be compared.
-    if (holds_text(actual) and holds_text(expected)) {
-        if (string_equal(text_of(actual), text_of(expected))) return ok(void)
-    }
-
-    let found = text_inside_of(actual)
-    let wanted = text_inside_of(expected)
-
-    if (string_equal(found, wanted)) return ok(void)
-
-    err("expected " + wanted + ", found " + found + "\n" + place)
 }
 
 /** The clock that counts the time a program has run, in billionths of a second. */

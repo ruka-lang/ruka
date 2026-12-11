@@ -274,6 +274,8 @@ const t = record {
     members: [..]member,
     /** What the functions of every file checked with this one captured. */
     captures: [..]capture,
+    /** The functions of every file whose bodies use `$caller()`, by the node of each. */
+    caller_users: std.set(node_place),
     /** What each `const if` and `const for` of the file was worked out to. */
     chosen: std.map(node_id, [..]node_id) = std.map(node_id, [..]node_id).empty(),
     /** The name each `$field` of the file reads, by its node. */
@@ -328,6 +330,8 @@ const checker = record {
     captures: [..]capture,
     /** The same captures, to tell quickly whether one is noted already. */
     noted_captures: std.set(capture),
+    /** The functions whose bodies use `$caller()`, by the node of each, in every file. */
+    caller_users: std.set(node_place),
     /** The functions around the place being checked, innermost last. */
     enclosures: [..]enclosure,
     /** The declarations at the top of the file, which every function can see. */
@@ -367,6 +371,8 @@ const checker = record {
     compile_time_loop_at: int = -1,
     /** How many branches of a `const if`, or bodies of a `const for`, are being checked. */
     kept_depth: int = 0,
+    /** The callee of the call being checked, where a method with a `const` parameter may be named. */
+    called: ?node_id = none,
     /** The functions with a `const` parameter declared in functions, with what they see, by declaration. */
     local_generics: std.map(declaration_id, local_generic),
     /** The members declared in functions before their turn, with the others beside them, by node. */
@@ -555,6 +561,7 @@ const new_checker = (files: [&]load.source_file): checker {
         declarations = {},
         captures = {},
         noted_captures = std.set(capture).empty(),
+        caller_users = std.set(node_place).empty(),
         enclosures = {},
         file_level = first.file_level,
         file_names = first.file_names,
@@ -615,6 +622,7 @@ const finish (var self: checker) = (): [..]t {
             declarations = self.declarations,
             members = self.members,
             captures = self.captures,
+            caller_users = self.caller_users,
             chosen = found.chosen,
             named_fields = found.named_fields,
             worked_out = found.worked_out,
@@ -1349,10 +1357,7 @@ const platform_types_of (var self: checker) = (): platform_types {
 
     let target = self.store.inline_record({self.prelude_field("os", os), self.prelude_field("arch", arch)})
 
-    let location = self.store.inline_record({
-        self.prelude_field("file", types.string_type),
-        self.prelude_field("line", self.store.integer(32, false))
-    })
+    let location = location_type(var self.store)
 
     let found: platform_types = {os, arch, target, location}
 
@@ -1387,12 +1392,68 @@ const target_known = (): evaluate.known {
     evaluate.known.parts({evaluate.known.tagged({tag = 0, payload = none}), evaluate.known.tagged({tag = 0, payload = none})})
 }
 
+/** The type `$location()` and `$caller()` give: `record \{ file: string, line: u32 \}`. */
+const location_type = (var store: types.t): type_id {
+    let line_type = store.integer(32, false)
+
+    store.inline_record({
+        {name = store.names.intern("file"), field_type = types.string_type, is_private = false, initial = none, home = 0},
+        {name = store.names.intern("line"), field_type = line_type, is_private = false, initial = none, home = 0}
+    })
+}
+
 /** What `$location()` gives, as its parts, where it is written at `start` in the file at `path`. */
 const location_known = (path: string, source: string, start: int): evaluate.known {
     evaluate.known.parts({
         evaluate.known.text(lower.shown_path(path)),
         evaluate.known.whole($cast(lower.line_of(source, start)))
     })
+}
+
+/**
+ * Checks `$caller()`, which gives where the function it is written in was called
+ * from. The function then takes that place as an argument no one writes, which
+ * each call of it passes, so it is noted here for lowering. `main` is called as
+ * the program starts, by no call that could pass it.
+ */
+const check_caller (var self: checker) = (id: node_id, given: [&]node_id): type_id {
+    let made = self.platform_types_of().location
+
+    if (given.len() > 0) {
+        let were = if (given.len() == 1) "was" else "were"
+
+        self.fail(id, "$caller takes nothing, but {given.len()} {were} given")
+    }
+
+    if (self.enclosures.len() == 0) {
+        self.fail(id, "$caller gives where the function it is written in was called from, so it is written in a function")
+
+        return made
+    }
+
+    let literal = self.enclosures[self.enclosures.len() - 1].literal
+
+    if (self.is_main(literal)) {
+        self.fail(id, "main is called as the program starts, so $caller has no call to give the place of")
+
+        return made
+    }
+
+    self.caller_users.add({file = self.current, node = literal})
+
+    made
+}
+
+/** Whether a function literal is the program's `main`: the one its first file declares. */
+const is_main (var self: checker) = (literal: node_id): bool {
+    if (self.current != 0) return false
+
+    let found = self.file_names.get(self.store.names.intern("main")) or return false
+
+    match (self.tree.nodes[self.declarations[found].node]) {
+        declaration(written) => written.value == literal,
+        else => false
+    }
 }
 
 /** The variant `$type_info` gives. */
@@ -3237,6 +3298,7 @@ const checked_so_far (self: checker) = (): [..]t {
             declarations = self.declarations,
             members = self.members,
             captures = self.captures,
+            caller_users = self.caller_users,
             chosen = found.chosen,
             named_fields = found.named_fields,
             worked_out = found.worked_out,
@@ -3277,6 +3339,13 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
 
         let is_decided = match (self.store.kind_of(self.resolve(own_type))) {
             variable(other) => false,
+            // A value of any type goes in a box the compiler makes, for the runtime's
+            // functions alone; a function of Ruka takes a `const` type in its place.
+            type_kind.anything => {
+                self.refuse_any_parameter(origin)
+
+                true
+            },
             else => true
         }
 
@@ -3309,6 +3378,28 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
     }
 
     while (self.literals.len() > literals_before) self.literals.pop()
+}
+
+/** Reports a parameter whose type was taken from a function of the runtime as a value of any type. */
+const refuse_any_parameter (var self: checker) = (origin: node_id) {
+    // A variable made while another file was checked is that file's to report.
+    if (origin >= self.tree.nodes.len()) return
+
+    let is_parameter = match (self.tree.nodes[origin]) {
+        parameter(found) => true,
+        else => false
+    }
+
+    if (not is_parameter) return
+
+    let place = self.tree.spans[origin]
+    let text = self.tree.source[place.start..place.end]
+
+    self.fail_with_help(
+        origin,
+        "{text} would take a value of any type, which only the runtime's functions take",
+        "give the function a const parameter for its type, as in (const t: type, {text}: t)"
+    )
 }
 
 /** The value of a whole number as it is written, or `none` when it is too large. */
@@ -3595,6 +3686,9 @@ const type_of_declaration (var self: checker) = (id: node_id, found: declaration
     self.require(found)
 
     if (self.declarations[found].is_generic or self.declarations[found].stands_for != none) {
+        // The call it is the callee of makes an instance of it.
+        if (self.called == some(id)) return types.unknown_type
+
         let name = self.store.names.text(self.declarations[found].name)
 
         self.fail(id, "{name} has a const parameter, so it is called with its const arguments, and is not a value")
@@ -4143,18 +4237,26 @@ const check_call (var self: checker) = (
         return self.check_generic_call(id, callee, generic, given, trailing, wanted)
     }
 
+    let outer_called = self.called
+
+    self.called = some(callee)
+
     let callee_type = self.resolve(self.check(callee, expectation.anything))
 
-    // A function with a `const` parameter that belongs to a type, reached through it.
+    self.called = outer_called
+
+    // A function with a `const` parameter reached through a path, a type or a
+    // value, as `std.check.equal`, `bag(int).from` or `made.label` are.
     if (some(found) = self.references[callee]) {
-        if (self.local_generic_of(found) != none) {
-            return self.check_generic_call(id, callee, found, given, trailing, wanted)
+        let generic = self.declarations[found].stands_for or found
+
+        if (self.local_generic_of(generic) != none or self.generic_literal(generic) != none) {
+            return self.check_generic_call(id, callee, generic, given, trailing, wanted)
         }
     }
 
     match (self.store.kind_of(callee_type)) {
         function(found) => self.type_given(id, self.check_function_call(id, callee, callee_type, given, trailing)),
-        type_kind.equality_check => self.check_equality(id, given),
         raw_member(which) => self.check_raw_call(id, which, arguments, wanted),
         pointer_cast(from) => self.check_pointer_cast(id, given),
         truncation(from) => self.check_truncation(id, given),
@@ -4588,6 +4690,8 @@ const check_prelude_call (var self: checker) = (
     if (name == "$read_file" or name == "$list_dir" or name == "$embed") {
         return self.check_file_read(id, name, given)
     }
+
+    if (name == "$caller") return self.check_caller(id, given)
 
     if (name == "$target" or name == "$location") {
         if (given.len() > 0) {
@@ -5308,6 +5412,29 @@ const is_const_parameter = (home: tree.t, parameter: node_id): bool {
     false
 }
 
+/** The place of the `const` parameter a parameter's annotation is only the name of, if it is. */
+const const_named = (home: tree.t, parameters: [&]node_id, annotation: node_id): ?int {
+    let path = match (home.nodes[annotation]) {
+        named_type(found) => found,
+        else => return none
+    }
+
+    if (path.names != 1) return none
+
+    let text = home.token_text(path.first)
+
+    for (place in 0..parameters.len()) {
+        let is_named = match (home.nodes[parameters[place]]) {
+            parameter(shape) => home.token_text(shape.name) == text,
+            else => false
+        }
+
+        if (is_named and is_const_parameter(home, parameters[place])) return some(place)
+    }
+
+    none
+}
+
 /**
  * The function a declaration at the top of a file is, when it has a `const`
  * parameter: its literal, in the declaration's own file. An instance is not one.
@@ -5592,13 +5719,36 @@ const check_inferred_call (var self: checker) = (
     var taken_parameters: [..]node_id = {}
     var solved: [..]?type_id = {}
 
+    // The type of the first argument given for each `const` type, decided or not,
+    // which the arguments after it for that type are checked against.
+    var first_given: [..]?type_id = {}
+
     for (parameter in parameters) {
         solved.push(none)
+        first_given.push(none)
 
         if (not is_const_parameter(home, parameter)) taken_parameters.push(parameter)
     }
 
     for (place in 0..given.len()) {
+        let annotation = match (home.nodes[taken_parameters[place]]) {
+            parameter(shape) => shape.declared_type,
+            else => none
+        }
+
+        // An argument for a type an argument before it was given for is checked as
+        // one of that argument's type, so that `'c'` may be a `u8`, a record literal
+        // that record, and `ok(void)` the result it is compared with.
+        if (some(written) = annotation) {
+            if (some(place_of_type) = const_named(home, parameters, written)) {
+                if (some(earlier) = first_given[place_of_type]) {
+                    self.check_argument(given[place], expectation.exactly(earlier))
+
+                    continue
+                }
+            }
+        }
+
         // A record literal where a `const` parameter's type goes has no type to take,
         // and is a record of its own fields.
         if (takes_const_type(home, parameters, taken_parameters[place])) {
@@ -5610,6 +5760,12 @@ const check_inferred_call (var self: checker) = (
         }
 
         self.check_argument(given[place], expectation.anything)
+
+        if (some(written) = annotation) {
+            if (some(place_of_type) = const_named(home, parameters, written)) {
+                first_given[place_of_type] = some(self.node_types[given[place]])
+            }
+        }
     }
 
     // Types that are decided come first, then where the result goes, then numbers
@@ -5681,7 +5837,8 @@ const check_inferred_call (var self: checker) = (
             else => given[place]
         }
 
-        let _ = self.accept(value, self.node_types[given[place]], taken[place])
+        // The argument becomes what the parameter takes, as an array does a view.
+        self.node_types[value] = self.accept(value, self.node_types[given[place]], taken[place])
     }
 
     if (some(function) = trailing) {
@@ -6102,6 +6259,19 @@ const make_instance (var self: checker) = (
     self.declarations[made].first_node = some(first_node)
     self.declarations[made].is_private = declared.is_private
     self.instances.push({generic, arguments, made})
+
+    // An instance of a method is a method of the same type, called on a value as it is.
+    if (some(own) = self.member_for(generic)) {
+        if (own.takes_self) {
+            self.add_member({
+                owner = own.owner,
+                name = self.declarations[made].name,
+                declaration = made,
+                takes_self = true,
+                changes_self = own.changes_self
+            })
+        }
+    }
 
     let parameters = match (self.tree.nodes[parts.value]) {
         function_literal(written) => self.tree.children(written.parameters),
@@ -9769,12 +9939,10 @@ const host_member (var self: checker) = (id: node_id, text: string): type_id {
         return self.store.function({types.int_type, any_value}, types.void_type)
     }
 
-    if (text == "check_equal") return self.store.add(type_kind.equality_check)
-
     self.fail_with_help(
         id,
         "the runtime provides nothing named {text}",
-        "it provides write and check_equal; the rest of the layer is in std/host.ruka"
+        "it provides write; the rest of the layer is in std/host.ruka"
     )
 
     types.unknown_type
@@ -10036,28 +10204,6 @@ const check_size (var self: checker) = (id: node_id, name: string, given: [&]nod
 /** A result that holds `value`, or the host's reason for a failure as a string. */
 const failing_with_reason (var self: checker) = (value: type_id): type_id {
     self.store.add(type_kind.result({value, error = types.string_type}))
-}
-
-/**
- * Checks a call of `std.check.equal`, which takes two values of one type, whatever
- * that type is. It is the host's until Ruka has generic functions to write it with.
- */
-const check_equality (var self: checker) = (id: node_id, given: [&]node_id): type_id {
-    let outcome = self.failing_with_reason(types.void_type)
-
-    if (given.len() != 2) {
-        self.fail(id, "std.check.equal takes the value found and the value expected")
-
-        for (argument in given) self.check_argument(argument, expectation.anything)
-
-        return outcome
-    }
-
-    let found = self.check(self.argument_value(given[0]), expectation.anything)
-
-    self.check(self.argument_value(given[1]), expectation.exactly(found))
-
-    outcome
 }
 
 /** The declarations of a file with their types, one to a line. */
@@ -11533,13 +11679,15 @@ test "std's host.ruka reaches what the runtime provides, which the checker knows
         |"
         | const provided = $import("host")
         |
-        | const equal = provided.check_equal
+        | const write = (const t: type, handle: int, value: t) \{
+        |     provided.write(handle, value)
+        | \}
         |
         | const show = (value) \{
         |     provided.write(1, value)
         | \}
         |
-        | const wrong = provided.read_text
+        | const wrong = provided.check_equal
         |"
 
     let root =
@@ -11553,14 +11701,8 @@ test "std's host.ruka reaches what the runtime provides, which the checker knows
         | const std = $import("std")
         |
         | const main = () \{
-        |     std.host.show(1)
-        |     std.host.show("text")
-        | \}
-        |
-        | test "checks" \{
-        |     std.host.equal(1 + 1, 2)?
-        |     std.host.equal("a", 1)?
-        |     std.host.equal(1)?
+        |     std.host.write(1, 1)
+        |     std.host.write(2, "text")
         | \}
         |"
 
@@ -11574,26 +11716,15 @@ test "std's host.ruka reaches what the runtime provides, which the checker knows
     })
 
     std.check.equal(
-        checked[2].print(),
-        "provided: host\n" +
-            "equal: (value, value) -> !void\n" +
-            "show: (any) -> void\n" +
-            "value: any\n" +
-            "wrong: unknown"
-    )?
-    std.check.equal(
         messages_of(checked[2]),
-        "the runtime provides nothing named read_text\n"
+        "value would take a value of any type, which only the runtime's functions take\n" +
+            "the runtime provides nothing named check_equal\n"
     )?
     std.check.equal(
         messages_of(checked[1]),
         "host is what the runtime provides to std, and only std's host.ruka imports it\n"
     )?
-    std.check.equal(
-        messages_of(checked[0]),
-        "expected a string, found a number\n" +
-            "std.check.equal takes the value found and the value expected\n"
-    )?
+    std.check.equal(messages_of(checked[0]), "")?
 }
 
 test "a body that gives !void ends with a result or without one" {
@@ -12713,6 +12844,31 @@ test "the mistakes of calling a function with a const parameter" {
     )?
 }
 
+test "a method with a const parameter is called on a value, and is not a value itself" {
+    let source =
+        |"
+        | const labeller = record \{
+        |     prefix: string
+        | \}
+        |
+        | const label (self: labeller) = (const t: type, value: t): string \{
+        |     "\{self.prefix\}\{value\}"
+        | \}
+        |
+        | const f = (): string \{
+        |     let made = labeller \{prefix = "n="\}
+        |     let as_value = made.label
+        |
+        |     made.label(4) + made.label(u8, 200)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "label has a const parameter, so it is called with its const arguments, and is not a value\n"
+    )?
+}
+
 test "a const argument that is left out is worked out from the other arguments and where the result goes" {
     let source =
         |"
@@ -12774,7 +12930,7 @@ test "the mistakes of leaving out a const argument" {
     std.check.equal(
         messages(source),
         "nothing in this call decides t, so it is given as an argument\n" +
-            "expected a string, found a number\n" +
+            "expected a number, found a string\n" +
             "this function takes 3 arguments, but 1 was given\n" +
             "nothing in this call decides count, so it is given as an argument\n"
     )?
@@ -13372,6 +13528,40 @@ test "$target gives what the program is built for, and $location where it is wri
         messages(source),
         "$location takes nothing, but 1 was given\n" +
             "$target takes nothing, but 2 were given\n"
+    )?
+}
+
+test "$caller gives where the function it is written in was called from, and is written in one" {
+    let source =
+        |"
+        | const f = (): u32 \{
+        |     let place = $caller()
+        |     let file: string = place.file
+        |
+        |     place.line
+        | \}
+        |
+        | const g = () \{
+        |     let wrong = $caller(1)
+        | \}
+        |
+        | const outside = $caller()
+        |
+        | const main = () \{
+        |     let place = $caller()
+        | \}
+        |
+        | test "a test" \{
+        |     let place = $caller()
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "$caller takes nothing, but 1 was given\n" +
+            "$caller gives where the function it is written in was called from, so it is written in a function\n" +
+            "main is called as the program starts, so $caller has no call to give the place of\n" +
+            "$caller gives where the function it is written in was called from, so it is written in a function\n"
     )?
 }
 

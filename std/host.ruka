@@ -10,6 +10,7 @@
 
 const raw = $import("raw")
 const provided = $import("host")
+const check = $import("check.ruka")
 
 const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const system_exit: (i32) -> never = raw.extern("exit")
@@ -72,15 +73,12 @@ const allocate = (size: uint): raw.ptr(u8) {
 
 /**
  * Prints a value of any type to standard output (1) or standard error (2), as
- * `$print` does. The runtime shows the value, since nothing written here can name
- * the type of a value of any type.
+ * `$print` does. The runtime shows it, from the description of its type that the
+ * compiler puts beside it.
  */
-const write = (handle: int, value) {
+const write = (const t: type, handle: int, value: t) {
     provided.write(handle, value)
 }
-
-/** The check behind `std.check.equal`, which is the runtime's for the same reason. */
-const check_equal = provided.check_equal
 
 /** A text as C takes one: its bytes in a new block, with a zero byte after them. */
 const c_text = (text: string): raw.ptr(u8) {
@@ -525,14 +523,14 @@ const pipe_holding = (text: string): int {
 test "lines are read one at a time, and bytes by count" {
     let handle = pipe_holding("first\r\nsecond\n\nbytes and the rest")
 
-    provided.check_equal(read_line(handle), some("first"))?
-    provided.check_equal(read_line(handle), some("second"))?
-    provided.check_equal(read_line(handle), some(""))?
-    provided.check_equal(raw.text(raw.items(read(handle, 5)), 5), "bytes")?
-    provided.check_equal(read(handle, 0).len(), 0)?
-    provided.check_equal(read_line(handle), some(" and the rest"))?
-    provided.check_equal(read_line(handle), none)?
-    provided.check_equal(read(handle, 4).len(), 0)?
+    check.equal(read_line(handle), some("first"))?
+    check.equal(read_line(handle), some("second"))?
+    check.equal(read_line(handle), some(""))?
+    check.equal(raw.text(raw.items(read(handle, 5)), 5), "bytes")?
+    check.equal(read(handle, 0).len(), 0)?
+    check.equal(read_line(handle), some(" and the rest"))?
+    check.equal(read_line(handle), none)?
+    check.equal(read(handle, 4).len(), 0)?
 }
 
 test "code run in a copy gives its exit code, and changes nothing here" {
@@ -546,9 +544,9 @@ test "code run in a copy gives its exit code, and changes nothing here" {
         exit(7)
     })
 
-    provided.check_equal(ended, ok(0))?
-    provided.check_equal(left, ok(7))?
-    provided.check_equal(count, 1)?
+    check.equal(ended, ok(0))?
+    check.equal(left, ok(7))?
+    check.equal(count, 1)?
 }
 
 test "a link stands for a file, and both are removed" {
@@ -563,20 +561,20 @@ test "a link stands for a file, and both are removed" {
         err(why) => why
     }
 
-    provided.check_equal(linked, ok(void))?
-    provided.check_equal(text, "through")?
-    provided.check_equal(link("kept.txt", folder + "/link"), err("File exists"))?
-    provided.check_equal(remove(folder + "/link"), ok(void))?
-    provided.check_equal(remove(folder + "/kept.txt"), ok(void))?
-    provided.check_equal(remove(folder), ok(void))?
-    provided.check_equal(remove(folder), err("not_found"))?
+    check.equal(linked, ok(void))?
+    check.equal(text, "through")?
+    check.equal(link("kept.txt", folder + "/link"), err("File exists"))?
+    check.equal(remove(folder + "/link"), ok(void))?
+    check.equal(remove(folder + "/kept.txt"), ok(void))?
+    check.equal(remove(folder), ok(void))?
+    check.equal(remove(folder), err("not_found"))?
 }
 
 test "a variable of the environment is read, and one that is not set is none" {
     let home = variable("HOME") or ""
 
-    provided.check_equal(home.len() > 0, true)?
-    provided.check_equal(variable("RUKA_IS_NOT_SET_ANYWHERE"), none)?
+    check.equal(home.len() > 0, true)?
+    check.equal(variable("RUKA_IS_NOT_SET_ANYWHERE"), none)?
 }
 
 test "a file that is not there is not found" {
@@ -585,7 +583,7 @@ test "a file that is not there is not found" {
         err(why) => why
     }
 
-    provided.check_equal(reason, "not_found")?
+    check.equal(reason, "not_found")?
 }
 
 test "what is written to a file in a new folder is read back and listed" {
@@ -605,10 +603,10 @@ test "what is written to a file in a new folder is read back and listed" {
         err(why) => nothing
     }
 
-    provided.check_equal(made, ok(void))?
-    provided.check_equal(written, ok(void))?
-    provided.check_equal(text, "kept")?
-    provided.check_equal(names, {"inner/"})?
+    check.equal(made, ok(void))?
+    check.equal(written, ok(void))?
+    check.equal(text, "kept")?
+    check.equal(names, {"inner/"})?
 }
 
 test "a program that is run gives its exit code" {
@@ -617,5 +615,5 @@ test "a program that is run gives its exit code" {
         err(why) => -1
     }
 
-    provided.check_equal(code, 3)?
+    check.equal(code, 3)?
 }
