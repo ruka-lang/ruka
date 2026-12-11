@@ -23,6 +23,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | 0.2.0 | Compile-time evaluation and generics |
 | 0.2.1 | The tool's source in 0.2.0's Ruka |
 | 0.3.0 | Linux on aarch64 and x86-64 |
+| 0.3.1 | The tool's output, hovers and highlighting |
 | 0.4.0 | The garbage collector, `local` and `move` |
 | 0.5.0 | Interfaces, iteration and comprehensions |
 | 0.6.0 | Packages, and the rest of the language server |
@@ -71,6 +72,15 @@ Linux, while the backend is still small, so that the collector and tasks are bui
 - **aarch64 Linux** with the aarch64 emitter, then **x86-64 Linux.** One emitter writes simple steps, which each processor's own part turns into instructions.
 - **Releases for the three targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on each. The first Linux toolchains are built by the macOS one, since there is no Linux seed before them.
 
+### 0.3.1: the tool's output, hovers and highlighting
+
+What the tool shows while it works, and what the editors show of a program, before the next large part.
+
+- **Output as it happens.** `ruka build` and `ruka test` print as they go, not when they are done, and `ruka build` shows how far it has got, so that a long build can be seen to be working.
+- **The report of tests,** tidied: a file on one line, as `compiler/check`, with each test's status, name and time on one line under it, and the status in colour.
+- **Hovers:** a type shows its definition, cut short when it is long, in place of `: type`, and a method's receiver shows its type, where it shows nothing.
+- **Highlighting:** a name where a type is written is coloured as a type, in the tree-sitter grammar and so in the editor plugins.
+
 ### 0.4.0: the garbage collector, `local` and `move`
 
 The [memory model](./reference.md#memory-model) as the reference has it, with one change.
@@ -80,6 +90,7 @@ The [memory model](./reference.md#memory-model) as the reference has it, with on
 - **`local`**, and the check that a local value does not escape.
 - **`move`**, and the checks on what has been moved.
 - **The language server keeps what it checked in memory,** and checks again only what an edit changes, in place of handling each message in a copy of itself.
+- **Inlay hints,** which show the type the checker inferred for a name that is not annotated. An editor asks for them whenever the part of a file in view changes, so they wait for the server to keep what it checked.
 
 ### 0.5.0: interfaces, iteration and comprehensions
 
@@ -119,6 +130,7 @@ What is left between the reference and the compiler once the large parts are in.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
+- **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
 
 ### 0.9.0: checking that everything is there
 
