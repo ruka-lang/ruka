@@ -2,8 +2,6 @@
 
 This page is the formal grammar of Ruka, written in a variant of Extended Backus–Naur Form. It pairs with the [reference](./reference.md): the reference describes semantics in prose, and this page pins down the surface syntax. It is the source of truth for Ruka's syntax.
 
-The productions are those of 0.3.0 and later. The 0.2.1 tool takes all of them but the range's type, as the [reference](./reference.md) says: it reads `"[" ".." "]"` as a dynamic array, and a range's type is written `range(T)`.
-
 ## Notation
 
 Each production has the form:

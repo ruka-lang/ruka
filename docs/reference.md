@@ -12,8 +12,6 @@ Ruka is a statically typed, garbage-collected language. It aims to be simple to 
 
 Examples omit type annotations except where the annotation is the point of the example.
 
-This page gives the spellings of 0.3.0 and later. The 0.2.1 tool takes all of them but the range's type: `[..]T` is a dynamic array, as `[]T` is, and a range's type is written `range(T)`. 0.3.0 takes only the spellings on this page.
-
 ## Comments
 
 Line comments begin with `//` and run to the end of the line. Block comments are delimited by `/*` and `*/` and nest, so code that already contains block comments can be commented out as a whole. By convention a block comment of several lines puts `/*` and `*/` on their own lines and starts each line between with an aligned ` * `; the one-line form is for a comment in the middle of code.

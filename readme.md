@@ -1,6 +1,6 @@
 # `Ruka`
 
-[![Test](https://github.com/ruka-lang/ruka/actions/workflows/test.yml/badge.svg)](https://github.com/ruka-lang/ruka/actions/workflows/test.yml) |
+[![Test](https://github.com/ruka-lang/ruka/actions/workflows/test.yml/badge.svg?event=pull_request)](https://github.com/ruka-lang/ruka/actions/workflows/test.yml) |
 [![License: APACHE](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) |
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -12,7 +12,7 @@ The command line tool for the `Ruka` programming language: compiling, testing, p
 
 # Installation
 
-Ruka is released for macOS on Apple silicon. This installs `rukaup`, the toolchain manager, which then installs the newest toolchain:
+Ruka is released for macOS on Apple silicon, and for Linux on aarch64 and x86-64 with glibc 2.31 or newer. This installs the `rukaup` for your machine, the toolchain manager, which then installs the newest toolchain:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ruka-lang/ruka/main/install.sh | sh
