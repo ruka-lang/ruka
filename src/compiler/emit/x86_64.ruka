@@ -1,0 +1,1282 @@
+/*!
+ * The x86-64 instructions Emit writes, how each is encoded, and how each is printed.
+ *
+ * This is a small part of the machine's instructions: only the ones Emit has a use
+ * for, each in the one form Emit uses it in. An instruction is from 1 to 10 bytes
+ * long, and the length of each form is fixed, so a jump's distance is known as soon
+ * as where everything is is known. A place in memory is always written with a
+ * 32-bit offset, a number with all 64 of its bits, and a jump or a call with a
+ * 32-bit distance, even where a shorter form would do.
+ *
+ * Instructions are printed in Intel's order, the target first, as LLVM prints them.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+
+/**
+ * A general register, by its number: 0 to 15, which are `rax`, `rcx`, `rdx`, `rbx`,
+ * `rsp`, `rbp`, `rsi`, `rdi`, and `r8` to `r15`.
+ */
+const register = u8
+
+/** A register for numbers with a fraction: `xmm0` to `xmm15`. */
+const float_register = u8
+
+/** The registers some instructions use without naming them, and the stack's two. */
+const rax: register = 0
+const rcx: register = 1
+const rdx: register = 2
+const rsp: register = 4
+const rbp: register = 5
+
+/** The general registers by their numbers, as they are written at each width. */
+const names_64: [16]string = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+}
+
+const names_32: [16]string = {
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"
+}
+
+const names_16: [16]string = {
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"
+}
+
+const names_8: [16]string = {
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"
+}
+
+/** What a conditional instruction tests, of the flags the last comparison left. */
+const condition = variant {
+    equal,
+    not_equal,
+    signed_less,
+    signed_less_equal,
+    signed_greater,
+    signed_greater_equal,
+    unsigned_less,
+    unsigned_less_equal,
+    unsigned_greater,
+    unsigned_greater_equal,
+    /** A signed result did not fit. */
+    overflowed,
+    /** Two numbers with a fraction were compared and one was not a number. */
+    unordered,
+    /** Two numbers with a fraction were compared and both were numbers. */
+    ordered
+}
+
+/** What an instruction of two registers does to the first with the second. */
+const operation = variant {
+    add,
+    subtract,
+    bit_and,
+    bit_or,
+    bit_xor,
+    /** The lowest 64 bits of the product. */
+    multiply
+}
+
+/**
+ * What an instruction of one register does. A multiply or a divide of this kind
+ * works on `rax` and `rdx` as well as the register it names.
+ */
+const single = variant {
+    /** Zero less the register. */
+    negate,
+    /** Every bit of the register turned round. */
+    invert,
+    /** `rdx` and `rax` become the 128-bit product of `rax` and the register, without a sign. */
+    multiply_wide,
+    /** As `multiply_wide`, with a sign. It notes when `rdx` holds more than the sign of `rax`. */
+    signed_multiply_wide,
+    /** `rdx` and `rax` divided by the register: the quotient in `rax`, the remainder in `rdx`. */
+    divide,
+    /** As `divide`, with a sign. */
+    signed_divide
+}
+
+/** Which way a shift goes. */
+const shift_kind = variant {
+    left,
+    right,
+    /** A shift right that keeps the sign. */
+    right_signed
+}
+
+/** What is worked out from two numbers with a fraction. */
+const float_operation = variant {
+    add,
+    subtract,
+    multiply,
+    divide
+}
+
+/** A place in a function that a jump goes to, numbered within the function. */
+const label = u32
+
+/** One instruction. */
+const code = variant {
+    /** Saves the caller's frame pointer on the stack, above the return address. */
+    push_frame,
+    /** Takes it back, which undoes `push_frame`. */
+    pop_frame,
+    /** Makes the frame pointer the stack pointer, which starts a frame. */
+    frame_pointer,
+    /** Moves the stack pointer down by `amount` bytes to make room, or back up. */
+    adjust_stack: record {
+        amount: u64,
+        makes_room: bool
+    },
+    /** Puts a number in a register, as the 64 bits it is held in. */
+    move_number: record {
+        target: register,
+        value: u64
+    },
+    /** Puts what one register holds in another too. */
+    copy: record {
+        target: register,
+        source: register
+    },
+    /** Works out `target` and `source`, into `target`, and sets the flags by the result. */
+    two: record {
+        operation: operation,
+        target: register,
+        source: register
+    },
+    one: record {
+        operation: single,
+        operand: register
+    },
+    /** Fills `rdx` with the sign of `rax`, before a signed divide. */
+    extend_sign,
+    /** Shifts a register by the number of bits in `cl`, which the machine takes under 64. */
+    shift: record {
+        kind: shift_kind,
+        target: register
+    },
+    /** Shifts a register by a fixed number of bits, under 64. */
+    shift_by: record {
+        kind: shift_kind,
+        target: register,
+        amount: u8
+    },
+    /** Sets the flags as `left` less `right` would. */
+    compare: record {
+        left: register,
+        right: register
+    },
+    /** Sets the flags as `left` less a number would. */
+    compare_number: record {
+        left: register,
+        amount: i32
+    },
+    /** Puts 1 in the lowest byte of a register when the condition holds, and 0 when not. */
+    set: record {
+        target: register,
+        condition: condition
+    },
+    /** The lowest byte of a register, made up to 64 bits with zeroes. */
+    widen_byte: record {
+        target: register,
+        source: register
+    },
+    /**
+     * Reads 1, 2, 4 or 8 bytes from memory, `offset` bytes above the address in
+     * `base`. The rest of the register is filled with the value's sign when
+     * `is_signed` is set, and with zeroes when it is not.
+     */
+    load: record {
+        target: register,
+        base: register,
+        offset: u64,
+        size: u64,
+        is_signed: bool
+    },
+    /** Writes the lowest 1, 2, 4 or 8 bytes of a register to memory. */
+    store: record {
+        source: register,
+        base: register,
+        offset: u64,
+        size: u64
+    },
+    /** The address `offset` bytes above the one in `base`. */
+    address: record {
+        target: register,
+        base: register,
+        offset: u64
+    },
+    /**
+     * The address of a function of the program. This and the three after it are
+     * encoded with how far on from the end of the instruction what they reach is,
+     * so the program may be loaded anywhere.
+     */
+    function_address: record {
+        target: register,
+        name: string
+    },
+    /** The address of one of the program's texts. */
+    text_address: record {
+        target: register,
+        text: u32
+    },
+    /** The address of a variable of a file, by where it is among the program's variables. */
+    data_address: record {
+        target: register,
+        offset: u64
+    },
+    /** The address of a value worked out while the program was built, by where it is in the data. */
+    constant_address: record {
+        target: register,
+        offset: u64
+    },
+    /** A call of a function of the program by its symbol, which is filled in when it has a place. */
+    call: string,
+    /**
+     * A call of a function from outside the program, through the slot the loader
+     * writes its address in. It is encoded with how far on the slot is.
+     */
+    call_outside: string,
+    /** Calls the function whose address a register holds. */
+    call_register: register,
+    /**
+     * Copies the bits of a number with a fraction between a general register and one
+     * of the registers such numbers are worked on in. `is_double` says the number is
+     * an `f64`, in 64 bits, and not an `f32`, in 32.
+     */
+    float_move: record {
+        target: register,
+        source: register,
+        to_float: bool,
+        is_double: bool
+    },
+    /** Works out `target` and `source`, into `target`. */
+    float_two: record {
+        operation: float_operation,
+        target: float_register,
+        source: float_register,
+        is_double: bool
+    },
+    /**
+     * Sets the flags from two numbers with a fraction, as an unsigned comparison
+     * would, and notes whether one was not a number.
+     */
+    float_compare: record {
+        left: float_register,
+        right: float_register,
+        is_double: bool
+    },
+    /** Changes an `f32` to the `f64` it is, or an `f64` to the nearest `f32`. */
+    float_resize: record {
+        target: float_register,
+        source: float_register,
+        to_double: bool
+    },
+    /** The number with a fraction nearest to the signed whole number in a general register. */
+    float_from_whole: record {
+        target: float_register,
+        source: register,
+        is_double: bool
+    },
+    /**
+     * A number with its fraction dropped, as a signed whole number. One that does
+     * not fit, or is not a number, gives the least number 64 bits hold.
+     */
+    whole_from_float: record {
+        target: register,
+        source: float_register,
+        is_double: bool
+    },
+    jump: label,
+    jump_if: record {
+        condition: condition,
+        target: label
+    },
+    /** Returns to the caller. */
+    give,
+    /** Stops the program where it is. */
+    trap
+}
+
+/** The letters a condition is written with, after `j` or `set`. */
+const print_condition = (found: condition): string {
+    match (found) {
+        condition.equal => "e",
+        condition.not_equal => "ne",
+        condition.signed_less => "l",
+        condition.signed_less_equal => "le",
+        condition.signed_greater => "g",
+        condition.signed_greater_equal => "ge",
+        condition.unsigned_less => "b",
+        condition.unsigned_less_equal => "be",
+        condition.unsigned_greater => "a",
+        condition.unsigned_greater_equal => "ae",
+        condition.overflowed => "o",
+        condition.unordered => "p",
+        condition.ordered => "np"
+    }
+}
+
+/** The four bits a condition is encoded as. */
+const condition_bits = (found: condition): u8 {
+    match (found) {
+        condition.overflowed => 0x0,
+        condition.unsigned_less => 0x2,
+        condition.unsigned_greater_equal => 0x3,
+        condition.equal => 0x4,
+        condition.not_equal => 0x5,
+        condition.unsigned_less_equal => 0x6,
+        condition.unsigned_greater => 0x7,
+        condition.unordered => 0xA,
+        condition.ordered => 0xB,
+        condition.signed_less => 0xC,
+        condition.signed_greater_equal => 0xD,
+        condition.signed_less_equal => 0xE,
+        condition.signed_greater => 0xF
+    }
+}
+
+/** The name of an instruction of two registers. */
+const print_operation = (found: operation): string {
+    match (found) {
+        operation.add => "add",
+        operation.subtract => "sub",
+        operation.bit_and => "and",
+        operation.bit_or => "or",
+        operation.bit_xor => "xor",
+        operation.multiply => "imul"
+    }
+}
+
+/** The name of an instruction of one register. */
+const print_single = (found: single): string {
+    match (found) {
+        single.negate => "neg",
+        single.invert => "not",
+        single.multiply_wide => "mul",
+        single.signed_multiply_wide => "imul",
+        single.divide => "div",
+        single.signed_divide => "idiv"
+    }
+}
+
+/** The name of a shift. */
+const print_shift = (found: shift_kind): string {
+    match (found) {
+        shift_kind.left => "shl",
+        shift_kind.right => "shr",
+        shift_kind.right_signed => "sar"
+    }
+}
+
+/** The name of an instruction for numbers with a fraction, by its size. */
+const print_float_operation = (found: float_operation, is_double: bool): string {
+    let word = match (found) {
+        float_operation.add => "add",
+        float_operation.subtract => "sub",
+        float_operation.multiply => "mul",
+        float_operation.divide => "div"
+    }
+
+    word + float_letters(is_double)
+}
+
+/** The letters the name of an instruction ends with, by the size of its numbers. */
+const float_letters = (is_double: bool): string {
+    if (is_double) "sd" else "ss"
+}
+
+/** What the size of a value in memory is written as. */
+const print_size = (size: u64): string {
+    if (size == 1) return "byte ptr"
+    if (size == 2) return "word ptr"
+    if (size == 4) return "dword ptr"
+
+    "qword ptr"
+}
+
+/** A general register as it is written, at a width of 1, 2, 4 or 8 bytes. */
+const print_register = (found: register, size: u64): string {
+    if (size == 1) return names_8[found]
+    if (size == 2) return names_16[found]
+    if (size == 4) return names_32[found]
+
+    names_64[found]
+}
+
+/** A register for numbers with a fraction as it is written. */
+const print_float = (found: float_register): string {
+    "xmm{found}"
+}
+
+/** A place in memory as it is written, after its size. */
+const print_place = (base: register, offset: u64): string {
+    if (offset == 0) "[{names_64[base]}]" else "[{names_64[base]} + {offset}]"
+}
+
+/** A label as it is written. */
+const print_label = (found: label): string {
+    "L{found}"
+}
+
+/** One instruction as it is written in assembly. */
+const print = (found: code): string {
+    match (found) {
+        code.push_frame => "push rbp",
+        code.pop_frame => "pop rbp",
+        code.frame_pointer => "mov rbp, rsp",
+        adjust_stack(parts) => {
+            let word = if (parts.makes_room) "sub" else "add"
+
+            "{word} rsp, {parts.amount}"
+        },
+        move_number(parts) => "movabs {names_64[parts.target]}, {parts.value}",
+        copy(parts) => "mov {names_64[parts.target]}, {names_64[parts.source]}",
+        two(parts) =>
+            "{print_operation(parts.operation)} {names_64[parts.target]}, {names_64[parts.source]}",
+        one(parts) => "{print_single(parts.operation)} {names_64[parts.operand]}",
+        code.extend_sign => "cqo",
+        shift(parts) => "{print_shift(parts.kind)} {names_64[parts.target]}, cl",
+        shift_by(parts) => "{print_shift(parts.kind)} {names_64[parts.target]}, {parts.amount}",
+        compare(parts) => "cmp {names_64[parts.left]}, {names_64[parts.right]}",
+        compare_number(parts) => "cmp {names_64[parts.left]}, {parts.amount}",
+        set(parts) => "set{print_condition(parts.condition)} {names_8[parts.target]}",
+        widen_byte(parts) => "movzx {names_64[parts.target]}, {names_8[parts.source]}",
+        load(parts) => {
+            let place = "{print_size(parts.size)} {print_place(parts.base, parts.offset)}"
+
+            if (parts.size == 8) return "mov {names_64[parts.target]}, {place}"
+            if (parts.size == 4 and not parts.is_signed) return "mov {names_32[parts.target]}, {place}"
+            if (parts.size == 4) return "movsxd {names_64[parts.target]}, {place}"
+
+            let word = if (parts.is_signed) "movsx" else "movzx"
+
+            "{word} {names_64[parts.target]}, {place}"
+        },
+        store(parts) => {
+            let place = "{print_size(parts.size)} {print_place(parts.base, parts.offset)}"
+
+            "mov {place}, {print_register(parts.source, parts.size)}"
+        },
+        address(parts) => "lea {names_64[parts.target]}, {print_place(parts.base, parts.offset)}",
+        function_address(parts) => "lea {names_64[parts.target]}, [rip + {parts.name}]",
+        text_address(parts) => "lea {names_64[parts.target]}, [rip + text{parts.text}]",
+        data_address(parts) => "lea {names_64[parts.target]}, [rip + data+{parts.offset}]",
+        constant_address(parts) => "lea {names_64[parts.target]}, [rip + constant+{parts.offset}]",
+        call(symbol) => "call {symbol}",
+        call_outside(symbol) => "call qword ptr [rip + {symbol}@GOTPCREL]",
+        call_register(target) => "call {names_64[target]}",
+        float_move(parts) => {
+            let word = if (parts.is_double) "movq" else "movd"
+            let width: u64 = if (parts.is_double) 8 else 4
+
+            if (parts.to_float) {
+                "{word} {print_float(parts.target)}, {print_register(parts.source, width)}"
+            } else {
+                "{word} {print_register(parts.target, width)}, {print_float(parts.source)}"
+            }
+        },
+        float_two(parts) => {
+            let word = print_float_operation(parts.operation, parts.is_double)
+
+            "{word} {print_float(parts.target)}, {print_float(parts.source)}"
+        },
+        float_compare(parts) =>
+            "ucomi{float_letters(parts.is_double)} {print_float(parts.left)}, {print_float(parts.right)}",
+        float_resize(parts) => {
+            let word = if (parts.to_double) "cvtss2sd" else "cvtsd2ss"
+
+            "{word} {print_float(parts.target)}, {print_float(parts.source)}"
+        },
+        float_from_whole(parts) =>
+            "cvtsi2{float_letters(parts.is_double)} {print_float(parts.target)}, " +
+                "{names_64[parts.source]}",
+        whole_from_float(parts) =>
+            "cvtt{float_letters(parts.is_double)}2si {names_64[parts.target]}, " +
+                "{print_float(parts.source)}",
+        jump(target) => "jmp {print_label(target)}",
+        jump_if(parts) => "j{print_condition(parts.condition)} {print_label(parts.target)}",
+        code.give => "ret",
+        code.trap => "ud2"
+    }
+}
+
+/** The prefix that makes an instruction work on 64 bits, and the bits it adds to. */
+const rex_base: u8 = 0x40
+const rex_wide: u8 = 0x08
+
+/** The prefix that makes an instruction work on 16 bits. */
+const narrow_prefix: u8 = 0x66
+
+/**
+ * The register-or-memory operand of an instruction: a register, or a place `offset`
+ * bytes above the address in a register.
+ */
+const operand = variant {
+    held: register,
+    memory: record {
+        base: register,
+        offset: u64
+    }
+}
+
+/** How the parts of one instruction are put together. */
+const shape = record {
+    /** A prefix that comes before all else, or 0 for none. */
+    prefix: u8,
+    /** Whether the instruction works on 64 bits. */
+    is_wide: bool,
+    /** Whether a register of the instruction is its lowest byte, which needs the prefix for 4 to 7. */
+    has_byte_register: bool,
+    /** The register field, which is a register or a number that picks the instruction. */
+    field: u8,
+    operand: operand
+}
+
+/** The lowest 32 bits of a number, as the four bytes they are held in. */
+const put_32 = (var bytes: []u8, value: u64) {
+    for (place in 0..4) {
+        let shift: u64 = $cast(place * 8)
+        let byte: u8 = $cast((value >> shift) & 0xFF)
+
+        bytes.push(byte)
+    }
+}
+
+/** A number as the eight bytes it is held in. */
+const put_64 = (var bytes: []u8, value: u64) {
+    put_32(var bytes, value)
+    put_32(var bytes, value >> 32)
+}
+
+/** A distance, which may be backwards, as the 32 bits the machine holds it in. */
+const distance_bits = (distance: int): u64 {
+    if (distance < 0) return $cast(0x1_0000_0000 + distance)
+
+    $cast(distance)
+}
+
+/** The register an operand starts from, or the register it is. */
+const operand_register = (found: operand): register {
+    match (found) {
+        held(number) => number,
+        memory(parts) => parts.base
+    }
+}
+
+/**
+ * The bytes of an instruction: its prefixes, its opcode, and the bytes that say its
+ * operands. The register-or-memory operand of a place in memory is always the form
+ * with a 32-bit offset.
+ */
+const instruction = (form: shape, opcode: [&]u8): []u8 {
+    var bytes: []u8 = {}
+
+    if (form.prefix != 0) bytes.push(form.prefix)
+
+    let other = operand_register(form.operand)
+    let wide: u8 = if (form.is_wide) rex_wide else 0
+    let field_high: u8 = if (form.field >= 8) 0x04 else 0
+    let other_high: u8 = if (other >= 8) 0x01 else 0
+    let rex = rex_base | wide | field_high | other_high
+
+    // The byte register is the operand when that is a register, and else the field's.
+    let byte_register = match (form.operand) {
+        held(number) => number,
+        memory(parts) => form.field
+    }
+
+    // Without the prefix, the bytes of registers 4 to 7 are the second bytes of 0 to 3.
+    let needs_byte_prefix = form.has_byte_register and byte_register >= 4
+
+    if (rex != rex_base or needs_byte_prefix) bytes.push(rex)
+
+    for (byte in opcode) bytes.push(byte)
+
+    let field = (form.field & 7) << 3
+
+    match (form.operand) {
+        held(number) => bytes.push(0xC0 | field | (number & 7)),
+        memory(parts) => {
+            bytes.push(0x80 | field | (parts.base & 7))
+
+            // An address that starts from `rsp` or `r12` is written with a byte more.
+            if (parts.base & 7 == rsp) bytes.push(0x24)
+
+            put_32(var bytes, parts.offset)
+        }
+    }
+
+    bytes
+}
+
+/** Bytes that are the whole of an instruction. */
+const only = (bytes: [&]u8): []u8 {
+    bytes.clone()
+}
+
+/** An instruction of a register and another, or a number that picks the instruction. */
+const on_register = (is_wide: bool, field: u8, target: register, opcode: [&]u8): []u8 {
+    instruction(
+        {prefix = 0, is_wide, has_byte_register = false, field, operand = operand.held(target)},
+        opcode
+    )
+}
+
+/** An instruction of a register and a place in memory. */
+const on_memory = (
+    prefix: u8,
+    is_wide: bool,
+    has_byte_register: bool,
+    field: u8,
+    base: register,
+    offset: u64,
+    opcode: [&]u8
+): []u8 {
+    let place = operand.memory({base, offset})
+
+    instruction({prefix, is_wide, has_byte_register, field, operand = place}, opcode)
+}
+
+/** An instruction of two registers for numbers with a fraction, after its size's prefix. */
+const on_floats = (prefix: u8, is_wide: bool, field: u8, other: u8, opcode: [&]u8): []u8 {
+    instruction(
+        {prefix, is_wide, has_byte_register = false, field, operand = operand.held(other)},
+        opcode
+    )
+}
+
+/** An instruction that reaches a place by how far it is from the instruction's end. */
+const relative = (opcode: [&]u8, distance: int): []u8 {
+    var bytes: []u8 = {}
+
+    for (byte in opcode) bytes.push(byte)
+
+    put_32(var bytes, distance_bits(distance))
+
+    bytes
+}
+
+/** Takes the address of a place by how far it is from the instruction's end. */
+const address_relative = (target: register, distance: int): []u8 {
+    var bytes: []u8 = {}
+
+    bytes.push(if (target >= 8) 0x4C else 0x48)
+    bytes.push(0x8D)
+    bytes.push(0x05 | ((target & 7) << 3))
+
+    put_32(var bytes, distance_bits(distance))
+
+    bytes
+}
+
+/** The opcode of an instruction of two registers, which writes its first. */
+const operation_opcode = (found: operation): u8 {
+    match (found) {
+        operation.add => 0x01,
+        operation.subtract => 0x29,
+        operation.bit_and => 0x21,
+        operation.bit_or => 0x09,
+        operation.bit_xor => 0x31,
+        operation.multiply => 0xAF
+    }
+}
+
+/** The number that picks an instruction of one register. */
+const single_field = (found: single): u8 {
+    match (found) {
+        single.invert => 2,
+        single.negate => 3,
+        single.multiply_wide => 4,
+        single.signed_multiply_wide => 5,
+        single.divide => 6,
+        single.signed_divide => 7
+    }
+}
+
+/** The number that picks a shift. */
+const shift_field = (found: shift_kind): u8 {
+    match (found) {
+        shift_kind.left => 4,
+        shift_kind.right => 5,
+        shift_kind.right_signed => 7
+    }
+}
+
+/** The third byte of an instruction for numbers with a fraction that works them out. */
+const float_opcode = (found: float_operation): u8 {
+    match (found) {
+        float_operation.add => 0x58,
+        float_operation.multiply => 0x59,
+        float_operation.subtract => 0x5C,
+        float_operation.divide => 0x5E
+    }
+}
+
+/** The prefix that says an instruction is on `f64`s, or on `f32`s. */
+const size_prefix = (is_double: bool): u8 {
+    if (is_double) 0xF2 else 0xF3
+}
+
+/**
+ * One instruction as the bytes the machine reads. `distance` is how many bytes on
+ * from the end of the instruction what it reaches is, for one that reaches
+ * something, and is negative for a place behind it. One whose target has no place
+ * yet is encoded with a distance of zero, and filled in later: its length is the
+ * same whatever the distance.
+ */
+const encode = (found: code, distance: int): []u8 {
+    match (found) {
+        code.push_frame => only({0x55}),
+        code.pop_frame => only({0x5D}),
+        code.frame_pointer => only({0x48, 0x89, 0xE5}),
+        adjust_stack(parts) => {
+            var bytes = on_register(true, if (parts.makes_room) 5 else 0, rsp, {0x81})
+
+            put_32(var bytes, parts.amount)
+
+            bytes
+        },
+        move_number(parts) => {
+            var bytes: []u8 = {}
+            let rex: u8 = if (parts.target >= 8) 0x49 else 0x48
+
+            bytes.push(rex)
+            bytes.push(0xB8 + (parts.target & 7))
+            put_64(var bytes, parts.value)
+
+            bytes
+        },
+        copy(parts) => on_register(true, parts.source, parts.target, {0x89}),
+        two(parts) => {
+            // A product is written into the register field's register, the others into the operand's.
+            if (parts.operation == operation.multiply) {
+                return on_register(true, parts.target, parts.source, {0x0F, 0xAF})
+            }
+
+            on_register(true, parts.source, parts.target, {operation_opcode(parts.operation)})
+        },
+        one(parts) => on_register(true, single_field(parts.operation), parts.operand, {0xF7}),
+        code.extend_sign => only({0x48, 0x99}),
+        shift(parts) => on_register(true, shift_field(parts.kind), parts.target, {0xD3}),
+        shift_by(parts) => {
+            var bytes = on_register(true, shift_field(parts.kind), parts.target, {0xC1})
+
+            bytes.push(parts.amount)
+
+            bytes
+        },
+        compare(parts) => on_register(true, parts.right, parts.left, {0x39}),
+        compare_number(parts) => {
+            var bytes = on_register(true, 7, parts.left, {0x81})
+            let amount: int = parts.amount
+
+            put_32(var bytes, distance_bits(amount))
+
+            bytes
+        },
+        set(parts) => instruction(
+            {
+                prefix = 0,
+                is_wide = false,
+                has_byte_register = true,
+                field = 0,
+                operand = operand.held(parts.target)
+            },
+            {0x0F, 0x90 | condition_bits(parts.condition)}
+        ),
+        widen_byte(parts) => instruction(
+            {
+                prefix = 0,
+                is_wide = true,
+                has_byte_register = true,
+                field = parts.target,
+                operand = operand.held(parts.source)
+            },
+            {0x0F, 0xB6}
+        ),
+        load(parts) => {
+            let target = parts.target
+            let base = parts.base
+            let offset = parts.offset
+
+            if (parts.size == 8) return on_memory(0, true, false, target, base, offset, {0x8B})
+
+            if (parts.size == 4) {
+                if (parts.is_signed) return on_memory(0, true, false, target, base, offset, {0x63})
+
+                return on_memory(0, false, false, target, base, offset, {0x8B})
+            }
+
+            let narrow: u8 = if (parts.size == 1) 0xB6 else 0xB7
+            let second = if (parts.is_signed) narrow + 8 else narrow
+
+            on_memory(0, true, false, target, base, offset, {0x0F, second})
+        },
+        store(parts) => {
+            let source = parts.source
+            let base = parts.base
+            let offset = parts.offset
+
+            if (parts.size == 1) return on_memory(0, false, true, source, base, offset, {0x88})
+            if (parts.size == 2) return on_memory(narrow_prefix, false, false, source, base, offset, {0x89})
+
+            on_memory(0, parts.size == 8, false, source, base, offset, {0x89})
+        },
+        address(parts) => on_memory(0, true, false, parts.target, parts.base, parts.offset, {0x8D}),
+        function_address(parts) => address_relative(parts.target, distance),
+        text_address(parts) => address_relative(parts.target, distance),
+        data_address(parts) => address_relative(parts.target, distance),
+        constant_address(parts) => address_relative(parts.target, distance),
+        call(symbol) => relative({0xE8}, distance),
+        call_outside(symbol) => relative({0xFF, 0x15}, distance),
+        call_register(target) => on_register(false, 2, target, {0xFF}),
+        float_move(parts) => {
+            let opcode: u8 = if (parts.to_float) 0x6E else 0x7E
+            let general = if (parts.to_float) parts.source else parts.target
+            let fraction = if (parts.to_float) parts.target else parts.source
+
+            on_floats(narrow_prefix, parts.is_double, fraction, general, {0x0F, opcode})
+        },
+        float_two(parts) => on_floats(
+            size_prefix(parts.is_double),
+            false,
+            parts.target,
+            parts.source,
+            {0x0F, float_opcode(parts.operation)}
+        ),
+        float_compare(parts) => {
+            let prefix: u8 = if (parts.is_double) narrow_prefix else 0
+
+            on_floats(prefix, false, parts.left, parts.right, {0x0F, 0x2E})
+        },
+        float_resize(parts) => {
+            let prefix = size_prefix(not parts.to_double)
+
+            on_floats(prefix, false, parts.target, parts.source, {0x0F, 0x5A})
+        },
+        float_from_whole(parts) => {
+            let prefix = size_prefix(parts.is_double)
+
+            on_floats(prefix, true, parts.target, parts.source, {0x0F, 0x2A})
+        },
+        whole_from_float(parts) => {
+            let prefix = size_prefix(parts.is_double)
+
+            on_floats(prefix, true, parts.target, parts.source, {0x0F, 0x2C})
+        },
+        jump(target) => relative({0xE9}, distance),
+        jump_if(parts) => relative({0x0F, 0x80 | condition_bits(parts.condition)}, distance),
+        code.give => only({0xC3}),
+        code.trap => only({0x0F, 0x0B})
+    }
+}
+
+/**
+ * Checks that an instruction is encoded as these bytes and printed as this text.
+ * The bytes were checked by giving them to LLVM's disassembler, which printed the
+ * text, but for the name of what an instruction reaches.
+ */
+private encoded_as = (found: code, distance: int, bytes: [&]u8, text: string): void!string {
+    std.check.equal(encode(found, distance), bytes.clone())?
+    std.check.equal(print(found), text)
+}
+
+test "the frame's instructions are encoded" {
+    encoded_as(code.push_frame, 0, {0x55}, "push rbp")?
+    encoded_as(code.pop_frame, 0, {0x5D}, "pop rbp")?
+    encoded_as(code.frame_pointer, 0, {0x48, 0x89, 0xE5}, "mov rbp, rsp")?
+    encoded_as(code.give, 0, {0xC3}, "ret")?
+    encoded_as(code.trap, 0, {0x0F, 0x0B}, "ud2")?
+
+    encoded_as(
+        code.adjust_stack({amount = 48, makes_room = true}),
+        0,
+        {0x48, 0x81, 0xEC, 0x30, 0x00, 0x00, 0x00},
+        "sub rsp, 48"
+    )?
+
+    encoded_as(
+        code.adjust_stack({amount = 70000, makes_room = false}),
+        0,
+        {0x48, 0x81, 0xC4, 0x70, 0x11, 0x01, 0x00},
+        "add rsp, 70000"
+    )?
+}
+
+test "a number is put in a register with all 64 of its bits" {
+    encoded_as(
+        code.move_number({target = rax, value = 0x1122334455667788}),
+        0,
+        {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11},
+        "movabs rax, 1234605616436508552"
+    )?
+
+    encoded_as(
+        code.move_number({target = 11, value = 7}),
+        0,
+        {0x49, 0xBB, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        "movabs r11, 7"
+    )?
+}
+
+test "each instruction of two registers is encoded, the high ones with the prefix that names them" {
+    encoded_as(code.copy({target = rax, source = rcx}), 0, {0x48, 0x89, 0xC8}, "mov rax, rcx")?
+    encoded_as(code.copy({target = 10, source = 7}), 0, {0x49, 0x89, 0xFA}, "mov r10, rdi")?
+    encoded_as(code.copy({target = 6, source = 9}), 0, {0x4C, 0x89, 0xCE}, "mov rsi, r9")?
+
+    let of = (what: operation, target: register, source: register): code {
+        code.two({operation = what, target, source})
+    }
+
+    encoded_as(of(operation.add, rax, rcx), 0, {0x48, 0x01, 0xC8}, "add rax, rcx")?
+    encoded_as(of(operation.subtract, 10, 11), 0, {0x4D, 0x29, 0xDA}, "sub r10, r11")?
+    encoded_as(of(operation.bit_and, rdx, 8), 0, {0x4C, 0x21, 0xC2}, "and rdx, r8")?
+    encoded_as(of(operation.bit_or, 9, rax), 0, {0x49, 0x09, 0xC1}, "or r9, rax")?
+    encoded_as(of(operation.bit_xor, rdx, rdx), 0, {0x48, 0x31, 0xD2}, "xor rdx, rdx")?
+    encoded_as(of(operation.multiply, rax, rcx), 0, {0x48, 0x0F, 0xAF, 0xC1}, "imul rax, rcx")?
+    encoded_as(of(operation.multiply, 10, 3), 0, {0x4C, 0x0F, 0xAF, 0xD3}, "imul r10, rbx")?
+}
+
+test "an instruction of one register is encoded, with what it works on beside it" {
+    let of = (what: single, operand: register): code {
+        code.one({operation = what, operand})
+    }
+
+    encoded_as(of(single.negate, rax), 0, {0x48, 0xF7, 0xD8}, "neg rax")?
+    encoded_as(of(single.invert, 10), 0, {0x49, 0xF7, 0xD2}, "not r10")?
+    encoded_as(of(single.multiply_wide, rcx), 0, {0x48, 0xF7, 0xE1}, "mul rcx")?
+    encoded_as(of(single.signed_multiply_wide, 11), 0, {0x49, 0xF7, 0xEB}, "imul r11")?
+    encoded_as(of(single.divide, rcx), 0, {0x48, 0xF7, 0xF1}, "div rcx")?
+    encoded_as(of(single.signed_divide, 9), 0, {0x49, 0xF7, 0xF9}, "idiv r9")?
+    encoded_as(code.extend_sign, 0, {0x48, 0x99}, "cqo")?
+}
+
+test "a shift is by the count in cl, or by a fixed number of bits" {
+    let by_count = (kind: shift_kind, target: register): code {
+        code.shift({kind, target})
+    }
+
+    encoded_as(by_count(shift_kind.left, rax), 0, {0x48, 0xD3, 0xE0}, "shl rax, cl")?
+    encoded_as(by_count(shift_kind.right, 10), 0, {0x49, 0xD3, 0xEA}, "shr r10, cl")?
+    encoded_as(by_count(shift_kind.right_signed, rdx), 0, {0x48, 0xD3, 0xFA}, "sar rdx, cl")?
+
+    encoded_as(
+        code.shift_by({kind = shift_kind.left, target = rax, amount = 56}),
+        0,
+        {0x48, 0xC1, 0xE0, 0x38},
+        "shl rax, 56"
+    )?
+
+    encoded_as(
+        code.shift_by({kind = shift_kind.right_signed, target = 11, amount = 63}),
+        0,
+        {0x49, 0xC1, 0xFB, 0x3F},
+        "sar r11, 63"
+    )?
+}
+
+test "a comparison sets the flags, and a condition of them is put in a register" {
+    encoded_as(code.compare({left = rax, right = rcx}), 0, {0x48, 0x39, 0xC8}, "cmp rax, rcx")?
+    encoded_as(code.compare({left = 10, right = rdx}), 0, {0x49, 0x39, 0xD2}, "cmp r10, rdx")?
+
+    encoded_as(
+        code.compare_number({left = rax, amount = 64}),
+        0,
+        {0x48, 0x81, 0xF8, 0x40, 0x00, 0x00, 0x00},
+        "cmp rax, 64"
+    )?
+
+    encoded_as(
+        code.compare_number({left = 9, amount = -1}),
+        0,
+        {0x49, 0x81, 0xF9, 0xFF, 0xFF, 0xFF, 0xFF},
+        "cmp r9, -1"
+    )?
+
+    let set_on = (target: register, found: condition): code {
+        code.set({target, condition = found})
+    }
+
+    encoded_as(set_on(rax, condition.signed_less), 0, {0x0F, 0x9C, 0xC0}, "setl al")?
+    encoded_as(set_on(rcx, condition.unsigned_greater), 0, {0x0F, 0x97, 0xC1}, "seta cl")?
+    encoded_as(set_on(6, condition.equal), 0, {0x40, 0x0F, 0x94, 0xC6}, "sete sil")?
+    encoded_as(set_on(10, condition.ordered), 0, {0x41, 0x0F, 0x9B, 0xC2}, "setnp r10b")?
+
+    encoded_as(
+        code.widen_byte({target = rax, source = rax}),
+        0,
+        {0x48, 0x0F, 0xB6, 0xC0},
+        "movzx rax, al"
+    )?
+
+    encoded_as(
+        code.widen_byte({target = 9, source = 7}),
+        0,
+        {0x4C, 0x0F, 0xB6, 0xCF},
+        "movzx r9, dil"
+    )?
+}
+
+test "a value is loaded by its size and its sign, from an offset of 32 bits" {
+    let of_load = (target: register, base: register, offset: u64, size: u64, is_signed: bool): code {
+        code.load({target, base, offset, size, is_signed})
+    }
+
+    encoded_as(
+        of_load(rax, rsp, 8, 8, false),
+        0,
+        {0x48, 0x8B, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00},
+        "mov rax, qword ptr [rsp + 8]"
+    )?
+
+    encoded_as(
+        of_load(10, rbp, 16, 8, true),
+        0,
+        {0x4C, 0x8B, 0x95, 0x10, 0x00, 0x00, 0x00},
+        "mov r10, qword ptr [rbp + 16]"
+    )?
+
+    encoded_as(
+        of_load(rcx, 12, 0, 8, false),
+        0,
+        {0x49, 0x8B, 0x8C, 0x24, 0x00, 0x00, 0x00, 0x00},
+        "mov rcx, qword ptr [r12]"
+    )?
+
+    encoded_as(
+        of_load(rax, rcx, 4, 4, false),
+        0,
+        {0x8B, 0x81, 0x04, 0x00, 0x00, 0x00},
+        "mov eax, dword ptr [rcx + 4]"
+    )?
+
+    encoded_as(
+        of_load(rax, rcx, 4, 4, true),
+        0,
+        {0x48, 0x63, 0x81, 0x04, 0x00, 0x00, 0x00},
+        "movsxd rax, dword ptr [rcx + 4]"
+    )?
+
+    encoded_as(
+        of_load(rdx, rsp, 25, 1, false),
+        0,
+        {0x48, 0x0F, 0xB6, 0x94, 0x24, 0x19, 0x00, 0x00, 0x00},
+        "movzx rdx, byte ptr [rsp + 25]"
+    )?
+
+    encoded_as(
+        of_load(rdx, rsp, 25, 1, true),
+        0,
+        {0x48, 0x0F, 0xBE, 0x94, 0x24, 0x19, 0x00, 0x00, 0x00},
+        "movsx rdx, byte ptr [rsp + 25]"
+    )?
+
+    encoded_as(
+        of_load(11, 13, 2, 2, false),
+        0,
+        {0x4D, 0x0F, 0xB7, 0x9D, 0x02, 0x00, 0x00, 0x00},
+        "movzx r11, word ptr [r13 + 2]"
+    )?
+
+    encoded_as(
+        of_load(rax, rdx, 70000, 2, true),
+        0,
+        {0x48, 0x0F, 0xBF, 0x82, 0x70, 0x11, 0x01, 0x00},
+        "movsx rax, word ptr [rdx + 70000]"
+    )?
+}
+
+test "a value is stored by its size, and a low byte of any register can be" {
+    let of_store = (source: register, base: register, offset: u64, size: u64): code {
+        code.store({source, base, offset, size})
+    }
+
+    encoded_as(
+        of_store(rax, rsp, 16, 8),
+        0,
+        {0x48, 0x89, 0x84, 0x24, 0x10, 0x00, 0x00, 0x00},
+        "mov qword ptr [rsp + 16], rax"
+    )?
+
+    encoded_as(
+        of_store(9, rdx, 0, 4),
+        0,
+        {0x44, 0x89, 0x8A, 0x00, 0x00, 0x00, 0x00},
+        "mov dword ptr [rdx], r9d"
+    )?
+
+    encoded_as(
+        of_store(rcx, 10, 6, 2),
+        0,
+        {0x66, 0x41, 0x89, 0x8A, 0x06, 0x00, 0x00, 0x00},
+        "mov word ptr [r10 + 6], cx"
+    )?
+
+    encoded_as(
+        of_store(rax, rsp, 3, 1),
+        0,
+        {0x88, 0x84, 0x24, 0x03, 0x00, 0x00, 0x00},
+        "mov byte ptr [rsp + 3], al"
+    )?
+
+    encoded_as(
+        of_store(6, rax, 1, 1),
+        0,
+        {0x40, 0x88, 0xB0, 0x01, 0x00, 0x00, 0x00},
+        "mov byte ptr [rax + 1], sil"
+    )?
+
+    encoded_as(
+        of_store(11, 15, 0, 1),
+        0,
+        {0x45, 0x88, 0x9F, 0x00, 0x00, 0x00, 0x00},
+        "mov byte ptr [r15], r11b"
+    )?
+}
+
+test "an address is a register and an offset, or how far on from the instruction a thing is" {
+    encoded_as(
+        code.address({target = rax, base = rsp, offset = 24}),
+        0,
+        {0x48, 0x8D, 0x84, 0x24, 0x18, 0x00, 0x00, 0x00},
+        "lea rax, [rsp + 24]"
+    )?
+
+    encoded_as(
+        code.address({target = 10, base = rbp, offset = 16}),
+        0,
+        {0x4C, 0x8D, 0x95, 0x10, 0x00, 0x00, 0x00},
+        "lea r10, [rbp + 16]"
+    )?
+
+    encoded_as(
+        code.function_address({target = rax, name = "double"}),
+        -32,
+        {0x48, 0x8D, 0x05, 0xE0, 0xFF, 0xFF, 0xFF},
+        "lea rax, [rip + double]"
+    )?
+
+    encoded_as(
+        code.text_address({target = 9, text = 3}),
+        0x1234,
+        {0x4C, 0x8D, 0x0D, 0x34, 0x12, 0x00, 0x00},
+        "lea r9, [rip + text3]"
+    )?
+
+    encoded_as(
+        code.data_address({target = rcx, offset = 16}),
+        256,
+        {0x48, 0x8D, 0x0D, 0x00, 0x01, 0x00, 0x00},
+        "lea rcx, [rip + data+16]"
+    )?
+
+    encoded_as(
+        code.constant_address({target = 15, offset = 8}),
+        8,
+        {0x4C, 0x8D, 0x3D, 0x08, 0x00, 0x00, 0x00},
+        "lea r15, [rip + constant+8]"
+    )?
+}
+
+test "a call or a jump is encoded with how far on from its end its target is" {
+    encoded_as(code.call("main"), 0x100, {0xE8, 0x00, 0x01, 0x00, 0x00}, "call main")?
+    encoded_as(code.call("main"), -5, {0xE8, 0xFB, 0xFF, 0xFF, 0xFF}, "call main")?
+
+    encoded_as(
+        code.call_outside("putchar"),
+        0x2000,
+        {0xFF, 0x15, 0x00, 0x20, 0x00, 0x00},
+        "call qword ptr [rip + putchar@GOTPCREL]"
+    )?
+
+    encoded_as(code.call_register(rax), 0, {0xFF, 0xD0}, "call rax")?
+    encoded_as(code.call_register(11), 0, {0x41, 0xFF, 0xD3}, "call r11")?
+    encoded_as(code.jump(3), 16, {0xE9, 0x10, 0x00, 0x00, 0x00}, "jmp L3")?
+    encoded_as(code.jump(0), -21, {0xE9, 0xEB, 0xFF, 0xFF, 0xFF}, "jmp L0")?
+
+    let when = (found: condition, distance: int, last: u8, text: string): void!string {
+        let jumps = code.jump_if({condition = found, target = 2})
+
+        encoded_as(jumps, distance, {0x0F, last, distance_byte(distance), 0, 0, 0}, text)
+    }
+
+    when(condition.overflowed, 4, 0x80, "jo L2")?
+    when(condition.unsigned_less, 4, 0x82, "jb L2")?
+    when(condition.unsigned_greater_equal, 4, 0x83, "jae L2")?
+    when(condition.equal, 4, 0x84, "je L2")?
+    when(condition.not_equal, 4, 0x85, "jne L2")?
+    when(condition.unsigned_less_equal, 4, 0x86, "jbe L2")?
+    when(condition.unsigned_greater, 4, 0x87, "ja L2")?
+    when(condition.unordered, 4, 0x8A, "jp L2")?
+    when(condition.ordered, 4, 0x8B, "jnp L2")?
+    when(condition.signed_less, 4, 0x8C, "jl L2")?
+    when(condition.signed_greater_equal, 4, 0x8D, "jge L2")?
+    when(condition.signed_less_equal, 4, 0x8E, "jle L2")?
+    when(condition.signed_greater, 4, 0x8F, "jg L2")?
+}
+
+/** The lowest byte of a small distance ahead, for the tests above. */
+private distance_byte = (distance: int): u8 {
+    $cast(distance)
+}
+
+test "numbers with a fraction move between the two kinds of register" {
+    let moved = (target: register, source: register, to_float: bool, is_double: bool): code {
+        code.float_move({target, source, to_float, is_double})
+    }
+
+    encoded_as(moved(0, rax, true, true), 0, {0x66, 0x48, 0x0F, 0x6E, 0xC0}, "movq xmm0, rax")?
+    encoded_as(moved(rcx, 1, false, true), 0, {0x66, 0x48, 0x0F, 0x7E, 0xC9}, "movq rcx, xmm1")?
+    encoded_as(moved(9, 10, true, true), 0, {0x66, 0x4D, 0x0F, 0x6E, 0xCA}, "movq xmm9, r10")?
+    encoded_as(moved(2, rdx, true, false), 0, {0x66, 0x0F, 0x6E, 0xD2}, "movd xmm2, edx")?
+    encoded_as(moved(11, 3, false, false), 0, {0x66, 0x41, 0x0F, 0x7E, 0xDB}, "movd r11d, xmm3")?
+}
+
+test "numbers with a fraction are worked out, compared and changed" {
+    let worked = (what: float_operation, target: u8, source: u8, is_double: bool): code {
+        code.float_two({operation = what, target, source, is_double})
+    }
+
+    let add = worked(float_operation.add, 0, 1, true)
+    let subtract = worked(float_operation.subtract, 0, 1, true)
+    let multiply = worked(float_operation.multiply, 2, 3, false)
+    let divide = worked(float_operation.divide, 8, 1, true)
+
+    encoded_as(add, 0, {0xF2, 0x0F, 0x58, 0xC1}, "addsd xmm0, xmm1")?
+    encoded_as(subtract, 0, {0xF2, 0x0F, 0x5C, 0xC1}, "subsd xmm0, xmm1")?
+    encoded_as(multiply, 0, {0xF3, 0x0F, 0x59, 0xD3}, "mulss xmm2, xmm3")?
+    encoded_as(divide, 0, {0xF2, 0x44, 0x0F, 0x5E, 0xC1}, "divsd xmm8, xmm1")?
+
+    let compared = (left: u8, right: u8, is_double: bool): code {
+        code.float_compare({left, right, is_double})
+    }
+
+    encoded_as(compared(0, 1, true), 0, {0x66, 0x0F, 0x2E, 0xC1}, "ucomisd xmm0, xmm1")?
+    encoded_as(compared(1, 0, false), 0, {0x0F, 0x2E, 0xC8}, "ucomiss xmm1, xmm0")?
+
+    let widen = code.float_resize({target = 0, source = 1, to_double = true})
+    let shorten = code.float_resize({target = 2, source = 3, to_double = false})
+
+    encoded_as(widen, 0, {0xF3, 0x0F, 0x5A, 0xC1}, "cvtss2sd xmm0, xmm1")?
+    encoded_as(shorten, 0, {0xF2, 0x0F, 0x5A, 0xD3}, "cvtsd2ss xmm2, xmm3")?
+
+    let from_whole = code.float_from_whole({target = 0, source = rax, is_double = true})
+    let narrow_from_whole = code.float_from_whole({target = 1, source = 9, is_double = false})
+
+    encoded_as(from_whole, 0, {0xF2, 0x48, 0x0F, 0x2A, 0xC0}, "cvtsi2sd xmm0, rax")?
+    encoded_as(narrow_from_whole, 0, {0xF3, 0x49, 0x0F, 0x2A, 0xC9}, "cvtsi2ss xmm1, r9")?
+
+    let to_whole = code.whole_from_float({target = rax, source = 0, is_double = true})
+    let narrow_to_whole = code.whole_from_float({target = 10, source = 1, is_double = false})
+
+    encoded_as(to_whole, 0, {0xF2, 0x48, 0x0F, 0x2C, 0xC0}, "cvttsd2si rax, xmm0")?
+    encoded_as(narrow_to_whole, 0, {0xF3, 0x4C, 0x0F, 0x2C, 0xD1}, "cvttss2si r10, xmm1")?
+}
