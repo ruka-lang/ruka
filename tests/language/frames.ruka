@@ -1,0 +1,53 @@
+/*!
+ * Functions whose values take more of the stack than one instruction reaches.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+
+const block = record {
+    bytes: [5000]u8
+}
+
+/** Calls `change` from a frame that its own slots are at the far end of. */
+const call_from_far = (change: (bool, int) -> int, flag: bool, added: int): int {
+    var large: [1000]int = $fill(1)
+    let chosen = change
+
+    large[999] = chosen(flag, added)
+    large[999]
+}
+
+test "a closure is called from a large frame with what it captured" {
+    let base = 40
+
+    let found = call_from_far((flag: bool, added: int) {
+        if (flag) base + added else base
+    }, true, 5)
+
+    std.check.equal(found, 45)?
+}
+
+test "a closure with a large frame keeps what it captured" {
+    let base = 40
+
+    let found = call_from_far((flag: bool, added: int) {
+        var large: [1000]int = $fill(2)
+
+        large[999] = added
+
+        if (flag) base + large[999] + large[0] else base
+    }, true, 5)
+
+    std.check.equal(found, 47)?
+}
+
+test "a fixed array of large items is filled" {
+    let large = block {bytes = $fill(7)}
+    let blocks: [3]block = $fill(large)
+
+    std.check.equal(blocks[0].bytes[0], 7)?
+    std.check.equal(blocks[2].bytes[4999], 7)?
+}

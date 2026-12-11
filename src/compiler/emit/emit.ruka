@@ -1,5 +1,6 @@
 /*!
- * Emit: turns the linear form into the instructions of a processor, aarch64 so far.
+ * Emit: turns the linear form into steps, which the part for the processor a program
+ * is built for turns into its instructions. aarch64 is the only one so far.
  *
  * Every temporary has a slot in its function's stack frame. An instruction of the
  * linear form loads what it reads into registers, works on them, and stores its
@@ -7,11 +8,11 @@
  * simple, and the code is slow; a register allocator replaces it later, inside
  * this stage alone.
  *
- * A function is called as C code is on the platform. Its arguments come in `x0` to
- * `x7` and its result goes back in `x0`. A record, a variant, an option or a result
- * of 16 bytes or fewer takes one or two of those registers; a larger one is passed
- * as the address of the caller's own, and given back by writing it at the address
- * the caller passes in `x8`.
+ * A function's first arguments are passed in registers, as many as the processor
+ * has for them, and the rest on the stack. A record, a variant, an option or a
+ * result of 16 bytes or fewer takes one or two of those registers; a larger one is
+ * passed as the address of the caller's own, and given back by writing it at an
+ * address the caller passes.
  *
  * A register always holds a whole 64-bit value. A narrower integer is made up to 64
  * bits when it is loaded, by its sign or with zeroes, and an instruction that could
@@ -27,7 +28,7 @@
  */
 
 const std = $import("std")
-const arm = $import("aarch64.ruka")
+const aarch64 = $import("aarch64_part.ruka")
 const assembled = $import("image.ruka")
 const check = $import("../check.ruka")
 const describe = $import("../describe.ruka")
@@ -37,13 +38,15 @@ const linear = $import("../linear.ruka")
 const names = $import("../names.ruka")
 const lower = $import("../lower.ruka")
 const parse = $import("../parse.ruka")
+const steps = $import("steps.ruka")
 const types = $import("../types.ruka")
 
-const code = arm.code
-const condition = arm.condition
+const condition = steps.condition
 const operand = linear.operand
-const operation = arm.operation
-const register = arm.register
+const operation = steps.operation
+const register = steps.register
+const float_register = steps.float_register
+const step = steps.step
 const temporary = linear.temporary
 const type_id = types.type_id
 const type_kind = types.kind
@@ -54,21 +57,9 @@ const failure = record {
     message: string
 }
 
-/** One line of a function: a place a branch goes to, or an instruction. */
-const line = variant {
-    label: arm.label,
-    code: code
-}
-
-/** The instructions of one function, under the symbol it is called by. */
-const routine = record {
-    symbol: string,
-    lines: []line
-}
-
 /** What emitting a program gives. */
 const t = record {
-    routines: []routine,
+    routines: []steps.routine,
     /** Each text the program has written out, once, at the number it is known by. */
     texts: []string,
     /** How many bytes the variables of the program's files take. */
@@ -85,7 +76,7 @@ const t = record {
  */
 const stop = record {
     message: string,
-    label: arm.label
+    label: steps.label
 }
 
 /** What the program says when each kind of check fails. */
@@ -106,7 +97,7 @@ const emitter = record {
     texts: names.t,
     /** The function being emitted. */
     current: linear.function,
-    lines: []line,
+    lines: []steps.line,
     /** Where each temporary of the function is, in bytes above the stack pointer. */
     slots: []u64,
     /** How many bytes the frame takes for the temporaries. */
@@ -117,7 +108,7 @@ const emitter = record {
      */
     result_slot: u64,
     /** The next label that is free. The labels before it are the function's blocks. */
-    next_label: arm.label,
+    next_label: steps.label,
     /**
      * The functions of the program by name, and the number of the first function
      * with each name. This is how what the runtime provides is found: its functions
@@ -144,32 +135,17 @@ const emitter = record {
     constant_starts: []u64
 }
 
+/** What the processor the program is built for passes in registers, and its largest frame. */
+const machine = aarch64.machine
+
 /** The registers an instruction works in. None holds a value between instructions. */
-const first: register = 9
-const second: register = 10
-const third: register = 11
-const fourth: register = 12
-
-/** The registers numbers with a fraction are worked on in, which are numbered apart. */
-const float_first: register = 0
-const float_second: register = 1
-
-/**
- * The registers a long copy counts in: where it reads, where it writes, and where
- * it stops reading. Nothing else uses them, so a copy can be made at any point.
- */
-const copy_from: register = 13
-const copy_to: register = 14
-const copy_end: register = 15
+const first = register.first
+const second = register.second
+const third = register.third
+const fourth = register.fourth
 
 /** The most bytes that are copied without a loop. */
 const most_copied_singly: u64 = 64
-
-/** How many arguments are passed in registers. */
-const register_arguments: register = 8
-
-/** The register a caller passes the address of a large result in. */
-const result_address: register = 8
 
 /** How many bytes a value may be and still be passed in registers. */
 const largest_in_registers = layout.largest_in_registers
@@ -292,7 +268,7 @@ const new_emitter = (lowered: linear.program): emitter {
 /** Emits every function of a program. */
 const program = (lowered: linear.program): t {
     var state = new_emitter(lowered)
-    var routines: []routine = {}
+    var routines: []steps.routine = {}
     var errors: []failure = {}
 
     for (place in 0..lowered.functions.len()) {
@@ -327,7 +303,7 @@ const program = (lowered: linear.program): t {
  */
 const reached_from = (lowered: linear.program, entry: string): t {
     var state = new_emitter(lowered)
-    var routines: []routine = {}
+    var routines: []steps.routine = {}
     var errors: []failure = {}
 
     for (place in 0..lowered.functions.len()) {
@@ -430,85 +406,13 @@ const fail (var self: emitter) = (message: string) {
     }
 }
 
-/** Adds an instruction to the function. */
-const add (var self: emitter) = (made: code) {
-    self.lines.push(line.code(self.within_reach(made)))
-}
-
-/**
- * An instruction that reads, writes or takes an address, with an offset that one
- * instruction reaches. A frame of many values, or a large record, puts things
- * further off than that: then the whole units of 4096 are added in an instruction
- * of their own, into the register kept for this, and the rest is the offset.
- */
-const within_reach (var self: emitter) = (made: code): code {
-    let page = arm.reach + 1
-
-    match (made) {
-        load(parts) => {
-            if (parts.offset <= arm.reach) return made
-
-            self.lines.push(line.code(code.address({
-                target = arm.far,
-                base = parts.base,
-                offset = parts.offset - parts.offset % page
-            })))
-
-            code.load({
-                target = parts.target,
-                base = arm.far,
-                offset = parts.offset % page,
-                size = parts.size,
-                is_signed = parts.is_signed
-            })
-        },
-        store(parts) => {
-            if (parts.offset <= arm.reach) return made
-
-            self.lines.push(line.code(code.address({
-                target = arm.far,
-                base = parts.base,
-                offset = parts.offset - parts.offset % page
-            })))
-
-            code.store({
-                source = parts.source,
-                base = arm.far,
-                offset = parts.offset % page,
-                size = parts.size
-            })
-        },
-        address(parts) => {
-            if (parts.offset <= arm.reach) return made
-
-            self.lines.push(line.code(code.address({
-                target = parts.target,
-                base = parts.base,
-                offset = parts.offset - parts.offset % page
-            })))
-
-            code.address({
-                target = parts.target,
-                base = parts.target,
-                offset = parts.offset % page
-            })
-        },
-        adjust_stack(parts) => {
-            if (parts.amount <= arm.reach) return made
-
-            self.lines.push(line.code(code.adjust_stack({
-                amount = parts.amount - parts.amount % page,
-                makes_room = parts.makes_room
-            })))
-
-            code.adjust_stack({amount = parts.amount % page, makes_room = parts.makes_room})
-        },
-        else => made
-    }
+/** Adds a step to the function. */
+const add (var self: emitter) = (made: step) {
+    self.lines.push(steps.line.step(made))
 }
 
 /** A label nothing else in the function has. */
-const new_label (var self: emitter) = (): arm.label {
+const new_label (var self: emitter) = (): steps.label {
     let made = self.next_label
 
     self.next_label = made + 1
@@ -525,7 +429,7 @@ const runtime_function (self: emitter) = (name: string): ?linear.function_id {
  * The label a failed check goes to, where the program stops. With a runtime there
  * is one for each thing the program may say; without, there is one.
  */
-const panic_target (var self: emitter) = (): arm.label {
+const panic_target (var self: emitter) = (): steps.label {
     let can_say = self.runtime_function("panic") != none
 
     for (found in self.stops) {
@@ -545,20 +449,19 @@ const panic_target (var self: emitter) = (): arm.label {
  */
 const emit_stops (var self: emitter) = () {
     for (found in self.stops) {
-        self.lines.push(line.label(found.label))
+        self.lines.push(steps.line.label(found.label))
 
         if (some(callee) = self.runtime_function("panic")) {
             let text = self.texts.intern(found.message)
             let size: u64 = $cast(found.message.len())
 
             // The message is a string, which is passed as its two words.
-            self.add(code.text_page({target = 0, text}))
-            self.add(code.text_in_page({target = 0, text}))
-            self.load_number(size, 1)
-            self.add(code.call(self.symbol_of(callee)))
+            self.add(step.text_address({target = register.argument(0), text}))
+            self.load_number(size, register.argument(1))
+            self.add(step.call(self.symbol_of(callee)))
         }
 
-        self.add(code.trap)
+        self.add(step.stop)
     }
 }
 
@@ -672,23 +575,13 @@ const is_double (self: emitter) = (found: type_id): bool {
 }
 
 /** Copies the bits in a general register to a register for numbers with a fraction. */
-const to_float (var self: emitter) = (target: register, source: register, held_as: type_id) {
-    self.add(code.float_move({
-        target,
-        source,
-        to_float = true,
-        is_double = self.is_double(held_as)
-    }))
+const to_float (var self: emitter) = (target: float_register, source: register, held_as: type_id) {
+    self.add(step.to_float({target, source, is_double = self.is_double(held_as)}))
 }
 
 /** Copies the bits of a number with a fraction to a general register. */
-const from_float (var self: emitter) = (target: register, source: register, held_as: type_id) {
-    self.add(code.float_move({
-        target,
-        source,
-        to_float = false,
-        is_double = self.is_double(held_as)
-    }))
+const from_float (var self: emitter) = (target: register, source: float_register, held_as: type_id) {
+    self.add(step.from_float({target, source, is_double = self.is_double(held_as)}))
 }
 
 /**
@@ -705,9 +598,15 @@ const read_written (var self: emitter) = (written: string, held_as: type_id) {
 
     if (self.is_double(held_as)) return
 
-    self.to_float(float_first, first, types.float_type)
-    self.add(code.float_resize({target = float_first, source = float_first, to_double = false}))
-    self.from_float(first, float_first, held_as)
+    self.to_float(float_register.first, first, types.float_type)
+
+    self.add(step.float_resize({
+        target = float_register.first,
+        source = float_register.first,
+        to_double = false
+    }))
+
+    self.from_float(first, float_register.first, held_as)
 }
 
 /**
@@ -726,41 +625,39 @@ const emit_float_binary (var self: emitter) = (
 
     self.read(left, first)
     self.read(right, second)
-    self.to_float(float_first, first, worked_on)
-    self.to_float(float_second, second, worked_on)
+    self.to_float(float_register.first, first, worked_on)
+    self.to_float(float_register.second, second, worked_on)
 
     let worked = match (what) {
-        linear.binary_operation.add => some(arm.float_operation.add),
-        linear.binary_operation.subtract => some(arm.float_operation.subtract),
-        linear.binary_operation.multiply => some(arm.float_operation.multiply),
-        linear.binary_operation.divide => some(arm.float_operation.divide),
+        linear.binary_operation.add => some(steps.float_operation.add),
+        linear.binary_operation.subtract => some(steps.float_operation.subtract),
+        linear.binary_operation.multiply => some(steps.float_operation.multiply),
+        linear.binary_operation.divide => some(steps.float_operation.divide),
         else => none
     }
 
     if (some(found) = worked) {
-        self.add(code.float_three({
+        self.add(step.float_arithmetic({
             operation = found,
-            target = float_first,
-            left = float_first,
-            right = float_second,
+            target = float_register.first,
+            left = float_register.first,
+            right = float_register.second,
             is_double
         }))
 
-        self.from_float(first, float_first, worked_on)
+        self.from_float(first, float_register.first, worked_on)
         self.store(first, target)
 
         return
     }
 
-    // A number that is not a number is neither less than, greater than, nor equal
-    // to any other, and these are the conditions that say so.
     let found = match (what) {
-        linear.binary_operation.equal => condition.equal,
-        linear.binary_operation.not_equal => condition.not_equal,
-        linear.binary_operation.less => condition.negative,
-        linear.binary_operation.less_equal => condition.unsigned_less_equal,
-        linear.binary_operation.greater => condition.signed_greater,
-        linear.binary_operation.greater_equal => condition.signed_greater_equal,
+        linear.binary_operation.equal => steps.float_condition.equal,
+        linear.binary_operation.not_equal => steps.float_condition.not_equal,
+        linear.binary_operation.less => steps.float_condition.less,
+        linear.binary_operation.less_equal => steps.float_condition.less_equal,
+        linear.binary_operation.greater => steps.float_condition.greater,
+        linear.binary_operation.greater_equal => steps.float_condition.greater_equal,
         else => {
             self.fail("it works on numbers with a fraction in a way that is not handled yet")
 
@@ -768,8 +665,14 @@ const emit_float_binary (var self: emitter) = (
         }
     }
 
-    self.add(code.float_compare({left = float_first, right = float_second, is_double}))
-    self.add(code.set({target = first, condition = found}))
+    self.add(step.float_compare_set({
+        target = first,
+        condition = found,
+        left = float_register.first,
+        right = float_register.second,
+        is_double
+    }))
+
     self.store(first, target)
 }
 
@@ -781,54 +684,40 @@ const emit_float_binary (var self: emitter) = (
  */
 const emit_float_convert (var self: emitter) = (from: type_id, to: type_id) {
     if (not self.is_float(from)) {
-        self.add(code.float_from_whole({
-            target = float_first,
+        self.add(step.float_from_whole({
+            target = float_register.first,
             source = first,
             is_signed = self.is_signed(from),
             is_double = self.is_double(to)
         }))
 
-        self.from_float(first, float_first, to)
+        self.from_float(first, float_register.first, to)
 
         return
     }
 
-    self.to_float(float_first, first, from)
+    self.to_float(float_register.first, first, from)
 
     if (self.is_float(to)) {
-        self.add(code.float_resize({
-            target = float_first,
-            source = float_first,
+        self.add(step.float_resize({
+            target = float_register.first,
+            source = float_register.first,
             to_double = self.is_double(to)
         }))
 
-        self.from_float(first, float_first, to)
+        self.from_float(first, float_register.first, to)
 
         return
     }
 
-    // The processor notes a number that does not fit the register, and that note
-    // is cleared first, so that it is of this change and no other.
-    self.add(code.float_status({held = arm.zero, is_read = false}))
-
-    self.add(code.whole_from_float({
+    self.add(step.whole_from_float({
         target = first,
-        source = float_first,
+        source = float_register.first,
         is_signed = self.is_signed(to),
-        is_double = self.is_double(from)
+        is_double = self.is_double(from),
+        otherwise = self.panic_target()
     }))
 
-    self.add(code.float_status({held = fourth, is_read = true}))
-
-    // The note is the lowest bit, which is moved to the top to be alone.
-    self.add(code.shift_by({
-        operation = operation.shift_left,
-        target = fourth,
-        source = fourth,
-        amount = 63
-    }))
-
-    self.add(code.jump_on_zero({source = fourth, target = self.panic_target(), when_zero = false}))
     self.check_fits(to)
 }
 
@@ -895,8 +784,7 @@ const place_slots (var self: emitter) = () {
     // The stack pointer is always a multiple of 16.
     self.frame = layout.rounded(offset, 16)
 
-    // An amount is given in at most 4095 units of 4096.
-    if (self.frame > arm.reach * (arm.reach + 1)) {
+    if (self.frame > machine.largest_frame) {
         self.fail("it has more values than one stack frame holds")
     }
 }
@@ -908,9 +796,9 @@ const size_of (var self: emitter) = (held: temporary): u64 {
 
 /** Loads the value of a temporary into a register, made up to 64 bits by its type. */
 const load (var self: emitter) = (held: temporary, target: register) {
-    self.add(code.load({
+    self.add(step.load({
         target,
-        base = arm.stack,
+        base = register.stack,
         offset = self.slots[held],
         size = self.size_of(held),
         is_signed = self.is_signed(self.current.temporaries[held])
@@ -926,33 +814,23 @@ const wrap (var self: emitter) = (held: register, worked_on: type_id) {
 
     if (bits >= 64) return
 
-    let back =
-        if (self.is_signed(worked_on)) operation.shift_right_signed
-        else operation.shift_right
-
-    let amount = 64 - bits
-
-    let up = operation.shift_left
-
-    self.add(code.shift_by({operation = up, target = held, source = held, amount}))
-    self.add(code.shift_by({operation = back, target = held, source = held, amount}))
+    self.add(step.narrow({held, bits, is_signed = self.is_signed(worked_on)}))
 }
 
 /** Stops the program unless the value in `first` fits the bits its type has. */
 const check_fits (var self: emitter) = (worked_on: type_id) {
     if (self.bits_of(worked_on) >= 64) return
 
-    self.three(operation.bit_or, fourth, arm.zero, first)
+    self.add(step.copy({target = fourth, source = first}))
     self.wrap(fourth, worked_on)
-    self.add(code.compare({left = first, right = fourth}))
-    self.panic_if(condition.not_equal)
+    self.panic_if(condition.not_equal, first, steps.compared.register(fourth))
 }
 
 /** Stores a register in the slot of a temporary. */
 const store (var self: emitter) = (source: register, held: temporary) {
-    self.add(code.store({
+    self.add(step.store({
         source,
-        base = arm.stack,
+        base = register.stack,
         offset = self.slots[held],
         size = self.size_of(held)
     }))
@@ -960,7 +838,7 @@ const store (var self: emitter) = (source: register, held: temporary) {
 
 /** Where a temporary's slot is. */
 const slot_of (self: emitter) = (held: temporary): location {
-    {base = arm.stack, offset = self.slots[held]}
+    {base = register.stack, offset = self.slots[held]}
 }
 
 /** A place so many bytes above another. */
@@ -977,14 +855,14 @@ const source_of (var self: emitter) = (value: operand): location {
 
             self.fail("it reads the value {written} from memory, where it was never put")
 
-            {base = arm.stack, offset = 0}
+            {base = register.stack, offset = 0}
         }
     }
 }
 
 /** Reads a word from memory into a register. */
 const load_word (var self: emitter) = (from: location, target: register) {
-    self.add(code.load({
+    self.add(step.load({
         target,
         base = from.base,
         offset = from.offset,
@@ -995,7 +873,7 @@ const load_word (var self: emitter) = (from: location, target: register) {
 
 /** Writes a register to memory as a word. */
 const store_word (var self: emitter) = (source: register, to: location) {
-    self.add(code.store({source, base = to.base, offset = to.offset, size = layout.word}))
+    self.add(step.store({source, base = to.base, offset = to.offset, size = layout.word}))
 }
 
 /**
@@ -1013,24 +891,28 @@ const copy_bytes (var self: emitter) = (from: location, to: location, size: u64)
 
         done = size - size % layout.word
 
-        self.add(code.address({target = copy_from, base = from.base, offset = from.offset}))
-        self.add(code.address({target = copy_to, base = to.base, offset = to.offset}))
-        self.add(code.address({target = copy_end, base = copy_from, offset = done}))
-        self.lines.push(line.label(again))
+        self.add(step.address({target = register.copy_from, base = from.base, offset = from.offset}))
+        self.add(step.address({target = register.copy_to, base = to.base, offset = to.offset}))
+        self.add(step.address({target = register.copy_end, base = register.copy_from, offset = done}))
+        self.lines.push(steps.line.label(again))
 
-        self.add(code.load({
+        self.add(step.load({
             target = fourth,
-            base = copy_from,
+            base = register.copy_from,
             offset = 0,
             size = layout.word,
             is_signed = false
         }))
 
-        self.add(code.store({source = fourth, base = copy_to, offset = 0, size = layout.word}))
-        self.add(code.address({target = copy_from, base = copy_from, offset = layout.word}))
-        self.add(code.address({target = copy_to, base = copy_to, offset = layout.word}))
-        self.add(code.compare({left = copy_from, right = copy_end}))
-        self.add(code.jump_if({condition = condition.not_equal, target = again}))
+        self.add(step.store({source = fourth, base = register.copy_to, offset = 0, size = layout.word}))
+        self.add(step.address({target = register.copy_from, base = register.copy_from, offset = layout.word}))
+        self.add(step.address({target = register.copy_to, base = register.copy_to, offset = layout.word}))
+        self.add(step.compare_jump({
+            condition = condition.not_equal,
+            left = register.copy_from,
+            right = steps.compared.register(register.copy_end),
+            to = again
+        }))
     }
 
     while (done < size) {
@@ -1042,7 +924,7 @@ const copy_bytes (var self: emitter) = (from: location, to: location, size: u64)
             piece = piece / 2
         }
 
-        self.add(code.load({
+        self.add(step.load({
             target = fourth,
             base = from.base,
             offset = reads_at,
@@ -1050,7 +932,7 @@ const copy_bytes (var self: emitter) = (from: location, to: location, size: u64)
             is_signed = false
         }))
 
-        self.add(code.store({source = fourth, base = to.base, offset = writes_at, size = piece}))
+        self.add(step.store({source = fourth, base = to.base, offset = writes_at, size = piece}))
 
         done = done + piece
     }
@@ -1071,7 +953,7 @@ const put_value (var self: emitter) = (value: operand, to: location, held_as: ty
             else => self.read(value, first)
         }
 
-        self.add(code.store({source = first, base = to.base, offset = to.offset, size}))
+        self.add(step.store({source = first, base = to.base, offset = to.offset, size}))
 
         return
     }
@@ -1099,7 +981,7 @@ const take_value (var self: emitter) = (from: location, target: temporary) {
     if (size == 0) return
 
     if (self.is_scalar(held_as)) {
-        self.add(code.load({
+        self.add(step.load({
             target = first,
             base = from.base,
             offset = from.offset,
@@ -1115,25 +997,9 @@ const take_value (var self: emitter) = (from: location, target: temporary) {
     self.copy_bytes(from, self.slot_of(target), size)
 }
 
-/** Puts a number in a register, 16 bits at a time. Parts that are zero are left out. */
+/** Puts a number in a register. */
 const load_number (var self: emitter) = (value: u64, target: register) {
-    var is_started = false
-    var shift: u8 = 0
-
-    while (shift < 64) {
-        let part: u16 = $cast((value >> shift) & 0xFFFF)
-
-        if (part != 0) {
-            self.add(code.move_wide({target, value = part, shift, keeps_rest = is_started}))
-            is_started = true
-        }
-
-        shift = shift + 16
-    }
-
-    if (not is_started) {
-        self.add(code.move_wide({target, value = 0, shift = 0, keeps_rest = false}))
-    }
+    self.add(step.number({target, value}))
 }
 
 /** Puts what an instruction reads into a register. */
@@ -1191,13 +1057,8 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
     if (self.problem != none) return
 
-    self.add(code.push_frame)
-    self.add(code.frame_pointer)
-
-    if (self.frame > 0) {
-        self.add(code.adjust_stack({amount = self.frame, makes_room = true}))
-    }
-
+    self.add(step.enter(self.frame))
+    self.take_environment()
     self.take_arguments()
 
     for (place in 0..found.blocks.len()) {
@@ -1205,7 +1066,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
         if (instructions.len() == 0) continue
 
-        self.lines.push(line.label($cast(place)))
+        self.lines.push(steps.line.label($cast(place)))
 
         for (one in instructions) {
             self.emit_instruction(one)
@@ -1220,7 +1081,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
  * when it is more than a word and still small enough for registers, and one
  * otherwise, which for a large value holds its address.
  */
-const registers_for (var self: emitter) = (found: type_id): register {
+const registers_for (var self: emitter) = (found: type_id): u8 {
     let size = self.layouts.of(found).size
 
     if (size == 0) return 0
@@ -1241,7 +1102,7 @@ const above_frame: u64 = 16
  * from the first that no register is left for.
  */
 const passed_on_stack (var self: emitter) = (arguments: []operand): u64 {
-    var next: register = 0
+    var next: u8 = 0
     var passed: u64 = 0
 
     for (one in arguments) {
@@ -1253,8 +1114,8 @@ const passed_on_stack (var self: emitter) = (arguments: []operand): u64 {
 
         let needed = self.registers_for(held_as)
 
-        if (next + needed > register_arguments) {
-            next = register_arguments
+        if (next + needed > machine.arguments) {
+            next = machine.arguments
             passed = passed + needed * layout.word
         } else {
             next = next + needed
@@ -1289,16 +1150,31 @@ const room_for_passing (var self: emitter) = (): u64 {
 }
 
 /**
+ * Stores what the function captured in the slot it is read from, before anything
+ * else is done, since the steps after it may work in the register it arrives in.
+ */
+const take_environment (var self: emitter) = () {
+    for (found in self.current.blocks) {
+        for (one in found.instructions) {
+            match (one) {
+                environment(target) => return self.store(register.environment, target),
+                else => {}
+            }
+        }
+    }
+}
+
+/**
  * Stores the arguments in their parameters' slots. They arrive in registers, and
  * the callee keeps its own copy of one that was passed by its address, so that
  * changing it does not change the caller's.
  */
 const take_arguments (var self: emitter) = () {
-    var next: register = 0
+    var next: u8 = 0
     var passed: u64 = 0
 
     if (self.is_by_address(self.current.result)) {
-        self.store_word(result_address, {base = arm.stack, offset = self.result_slot})
+        self.store_word(register.result_address, {base = register.stack, offset = self.result_slot})
     }
 
     for (place in 0..self.current.parameter_count) {
@@ -1307,17 +1183,17 @@ const take_arguments (var self: emitter) = () {
 
         if (needed == 0) continue
 
-        var low = next
-        var high = next + 1
+        var low = register.argument(next)
+        var high = register.argument(next + 1)
 
         // An argument that no register was left for is above the frame, where the
         // caller put it, and is brought into the working registers first.
-        if (next + needed > register_arguments) {
-            let from: location = {base = arm.frame, offset = above_frame + passed}
+        if (next + needed > machine.arguments) {
+            let from: location = {base = register.frame, offset = above_frame + passed}
 
             low = first
             high = second
-            next = register_arguments
+            next = machine.arguments
             passed = passed + needed * layout.word
 
             self.load_word(from, low)
@@ -1354,24 +1230,14 @@ const array_length: u64 = 8
 
 /**
  * How a call reaches its function: by the function's name, through the slot that
- * holds the address of a function from outside, or through the address a value
- * holds, which is in the register such calls go through before the arguments are
- * put in theirs.
+ * holds the address of a function from outside, or through a function value, whose
+ * place in memory is given.
  */
 const reached = variant {
     by_name,
     outside,
-    by_value
+    by_value: location
 }
-
-/** The register a function from outside is called through, which the platform sets aside. */
-const outside_register: register = 16
-
-/**
- * The register that what a function captured is passed in, to a function that is
- * called through a value. No call puts an argument or a working value in it.
- */
-const environment_register: register = 17
 
 /**
  * Emits a call of the function known by a symbol, which gives a value of the type
@@ -1385,9 +1251,14 @@ const emit_call (var self: emitter) = (
     given: type_id,
     arguments: []operand
 ) {
-    var next: register = 0
-    var next_float: register = 0
+    var next: u8 = 0
+    var next_float: u8 = 0
     var passed: u64 = 0
+
+    let is_outside = match (how) {
+        reached.outside => true,
+        else => false
+    }
 
     for (one in arguments) {
         let held_as = match (one) {
@@ -1404,9 +1275,15 @@ const emit_call (var self: emitter) = (
         // A function from outside takes a number with a fraction in the registers
         // for those, which are counted apart. The program's own take the bits of
         // one in a general register, like any other number.
-        if (how == reached.outside and self.is_float(held_as)) {
+        if (is_outside and self.is_float(held_as)) {
+            if (next_float >= machine.float_arguments) {
+                self.fail("it passes a function from outside more arguments than registers hold")
+
+                return
+            }
+
             self.read(one, first)
-            self.to_float(next_float, first, held_as)
+            self.to_float(float_register.argument(next_float), first, held_as)
             next_float = next_float + 1
 
             continue
@@ -1414,11 +1291,11 @@ const emit_call (var self: emitter) = (
 
         // An argument that no register is left for goes through the working
         // registers to the bottom of the frame, where the callee looks for it.
-        let is_passed = next + needed > register_arguments
-        let low = if (is_passed) first else next
-        let high = if (is_passed) second else next + 1
+        let is_passed = next + needed > machine.arguments
+        let low = if (is_passed) first else register.argument(next)
+        let high = if (is_passed) second else register.argument(next + 1)
 
-        if (is_passed and how == reached.outside) {
+        if (is_passed and is_outside) {
             self.fail("it passes a function from outside more arguments than registers hold")
 
             return
@@ -1429,7 +1306,7 @@ const emit_call (var self: emitter) = (
         } else if (self.is_by_address(held_as)) {
             let from = self.source_of(one)
 
-            self.add(code.address({target = low, base = from.base, offset = from.offset}))
+            self.add(step.address({target = low, base = from.base, offset = from.offset}))
         } else {
             let from = self.source_of(one)
 
@@ -1446,13 +1323,13 @@ const emit_call (var self: emitter) = (
             continue
         }
 
-        self.store_word(low, {base = arm.stack, offset = passed})
+        self.store_word(low, {base = register.stack, offset = passed})
 
         if (needed == 2) {
-            self.store_word(high, {base = arm.stack, offset = passed + layout.word})
+            self.store_word(high, {base = register.stack, offset = passed + layout.word})
         }
 
-        next = register_arguments
+        next = machine.arguments
         passed = passed + needed * layout.word
     }
 
@@ -1468,17 +1345,19 @@ const emit_call (var self: emitter) = (
 
         let to = self.slot_of(found)
 
-        self.add(code.address({target = result_address, base = to.base, offset = to.offset}))
+        self.add(step.address({target = register.result_address, base = to.base, offset = to.offset}))
     }
 
     match (how) {
-        reached.by_name => self.add(code.call(symbol)),
-        reached.outside => {
-            self.add(code.outside_page({target = outside_register, name = symbol}))
-            self.add(code.outside_address({target = outside_register, name = symbol}))
-            self.add(code.call_register(outside_register))
-        },
-        reached.by_value => self.add(code.call_register(outside_register))
+        reached.by_name => self.add(step.call(symbol)),
+        reached.outside => self.add(step.call_outside(symbol)),
+        // The arguments are in place already, since putting them there may work in
+        // the registers these go in.
+        by_value(callee) => {
+            self.load_word(callee, register.callee)
+            self.load_word(further(callee, layout.word), register.environment)
+            self.add(step.call_value)
+        }
     }
 
     let kept = match (target) {
@@ -1489,11 +1368,11 @@ const emit_call (var self: emitter) = (
     if (self.is_scalar(given)) {
         // A function from outside gives a number with a fraction in the first of
         // the registers for those.
-        if (how == reached.outside and self.is_float(given)) {
-            self.from_float(0, 0, given)
+        if (is_outside and self.is_float(given)) {
+            self.from_float(register.given(0), float_register.given, given)
         }
 
-        self.store(0, kept)
+        self.store(register.given(0), kept)
 
         return
     }
@@ -1502,10 +1381,10 @@ const emit_call (var self: emitter) = (
 
     if (needed == 0 or self.is_by_address(given)) return
 
-    self.store_word(0, self.slot_of(kept))
+    self.store_word(register.given(0), self.slot_of(kept))
 
     if (needed == 2) {
-        self.store_word(1, further(self.slot_of(kept), layout.word))
+        self.store_word(register.given(1), further(self.slot_of(kept), layout.word))
     }
 }
 
@@ -1517,7 +1396,7 @@ const give_back (var self: emitter) = (value: operand) {
     if (needed == 0) return
 
     if (self.is_scalar(given)) {
-        self.read(value, 0)
+        self.read(value, register.given(0))
 
         return
     }
@@ -1525,16 +1404,16 @@ const give_back (var self: emitter) = (value: operand) {
     let from = self.source_of(value)
 
     if (self.is_by_address(given)) {
-        self.load_word({base = arm.stack, offset = self.result_slot}, second)
+        self.load_word({base = register.stack, offset = self.result_slot}, second)
         self.copy_bytes(from, {base = second, offset = 0}, self.layouts.of(given).size)
 
         return
     }
 
-    self.load_word(from, 0)
+    self.load_word(from, register.given(0))
 
     if (needed == 2) {
-        self.load_word(further(from, layout.word), 1)
+        self.load_word(further(from, layout.word), register.given(1))
     }
 }
 
@@ -1566,7 +1445,7 @@ const start_of (var self: emitter) = (source: operand, target: register) {
     match (self.program.types.kind_of(self.current.temporaries[found])) {
         // A fixed array holds its items itself.
         fixed_array(parts) => {
-            self.add(code.address({target, base = from.base, offset = from.offset}))
+            self.add(step.address({target, base = from.base, offset = from.offset}))
         },
         type_kind.text => self.load_word(from, target),
         view(element) => self.load_word(from, target),
@@ -1659,28 +1538,28 @@ const emit_fill (var self: emitter) = (target: temporary, value: operand) {
 
     if (size == 0 or shape.length == 0) return
 
-    if (size > 4095) {
-        self.fail("it fills an array of items larger than one step reaches so far")
-
-        return
-    }
-
     let again = self.new_label()
     let done = self.new_label()
     let to = self.slot_of(target)
 
     // `second` goes from the first item to the place after the last, in `third`.
-    self.add(code.address({target = second, base = to.base, offset = to.offset}))
+    self.add(step.address({target = second, base = to.base, offset = to.offset}))
     self.load_number(size * shape.length, third)
     self.three(operation.add, third, second, third)
 
-    self.lines.push(line.label(again))
-    self.add(code.compare({left = second, right = third}))
-    self.add(code.jump_if({condition = condition.equal, target = done}))
+    self.lines.push(steps.line.label(again))
+
+    self.add(step.compare_jump({
+        condition = condition.equal,
+        left = second,
+        right = steps.compared.register(third),
+        to = done
+    }))
+
     self.put_value(value, {base = second, offset = 0}, shape.element)
-    self.add(code.address({target = second, base = second, offset = size}))
-    self.add(code.jump(again))
-    self.lines.push(line.label(done))
+    self.add(step.address({target = second, base = second, offset = size}))
+    self.add(step.jump(again))
+    self.lines.push(steps.line.label(done))
 }
 
 /**
@@ -1736,7 +1615,7 @@ const emit_in_place (var self: emitter) = (
 const call_runtime_directly (var self: emitter) = (name: string): bool {
     match (self.runtime_function(name)) {
         some(callee) => {
-            self.add(code.call(self.symbol_of(callee)))
+            self.add(step.call(self.symbol_of(callee)))
 
             true
         },
@@ -1749,9 +1628,9 @@ const call_runtime_directly (var self: emitter) = (name: string): bool {
 }
 
 /**
- * Puts a value in a new box, and leaves the address of the box in `x0`. A box is
- * the address of a description of the value's type, which the runtime reads, then
- * the value as it is stored anywhere else.
+ * Puts a value in a new box, and leaves the address of the box where a function
+ * leaves what it gives. A box is the address of a description of the value's type,
+ * which the runtime reads, then the value as it is stored anywhere else.
  */
 const box (var self: emitter) = (value: operand) {
     let held_as = match (value) {
@@ -1763,7 +1642,7 @@ const box (var self: emitter) = (value: operand) {
     // A value that is in a box already is passed on as it is.
     match (self.program.types.kind_of(held_as)) {
         type_kind.anything => {
-            self.read(value, 0)
+            self.read(value, register.given(0))
 
             return
         },
@@ -1793,21 +1672,25 @@ const box (var self: emitter) = (value: operand) {
 
     let room = if (self.is_scalar(held_as)) layout.word else self.slot_size(held_as)
 
-    self.load_number(layout.word + room, 0)
+    self.load_number(layout.word + room, register.argument(0))
 
     if (not self.call_runtime_directly("allocate")) return
 
-    // The working registers do not last through a call, so the block stays in `x0`.
-    self.add(code.text_page({target = first, text = description}))
-    self.add(code.text_in_page({target = first, text = description}))
-    self.store_word(first, {base = 0, offset = 0})
+    // The working registers do not last through a call, so the block stays where it is given.
+    self.add(step.text_address({target = first, text = description}))
+    self.store_word(first, {base = register.given(0), offset = 0})
 
     if (self.is_scalar(held_as)) {
         self.read(value, first)
-        self.store_word(first, {base = 0, offset = layout.word})
+        self.store_word(first, {base = register.given(0), offset = layout.word})
     } else {
-        self.put_value(value, {base = 0, offset = layout.word}, held_as)
+        self.put_value(value, {base = register.given(0), offset = layout.word}, held_as)
     }
+}
+
+/** Passes the box that was just made to the function of the runtime that is called next. */
+const pass_box (var self: emitter) = () {
+    self.add(step.copy({target = register.argument(0), source = register.given(0)}))
 }
 
 /**
@@ -1823,17 +1706,18 @@ const emit_with_boxes (var self: emitter) = (
     if (name == "box" and arguments.len() == 1) {
         self.box(arguments[0])
 
-        if (some(kept) = target) self.store(0, kept)
+        if (some(kept) = target) self.store(register.given(0), kept)
 
         return true
     }
 
     if (name == "text_of" and arguments.len() == 1) {
         self.box(arguments[0])
+        self.pass_box()
 
         if (not self.call_runtime_directly("text_of")) return true
 
-        if (some(kept) = target) self.store_pair(0, 1, kept)
+        if (some(kept) = target) self.store_pair(register.given(0), register.given(1), kept)
 
         return true
     }
@@ -1847,6 +1731,7 @@ const emit_with_boxes (var self: emitter) = (
         }
 
         self.box(arguments[place])
+        self.pass_box()
 
         if (not self.call_runtime_directly("print")) return true
     }
@@ -1864,7 +1749,7 @@ const make_none (var self: emitter) = (kept: temporary) {
     // An option with no flag is zero; any other has zero for its tag.
     let size = if (shape.tag_size == 0) layout.word else shape.tag_size
 
-    self.add(code.store({source = arm.zero, base = to.base, offset = to.offset, size}))
+    self.add(step.store_zero({base = to.base, offset = to.offset, size}))
 }
 
 /**
@@ -1879,7 +1764,7 @@ const make_some_of (var self: emitter) = (kept: temporary, from: register) {
 
     if (shape.tag_size > 0) {
         self.load_number(1, second)
-        self.add(code.store({
+        self.add(step.store({
             source = second,
             base = to.base,
             offset = to.offset,
@@ -1903,7 +1788,7 @@ const emit_for_array (var self: emitter) = (
 ): bool {
     if (name == "clear" and arguments.len() == 1) {
         self.read(arguments[0], first)
-        self.store_word(arm.zero, {base = first, offset = array_length})
+        self.add(step.store_zero({base = first, offset = array_length, size = layout.word}))
 
         return true
     }
@@ -1916,9 +1801,15 @@ const emit_for_array (var self: emitter) = (
             else => 0
         }
 
-        self.read(arguments[0], 0)
-        self.add(code.address({target = 1, base = from.base, offset = from.offset}))
-        self.load_number(size, 2)
+        self.read(arguments[0], register.argument(0))
+
+        self.add(step.address({
+            target = register.argument(1),
+            base = from.base,
+            offset = from.offset
+        }))
+
+        self.load_number(size, register.argument(2))
         self.call_runtime_directly("push")
 
         return true
@@ -1937,18 +1828,24 @@ const emit_for_array (var self: emitter) = (
         let is_empty = self.new_label()
         let done = self.new_label()
 
-        self.read(arguments[0], 0)
-        self.load_number(item, 1)
+        self.read(arguments[0], register.argument(0))
+        self.load_number(item, register.argument(1))
 
         if (not self.call_runtime_directly("pop")) return true
 
         // The runtime gives where the item is, or zero when there was none.
-        self.add(code.jump_on_zero({source = 0, target = is_empty, when_zero = true}))
-        self.make_some_of(kept, 0)
-        self.add(code.jump(done))
-        self.lines.push(line.label(is_empty))
+        self.add(step.compare_jump({
+            condition = condition.equal,
+            left = register.given(0),
+            right = steps.compared.number(0),
+            to = is_empty
+        }))
+
+        self.make_some_of(kept, register.given(0))
+        self.add(step.jump(done))
+        self.lines.push(steps.line.label(is_empty))
         self.make_none(kept)
-        self.lines.push(line.label(done))
+        self.lines.push(steps.line.label(done))
 
         return true
     }
@@ -1960,19 +1857,21 @@ const emit_for_array (var self: emitter) = (
         // An index below zero is a very large number when it is read without a sign.
         self.read(arguments[1], first)
         self.length_into(arguments[0], second)
-        self.add(code.compare({left = first, right = second}))
-        self.add(code.jump_if({
+
+        self.add(step.compare_jump({
             condition = condition.unsigned_greater_equal,
-            target = is_outside
+            left = first,
+            right = steps.compared.register(second),
+            to = is_outside
         }))
 
         self.start_of(arguments[0], first)
         self.step_over(arguments[1], item)
         self.make_some_of(kept, first)
-        self.add(code.jump(done))
-        self.lines.push(line.label(is_outside))
+        self.add(step.jump(done))
+        self.lines.push(steps.line.label(is_outside))
         self.make_none(kept)
-        self.lines.push(line.label(done))
+        self.lines.push(steps.line.label(done))
 
         return true
     }
@@ -2070,7 +1969,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             // An option with no flag is the pointer it holds, or zero for `none`.
             if (shape.tag_size == 0) {
                 if (parts.place == 0) {
-                    self.store_word(arm.zero, to)
+                    self.add(step.store_zero({base = to.base, offset = to.offset, size = layout.word}))
                 } else if (self.layouts.part_of(parts.owner, held_as).is_boxed) {
                     self.put_address(parts.payload, to)
                 } else {
@@ -2081,7 +1980,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             }
 
             self.load_number(parts.place, first)
-            self.add(code.store({
+            self.add(step.store({
                 source = first,
                 base = to.base,
                 offset = to.offset,
@@ -2107,14 +2006,13 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             // An option with no flag is `some` when the pointer it holds is not zero.
             if (tag_size == 0) {
                 self.load_word(from, first)
-                self.add(code.compare_immediate({left = first, amount = 0, is_negated = false}))
-                self.add(code.set({target = first, condition = condition.not_equal}))
+                self.compare(condition.not_equal, steps.compared.number(0))
                 self.store(first, parts.target)
 
                 return
             }
 
-            self.add(code.load({
+            self.add(step.load({
                 target = first,
                 base = from.base,
                 offset = from.offset,
@@ -2132,21 +2030,21 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         constant_data(parts) => {
             let offset = self.constant_starts[parts.data]
 
-            self.add(code.constant_page({target = first, offset}))
-            self.add(code.constant_in_page({target = first, offset}))
-            self.copy_bytes({base = first, offset = 0}, self.slot_of(parts.target), self.size_of(parts.target))
+            self.add(step.constant_address({target = first, offset}))
+            let size = self.size_of(parts.target)
+
+            self.copy_bytes({base = first, offset = 0}, self.slot_of(parts.target), size)
         },
         variable_address(parts) => {
             let offset = self.variable_places[parts.variable]
 
-            self.add(code.data_page({target = first, offset}))
-            self.add(code.data_in_page({target = first, offset}))
+            self.add(step.variable_address({target = first, offset}))
             self.store(first, parts.target)
         },
         address_of(parts) => {
             let from = self.slot_of(parts.source)
 
-            self.add(code.address({target = first, base = from.base, offset = from.offset}))
+            self.add(step.address({target = first, base = from.base, offset = from.offset}))
             self.store(first, parts.target)
         },
         field_address(parts) => {
@@ -2161,7 +2059,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.read(parts.source, first)
 
             if (part.offset > 0) {
-                self.add(code.address({target = first, base = first, offset = part.offset}))
+                self.add(step.address({target = first, base = first, offset = part.offset}))
             }
 
             self.store(first, parts.target)
@@ -2183,8 +2081,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             let found = self.texts.intern(parts.value)
             let size: u64 = $cast(parts.value.len())
 
-            self.add(code.text_page({target = first, text = found}))
-            self.add(code.text_in_page({target = first, text = found}))
+            self.add(step.text_address({target = first, text = found}))
             self.load_number(size, second)
             self.store_pair(first, second, parts.target)
         },
@@ -2196,17 +2093,14 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         check_index(parts) => {
             self.read(parts.index, first)
             self.read(parts.length, second)
-            self.add(code.compare({left = first, right = second}))
-            self.panic_if(condition.unsigned_greater_equal)
+            self.panic_if(condition.unsigned_greater_equal, first, steps.compared.register(second))
         },
         check_range(parts) => {
             self.read(parts.from, first)
             self.read(parts.to, second)
-            self.add(code.compare({left = first, right = second}))
-            self.panic_if(condition.unsigned_greater)
+            self.panic_if(condition.unsigned_greater, first, steps.compared.register(second))
             self.read(parts.length, first)
-            self.add(code.compare({left = second, right = first}))
-            self.panic_if(condition.unsigned_greater)
+            self.panic_if(condition.unsigned_greater, second, steps.compared.register(first))
         },
         item_address(parts) => {
             let held_as = self.pointed_at(self.current.temporaries[parts.target])
@@ -2229,18 +2123,28 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         function_value(parts) => {
             let name = self.symbol_of(parts.callee)
 
-            self.add(code.function_address({target = first, name}))
+            self.add(step.function_address({target = first, name}))
 
             match (parts.captured) {
-                operand.nothing => self.store_pair(first, arm.zero, parts.target),
+                operand.nothing => {
+                    let to = further(self.slot_of(parts.target), layout.word)
+
+                    self.store_word(first, self.slot_of(parts.target))
+
+                    self.add(step.store_zero({
+                        base = to.base,
+                        offset = to.offset,
+                        size = layout.word
+                    }))
+                },
                 else => {
                     self.read(parts.captured, second)
                     self.store_pair(first, second, parts.target)
                 }
             }
         },
-        // Nothing has run in the function yet, so the register is as it was passed.
-        environment(target) => self.store(environment_register, target),
+        // It was stored as the function started.
+        environment(target) => {},
         call_value(parts) => {
             let given = match (parts.target) {
                 some(found) => self.current.temporaries[found],
@@ -2249,9 +2153,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             let callee = self.source_of(parts.callee)
 
-            self.load_word(callee, outside_register)
-            self.load_word(further(callee, layout.word), environment_register)
-            self.emit_call(parts.target, "", reached.by_value, given, parts.arguments)
+            self.emit_call(parts.target, "", reached.by_value(callee), given, parts.arguments)
         },
         call_outside(parts) => {
             let given = match (parts.target) {
@@ -2267,47 +2169,44 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 let gives = types.void_type
 
                 self.emit_call(none, self.symbol_of(callee), reached.by_name, gives, {message})
-                self.add(code.trap)
+                self.add(step.stop)
             },
-            none => self.add(code.jump(self.panic_target()))
+            none => self.add(step.jump(self.panic_target()))
         },
-        jump(target) => self.add(code.jump(target)),
+        jump(target) => self.add(step.jump(target)),
         branch(parts) => {
             self.read(parts.condition, first)
-            self.add(code.jump_on_zero({
-                source = first,
-                target = parts.otherwise,
-                when_zero = true
+
+            self.add(step.compare_jump({
+                condition = condition.equal,
+                left = first,
+                right = steps.compared.number(0),
+                to = parts.otherwise
             }))
-            self.add(code.jump(parts.then))
+
+            self.add(step.jump(parts.then))
         },
         give(value) => {
             self.give_back(value)
-
-            if (self.frame > 0) {
-                self.add(code.adjust_stack({amount = self.frame, makes_room = false}))
-            }
-
-            self.add(code.pop_frame)
-            self.add(code.give)
+            self.add(step.leave(self.frame))
         },
         else => self.fail("it has an instruction that emitting does not handle yet")
     }
 }
 
-/** Adds an instruction of three registers. */
+/** Works out one register from two others. */
 const three (var self: emitter) = (
     what: operation,
     target: register,
     left: register,
     right: register
 ) {
-    self.add(code.three({operation = what, target, left, right}))
+    self.add(step.arithmetic({operation = what, target, left, right}))
 }
 
 /** Goes to where the program stops when the condition holds. */
-const panic_if (var self: emitter) = (found: condition) {
-    self.add(code.jump_if({condition = found, target = self.panic_target()}))
+const panic_if (var self: emitter) = (found: condition, left: register, right: steps.compared) {
+    self.add(step.compare_jump({condition = found, left, right, to = self.panic_target()}))
 }
 
 /** Whether an operation gives a `bool` that says how its two values compare. */
@@ -2328,7 +2227,7 @@ const is_comparison = (what: linear.binary_operation): bool {
  * the result is left in `first`.
  *
  * Two values of 32 bits or fewer cannot overflow a register, so their result is
- * only tested against the type's own width. Wider ones are tested by the flags as
+ * only tested against the type's own width. Arithmetic on wider ones is checked as
  * well, since the register itself may overflow.
  */
 const emit_binary (var self: emitter) = (
@@ -2365,13 +2264,7 @@ const emit_binary (var self: emitter) = (
     match (what) {
         linear.binary_operation.add => {
             if (is_checked and is_whole_register) {
-                self.three(operation.add_flags, first, first, second)
-
-                // An unsigned sum that does not fit carries out of the top.
-                self.panic_if(
-                    if (is_signed) condition.overflowed
-                    else condition.unsigned_greater_equal
-                )
+                self.checked(steps.checked_operation.add, first, is_signed)
             } else {
                 self.three(operation.add, first, first, second)
             }
@@ -2380,8 +2273,7 @@ const emit_binary (var self: emitter) = (
         },
         linear.binary_operation.subtract => {
             if (is_checked and is_whole_register) {
-                self.three(operation.subtract_flags, first, first, second)
-                self.panic_if(if (is_signed) condition.overflowed else condition.unsigned_less)
+                self.checked(steps.checked_operation.subtract, first, is_signed)
             } else {
                 self.three(operation.subtract, first, first, second)
             }
@@ -2389,24 +2281,13 @@ const emit_binary (var self: emitter) = (
             self.finish(worked_on, is_checked)
         },
         linear.binary_operation.multiply => {
-            self.three(operation.multiply, third, first, second)
-
-            // The product fits a register when its upper half is only the sign of
-            // its lower half, or for an unsigned product only zeroes.
-            if (is_checked and is_whole_register and is_signed) {
-                self.three(operation.signed_high, fourth, first, second)
-                self.add(code.compare_sign({high = fourth, low = third}))
-                self.panic_if(condition.not_equal)
-            } else if (is_checked and is_whole_register) {
-                self.three(operation.unsigned_high, fourth, first, second)
-                self.add(code.jump_on_zero({
-                    source = fourth,
-                    target = self.panic_target(),
-                    when_zero = false
-                }))
+            if (is_checked and is_whole_register) {
+                self.checked(steps.checked_operation.multiply, third, is_signed)
+            } else {
+                self.three(operation.multiply, third, first, second)
             }
 
-            self.three(operation.bit_or, first, arm.zero, third)
+            self.add(step.copy({target = first, source = third}))
             self.finish(worked_on, is_checked)
         },
         linear.binary_operation.divide => {
@@ -2422,10 +2303,7 @@ const emit_binary (var self: emitter) = (
         linear.binary_operation.remainder => {
             self.check_divisor(false)
 
-            let divide = if (is_signed) operation.signed_divide else operation.unsigned_divide
-
-            self.three(divide, third, first, second)
-            self.add(code.multiply_subtract({target = first, first = third, second, from = first}))
+            self.add(step.remainder({is_signed}))
         },
         linear.binary_operation.bit_and => self.three(operation.bit_and, first, first, second),
         linear.binary_operation.bit_or => self.three(operation.bit_or, first, first, second),
@@ -2443,19 +2321,26 @@ const emit_binary (var self: emitter) = (
 
             self.three(shift, first, first, second)
         },
-        linear.binary_operation.equal => self.compare(condition.equal),
-        linear.binary_operation.not_equal => self.compare(condition.not_equal),
-        linear.binary_operation.less =>
-            self.compare(if (is_signed) condition.signed_less else condition.unsigned_less),
+        linear.binary_operation.equal => self.compare(condition.equal, steps.compared.register(second)),
+        linear.binary_operation.not_equal =>
+            self.compare(condition.not_equal, steps.compared.register(second)),
+        linear.binary_operation.less => self.compare(
+            if (is_signed) condition.signed_less else condition.unsigned_less,
+            steps.compared.register(second)
+        ),
         linear.binary_operation.less_equal => self.compare(
             if (is_signed) condition.signed_less_equal
-            else condition.unsigned_less_equal
+            else condition.unsigned_less_equal,
+            steps.compared.register(second)
         ),
-        linear.binary_operation.greater =>
-            self.compare(if (is_signed) condition.signed_greater else condition.unsigned_greater),
+        linear.binary_operation.greater => self.compare(
+            if (is_signed) condition.signed_greater else condition.unsigned_greater,
+            steps.compared.register(second)
+        ),
         linear.binary_operation.greater_equal => self.compare(
             if (is_signed) condition.signed_greater_equal
-            else condition.unsigned_greater_equal
+            else condition.unsigned_greater_equal,
+            steps.compared.register(second)
         )
     }
 
@@ -2475,10 +2360,25 @@ const finish (var self: emitter) = (worked_on: type_id, is_checked: bool) {
     }
 }
 
-/** Compares `first` with `second`, and leaves in `first` whether the condition holds. */
-const compare (var self: emitter) = (found: condition) {
-    self.add(code.compare({left = first, right = second}))
-    self.add(code.set({target = first, condition = found}))
+/** Compares what is in `first`, and leaves in `first` whether the condition holds. */
+const compare (var self: emitter) = (found: condition, right: steps.compared) {
+    self.add(step.compare_set({target = first, condition = found, left = first, right}))
+}
+
+/** Works on `first` and `second`, and stops the program when the result does not fit 64 bits. */
+const checked (var self: emitter) = (
+    what: steps.checked_operation,
+    target: register,
+    is_signed: bool
+) {
+    self.add(step.checked({
+        operation = what,
+        is_signed,
+        target,
+        left = first,
+        right = second,
+        otherwise = self.panic_target()
+    }))
 }
 
 /**
@@ -2487,22 +2387,23 @@ const compare (var self: emitter) = (found: condition) {
  */
 const check_divisor (var self: emitter) = (checks_overflow: bool) {
     self.failing = divisor_message
-
-    let stops = self.panic_target()
-
+    self.panic_if(condition.equal, second, steps.compared.number(0))
     self.failing = overflow_message
-    self.add(code.jump_on_zero({source = second, target = stops, when_zero = true}))
 
     if (not checks_overflow) return
 
     let is_fine = self.new_label()
 
     // Only a divisor of -1 can overflow, and then only when negating does.
-    self.add(code.compare_immediate({left = second, amount = 1, is_negated = true}))
-    self.add(code.jump_if({condition = condition.not_equal, target = is_fine}))
-    self.three(operation.subtract_flags, third, arm.zero, first)
-    self.panic_if(condition.overflowed)
-    self.lines.push(line.label(is_fine))
+    self.add(step.compare_jump({
+        condition = condition.not_equal,
+        left = second,
+        right = steps.compared.number(-1),
+        to = is_fine
+    }))
+
+    self.add(step.negate({target = third, source = first, otherwise = some(self.panic_target())}))
+    self.lines.push(steps.line.label(is_fine))
 }
 
 /**
@@ -2512,11 +2413,10 @@ const check_divisor (var self: emitter) = (checks_overflow: bool) {
 const check_shift (var self: emitter) = (is_checked: bool, worked_on: type_id) {
     if (not is_checked) return
 
-    let amount: u16 = self.bits_of(worked_on)
+    let width: int = self.bits_of(worked_on)
 
     self.failing = shift_message
-    self.add(code.compare_immediate({left = second, amount, is_negated = false}))
-    self.panic_if(condition.unsigned_greater_equal)
+    self.panic_if(condition.unsigned_greater_equal, second, steps.compared.number(width))
     self.failing = overflow_message
 }
 
@@ -2537,9 +2437,15 @@ const emit_unary (var self: emitter) = (
             if (self.is_float(worked_on)) {
                 let is_double = self.is_double(worked_on)
 
-                self.to_float(float_first, first, worked_on)
-                self.add(code.float_negate({target = float_first, source = float_first, is_double}))
-                self.from_float(first, float_first, worked_on)
+                self.to_float(float_register.first, first, worked_on)
+
+                self.add(step.float_negate({
+                    target = float_register.first,
+                    source = float_register.first,
+                    is_double
+                }))
+
+                self.from_float(first, float_register.first, worked_on)
                 self.store(first, target)
 
                 return
@@ -2552,20 +2458,22 @@ const emit_unary (var self: emitter) = (
             }
 
             if (is_checked and self.bits_of(worked_on) == 64) {
-                self.three(operation.subtract_flags, first, arm.zero, first)
-                self.panic_if(condition.overflowed)
+                self.add(step.negate({
+                    target = first,
+                    source = first,
+                    otherwise = some(self.panic_target())
+                }))
             } else {
-                self.three(operation.subtract, first, arm.zero, first)
+                self.add(step.negate({target = first, source = first, otherwise = none}))
                 self.finish(worked_on, is_checked)
             }
         },
         linear.unary_operation.invert => {
             // `not` on a `bool` is whether it is zero; on a number, every bit turns.
             if (worked_on == types.bool_type) {
-                self.add(code.compare_immediate({left = first, amount = 0, is_negated = false}))
-                self.add(code.set({target = first, condition = condition.equal}))
+                self.compare(condition.equal, steps.compared.number(0))
             } else {
-                self.add(code.invert({target = first, source = first}))
+                self.add(step.invert({target = first, source = first}))
                 self.wrap(first, worked_on)
             }
         }
@@ -2611,23 +2519,12 @@ const emit_convert (var self: emitter) = (
             if (changes_sign and bits == 64) {
                 // The top bit means a negative number on one side, and a number
                 // too large for the other on the other side.
-                self.add(code.compare_immediate({left = first, amount = 0, is_negated = false}))
-                self.panic_if(condition.signed_less)
+                self.panic_if(condition.signed_less, first, steps.compared.number(0))
             } else if (changes_sign and self.is_signed(to)) {
                 // A number without a sign fits when it has no bit at or above
                 // the new type's sign.
-                self.add(code.shift_by({
-                    operation = operation.shift_right,
-                    target = fourth,
-                    source = first,
-                    amount = bits - 1
-                }))
-
-                self.add(code.jump_on_zero({
-                    source = fourth,
-                    target = self.panic_target(),
-                    when_zero = false
-                }))
+                self.add(step.shift_right_by({target = fourth, source = first, amount = bits - 1}))
+                self.panic_if(condition.not_equal, fourth, steps.compared.number(0))
             } else {
                 self.check_fits(to)
             }
@@ -2642,192 +2539,13 @@ const emit_convert (var self: emitter) = (
     self.store(first, target)
 }
 
-/**
- * Encodes every function. A branch inside a function is finished here, since both
- * of its ends are in the function; a call is left for Write, as a fixup.
- */
+/** The program as the machine reads it, with what Write needs to place and finish it. */
 const assemble (self: t) = (): assembled.t {
-    var words: []u32 = {}
-    var symbols: []assembled.symbol = {}
-    var fixups: []assembled.fixup = {}
-    var text: []u8 = {}
-    var text_starts: []u32 = {}
-    var text_fixups: []assembled.reach = {}
-    var outside = names.t.new()
-    var outside_fixups: []assembled.outside_fixup = {}
-    var data_fixups: []assembled.reach = {}
-    var constant_fixups: []assembled.reach = {}
-
-    for (found in self.texts) {
-        text_starts.push($cast(text.len()))
-
-        for (place in 0..found.len()) {
-            text.push(found[place])
-        }
-    }
-
-    for (found in self.routines) {
-        let start = words.len()
-
-        symbols.push({name = found.symbol, start = $cast(start)})
-
-        // A label takes no room: it is the place of the instruction after it.
-        var places: []int = {}
-        var count = 0
-
-        for (one in found.lines) {
-            match (one) {
-                label(target) => {
-                    while (places.len() <= target) {
-                        places.push(0)
-                    }
-
-                    places[target] = count
-                },
-                code(made) => {
-                    count = count + 1
-                }
-            }
-        }
-
-        var place = 0
-
-        for (one in found.lines) {
-            let made = match (one) {
-                code(written) => written,
-                label(target) => continue
-            }
-
-            let distance = match (made) {
-                jump(target) => places[target] - place,
-                jump_if(parts) => places[parts.target] - place,
-                jump_on_zero(parts) => places[parts.target] - place,
-                call(wanted) => {
-                    fixups.push({
-                        place = $cast(start + place),
-                        symbol = wanted,
-                        takes_address = false
-                    })
-
-                    0
-                },
-                function_address(parts) => {
-                    fixups.push({
-                        place = $cast(start + place),
-                        symbol = parts.name,
-                        takes_address = true
-                    })
-
-                    0
-                },
-                text_page(parts) => {
-                    text_fixups.push({
-                        place = $cast(start + place),
-                        offset = text_starts[parts.text],
-                        is_page = true
-                    })
-
-                    0
-                },
-                outside_page(parts) => {
-                    outside_fixups.push({
-                        place = $cast(start + place),
-                        outside = outside.intern(parts.name),
-                        is_page = true
-                    })
-
-                    0
-                },
-                outside_address(parts) => {
-                    outside_fixups.push({
-                        place = $cast(start + place),
-                        outside = outside.intern(parts.name),
-                        is_page = false
-                    })
-
-                    0
-                },
-                text_in_page(parts) => {
-                    text_fixups.push({
-                        place = $cast(start + place),
-                        offset = text_starts[parts.text],
-                        is_page = false
-                    })
-
-                    0
-                },
-                data_page(parts) => {
-                    data_fixups.push({
-                        place = $cast(start + place),
-                        offset = $cast(parts.offset),
-                        is_page = true
-                    })
-
-                    0
-                },
-                data_in_page(parts) => {
-                    data_fixups.push({
-                        place = $cast(start + place),
-                        offset = $cast(parts.offset),
-                        is_page = false
-                    })
-
-                    0
-                },
-                constant_page(parts) => {
-                    constant_fixups.push({
-                        place = $cast(start + place),
-                        offset = $cast(parts.offset),
-                        is_page = true
-                    })
-
-                    0
-                },
-                constant_in_page(parts) => {
-                    constant_fixups.push({
-                        place = $cast(start + place),
-                        offset = $cast(parts.offset),
-                        is_page = false
-                    })
-
-                    0
-                },
-                else => 0
-            }
-
-            words.push(arm.encode(made, distance))
-            place = place + 1
-        }
-    }
-
-    {
-        words,
-        symbols,
-        fixups,
-        text,
-        text_fixups,
-        outside = outside.texts,
-        outside_fixups,
+    aarch64.assemble(self.routines, self.texts, {
         data_size = self.data_size,
-        data_fixups,
         constant = self.constant,
-        constant_pointers = self.constant_pointers,
-        constant_fixups
-    }
-}
-
-/** One function as assembly: its symbol, then its labels and instructions. */
-const print_routine = (found: routine): string {
-    var printed = found.symbol + ":"
-
-    for (one in found.lines) {
-        printed = printed + match (one) {
-            label(target) => "\n" + arm.print_label(target) + ":",
-            code(made) => "\n    " + arm.print(made)
-        }
-    }
-
-    printed
+        constant_pointers = self.constant_pointers
+    })
 }
 
 /** The instructions of every function as assembly, with what could not be emitted. */
@@ -2839,7 +2557,7 @@ const print (self: t) = (): string {
             printed = printed + "\n\n"
         }
 
-        printed = printed + print_routine(found)
+        printed = printed + aarch64.print_routine(found)
     }
 
     for (place in 0..self.texts.len()) {
@@ -4006,14 +3724,10 @@ test "an image holds the bytes of each text, and where the instructions that rea
 }
 
 test "an image names each function from outside once, and where it is reached from" {
-    let lines: []line = {
-        line.code(code.outside_page({target = 16, name = "_putchar"})),
-        line.code(code.outside_address({target = 16, name = "_putchar"})),
-        line.code(code.call_register(16)),
-        line.code(code.outside_page({target = 16, name = "_exit"})),
-        line.code(code.outside_address({target = 16, name = "_exit"})),
-        line.code(code.call_register(16)),
-        line.code(code.outside_page({target = 16, name = "_putchar"}))
+    let lines: []steps.line = {
+        steps.line.step(step.call_outside("_putchar")),
+        steps.line.step(step.call_outside("_exit")),
+        steps.line.step(step.call_outside("_putchar"))
     }
 
     let made: t = {routines = {{symbol = "_main", lines}}, texts = {}, data_size = 0, errors = {}}
@@ -4028,11 +3742,14 @@ test "an image names each function from outside once, and where it is reached fr
             "    f9400210\n" +
             "    d63f0200\n" +
             "    90000010\n" +
+            "    f9400210\n" +
+            "    d63f0200\n" +
             "outside at 0: the page of the slot of _putchar\n" +
             "outside at 1: the slot of _putchar\n" +
             "outside at 3: the page of the slot of _exit\n" +
             "outside at 4: the slot of _exit\n" +
-            "outside at 6: the page of the slot of _putchar"
+            "outside at 6: the page of the slot of _putchar\n" +
+            "outside at 7: the slot of _putchar"
     )?
 
     std.check.equal(made.assemble().outside.len(), 2)?
@@ -4337,7 +4054,7 @@ test "a value that is printed goes to the runtime in a box that says what it is"
 
     std.check.equal(found.routines.len(), 5)?
     std.check.equal(
-        print_routine(found.routines[0]),
+        aarch64.print_routine(found.routines[0]),
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
@@ -4411,7 +4128,7 @@ test "an array that grows is a pointer: its items and length are read through it
     std.check.equal(found.errors.len(), 0)?
 
     std.check.equal(
-        print_routine(found.routines[0]),
+        aarch64.print_routine(found.routines[0]),
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
@@ -4618,7 +4335,7 @@ test "a function as a value is the address of its code, and is called through it
     std.check.equal(found.errors.len(), 0)?
 
     std.check.equal(
-        print_routine(found.routines[1]) + "\n" + print_routine(found.routines[2]),
+        aarch64.print_routine(found.routines[1]) + "\n" + aarch64.print_routine(found.routines[2]),
         "_apply:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
@@ -4627,9 +4344,9 @@ test "a function as a value is the address of its code, and is called through it
             "    str x1, [sp, #8]\n" +
             "    str x2, [sp, #16]\n" +
             "L0:\n" +
+            "    ldr x0, [sp, #16]\n" +
             "    ldr x16, [sp]\n" +
             "    ldr x17, [sp, #8]\n" +
-            "    ldr x0, [sp, #16]\n" +
             "    blr x16\n" +
             "    str x0, [sp, #24]\n" +
             "    ldr x0, [sp, #24]\n" +
@@ -4962,9 +4679,9 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #48\n" +
+            "    str x17, [sp, #8]\n" +
             "    str x0, [sp]\n" +
             "L0:\n" +
-            "    str x17, [sp, #8]\n" +
             "    ldr x9, [sp, #8]\n" +
             "    movz x10, #0\n" +
             "    movz x11, #8\n" +

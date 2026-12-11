@@ -1,0 +1,350 @@
+/*!
+ * The steps Emit writes, which a processor's own part turns into its instructions.
+ *
+ * A step says what is done, and not how: it holds no encoding, and names one of a
+ * few registers that each processor gives registers of its own. How a number or an
+ * offset too large for one instruction is reached, how a result that does not fit
+ * is found, and which instructions a step takes are the processor's to decide. What
+ * it has to tell Emit, as how many arguments it passes in registers, is a `machine`.
+ *
+ * Every step works on whole 64-bit registers. A narrower value is made up to 64 bits
+ * when it is loaded, by its sign or with zeroes, and only its own bytes are stored.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+/**
+ * A general register, by what it is for. Each is a register apart from the others,
+ * but for what is said of some here, so a processor may give two names one register.
+ */
+const register = variant {
+    /** The registers a step works in. None holds a value between instructions. */
+    first,
+    second,
+    third,
+    fourth,
+    /**
+     * The registers a long copy counts in: where it reads, where it writes, and
+     * where it stops reading. No long copy is made while one of the next three holds
+     * something that is still to be read.
+     */
+    copy_from,
+    copy_to,
+    copy_end,
+    /** Where a function that is called through a value is. */
+    callee,
+    /**
+     * What a function called through a value captured. Reaching a place in memory may
+     * work in this one, so it is filled last and stored first.
+     */
+    environment,
+    /** Where a caller passes the address a large result is written at. */
+    result_address,
+    /** The registers arguments are passed in, from 0. */
+    argument: u8,
+    /** The two registers a result comes back in, 0 and 1. They may be arguments' too. */
+    given: u8,
+    /** The stack pointer, which the slots of a function's values are above. */
+    stack,
+    /** Where a function's frame starts, which the arguments passed on the stack are above. */
+    frame
+}
+
+/** A register for numbers with a fraction, which are apart from the general ones. */
+const float_register = variant {
+    first,
+    second,
+    /** The registers a function from outside takes such numbers in, from 0. */
+    argument: u8,
+    /** The register a function from outside gives one back in. */
+    given
+}
+
+/** How two whole numbers compare. */
+const condition = variant {
+    equal,
+    not_equal,
+    signed_less,
+    signed_less_equal,
+    signed_greater,
+    signed_greater_equal,
+    unsigned_less,
+    unsigned_less_equal,
+    unsigned_greater,
+    unsigned_greater_equal
+}
+
+/**
+ * How two numbers with a fraction compare. One that is not a number is neither less
+ * than, greater than, nor equal to any other.
+ */
+const float_condition = variant {
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal
+}
+
+/** What is worked out from two whole numbers, keeping the lowest 64 bits of it. */
+const operation = variant {
+    add,
+    subtract,
+    multiply,
+    /** The divisor is neither zero nor, where the quotient would not fit, -1. */
+    signed_divide,
+    unsigned_divide,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shift_left,
+    shift_right,
+    /** A shift right that keeps the sign. */
+    shift_right_signed
+}
+
+/** What is worked out from two whole numbers when the program must know that it fits. */
+const checked_operation = variant {
+    add,
+    subtract,
+    multiply
+}
+
+/** What is worked out from two numbers with a fraction. */
+const float_operation = variant {
+    add,
+    subtract,
+    multiply,
+    divide
+}
+
+/** What a register is compared with. */
+const compared = variant {
+    register: register,
+    /** A small number, from -4095 to 4095. */
+    number: int
+}
+
+/** A place in a function that a jump goes to, numbered within the function. */
+const label = u32
+
+/** One step. */
+const step = variant {
+    /** Starts a function, with a frame of so many bytes, a whole number of 16. */
+    enter: u64,
+    /** Ends a function that has a frame of so many bytes, and returns to its caller. */
+    leave: u64,
+    /** Puts a number in a register, as the 64 bits it is held in. */
+    number: record {
+        target: register,
+        value: u64
+    },
+    /** Puts what one register holds in another too. */
+    copy: record {
+        target: register,
+        source: register
+    },
+    arithmetic: record {
+        operation: operation,
+        target: register,
+        left: register,
+        right: register
+    },
+    /**
+     * Arithmetic that jumps to `otherwise` when its result does not fit 64 bits,
+     * with a sign or without. The target of a product is neither of what it is made
+     * from, and a product may work in `fourth`.
+     */
+    checked: record {
+        operation: checked_operation,
+        is_signed: bool,
+        target: register,
+        left: register,
+        right: register,
+        otherwise: label
+    },
+    /** What is left of a division of `first` by `second`, put in `first`. It may work in `third`. */
+    remainder: record {is_signed: bool},
+    /** Zero less a number. It jumps to `otherwise`, if there is one, when that does not fit. */
+    negate: record {
+        target: register,
+        source: register,
+        otherwise: ?label
+    },
+    /** Every bit turned round. */
+    invert: record {
+        target: register,
+        source: register
+    },
+    /** Shifts right by a fixed number of bits, under 64, bringing in zeroes. */
+    shift_right_by: record {
+        target: register,
+        source: register,
+        amount: u8
+    },
+    /** Cuts a register to its lowest bits, and makes it up to 64 again by its sign or with zeroes. */
+    narrow: record {
+        held: register,
+        /** How many bits are kept, under 64. */
+        bits: u8,
+        is_signed: bool
+    },
+    /** Puts 1 in a register when the condition holds, and 0 when it does not. */
+    compare_set: record {
+        target: register,
+        condition: condition,
+        left: register,
+        right: compared
+    },
+    /** Jumps when the condition holds. */
+    compare_jump: record {
+        condition: condition,
+        left: register,
+        right: compared,
+        to: label
+    },
+    /**
+     * Reads 1, 2, 4 or 8 bytes from memory, `offset` bytes above the address in
+     * `base`. The rest of the register is filled with the value's sign when
+     * `is_signed` is set, and with zeroes when it is not.
+     */
+    load: record {
+        target: register,
+        base: register,
+        offset: u64,
+        size: u64,
+        is_signed: bool
+    },
+    /** Writes the lowest 1, 2, 4 or 8 bytes of a register to memory. */
+    store: record {
+        source: register,
+        base: register,
+        offset: u64,
+        size: u64
+    },
+    /** Writes zero to 1, 2, 4 or 8 bytes of memory. */
+    store_zero: record {
+        base: register,
+        offset: u64,
+        size: u64
+    },
+    /** The address `offset` bytes above the one in `base`. */
+    address: record {
+        target: register,
+        base: register,
+        offset: u64
+    },
+    /** The address of a function of the program. */
+    function_address: record {
+        target: register,
+        name: string
+    },
+    /** The address of one of the program's texts, by its number. */
+    text_address: record {
+        target: register,
+        text: u32
+    },
+    /** The address of a variable of a file, by where it is among the program's variables. */
+    variable_address: record {
+        target: register,
+        offset: u64
+    },
+    /** The address of a value worked out while the program was built, by where it is among those. */
+    constant_address: record {
+        target: register,
+        offset: u64
+    },
+    /** Calls a function of the program by its symbol. */
+    call: string,
+    /** Calls a function from outside the program by its symbol. It may work in `callee`. */
+    call_outside: string,
+    /** Calls the function whose address is in `callee`. */
+    call_value,
+    /**
+     * Copies the bits of a number with a fraction from a general register to one of
+     * the registers such numbers are worked on in. `is_double` says the number is an
+     * `f64`, in a whole register, and not an `f32`, in half of one.
+     */
+    to_float: record {
+        target: float_register,
+        source: register,
+        is_double: bool
+    },
+    /** Copies the bits of a number with a fraction to a general register. */
+    from_float: record {
+        target: register,
+        source: float_register,
+        is_double: bool
+    },
+    float_arithmetic: record {
+        operation: float_operation,
+        target: float_register,
+        left: float_register,
+        right: float_register,
+        is_double: bool
+    },
+    float_negate: record {
+        target: float_register,
+        source: float_register,
+        is_double: bool
+    },
+    /** Puts 1 in a general register when the condition holds, and 0 when it does not. */
+    float_compare_set: record {
+        target: register,
+        condition: float_condition,
+        left: float_register,
+        right: float_register,
+        is_double: bool
+    },
+    /** Changes an `f32` to the `f64` it is, or an `f64` to the nearest `f32`. */
+    float_resize: record {
+        target: float_register,
+        source: float_register,
+        to_double: bool
+    },
+    /** The number with a fraction nearest to a whole number. */
+    float_from_whole: record {
+        target: float_register,
+        source: register,
+        is_signed: bool,
+        is_double: bool
+    },
+    /**
+     * A number with its fraction dropped. It jumps to `otherwise` when the number is
+     * not one, or is one that does not fit 64 bits. It may work in `fourth`.
+     */
+    whole_from_float: record {
+        target: register,
+        source: float_register,
+        is_signed: bool,
+        is_double: bool,
+        otherwise: label
+    },
+    jump: label,
+    /** Stops the program where it is. */
+    stop
+}
+
+/** One line of a function: a place a jump goes to, or a step. */
+const line = variant {
+    label: label,
+    step: step
+}
+
+/** The steps of one function, under the symbol it is called by. */
+const routine = record {
+    symbol: string,
+    lines: []line
+}
+
+/** What Emit has to know of a processor to choose its steps. */
+const machine = record {
+    /** How many arguments are passed in registers. */
+    arguments: u8,
+    /** How many with a fraction a function from outside is passed in registers. */
+    float_arguments: u8,
+    /** The most bytes a function's frame may take. */
+    largest_frame: u64
+}
