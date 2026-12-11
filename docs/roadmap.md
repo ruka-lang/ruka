@@ -57,6 +57,8 @@ After the release, 0.2.1 raises the seed and uses what 0.2.0 added in the tool's
 
 - **The spellings 0.2.0 began,** in the source: `$`, `&T`, `[&]T` and `[_]`. The compiler no longer takes `@` or `ref(T)`, and reads `[]T` as a dynamic array. `[..]T` keeps meaning one too until 0.3.0, since a spelling that changes meaning takes two releases.
 - **The tables the compiler writes by hand** become `std.map` and `std.set`, repeated match arms become patterns with alternatives, and `std.check.equal` and `host.write` become generic.
+- **Types are written where a value goes,** as they are anywhere else: `?T`, `&T`, `T!E`, `(A) -> B` and `async T`.
+- **`$caller()`,** which gives the place a function was called from. `std.check.equal` says where a failed check is with it.
 
 ### 0.3.0: Linux
 
@@ -71,8 +73,9 @@ Linux, while the backend is still small, so that the collector and tasks are bui
 
 ### 0.4.0: the garbage collector, `local` and `move`
 
-The [memory model](./reference.md#memory-model) as the reference has it.
+The [memory model](./reference.md#memory-model) as the reference has it, with one change.
 
+- **Assignment always copies,** for every type, and sharing is always written: a `var` parameter or a `&T`. It was decided on 2026-12-11. Numbers, records and fixed arrays are assigned so already; dynamic arrays, maps and sets change, and put the copying off until one of the two is written to, so that an assignment stays cheap. A plain parameter copied into a `var` is then a copy of its own for every type, with no `.clone()`. Strings may be changed in place on the same rule. It is planned before the collector is built, since the layout of an array's block depends on it, and what it changes in the source of the tool and `std`, which share arrays and maps in places, is part of that plan.
 - **The collector,** with the stack maps both emitters write for it. Every heap block already starts with a header that names its type.
 - **`local`**, and the check that a local value does not escape.
 - **`move`**, and the checks on what has been moved.

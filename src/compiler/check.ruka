@@ -491,7 +491,8 @@ const program_within = (files: [&]load.source_file, boundary: string): [..]t {
 
 /** Makes `id` the file being checked. */
 const enter (var self: checker) = (id: file_id) {
-    let found = self.units[id]
+    // The tables are the file's own, which checking it fills.
+    var found = self.units[id]
 
     self.current = id
     self.tree = found.tree
@@ -601,7 +602,7 @@ const finish (var self: checker) = (): [..]t {
     var checked: [..]t = {}
 
     for (place in 0..self.units.len()) {
-        let found = self.units[place]
+        var found = self.units[place]
         var node_types = found.node_types
         var found_types = found.found_types
 
@@ -2398,7 +2399,7 @@ const wraps (var self: checker) = (found: type_id, wanted: type_id): wrapping {
         result(parts) => {
             // Each side is tried from the same start, so that what trying one
             // decided of a type does not stand in the way of the other.
-            let before = self.bindings.clone()
+            var before = self.bindings.clone()
             let is_value = self.is_decided(parts.value) and self.fits(found, parts.value)
 
             self.bindings = before.clone()
@@ -2966,7 +2967,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     let nodes_before = self.tree.nodes.len()
 
     // The declaration sees the file's names, and none of the function that needed it.
-    let outer_visible = self.visible
+    var outer_visible = self.visible
     let outer_return = self.return_type
     let outer_in_function = self.is_in_function
     let outer_self = self.self_type
@@ -4656,9 +4657,20 @@ const check_argument (var self: checker) = (id: node_id, wanted: expectation) {
 
     self.node_types[id] = self.check(parts.value, wanted)
 
-    if (is_changed) {
-        self.require_mutable(parts.value)
+    if (not is_changed) return
+
+    // A value that was just made is held by nothing the caller could read it from.
+    if (self.place_root(parts.value) == none and not self.is_through_pointer(parts.value)) {
+        self.fail_with_help(
+            parts.value,
+            "nothing holds this value, so the change made to it would be lost",
+            "put it in a var, and pass that"
+        )
+
+        return
     }
+
+    self.require_mutable(parts.value)
 }
 
 /** Checks a call of one of the prelude's functions, which are written with `@`. */
@@ -5227,6 +5239,8 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
             return types.void_type
         }
     }
+
+    if (keyword == "var") self.refuse_sharing(parts.value)
 
     let holds_type = match (self.store.kind_of(self.resolve(declared_type))) {
         meta(inner) => true,
@@ -8947,6 +8961,45 @@ const require_mutable (var self: checker) = (target: node_id) {
 }
 
 /**
+ * Reports a value given to a `var` that is an array held by a name that cannot
+ * change it. The two would be one array, so the `var` would change what the name
+ * says cannot be changed. The array is copied with `clone` instead. Only an array
+ * that is named is seen: one inside a record that is copied is still shared.
+ */
+const refuse_sharing (var self: checker) = (value: node_id) {
+    match (self.store.kind_of(self.resolve(self.node_types[value]))) {
+        dynamic_array(element) => {},
+        else => return
+    }
+
+    if (self.is_through_pointer(value)) return
+
+    let root = self.place_root(value) or return
+
+    let can_change = match (self.tree.nodes[root]) {
+        node.self_value => self.self_is_mutable,
+        else => {
+            let found = self.references[root] or return
+            let declared = self.declarations[found]
+
+            // A constant of a file is made again for each use, so nothing is shared.
+            declared.is_mutable or declared.is_file_level
+        }
+    }
+
+    if (can_change) return
+
+    let place = self.tree.spans[value]
+    let text = self.tree.source[place.start..place.end]
+
+    self.fail_with_help(
+        value,
+        "{text} cannot be changed, so a var cannot share it",
+        "copy it with {text}.clone()"
+    )
+}
+
+/**
  * Reports a place that is, or is part of, a variable of another file, and says
  * whether it did. Another file reads such a variable as it reads a `let`: only the
  * file it is declared in assigns to it, passes it as a `var` argument, or changes
@@ -9122,6 +9175,7 @@ const check_assignment (var self: checker) = (target: node_id, value: node_id): 
 
     self.require_mutable(target)
     self.check(value, expectation.exactly(target_type))
+    self.refuse_sharing(value)
 
     types.void_type
 }
@@ -11635,7 +11689,7 @@ test "a function that ends in branches that disagree gives nothing" {
     let source =
         |"
         | const f = (flag: bool, xs: [..]int) \{
-        |     var items = xs
+        |     var items = xs.clone()
         |
         |     if (flag) \{
         |         $println("none")
@@ -11888,6 +11942,84 @@ private raw_source =
     | \}
     |
     |"
+
+test "what is passed to a var parameter is something that holds the change" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const move_right = (var p: point) \{
+        |     p.x = p.x + 1
+        | \}
+        |
+        | const origin = (): point \{
+        |     \{x = 0\}
+        | \}
+        |
+        | const good = (var points: []point) \{
+        |     var p = origin()
+        |
+        |     move_right(var p)
+        |     move_right(var points[0])
+        | \}
+        |
+        | const wrong = () \{
+        |     move_right(var point \{x = 2\})
+        |     move_right(var origin())
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "nothing holds this value, so the change made to it would be lost\n" +
+            "nothing holds this value, so the change made to it would be lost\n"
+    )?
+}
+
+test "an array held by a name that cannot change it is copied into a var, not shared" {
+    let source =
+        |"
+        | const box = record \{items: []int\}
+        |
+        | const numbers: []int = \{1, 2\}
+        |
+        | const size (self: box) = (): int \{
+        |     var mine = self.items
+        |
+        |     mine.len()
+        | \}
+        |
+        | const wrong = (given: []int, held: box) \{
+        |     let fixed: []int = \{1\}
+        |     var a = given
+        |     var b = held.items
+        |     var c = fixed
+        |     a = given
+        |     var given = given
+        | \}
+        |
+        | const good = (given: []int, var open: box, view: [&]int, p: box) \{
+        |     let same = given
+        |     var a = given.clone()
+        |     var b = open.items
+        |     var c = a
+        |     var d = numbers
+        |     var rest = view
+        |     var count = given[0]
+        |     c = b
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "given cannot be changed, so a var cannot share it\n" +
+            "held.items cannot be changed, so a var cannot share it\n" +
+            "fixed cannot be changed, so a var cannot share it\n" +
+            "given cannot be changed, so a var cannot share it\n" +
+            "given cannot be changed, so a var cannot share it\n" +
+            "self.items cannot be changed, so a var cannot share it\n"
+    )?
+}
 
 test "raw gives pointers, which are read, written, moved and seen as other types" {
     let source =

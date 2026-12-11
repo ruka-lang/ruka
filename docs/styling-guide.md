@@ -38,7 +38,7 @@ describing a file (section 6).
  * Created: 2026-12-06
  */
 
-const std = @import("std")
+const std = $import("std")
 ```
 
 ## 2. Doc comments

@@ -2,7 +2,7 @@
 
 This page is the formal grammar of Ruka, written in a variant of Extended Backus–Naur Form. It pairs with the [reference](./reference.md): the reference describes semantics in prose, and this page pins down the surface syntax. It is the source of truth for Ruka's syntax.
 
-The productions are those of 0.3.0 and later. The 0.2.0 tool also takes the spellings before them, as the [reference](./reference.md) says: `@` for `$`, `"[" ".." "]"` for a dynamic array, `"[" "]"` for a view and, in front of a literal, for a fixed array whose length is inferred.
+The productions are those of 0.3.0 and later. The 0.2.1 tool takes all of them but the range's type, as the [reference](./reference.md) says: it reads `"[" ".." "]"` as a dynamic array, and a range's type is written `range(T)`.
 
 ## Notation
 
@@ -263,7 +263,10 @@ type-prefix   ::=  "?" type-prefix
                    -- shared reference
                |   "async" type-prefix
                    -- task
-               |   "[" "]" type-prefix
+               |   array-type
+               |   type-primary
+
+array-type    ::=  "[" "]" type-prefix
                    -- dynamic array
                |   "[" expr "]" type-prefix
                    -- fixed array; expr is compile-time
@@ -271,7 +274,6 @@ type-prefix   ::=  "?" type-prefix
                    -- view
                |   "[" ".." "]" type-prefix
                    -- range
-               |   type-primary
 
 type-primary  ::=  identifier ( "." identifier )*
                    -- named type, possibly qualified
@@ -350,8 +352,11 @@ mul-expr      ::=  pow-expr ( ( "*" | "/" | "%" | "*%" ) pow-expr )*
 pow-expr      ::=  unary-expr ( "**" pow-expr )?
 
 unary-expr    ::=  ( "not" | "-" ) unary-expr
-               |   "async" postfix-expr
-                   -- the operand must end in a call, which starts as a task
+               |   ( "?" | "!" | "&" ) type-prefix
+                   -- a type as a value: ?point, &point
+               |   "async" unary-expr
+                   -- before a type, the type of a task; otherwise the operand
+                   -- must end in a call, which starts as a task
                |   postfix-expr
 ```
 
@@ -370,7 +375,7 @@ unary-expr    ::=  ( "not" | "-" ) unary-expr
 | 11 | `+` `-` `+%` `-%` | left |
 | 12 | `*` `/` `%` `*%` | left |
 | 13 | `**` | right |
-| 14 | `not` `-` `async` | prefix |
+| 14 | `not` `-` `async`, and `?` `!` `&` before a type | prefix |
 | 15 (highest) | call, field, index, typed literal, `.await`, `?`, `!` | postfix |
 
 A single-expression branch extends as far as an expression can, so `x catch 0 + 1` is `x catch (0 + 1)`, and `if (a) b else c + 1` is `if (a) b else (c + 1)`.
@@ -394,6 +399,8 @@ postfix-op    ::=  "(" arg-list? ")" trailing-fn?
                    -- propagate
                |   "!"
                    -- unwrap or panic
+               |   "!" type-prefix
+                   -- T!E: a result type, when what is before it is a type
 
 arg-list      ::=  arg ( "," arg )* ","?
 arg           ::=  ( "var" | "move" )? expr
@@ -405,6 +412,8 @@ trailing-fn   ::=  function-expr
 ```
 
 An argument is for the parameter at its place, and a trailing function is for the last parameter. There are no named arguments: a function that wants names takes a record.
+
+A `!` is followed by a type or by what goes on after an unwrap, and some of what follows could be either: in `a! & b` and `a!(b)`, `& b` and `(b)` are also types. Both readings are tried. Where only one parses, or one goes further, it is the expression; where both end at the same place, it is a result type when what is before the `!` gives a type, and an unwrap otherwise. What starts a new line is never the error type of the `!` above it.
 
 A postfix operator that opens with a bracket must start on the same line as the expression it follows: the `(` of a call, the `[` of an index, the `{` of a typed literal, and a trailing function. A `(`, `[`, or `{` at the start of a line begins a new statement. The other postfix operators (`.name`, `.await`, `?`, `!`) and binary operators may start a line and continue the expression above. The one exception is `-`: at the start of a line and with no space after it, it is the unary operator and begins a new statement; with a space after it, it is the binary operator.
 
@@ -428,6 +437,8 @@ primary       ::=  literal
                |   break-expr
                |   "continue" identifier?
                |   record-type | variant-type | interface-type
+               |   array-type
+               |   function-type
                |   "(" expr ")"
 
 literal       ::=  integer-lit

@@ -58,7 +58,7 @@ if [ "$said" != "ruka $version" ]; then
 fi
 
 cat > "$work/program/hello.ruka" <<'PROGRAM'
-const std = @import("std")
+const std = $import("std")
 
 const main = () {
     std.console.out.println("built by an installed ruka")

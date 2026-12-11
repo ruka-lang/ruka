@@ -12,7 +12,7 @@ Ruka is a statically typed, garbage-collected language. It aims to be simple to 
 
 Examples omit type annotations except where the annotation is the point of the example.
 
-This page gives the spellings of 0.3.0 and later. The 0.2.0 tool also takes the ones before them, and reads some differently: a prelude function may be written with `@` in place of `$`, `[..]T` is a dynamic array where this page has `[]T`, `[]T` is a view, as `[&]T` is, `[]` in front of a literal leaves its length to the literal, as `[_]` does, and a range's type is `range(T)`. `ref(T)` is taken as `&T`. 0.3.0 takes only the spellings on this page.
+This page gives the spellings of 0.3.0 and later. The 0.2.1 tool takes all of them but the range's type: `[..]T` is a dynamic array, as `[]T` is, and a range's type is written `range(T)`. 0.3.0 takes only the spellings on this page.
 
 ## Comments
 
@@ -442,7 +442,7 @@ A key is a string, a rune, a bool, an integer, or a record, a variant or a fixed
 
 ### Values and handles
 
-Records, variants, fixed arrays, and numbers are **values**: assignment and argument passing copy them. Strings are immutable values. Dynamic arrays, views, `&T`, and standard-library collections are **handles** to garbage-collected memory: assignment shares the underlying data, and `.clone()` makes an independent copy.
+Records, variants, fixed arrays, and numbers are **values**: assignment copies them. Strings are immutable values. Dynamic arrays, views, `&T`, and standard-library collections are **handles** to garbage-collected memory: assignment shares the underlying data, and `.clone()` makes an independent copy.
 
 ```ruka
 var a = point {x = 1.0, y = 2.0}
@@ -462,7 +462,7 @@ The compiler keeps values inline or on the stack unless they escape; values that
 
 ### Mutability is deep
 
-Mutability flows through the binding. Through a `let` or a plain parameter, nothing can be changed, including the contents of a dynamic array or `ref`. Copying a handle from an immutable binding into a `var` requires `.clone()`, so data reached through a `let` cannot change behind its back.
+Mutability flows through the binding. Through a `let` or a plain parameter, nothing can be changed, including the contents of a dynamic array or a `&T`. That is a rule about the name and not a promise about the value, which may still change through a `var` that shares it. A dynamic array held by a name that cannot change it is copied into a `var` with `.clone()`: without it the `var` would change the same array.
 
 ```ruka
 let xs = {1, 2, 3}
@@ -479,7 +479,7 @@ var zs = xs.clone()
 
 ### `var` parameters
 
-A plain parameter is read-only. A `var` parameter is *in-out*: it refers to the caller's variable, so changes are visible to the caller. The argument must itself be mutable and is marked `var` at the call site. A method with a `var self` receiver is called without a marker.
+A plain parameter cannot be changed through its name. Its value is passed in whichever way is fastest, so whether it follows a change made to the caller's variable during the call is not specified. A `var` parameter is *in-out*, and never a copy: it refers to the caller's variable, so changes are visible to the caller. The argument must be something the caller can change, a variable or a field or an item of one, and is marked `var` at the call site. A value that was just made, as in `bump(var point {…})`, is an error, since the change would be lost. A method with a `var self` receiver is called without a marker.
 
 ```ruka
 const bump = (var p: point) {
@@ -492,7 +492,7 @@ var q = point {x = 0.0, y = 0.0}
 bump(var q)
 ```
 
-For a mutable local copy, shadow the parameter: `var p = p`.
+For a mutable local copy, shadow the parameter: `var p = p`, or `var xs = xs.clone()` for a dynamic array.
 
 ### Shared references
 
@@ -1589,6 +1589,8 @@ An implementation may skip unreferenced declarations when it only builds a binar
 
 Ruka has a compile-time interpreter. `const` declarations, `const` parameters, and code they call run at compile time. Types, functions, and imported files are compile-time values.
 
+A type is written where a value goes as it is written anywhere else: `$size_of(?u8)`, `const failing = int!string`, `const action = (int) -> bool`. A `!` with a type in front of it makes a result type, and one with a value in front of it unwraps; `async` makes a task's type in front of a type, and starts a task in front of a call that gives a value.
+
 ### Compile-time code
 
 A `const` initialiser runs at compile time, including the loops and function calls it reaches. Code that runs at compile time uses `let`, `var`, `if`, and `for` normally. A block is not an expression, so an initialiser that needs several statements calls a function.
@@ -1731,6 +1733,25 @@ What a prelude type holds inside, such as an array's pointer and length, is priv
 
 `$target()` gives the target the program is built for, `record { os: os, arch: arch }`, with `os = variant { macos, linux }` and `arch = variant { aarch64, x86_64 }`, so that `const if ($target().os == linux)` reads as it should. `$location()` gives `record { file: string, line: u32 }` of where it is written.
 
+`$caller()` gives the same for the place the function it is written in was called from, so that a function which checks or reports something can say where it was asked to:
+
+```ruka
+const expect = (condition: bool) {
+    let place = $caller()
+
+    if (not condition) $panic("expected this to hold, at {place.file}:{place.line}")
+}
+
+const main = () {
+    // a panic here names this line
+    expect(1 > 2)
+}
+```
+
+- It gives the place of the call that was written, and is not passed on: a function called inside `expect` that uses `$caller()` itself is given its place in `expect`.
+- A call of a function value cannot say where it is, so there `$caller()` gives the place the function became a value. In a function written inside another, which is only ever a value, it gives the place that function is written.
+- Outside a function, in a `test`, and in `main`, which nothing calls, it is an error.
+
 ### Compile errors
 
 `$error("message")` reports a compile error, at the call, with the calls that led to it. It reports when it is kept or reached: in a branch a `const if` takes or the body of a `const for`, when the program is checked, and elsewhere when compile-time code reaches it. A function that may reach `$error` in its other code runs only while the program is built, as one that takes a type does, and the running program calling it is an error. Prelude functions such as `$cast` report their own checks the same way.
@@ -1828,6 +1849,7 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `$size_of(t)`, `$align_of(t)` | Size and alignment of a type, in bytes, as a `uint`. |
 | `$uint(width)`, `$int(width)` | An unsigned or signed integer type with a compile-time width. |
 | `$location()` | The current file and line. |
+| `$caller()` | The file and line the function it is written in was called from. |
 
 `file_error` is a variant of the prelude, `variant { not_found, permission_denied, is_directory, other: string }`, with the tags of `std.files.error`. `type_info`, `field_info`, `tag_info` and `declaration_info` are described under [Reflection](#reflection), and `os` and `arch` with `$target()`.
 
