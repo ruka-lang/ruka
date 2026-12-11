@@ -780,7 +780,7 @@ lsp
 
 `ruka test compiler` runs one section, and `ruka test compiler/scan` one file.
 
-**On Linux,** `scripts/test-linux.sh aarch64-linux [section[/file]]` runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/aarch64-linux`, beside links to this source's `std` and runtime, and that tool builds and runs the tests on glibc 2.31 and on a current glibc. With no section it then builds itself there (see [Building the tool](#building-the-tool)). There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
+**On Linux,** `scripts/test-linux.sh target [section[/file]]`, for `aarch64-linux` or `x86_64-linux`, runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/` and the target's name, beside links to this source's `std` and runtime, and that tool builds and runs the tests on glibc 2.31 and on a current glibc. With no section it then builds itself there (see [Building the tool](#building-the-tool)). There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
 
 ### Language tests
 
