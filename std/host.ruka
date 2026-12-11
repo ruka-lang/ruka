@@ -1,8 +1,11 @@
 /*!
  * The layer between `std` and the system: files, folders, the program's arguments
- * and other programs, written over `raw` and the functions of `libSystem`. The rest
- * of `std` is written on top of it. A failure is given as a string: `not_found`,
+ * and other programs, written over `raw` and the functions of the system's C library.
+ * The rest of `std` is written on top of it. A failure is given as a string: `not_found`,
  * `permission_denied` or `is_directory`, or else what the system said.
+ *
+ * Where macOS and Linux differ, the functions of both are declared, and a `const if`
+ * picks the one to call. Only what is called is looked for when a program starts.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-08
@@ -16,7 +19,8 @@ const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
-const system_error: () -> raw.ptr(i32) = raw.extern("__error")
+const macos_error: () -> raw.ptr(i32) = raw.extern("__error")
+const linux_error: () -> raw.ptr(i32) = raw.extern("__errno_location")
 const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
 const system_open: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("fopen")
 const system_read: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fread")
@@ -26,14 +30,14 @@ const system_close: (raw.ptr(u8)) -> i32 = raw.extern("fclose")
 const system_remove: (raw.ptr(u8)) -> i32 = raw.extern("remove")
 const system_set_mode: (raw.ptr(u8), u16) -> i32 = raw.extern("chmod")
 const system_make_folder: (raw.ptr(u8), u16) -> i32 = raw.extern("mkdir")
-const system_argument_count: () -> raw.ptr(i32) = raw.extern("_NSGetArgc")
-const system_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetArgv")
-const system_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 =
-    raw.extern("_NSGetExecutablePath")
+const macos_argument_count: () -> raw.ptr(i32) = raw.extern("_NSGetArgc")
+const macos_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetArgv")
+const macos_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 = raw.extern("_NSGetExecutablePath")
+const macos_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
+const linux_read_link: (raw.ptr(u8), raw.ptr(u8), uint) -> int = raw.extern("readlink")
 const system_open_folder: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("opendir")
 const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
 const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
-const system_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
 const system_fork: () -> i32 = raw.extern("fork")
 const system_link: (raw.ptr(u8), raw.ptr(u8)) -> i32 = raw.extern("symlink")
@@ -103,12 +107,21 @@ const no_access: i32 = 13
 const is_a_folder: i32 = 21
 const is_there_already: i32 = 17
 
+/** The number of the failure of the last call of the system that failed. */
+const failure_code = (): i32 {
+    const if ($target().os == linux) {
+        linux_error().value
+    } else {
+        macos_error().value
+    }
+}
+
 /**
  * Why the last call of the system failed, as `host` says it: one of the three
  * names `std.files` knows, or else what the system itself says of the failure.
  */
 const reason = (): string {
-    reason_of(system_error().value)
+    reason_of(failure_code())
 }
 
 /** Why a call of the system failed, from the number the system gives the failure. */
@@ -245,7 +258,7 @@ const folder_mode: u16 = 511
 /** Makes one folder. That it is there already is not a failure. */
 const make_one_folder = (path: string): void!string {
     if (system_make_folder(c_text(path), folder_mode) == 0) return ok(void)
-    if (system_error().value == is_there_already) return ok(void)
+    if (failure_code() == is_there_already) return ok(void)
 
     err(reason())
 }
@@ -263,14 +276,46 @@ const make_folder = (path: string): void!string {
     make_one_folder(path)
 }
 
+/**
+ * The texts of a file in which each ends with a zero byte, as Linux gives a
+ * program's arguments and its environment. There are none when it cannot be read.
+ */
+const texts_in = (path: string): []raw.ptr(u8) {
+    var found: []raw.ptr(u8) = {}
+
+    let held = read_file(path) catch (why) {
+        return found
+    }
+
+    var start = 0
+
+    for (place in 0..held.length) {
+        if (held.bytes.offset(place).value != 0) continue
+
+        found.push(held.bytes.offset(start))
+        start = place + 1
+    }
+
+    found
+}
+
 /** What the program was given on its command line, after its name. */
 const arguments = (): [&]string {
-    let count: int = system_argument_count().value
-    let given = system_arguments().value
     var found: []string = {}
 
-    for (place in 1..count) {
-        found.push(text_from_c(given.offset(place).value))
+    const if ($target().os == linux) {
+        let given = texts_in("/proc/self/cmdline")
+
+        for (place in 1..given.len()) {
+            found.push(text_from_c(given[place]))
+        }
+    } else {
+        let count: int = macos_argument_count().value
+        let given = macos_arguments().value
+
+        for (place in 1..count) {
+            found.push(text_from_c(given.offset(place).value))
+        }
     }
 
     found
@@ -279,15 +324,36 @@ const arguments = (): [&]string {
 /** The most bytes the path of a program is asked for. */
 const longest_path: u32 = 4096
 
-/** Where the program that is running is kept. */
+/** What Linux adds to the path of a running program whose file was removed or replaced. */
+const deleted_mark = " (deleted)"
+
+/** The path of a program as Linux gives it, without what it adds when the file is gone. */
+const unmarked = (found: string): string {
+    let length = found.len() - deleted_mark.len()
+
+    if (length <= 0 or found[length..] != deleted_mark) return found
+
+    found[..length]
+}
+
+/** Where the program that is running is kept, or nothing when the system does not say. */
 const path = (): string {
     let room: uint = longest_path
     let block = allocate(room)
-    var size = longest_path
 
-    if (system_program_path(block, raw.address_of(var size)) != 0) return ""
+    const if ($target().os == linux) {
+        let length = linux_read_link(c_text("/proc/self/exe"), block, room)
 
-    text_from_c(block)
+        if (length < 0) return ""
+
+        unmarked(raw.text(block, length))
+    } else {
+        var size = longest_path
+
+        if (macos_program_path(block, raw.address_of(var size)) != 0) return ""
+
+        text_from_c(block)
+    }
 }
 
 /** Ends the program with an exit code. Nothing deferred runs. */
@@ -297,11 +363,10 @@ const exit = (code: int): never {
 
 /**
  * Where the parts of an entry of a folder are, in what the system gives for one:
- * how long its name is, what kind of thing it is, and its name.
+ * what kind of thing it is, and its name, which ends with a zero byte.
  */
-const entry_name_length = 18
-const entry_kind = 20
-const entry_name = 21
+const entry_kind = const if ($target().os == linux) 18 else 20
+const entry_name = const if ($target().os == linux) 19 else 21
 
 /** The kind the system gives an entry that is a folder. */
 const kind_of_folder: u8 = 4
@@ -316,8 +381,7 @@ const list_folder = (path: string): []string!string {
     var names: []string = {}
 
     while (some(found) = system_next_entry(folder)) {
-        let length: int = found.offset(entry_name_length).cast(raw.ptr(u16)).value
-        let name = raw.text(found.offset(entry_name), length) + ""
+        let name = text_from_c(found.offset(entry_name)) + ""
 
         if (name == "." or name == "..") continue
 
@@ -336,28 +400,46 @@ const list_folder = (path: string): []string!string {
 /** The exit code the shell gives a program that a signal ended: this, and the signal. */
 const ended_by_signal = 128
 
+/** Some texts as C takes a list of them: where each is, with a zero after the last. */
+const c_list = (texts: [&]raw.ptr(u8)): raw.ptr(raw.ptr(u8)) {
+    let word: uint = $size_of(raw.ptr(u8))
+    let count: uint = $cast(texts.len())
+    let made = allocate((count + 1) * word).cast(raw.ptr(raw.ptr(u8)))
+
+    for (place in 0..texts.len()) {
+        made.offset(place).value = texts[place]
+    }
+
+    made.offset(texts.len()).cast(raw.ptr(uint)).value = 0
+
+    made
+}
+
+/** The environment the program was started with, as C takes one. */
+const environment = (): raw.ptr(raw.ptr(u8)) {
+    const if ($target().os == linux) {
+        c_list(texts_in("/proc/self/environ"))
+    } else {
+        macos_environment().value
+    }
+}
+
 /**
  * Starts a program with arguments, waits for it to end, and
  * gives its exit code. The program is given this program's environment.
  */
 const run_program = (path: string, arguments: [&]string): int!string {
-    // What a program is given starts with its own path and ends with a zero.
-    let word: uint = $size_of(raw.ptr(u8))
-    let count: uint = $cast(arguments.len())
-    let given = allocate((count + 2) * word).cast(raw.ptr(raw.ptr(u8)))
+    // What a program is given starts with its own path.
+    var texts: []raw.ptr(u8) = {c_text(path)}
 
-    given.value = c_text(path)
-
-    for (place in 0..arguments.len()) {
-        given.offset(place + 1).value = c_text(arguments[place])
+    for (argument in arguments) {
+        texts.push(c_text(argument))
     }
 
-    given.offset(arguments.len() + 1).cast(raw.ptr(uint)).value = 0
-
+    let given = c_list(texts)
     var started: i32 = 0
-    let environment = system_environment().value
     let failed =
-        system_start(raw.address_of(var started), given.value, none, none, given, environment)
+        system_start(raw.address_of(var started), given.value, none, none, given, environment())
 
     if (failed != 0) return err(reason_of(failed))
 
@@ -616,4 +698,45 @@ test "a program that is run gives its exit code" {
     }
 
     check.equal(code, 3)?
+}
+
+test "a program that is run is given this program's environment" {
+    let home = variable("HOME") or ""
+
+    check.equal(run_program("/bin/sh", {"-c", "test \"$HOME\" = \"$0\"", home}), ok(0))?
+}
+
+test "texts that each end with a zero byte are taken apart, empty ones too" {
+    let folder = "/tmp/ruka-host-test-texts"
+    let made = make_folder(folder)
+    let written = write_text(folder + "/texts", "first\u{0}\u{0}last\u{0}")
+    var shown = ""
+
+    for (one in texts_in(folder + "/texts")) {
+        shown = shown + "[" + text_from_c(one) + "]"
+    }
+
+    let cleared = remove(folder + "/texts")
+    let gone = remove(folder)
+
+    check.equal(shown, "[first][][last]")?
+    check.equal(texts_in(folder + "/texts").len(), 0)?
+}
+
+test "the path of a program whose file was replaced is the path it had" {
+    check.equal(unmarked("/bin/ruka (deleted)"), "/bin/ruka")?
+    check.equal(unmarked("/bin/ruka"), "/bin/ruka")?
+    check.equal(unmarked("/a"), "/a")?
+}
+
+test "the path of the running program is a file that can be read" {
+    let found = path()
+
+    check.equal(found.len() > 0 and found[0] == '/', true)?
+
+    let held = read_file(found) catch (why) {
+        return err(why)
+    }
+
+    check.equal(held.length > 0, true)?
 }

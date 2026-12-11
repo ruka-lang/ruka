@@ -471,13 +471,16 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
 }
 
 const system_identity: () -> i32 = raw.extern("getpid")
-const system_setting: (i32, raw.ptr(u8), uint) -> uint = raw.extern("confstr")
+const system_set_mode: (raw.ptr(u8), u16) -> i32 = raw.extern("chmod")
 
-/** What the system calls its setting for the user's own folder of temporary files. */
-const own_temporary_folder: i32 = 65537
+/** Sends a signal to a program. It gives 0 when the program is there to be sent it. */
+const system_signal: (i32, i32) -> i32 = raw.extern("kill")
 
-/** The most bytes the path of that folder is asked for. */
-const longest_folder: uint = 1024
+/** The signal that does nothing, which is sent to find out whether a program is there. */
+const no_signal: i32 = 0
+
+/** What may be done with a folder that is the user's alone: anything, by its owner. */
+const private_mode: u16 = 448
 
 /** The exit codes a copy of the server ends with, to say what the server does next. */
 const goes_on: u8 = 0
@@ -489,20 +492,69 @@ const input_ended: u8 = 12
 const most_failures = 5
 
 /**
- * The folder this server keeps the text of the open files in, with its last `/`:
- * one of its own, by the number the system knows this program by, in the folder of
- * temporary files that only the user can read.
+ * The folder that every server of the user keeps its files under, with its last `/`:
+ * `tmp` in the folder `rukaup` keeps toolchains in, which is what `RUKA_HOME` names,
+ * or else `.ruka` in the user's own folder. `none` when neither is known.
  */
-const state_folder = (): string {
-    var room: [1024]u8 = $fill(0)
-    let length: int = $cast(system_setting(own_temporary_folder, raw.items(room), longest_folder))
+const shared_folder = (named: ?string, user: ?string): ?string {
+    if (some(home) = named) return some(home + "/tmp/")
 
-    // The length counts the zero byte that ends the path.
-    let temporary =
-        if (length > 1 and length <= room.len()) raw.text(raw.items(room), length - 1) + ""
-        else "/tmp/"
+    some((user?) + "/.ruka/tmp/")
+}
 
-    "{temporary}ruka-lsp-{system_identity()}/"
+/**
+ * Makes a folder that only the user can read or change, whether or not it was there.
+ * Gives why it could not be made.
+ */
+const make_private = (folder: string): void!string {
+    std.files.make_folder(folder[0..folder.len() - 1]) catch (why) {
+        return err("{folder} could not be made: {why}")
+    }
+
+    // C takes a path that ends with a zero byte.
+    if (system_set_mode(raw.bytes(folder + "\u{0}"), private_mode) != 0) {
+        return err("{folder} could not be made private")
+    }
+
+    ok(void)
+}
+
+/** The number a text is the digits of, or `none` when it is not only digits. */
+const program_number = (text: string): ?i32 {
+    var number = 0
+
+    // The numbers of programs are short, so a longer text is not one.
+    if (text.len() == 0 or text.len() > 9) return none
+
+    for (place in 0..text.len()) {
+        let digit: int = text[place]
+
+        if (digit < '0' or digit > '9') return none
+
+        number = number * 10 + digit - '0'
+    }
+
+    some($cast(number))
+}
+
+/**
+ * Removes what servers that were ended left under the folder they share. Each kept
+ * its files in a folder named by its process number, so one whose program is not
+ * running is left over, and so is one with the number of this server, which has
+ * kept nothing yet.
+ */
+const remove_left_over = (shared: string, own: i32, is_running: (i32) -> bool) {
+    let entries = std.files.list(shared) catch (why) {
+        return
+    }
+
+    for (one in entries) {
+        if (not one.is_folder) continue
+
+        let number = program_number(one.name) or continue
+
+        if (number == own or not is_running(number)) remove_all(shared + one.name + "/")
+    }
 }
 
 /** Removes a file, or a folder that holds nothing. Nothing is done if that fails. */
@@ -631,11 +683,11 @@ const serve_one = (folder: string, toolchain: string) {
 
 /**
  * Serves an editor over standard input and output until it says to end, or stops
- * sending. Gives the exit code of the program: 0 when the editor asked the server
- * to shut down before it told it to exit, as the protocol has it, and 1 otherwise.
+ * sending, and keeps what must last between messages under `folder`. Gives the exit
+ * code of the program: 0 when the editor asked the server to shut down before it
+ * told it to exit, as the protocol has it, and 1 otherwise.
  */
-const run = (): u8 {
-    let folder = state_folder()
+const serve = (folder: string): u8 {
     let bin = load.folder_of(std.process.path())
     let toolchain = load.folder_of(bin[0..bin.len() - 1])
     var failures = 0
@@ -670,6 +722,36 @@ const run = (): u8 {
     remove_all(folder)
 
     1
+}
+
+/** Serves an editor with a folder of this server's own, and gives the exit code. */
+const run = (): u8 {
+    let named = std.process.variable("RUKA_HOME")
+
+    let shared = match (shared_folder(named, std.process.variable("HOME"))) {
+        some(found) => found,
+        none => {
+            std.console.error.println(
+                "neither RUKA_HOME nor HOME is set, so there is nowhere to keep the open files"
+            )
+
+            return 1
+        }
+    }
+
+    make_private(shared) catch (why) {
+        std.console.error.println(why)
+
+        return 1
+    }
+
+    let own = system_identity()
+
+    remove_left_over(shared, own, (number: i32): bool {
+        system_signal(number, no_signal) == 0
+    })
+
+    serve("{shared}{own}/")
 }
 
 /** The files on disk in the tests: one that an open file imports. */
@@ -859,4 +941,39 @@ test "a diagnostic says an error's help and its trail after its message" {
             "help: compare them with ==\n" +
             "note: this happened in double(bool), made for the call at main.ruka:6:13"
     )?
+}
+
+test "the servers of a user share a folder where toolchains are kept" {
+    std.check.equal(shared_folder(some("/kept"), some("/home/one")), some("/kept/tmp/"))?
+    std.check.equal(shared_folder(none, some("/home/one")), some("/home/one/.ruka/tmp/"))?
+    std.check.equal(shared_folder(none, none), none)?
+}
+
+test "the folder of a server that has ended is removed, and no other" {
+    let shared = "/tmp/ruka-server-test/"
+
+    make_private(shared)?
+
+    for (name in {"12", "34", "56", "notes"}) {
+        let place = shared + name + "/open/work"
+        let made = std.files.make_folder(place)
+        let written = std.files.write(place + "/main.ruka", "")
+    }
+
+    let own: i32 = 34
+
+    remove_left_over(shared, own, (number: i32): bool {
+        number == 56 or number == own
+    })
+
+    var left = ""
+
+    for (one in std.files.list(shared)!) {
+        left = left + one.name + " "
+    }
+
+    remove_all(shared)
+
+    std.check.equal(left, "56 notes ")?
+    std.check.equal(std.files.list(shared), err(std.files.error.not_found))?
 }
