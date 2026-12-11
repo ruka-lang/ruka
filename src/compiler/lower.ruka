@@ -838,10 +838,10 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
 }
 
 /**
- * The name of the function from outside that a declaration stands for, when it is
- * one at the top of a file whose value is `raw.extern(name)`.
+ * The function from outside that a declaration stands for, when it is one at the
+ * top of a file whose value is `raw.extern(name)` or `raw.extern_varying(name, fixed)`.
  */
-const outside_name (self: lowerer) = (id: declaration_id): ?string {
+const outside_of (self: lowerer) = (id: declaration_id): ?load.outside_function {
     let declared = self.declarations[id]
 
     if (not declared.is_file_level or declared.whole != none) return none
@@ -860,7 +860,8 @@ const outside_name (self: lowerer) = (id: declaration_id): ?string {
 
     match (self.store.kind_of(home.node_types[called.callee])) {
         raw_member(which) => match (which) {
-            types.raw_member.outside => load.import_path(home.tree, called.arguments),
+            types.raw_member.outside => load.outside_of(home.tree, called.arguments, false),
+            types.raw_member.outside_varying => load.outside_of(home.tree, called.arguments, true),
             else => none
         },
         else => none
@@ -5005,22 +5006,24 @@ const lower_call (var self: lowerer) = (
         none => return self.not_handled(callee)
     }
 
-    if (some(name) = self.outside_name(declared)) {
+    if (some(outside) = self.outside_of(declared)) {
         var passed: []operand = {}
 
         self.lower_arguments(id, var passed)
 
         let given_back = self.found_types[id]
+        let name = outside.name
+        let fixed = outside.fixed
 
         if (not self.gives_value(given_back)) {
-            self.add(instruction.call_outside({target = none, name, arguments = passed}))
+            self.add(instruction.call_outside({target = none, name, arguments = passed, fixed}))
 
             return operand.nothing
         }
 
         let kept = self.new_temporary(given_back)
 
-        self.add(instruction.call_outside({target = some(kept), name, arguments = passed}))
+        self.add(instruction.call_outside({target = some(kept), name, arguments = passed, fixed}))
 
         return operand.held(kept)
     }
@@ -7432,6 +7435,25 @@ private raw_source =
     | \}
     |
     |"
+
+test "the arguments a function from outside takes beyond its own are marked" {
+    let source =
+        |"
+        | const format: (raw.ptr(u8), uint, raw.ptr(u8), int) -> i32 = raw.extern_varying("snprintf", 3)
+        |
+        | const use = (buffer: raw.ptr(u8)): i32 \{
+        |     format(buffer, 8, buffer, 4)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(raw_source + source),
+        "function use(t0: raw.ptr(u8)): i32\n" +
+            "block0:\n" +
+            "    t1 = call outside.snprintf(t0, 8, t0; 4)\n" +
+            "    return t1"
+    )?
+}
 
 test "a pointer is read and written through, moved on, and seen as another type" {
     let source =

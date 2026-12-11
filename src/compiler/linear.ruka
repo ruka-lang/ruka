@@ -186,12 +186,15 @@ const instruction = variant {
     },
     /**
      * A call of a function from outside the program, known by the name the system's
-     * library gives it. It is called as C code is on the platform.
+     * library gives it. It is called as C code is on the platform. When the function
+     * takes a varying number of arguments, `fixed` is how many are its own, and the
+     * rest are passed as the platform passes those that vary.
      */
     call_outside: record {
         target: ?temporary,
         name: string,
-        arguments: []operand
+        arguments: []operand,
+        fixed: ?u32
     },
     /** A value of a variant, an option or a result: one of its tags, and what it holds. */
     make_variant: record {
@@ -494,8 +497,11 @@ const print_instruction (self: program) = (one: instruction): string {
                 printed = "t{target} = " + printed
             }
 
+            // The arguments that vary are set apart from the function's own by `;`.
             for (place in 0..parts.arguments.len()) {
-                if (place > 0) {
+                if (parts.fixed == some($cast(u32, place))) {
+                    printed = printed + "; "
+                } else if (place > 0) {
                     printed = printed + ", "
                 }
 

@@ -317,7 +317,13 @@ A variable whose address is taken is kept in memory, not in a register. `raw.add
 
 `raw.extern(name)` is a compile-time value: a function whose code is the named symbol in the system's C library: `libSystem` on macOS, and on Linux glibc's `libc.so.6`, or `libm.so.6` for `pow`. Its type comes from the declaration's annotation, because the grammar allows a function type only where a type is expected, not as an argument. It is called like any function, with the platform's calling convention. A declaration without the annotation is an error, since nothing else says what the function takes and gives.
 
-A function that takes a varying number of arguments, as `printf` and `open` do, cannot be declared this way: the platform passes those arguments on the stack, not in registers, and nothing here says which they are. The runtime uses the functions with a fixed list.
+A function that takes a varying number of arguments, as `printf`, `open` and `ioctl` do, is declared with `raw.extern_varying(name, fixed)`. Its type lists every argument this declaration passes, and the first `fixed` of them are the function's own; the rest vary. A function called with different lists is declared once for each:
+
+```ruka
+const control: (i32, uint, raw.ptr(u16)) -> i32 = raw.extern_varying("ioctl", 2)
+```
+
+At least one argument is the function's own, as C asks, and no more than the type lists. An argument that varies is one word: a number, a truth, a pointer, or an `f64`, since C makes a smaller number an int and an `f32` a double; anything else is an error when the program is built. The systems pass them differently, and the compiler follows each: Apple's aarch64 puts every one on the stack, a word each, at the bottom of the caller's frame; aarch64 Linux passes them as any argument is; and on x86-64 the low byte of `rax` says how many registers for numbers with a fraction were used, as System V asks. As with `raw.extern`, nothing checks that the declaration agrees with what the function reads.
 
 ### What the compiler does not check
 
