@@ -3842,12 +3842,6 @@ const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id):
 
     // A function that is named and not called is a value.
     if (some(callee) = self.function_of[found]) {
-        // A method that changes its value takes the address of it, which a
-        // function that is given the value itself does not have.
-        if (some(place) = self.member_of[found]) {
-            if (self.members[place].changes_self) return self.not_handled(id)
-        }
-
         // One that uses `$caller()` is told where it became a value, since a call
         // through the value cannot say where it is.
         if (self.declaration_uses_caller(found)) return self.placed_function_value(id, callee)
@@ -4079,13 +4073,30 @@ const has_plain_parameters (self: lowerer) = (declared: declaration_id): bool {
     for (one in home.children(parameters)) {
         match (home.nodes[one]) {
             parameter(shape) => {
-                if (shape.qualifiers != 0) return false
+                let is_changed =
+                    shape.qualifiers == 1 and home.token_text(shape.name - 1) == "var"
+
+                if (shape.qualifiers != 0 and not is_changed) return false
             },
             else => return false
         }
     }
 
     true
+}
+
+/**
+ * The type a parameter of a function is passed as: the address of what the function
+ * changes, or of what is too large for registers, and otherwise the value.
+ */
+const passed_as (var self: lowerer) = (parameter: type_id): type_id {
+    let held_as = self.store.taken_by(parameter)
+
+    if (self.store.is_changed(parameter) or self.is_passed_by_address(held_as)) {
+        return self.store.add(type_kind.pointer(held_as))
+    }
+
+    held_as
 }
 
 /**
@@ -4126,7 +4137,7 @@ const lower_method_value (var self: lowerer) = (
 
     // What is too large for registers comes by its address, and is passed on so.
     for (one in self.store.parameters_of(shape.parameters)) {
-        temporaries.push(if (self.is_passed_by_address(one)) self.store.add(type_kind.pointer(one)) else one)
+        temporaries.push(self.passed_as(one))
     }
 
     let count: u32 = $cast(temporaries.len())
@@ -4203,7 +4214,7 @@ const placed_function_value (var self: lowerer) = (id: node_id, callee: function
 
     // What is too large for registers comes by its address, and is passed on so.
     for (one in self.store.parameters_of(shape.parameters)) {
-        temporaries.push(if (self.is_passed_by_address(one)) self.store.add(type_kind.pointer(one)) else one)
+        temporaries.push(self.passed_as(one))
     }
 
     let count: u32 = $cast(temporaries.len())

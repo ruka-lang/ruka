@@ -2143,6 +2143,11 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
 
             self.store.function(parameters, result)
         },
+        var_parameter(inner) => {
+            let settled_inner = self.settled_as(inner, keeps_open)
+
+            if (settled_inner == inner) top else self.store.add(type_kind.var_parameter(settled_inner))
+        },
         range_of(element) => {
             let settled_element = self.settled_as(element, keeps_open)
 
@@ -2179,6 +2184,12 @@ const describe (var self: checker) = (id: type_id): string {
 const bind (var self: checker) = (number: u32, target: type_id): bool {
     let known = self.bindings[number]
     let target_kind = self.store.kind_of(target)
+
+    // No value is of this type: only a parameter written `var` is one.
+    match (target_kind) {
+        var_parameter(inner) => return false,
+        else => {}
+    }
 
     // Another variable takes on what is known of this one.
     match (target_kind) {
@@ -2287,6 +2298,11 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         },
         reference(target) => match (right_kind) {
             reference(other) => self.unify(target, other),
+            else => false
+        },
+        // What a function changes is the caller's, so the two are exactly the same.
+        var_parameter(inner) => match (right_kind) {
+            var_parameter(other) => self.unify(inner, other),
             else => false
         },
         else => false
@@ -2505,6 +2521,23 @@ const accept (var self: checker) = (id: node_id, found: type_id, wanted: type_id
         some(help) => self.fail_with_help(id, message, help),
         none => self.fail(id, message)
     }
+
+    wanted
+}
+
+/**
+ * Checks that what a function changes is exactly of the type it takes, and reports
+ * it at `id` when it is not. The function writes a `wanted` there, so one that would
+ * become a `wanted` if it were passed on its own will not do.
+ */
+const accept_changed (var self: checker) = (id: node_id, found: type_id, wanted: type_id): type_id {
+    if (self.unify(found, wanted)) return found
+
+    self.fail_with_help(
+        id,
+        "expected {self.describe(wanted)}, found {self.describe(found)}",
+        "the function changes this, so it is declared as exactly {self.store.print(self.settled(wanted))}"
+    )
 
     wanted
 }
@@ -4382,7 +4415,7 @@ const check_function_call (var self: checker) = (
             self.check(function, expectation.anything)
         } else {
             open = open - 1
-            self.check(function, expectation.exactly(parameters[open]))
+            self.check(function, expectation.exactly(self.store.taken_by(parameters[open])))
         }
     }
 
@@ -4397,13 +4430,13 @@ const check_function_call (var self: checker) = (
 
     for (place in 0..given.len()) {
         let argument_wanted =
-            if (place < open) expectation.exactly(parameters[place])
+            if (place < open) expectation.exactly(self.store.taken_by(parameters[place]))
             else expectation.anything
 
         self.check_argument(given[place], argument_wanted)
     }
 
-    self.check_markers(callee, given)
+    self.check_markers(callee, callee_type, given, trailing)
 
     // A function that calls one that may reach `$error`, outside what a `const if`
     // or a `const for` keeps, may reach it too.
@@ -4544,58 +4577,33 @@ const type_given (var self: checker) = (id: node_id, result: type_id): type_id {
 }
 
 /**
- * Checks that each argument of a call of a declared function is marked `var` when,
- * and only when, the function takes that parameter to change it.
+ * Checks that each argument of a call is marked `var` when, and only when, the
+ * function takes that parameter to change it, which the function's type says.
  */
-const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
-    let declared = match (self.references[callee]) {
-        some(found) => self.declarations[found],
-        none => return
-    }
-
-    // The function is written in its own file, which may not be this one.
-    let home = self.units[declared.file].tree
-
-    let value = match (home.nodes[declared.node]) {
-        declaration(written) => written.value,
+const check_markers (var self: checker) = (
+    callee: node_id,
+    callee_type: type_id,
+    given: [&]node_id,
+    trailing: ?node_id
+) {
+    let shape = match (self.store.kind_of(self.resolve(callee_type))) {
+        function(found) => found,
         else => return
     }
 
-    let written = match (home.nodes[value]) {
-        function_literal(found) => home.children(found.parameters),
-        else => return
+    let parameters = self.store.parameters_of(shape.parameters)
+
+    let name = match (self.references[callee]) {
+        some(found) => self.store.names.text(self.declarations[found].name),
+        none => "this function"
     }
 
-    // A `const` parameter is not passed, and is given no argument here.
-    var parameters: []node_id = {}
+    for (place in 0..given.len()) {
+        if (place >= parameters.len()) break
 
-    for (parameter in written) {
-        if (not is_const_parameter(home, parameter)) parameters.push(parameter)
-    }
+        let is_changed = self.store.is_changed(parameters[place])
 
-    let name = self.store.names.text(declared.name)
-
-    // A method named through its type, or by another name, is given the value it is
-    // called on in front of what is written as its parameters.
-    let taken = match (self.store.kind_of(self.resolve(self.node_types[callee]))) {
-        function(shape) => $cast(int, shape.parameters.length),
-        else => parameters.len()
-    }
-
-    let first = if (taken > parameters.len()) 1 else 0
-
-    for (given_place in first..given.len()) {
-        let place = given_place - first
-
-        if (place >= parameters.len()) return
-
-        let is_changed = match (home.nodes[parameters[place]]) {
-            parameter(shape) =>
-                shape.qualifiers == 1 and home.token_text(shape.name - 1) == "var",
-            else => false
-        }
-
-        let is_marked = match (self.tree.nodes[given[given_place]]) {
+        let is_marked = match (self.tree.nodes[given[place]]) {
             argument(shape) => match (shape.mode) {
                 some(word) => self.text_of(word) == "var",
                 none => false
@@ -4605,7 +4613,7 @@ const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
 
         if (is_changed and not is_marked) {
             self.fail_with_help(
-                given[given_place],
+                given[place],
                 "{name} changes this argument, so it is marked var",
                 "write var before it"
             )
@@ -4613,9 +4621,22 @@ const check_markers (var self: checker) = (callee: node_id, given: [&]node_id) {
 
         if (is_marked and not is_changed) {
             self.fail_with_help(
-                given[given_place],
+                given[place],
                 "{name} does not change this argument",
                 "remove var"
+            )
+        }
+    }
+
+    // A function written after the call is held by nothing, so it cannot be changed.
+    if (some(function) = trailing) {
+        if (parameters.len() == 0) return
+
+        if (self.store.is_changed(parameters[parameters.len() - 1])) {
+            self.fail_with_help(
+                function,
+                "nothing holds this value, so the change made to it would be lost",
+                "put it in a var, and pass that"
             )
         }
     }
@@ -4733,9 +4754,18 @@ const check_argument (var self: checker) = (id: node_id, wanted: expectation) {
         return
     }
 
-    self.node_types[id] = self.check(parts.value, wanted)
+    if (not is_changed) {
+        self.node_types[id] = self.check(parts.value, wanted)
 
-    if (not is_changed) return
+        return
+    }
+
+    let found = self.check(parts.value, expectation.anything)
+
+    self.node_types[id] = match (wanted) {
+        exactly(expected) => self.accept_changed(parts.value, found, expected),
+        else => found
+    }
 
     // A value that was just made is held by nothing the caller could read it from.
     if (self.place_root(parts.value) == none and not self.is_through_pointer(parts.value)) {
@@ -5780,20 +5810,22 @@ const check_generic_call (var self: checker) = (
     let taken = self.store.parameters_of(parts.parameters)
 
     for (place in 0..passed.len()) {
-        let wanted = if (place < taken.len()) expectation.exactly(taken[place]) else expectation.anything
+        let wanted =
+            if (place < taken.len()) expectation.exactly(self.store.taken_by(taken[place]))
+            else expectation.anything
 
         self.check_argument(passed[place], wanted)
     }
 
     if (some(function) = trailing) {
         if (taken.len() > 0) {
-            self.check(function, expectation.exactly(taken[taken.len() - 1]))
+            self.check(function, expectation.exactly(self.store.taken_by(taken[taken.len() - 1])))
         } else {
             self.check(function, expectation.anything)
         }
     }
 
-    self.check_markers(callee, passed)
+    self.check_markers(callee, signature, passed, trailing)
 
     self.call_result(made, parts.result)
 }
@@ -5960,18 +5992,23 @@ const check_inferred_call (var self: checker) = (
         }
 
         // The argument becomes what the parameter takes, as an array does a view.
-        self.node_types[value] = self.accept(value, self.node_types[given[place]], taken[place])
+        let found = self.node_types[given[place]]
+        let wanted = self.store.taken_by(taken[place])
+
+        self.node_types[value] =
+            if (self.store.is_changed(taken[place])) self.accept_changed(value, found, wanted)
+            else self.accept(value, found, wanted)
     }
 
     if (some(function) = trailing) {
         if (taken.len() > 0) {
-            self.check(function, expectation.exactly(taken[taken.len() - 1]))
+            self.check(function, expectation.exactly(self.store.taken_by(taken[taken.len() - 1])))
         } else {
             self.check(function, expectation.anything)
         }
     }
 
-    self.check_markers(callee, given)
+    self.check_markers(callee, signature, given, trailing)
 
     self.call_result(made, function.result)
 }
@@ -6201,6 +6238,10 @@ const solve (var self: checker) = (
                     self.solve(home, parameters, error, sides.error, is_defaulting, var solved)
                 }
             },
+            else => {}
+        },
+        var_parameter_type(inner) => match (self.store.kind_of(top)) {
+            var_parameter(held) => self.solve(home, parameters, inner, held, is_defaulting, var solved),
             else => {}
         },
         function_type(written) => match (self.store.kind_of(top)) {
@@ -7053,7 +7094,12 @@ const signature (var self: checker) = (id: node_id): type_id {
             continue
         }
 
-        parameters.push(self.declare_parameter(parameter))
+        let held_as = self.declare_parameter(parameter)
+
+        parameters.push(
+            if (self.is_var_parameter(parameter)) self.store.add(type_kind.var_parameter(held_as))
+            else held_as
+        )
     }
 
     let result = match (parts.return_type) {
@@ -7111,17 +7157,23 @@ const declare_parameter (var self: checker) = (id: node_id): type_id {
         none => self.fresh(binding.free, some(id))
     }
 
-    var is_mutable = false
-
-    for (place in 0..parts.qualifiers) {
-        if (self.text_of(parts.name - parts.qualifiers + place) == "var") {
-            is_mutable = true
-        }
-    }
-
-    self.declare(id, id, parts.name, declared_type, is_mutable, false)
+    self.declare(id, id, parts.name, declared_type, self.is_var_parameter(id), false)
 
     declared_type
+}
+
+/** Whether a parameter is written `var`, so that its function changes what it is given. */
+const is_var_parameter (self: checker) = (id: node_id): bool {
+    let parts = match (self.tree.nodes[id]) {
+        parameter(found) => found,
+        else => return false
+    }
+
+    for (place in 0..parts.qualifiers) {
+        if (self.text_of(parts.name - parts.qualifiers + place) == "var") return true
+    }
+
+    false
 }
 
 /** Checks the body of a function whose type is `signature`. */
@@ -7324,6 +7376,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
 
             self.store.function(parameters, self.type_from(parts.result))
         },
+        var_parameter_type(inner) => self.store.add(type_kind.var_parameter(self.type_from(inner))),
         record_type(fields) => self.store.inline_record(self.build_fields(fields)),
         variant_type(parts) => {
             let backing = self.backing_type(parts.backing)
@@ -9393,16 +9446,16 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
 
         if (not found.takes_self) return declared
 
-        // A method that changes its value would need the value marked `var`.
-        if (found.changes_self) return self.not_handled(id)
-
-        // A method named through its type takes the value as its first argument.
+        // A method named through its type takes the value as its first argument, which
+        // is a `var` one when the method changes it.
         let shape = match (self.store.kind_of(self.resolve(declared))) {
             function(parts) => parts,
             else => return types.unknown_type
         }
 
-        var parameters: []type_id = {owner}
+        var parameters: []type_id = {
+            if (found.changes_self) self.store.add(type_kind.var_parameter(owner)) else owner
+        }
 
         for (one in self.store.parameters_of(shape.parameters)) {
             parameters.push(one)
@@ -10833,7 +10886,7 @@ test "fields are read and changed through what holds them" {
     let source = pair_source +
         "const swap = (var p: pair) \{\n    let first = p.a\n    p.a = p.b\n    p.b = first\n\}"
 
-    std.check.equal(checked(source), "pair: type\nswap: (pair) -> void\np: pair\nfirst: int")?
+    std.check.equal(checked(source), "pair: type\nswap: (var pair) -> void\np: pair\nfirst: int")?
     std.check.equal(messages(source), "")?
 
     std.check.equal(
@@ -13413,6 +13466,69 @@ test "a range needs both ends, but in a slice, and its parts are not fields" {
         "a range needs both of its ends here\n" +
             "[..]int has no field or method named start\n" +
             "a range needs both of its ends here\n"
+    )?
+}
+
+test "a function type says which parameters the function changes" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: int
+        | \}
+        |
+        | const move_by (var self: point) = (amount: int) \{
+        |     self.x = self.x + amount
+        | \}
+        |
+        | const bump = (var count: int) \{
+        |     count = count + 1
+        | \}
+        |
+        | const show = (count: int) \{\}
+        |
+        | const run = (change: (var int) -> void, look: (int) -> void) \{
+        |     var count = 1
+        |     var small: u8 = 2
+        |     let fixed = 3
+        |
+        |     change(count)
+        |     change(var count)
+        |     change(var small)
+        |     change(var fixed)
+        |     look(var count)
+        | \}
+        |
+        | const f = () \{
+        |     var small: u8 = 1
+        |     var p = point \{x = 1\}
+        |     let held = bump
+        |     let plain: (int) -> void = bump
+        |     let changes: (var int) -> void = show
+        |
+        |     held(small)
+        |     bump(var small)
+        |     point.move_by(p, 1)
+        |     point.move_by(var p, 1)
+        |     run((count) \{\}, show)
+        |     run((var count) \{\}, show)
+        |     run((var count: u8) \{\}, show)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "change changes this argument, so it is marked var\n" +
+            "expected an int, found a u8\n" +
+            "fixed cannot be changed\n" +
+            "look does not change this argument\n" +
+            "expected a function (int) -> void, found a function (var int) -> void\n" +
+            "expected a function (var int) -> void, found a function (int) -> void\n" +
+            "held changes this argument, so it is marked var\n" +
+            "expected an int, found a u8\n" +
+            "move_by changes this argument, so it is marked var\n" +
+            "expected a function (var int) -> void, found a function (unknown) -> void\n" +
+            "expected a function (var int) -> void, found a function (var u8) -> void\n" +
+            "the type of count cannot be told from how it is used\n"
     )?
 }
 

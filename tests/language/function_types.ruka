@@ -1,0 +1,172 @@
+/*!
+ * Function types that say which parameters the function changes, as
+ * `(var int) -> void` does.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+const tools = $import("support/tools.ruka")
+
+const changer = (var int) -> void
+
+const total = record {
+    count: int,
+    /** Large enough that a copy of one is passed by its address. */
+    last: [4]int
+}
+
+const add (var self: total) = (amount: int) {
+    self.count = self.count + amount
+    self.last[3] = amount
+}
+
+const give_to (self: total) = (var other: int, var all: total) {
+    other = other + self.count
+    all.count = self.count
+}
+
+const holder = record {
+    change: changer
+}
+
+const twice = (change: (var int) -> void, var count: int) {
+    change(var count)
+    change(var count)
+}
+
+const change_each = (const t: type, items: [&]t, change: (var t) -> void): []t {
+    var changed: []t = {}
+
+    for (item in items) {
+        var copy = item
+
+        change(var copy)
+        changed.push(copy)
+    }
+
+    changed
+}
+
+const grow = (var items: []int, item: int): int {
+    items.push(item)
+    items.len()
+}
+
+const note_place = (var line: int) {
+    line = $caller().line
+}
+
+test "a function value changes the variable it is given" {
+    var count = 1
+    let change = tools.bump
+    let typed: (var int) -> void = change
+
+    change(var count)
+    typed(var count)
+    twice(tools.bump, var count)
+
+    std.check.equal(count, 5)?
+}
+
+test "a function written in place may change what it is given" {
+    var count = 3
+
+    twice((var held) {
+        held = held * 2
+    }, var count)
+
+    std.check.equal(count, 12)?
+
+    let added = 5
+
+    twice((var held: int) {
+        held = held + added
+    }, var count)
+
+    std.check.equal(count, 22)?
+}
+
+test "a field and an item may hold a function that changes what it is given" {
+    var count = 1
+    let held = holder {change = tools.bump}
+    let changes: []changer = {tools.bump, tools.bump}
+
+    held.change(var count)
+
+    for (change in changes) change(var count)
+
+    std.check.equal(count, 4)?
+}
+
+test "a type is worked out from a var parameter of a function type" {
+    let items: []int = {1, 2}
+    let changed = change_each(items[..], tools.bump)
+
+    std.check.equal(changed.len(), 2)?
+    std.check.equal(changed[0], 2)?
+    std.check.equal(changed[1], 3)?
+}
+
+test "only some parameters may be var, and one may be an array or a field" {
+    let grown: (var []int, int) -> int = grow
+    var items: []int = {1}
+    var sum = total {count = 1, last = {0, 0, 0, 0}}
+
+    std.check.equal(grown(var items, 7), 2)?
+    std.check.equal(items[1], 7)?
+
+    let change = tools.bump
+
+    change(var sum.count)
+    change(var items[0])
+
+    std.check.equal(sum.count, 2)?
+    std.check.equal(items[0], 2)?
+}
+
+test "a method that changes its value takes it as a var parameter through its type" {
+    var sum = total {count = 1, last = {0, 0, 0, 0}}
+    let change = total.add
+
+    total.add(var sum, 2)
+    change(var sum, 3)
+
+    std.check.equal(sum.count, 6)?
+    std.check.equal(sum.last[3], 3)?
+}
+
+test "a method kept with its value changes the variables it is given" {
+    let sum = total {count = 4, last = {0, 0, 0, 0}}
+    var other = 1
+    var all = total {count = 0, last = {0, 0, 0, 0}}
+    let give: (var int, var total) -> void = sum.give_to
+
+    give(var other, var all)
+
+    std.check.equal(other, 5)?
+    std.check.equal(all.count, 4)?
+}
+
+test "a function that uses $caller() may change what it is given as a value" {
+    var line = 0
+    let note = note_place
+
+    note(var line)
+
+    std.check.equal(line > 0, true)?
+}
+
+const worked_out = (): int {
+    var count = 1
+
+    twice(tools.bump, var count)
+    count
+}
+
+const built = worked_out()
+
+test "a function value changes a variable while the program is built" {
+    std.check.equal(built, 3)?
+}

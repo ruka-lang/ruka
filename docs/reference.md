@@ -479,7 +479,7 @@ var zs = xs.clone()
 
 ### `var` parameters
 
-A plain parameter cannot be changed through its name. Its value is passed in whichever way is fastest, so whether it follows a change made to the caller's variable during the call is not specified. A `var` parameter is *in-out*, and never a copy: it refers to the caller's variable, so changes are visible to the caller. The argument must be something the caller can change, a variable or a field or an item of one, and is marked `var` at the call site. A value that was just made, as in `bump(var point {…})`, is an error, since the change would be lost. A method with a `var self` receiver is called without a marker.
+A plain parameter cannot be changed through its name. Its value is passed in whichever way is fastest, so whether it follows a change made to the caller's variable during the call is not specified. A `var` parameter is *in-out*, and never a copy: it refers to the caller's variable, so changes are visible to the caller. The argument must be something the caller can change, a variable or a field or an item of one, and is marked `var` at the call site. A value that was just made, as in `bump(var point {…})`, is an error, since the change would be lost. The variable is of exactly the parameter's type: a `u8` is not given where a `var` `int` is taken. A method with a `var self` receiver is called without a marker.
 
 ```ruka
 const bump = (var p: point) {
@@ -975,7 +975,7 @@ The call's own `()` is always required. Trailing functions work anywhere a call 
 
 ### Function types
 
-A function type lists parameter types and the return type.
+A function type lists parameter types and the return type. A parameter the function changes is written `var` in its type too, and is marked `var` where the function is called. A function that takes a `var` parameter does not fit where one with a plain parameter is wanted, nor the other way round.
 
 ```ruka
 const apply = (f: (int) -> int, x: int) {
@@ -983,6 +983,11 @@ const apply = (f: (int) -> int, x: int) {
 }
 
 const join: ([&]string, string) -> string = ...
+
+const twice = (change: (var int) -> void, var count: int) {
+    change(var count)
+    change(var count)
+}
 ```
 
 Ruka has no overloading (one name, one function) and no variadic parameters (pass an array).
@@ -1152,7 +1157,7 @@ The terms used in this document: **fields** are a record's runtime data, **metho
 
 ### Method values
 
-`p.length` without a call is a bound function value of type `() -> f64`: it keeps a copy of `p` as it was when it was read. `point.length` is the unbound function, taking the receiver as its first argument, and may be called directly: `point.length(p)`.
+`p.length` without a call is a bound function value of type `() -> f64`: it keeps a copy of `p` as it was when it was read. `point.length` is the unbound function, taking the receiver as its first argument, and may be called directly: `point.length(p)`. A method with a `var self` receiver takes it as a `var` parameter: `point.scale` is a `(var point, f64) -> void`, called as `point.scale(var p, 2.0)`.
 
 ```ruka
 let lengths = points.map(point.length)

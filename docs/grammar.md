@@ -292,7 +292,8 @@ type-primary  ::=  identifier ( "." identifier )*
 
 function-type ::=  "(" fn-type-params? ")" "->" type
 fn-type-params
-              ::=  type ( "," type )*
+              ::=  fn-type-param ( "," fn-type-param )*
+fn-type-param ::=  "var"? type
 ```
 
 ### Type definitions
