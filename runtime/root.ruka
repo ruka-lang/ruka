@@ -5,7 +5,7 @@
  * The compiler writes calls to these functions by name where a program joins two
  * strings, compares them, prints, grows an array, panics, or fails a check. They are built into
  * the program with its own functions, from this source, and reach the system
- * through `libSystem`.
+ * through its C library.
  *
  * A value that is printed, or put in a string's braces, may be of any type, which
  * nothing here can name. The compiler puts such a value in a box: a block whose
@@ -28,7 +28,8 @@ const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_compare: (raw.ptr(u8), raw.ptr(u8), uint) -> i32 = raw.extern("memcmp")
 const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
-const system_error: () -> raw.ptr(i32) = raw.extern("__error")
+const macos_error: () -> raw.ptr(i32) = raw.extern("__error")
+const linux_error: () -> raw.ptr(i32) = raw.extern("__errno_location")
 const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
 
@@ -52,7 +53,12 @@ const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
 
 /** Ends the program at once, without the work C's library does when a program ends. */
 const system_leave: (i32) -> never = raw.extern("_exit")
-const system_clock: (u32) -> uint = raw.extern("clock_gettime_nsec_np")
+
+/** The time of a clock, in billionths of a second. */
+const macos_clock: (u32) -> uint = raw.extern("clock_gettime_nsec_np")
+
+/** Puts the time of a clock in two words: its seconds, then its billionths of a second. */
+const linux_clock: (i32, raw.ptr(i64)) -> i32 = raw.extern("clock_gettime")
 
 /** The handles the system gives every program for what it prints, and for when it fails. */
 const standard_output: i32 = 1
@@ -1386,7 +1392,11 @@ const is_a_folder: i32 = 21
  * names `std.files` knows, or else what the system itself says of the failure.
  */
 const reason = (): string {
-    reason_of(system_error().value)
+    const if ($target().os == linux) {
+        reason_of(linux_error().value)
+    } else {
+        reason_of(macos_error().value)
+    }
 }
 
 /** Why a call of the system failed, from the number the system gives the failure. */
@@ -1398,8 +1408,21 @@ const reason_of = (code: i32): string {
     text_from_c(system_error_text(code))
 }
 
-/** The clock that counts the time a program has run, in billionths of a second. */
-const running_clock: u32 = 8
+/** The number each system gives the clock that only goes forward. */
+const macos_running_clock: u32 = 8
+const linux_running_clock: i32 = 1
+
+/** The time now, in billionths of a second, to take from a later one. */
+const time_now = (): uint {
+    const if ($target().os == linux) {
+        var parts: [2]i64 = {0, 0}
+        let _ = linux_clock(linux_running_clock, raw.items(parts))
+
+        $cast(parts[0] * 1_000_000_000 + parts[1])
+    } else {
+        macos_clock(macos_running_clock)
+    }
+}
 
 /** What a run of tests has counted so far, and when it and its current test began. */
 const test_run = record {
@@ -1429,7 +1452,7 @@ const test_failed_code: i32 = 201
  */
 const tests_begin = (failed: int): raw.ptr(test_run) {
     let run = allocate($size_of(test_run)).cast(raw.ptr(test_run))
-    let now = system_clock(running_clock)
+    let now = time_now()
 
     run.value = {
         passed = 0,
@@ -1464,7 +1487,7 @@ const test_start = (run: raw.ptr(test_run), indent: string, name: string, place:
 
     if (system_pipe(ends) != 0) panic("a test could not be started: " + reason())
 
-    run.value.test_began = system_clock(running_clock)
+    run.value.test_began = time_now()
 
     let copy = system_fork()
 
@@ -1476,7 +1499,7 @@ const test_start = (run: raw.ptr(test_run), indent: string, name: string, place:
         let _ = system_close_handle(ends.offset(1).value)
 
         // The time a test took is its own, without the making of the copy.
-        run.value.test_began = system_clock(running_clock)
+        run.value.test_began = time_now()
 
         return true
     }
@@ -1574,7 +1597,7 @@ const text_of_time = (time: uint, unit: uint): string {
 
 /** Prints the line of a test that has ended: its mark, its name, and its time. */
 const test_ended = (run: raw.ptr(test_run), indent: string, mark: string, name: string) {
-    let taken = system_clock(running_clock) - run.value.test_began
+    let taken = time_now() - run.value.test_began
 
     test_line(indent + mark + "  " + name + "  " + text_of_time(taken, 1000000) + " ms")
 }
@@ -1629,7 +1652,7 @@ const test_failed = (
  */
 const tests_end = (run: raw.ptr(test_run)): int {
     let counted = run.value
-    let taken = system_clock(running_clock) - counted.began
+    let taken = time_now() - counted.began
     let passed = text_of_signed(counted.passed)
     let failed = text_of_signed(counted.failed)
 

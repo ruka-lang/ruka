@@ -3045,6 +3045,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     // The declaration sees the file's names, and none of the function that needed it.
     var outer_visible = self.visible
+    var outer_enclosures = self.enclosures
     let outer_return = self.return_type
     let outer_in_function = self.is_in_function
     let outer_self = self.self_type
@@ -3055,6 +3056,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     let literals_before = self.literals.len()
 
     self.visible = {}
+    self.enclosures = {}
     self.is_in_function = false
     self.self_type = none
     self.self_is_mutable = false
@@ -3170,6 +3172,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     }
 
     self.visible = outer_visible
+    self.enclosures = outer_enclosures
     self.return_type = outer_return
     self.is_in_function = outer_in_function
     self.self_type = outer_self
@@ -12528,6 +12531,32 @@ test "a function written in another captures the locals of it that it names" {
 
     std.check.equal(made.errors.len(), 0)?
     std.check.equal(named, "count step ")?
+}
+
+test "a function that is first checked from inside another has its locals captured by neither" {
+    let source =
+        |"
+        | const f = (first: int, second: int): () -> int \{
+        |     () \{
+        |         later(first) + second
+        |     \}
+        | \}
+        |
+        | const later = (given: int): int \{
+        |     let double = given * 2
+        |
+        |     double
+        | \}
+        |"
+
+    let made = file(parse.file(source))
+    var named = ""
+
+    for (found in made.captures) {
+        named = named + made.types.names.text(made.declarations[found.declared].name) + " "
+    }
+
+    std.check.equal(named, "first second ")?
 }
 
 test "a function two deep is captured for by the one between" {

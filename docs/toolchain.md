@@ -86,6 +86,7 @@ toolchains/
     0.1.0/          a toolchain: bin/ruka, std/ and runtime/
 current             a link to the toolchain in use
 default             the version in use, as text
+tmp/                what running language servers keep, which is theirs and not rukaup's
 ```
 
 - **One version is in use for the user.** `current` is a link to its toolchain, and `current/bin` is on the `PATH`, so `ruka` is that toolchain's and finds the `std` beside it as any `ruka` does. The link is written from the folder it is in, so the folder may be moved. A version for one package is not chosen yet: that waits for packages.
@@ -179,7 +180,7 @@ Formatting is not a feature, since the tool has no formatter.
 
 - **What it serves.** Until packages exist, the unit is an open file and everything it imports. Text the editor holds and has not saved takes the place of the file on disk.
 - **Every message is handled in a copy of the server** (`std.host.in_copy`). A compiled program frees nothing yet, and a check of the tool's own source takes 50 MB, so the server itself holds nothing that grows: its loop starts a copy, the copy reads one message, answers it and ends, and the system takes its memory back. A copy that a mistake in the server ends loses only its own message; after five in a row the server gives up.
-- **The text of the open files is kept on disk between messages,** under `ruka-lsp-` and the server's process number, in the user's own folder of temporary files, which no other user can read. A file is kept below `open/` by its full path. The folder is removed when the server ends. When the collector exists the server can keep what it checked in memory, and redo only what an edit changes.
+- **The text of the open files is kept on disk between messages,** in `~/.ruka/tmp`, or `tmp` in the folder `RUKA_HOME` names, which only the user can read. Each server has a folder there named by its process number, and a file is kept below its `open/` by its full path. The folder is removed when the server ends, and what a server that was ended left behind is removed by the next one that starts. With neither `RUKA_HOME` nor `HOME` set the server says so and does not start. When the collector exists the server can keep what it checked in memory, and redo only what an edit changes.
 - **The editor sends a file's whole text** each time it changes, and the server answers with the errors of every open file and of the files those import. Each open file is checked as the start of a program, unless a program checked before it held it; the changed file goes last, since a file that imports it covers it.
 - **A name leads to its declaration** by the checker's table of references: the smallest stretch of the file that holds the cursor and refers to a declaration. A field of a record has no declaration of its own, so it leads nowhere yet.
 - **Hover shows the name with its type,** as source, and the doc comment above a declaration at the top of a file.
@@ -327,7 +328,9 @@ A function that takes a varying number of arguments, as `printf` and `open` do, 
 
 **Built so far:** all of the layer. The checker knows `raw` and its members by name. Lower turns `value` into `load` and `store`, `offset` into `item_address`, `cast`, `address` and `from_address` into a copy, the addresses of data into `address_of` and `item_address`, and a call of a declared outside function into `call_outside`. A program has used it on the machine to print through `write` and to fill and read a block from `malloc`.
 
-The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordinary file of `std`, written in Ruka over `raw` and the functions of `libSystem`, and declared like any other. The rest of `std` is written on top of it.
+The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordinary file of `std`, written in Ruka over `raw` and the functions of the system's C library, and declared like any other. The rest of `std` is written on top of it.
+
+**Where macOS and Linux differ,** `std/host.ruka` and `runtime/root.ruka` declare the functions of both, and a `const if` on `$target().os` inside a function picks the one to call. A function that is not called is not in the program, so the loader never looks for the other system's. On Linux the program's path, arguments and environment are read from `/proc/self`, so `/proc` must be there. The environment is the one the program was started with.
 
 | Function | Gives |
 | --- | --- |
@@ -370,7 +373,7 @@ A build compiles the whole program, every package included, in one run and write
 | Emit | `emit/emit.ruka` | linear form | steps, which the processor's part turns into machine code and a list of fixups |
 | Write | `write/write.ruka` | machine code, fixups | the signed executable |
 
-**A target is a processor and a system** (`target.ruka`): `aarch64-macos`, `aarch64-linux` and `x86_64-linux`. The default is the machine the tool runs on. Check is given the target, and `$target()` gives it; Lower takes it from there, and only Emit and Write choose by it. `emit/image.ruka` is what Emit hands to Write: the instructions, and which of them wait for something to have a place. Write decides the places, and `emit/aarch64.ruka` finishes those instructions with them, so each file format does only what is its own. A program for `aarch64-linux` is built, but one that uses what `std` and the runtime still take from macOS alone does not start there: the loader says which function it lacks. One for `x86_64-linux` is checked, and then refused.
+**A target is a processor and a system** (`target.ruka`): `aarch64-macos`, `aarch64-linux` and `x86_64-linux`. The default is the machine the tool runs on. Check is given the target, and `$target()` gives it; Lower takes it from there, and only Emit and Write choose by it. `emit/image.ruka` is what Emit hands to Write: the instructions, and which of them wait for something to have a place. Write decides the places, and `emit/aarch64.ruka` finishes those instructions with them, so each file format does only what is its own. A program for `x86_64-linux` is checked, and then refused, until it has an emitter.
 
 Scan and Parse work on one file and know nothing of other files. Check is the first stage that sees the whole program. Lower and Emit work on one function and know nothing of other functions. That keeps each stage simple now, and lets files and functions be handled in parallel later.
 
