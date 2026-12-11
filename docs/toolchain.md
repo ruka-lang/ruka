@@ -758,19 +758,18 @@ test "multiplication binds tighter than addition" {
 
 A test belongs to the folder its file is in. Tests in `src/compiler/scan.ruka` are in the `compiler` section, under `scan`. Nothing is written to say so.
 
-A full run goes through every section and prints each test as it runs, with its result and the time it took, and the error of each one that failed:
+A full run goes through every section and prints each test as it runs, with its result and the time it took, and the error of each one that failed. A file is named on one line by its sections, joined by `/`, and its tests are under it; files under another first section are set apart by a blank line. On a terminal, `ok` is green and `FAIL` red, unless `NO_COLOR` is set to something.
 
 ```
-compiler
-    scan
-        ok    skips a line comment                     0.1 ms
-        FAIL  reads a rune escape                      0.2 ms
-              expected 'a', found 'b'
-              src/compiler/scan.ruka:212
-    parse
-        ok    multiplication binds tighter             0.1 ms
+compiler/scan
+    ok    skips a line comment                     0.1 ms
+    FAIL  reads a rune escape                      0.2 ms
+          expected 'a', found 'b'
+          src/compiler/scan.ruka:212
+compiler/parse
+    ok    multiplication binds tighter             0.1 ms
 
-lsp
+lsp/server
     ...
 
 212 passed, 1 failed, 0.4 s
@@ -799,8 +798,8 @@ An earlier attempt at this tool started too many processes from its tests and ov
 **Built so far** (`src/test/`). `ruka test` lists the Ruka files under `src`, `tests` and `std` in the folder it is run in, keeps those the filter names, and loads them all, with the runtime, as one program. A filter that ends in `.ruka` names one file. `std` is reported under a heading of its own, and its files are loaded as files of `std`.
 
 - **Lower makes each `test` block a function** that gives a result, and says which file each function and each test is in and where it starts.
-- **A test that cannot be built is left out, and the rest run.** Emit surveys every function: why it cannot be emitted, if it cannot, and what it calls. A check error, or something Lower does not handle yet, is laid to the function or the test it is in; an error that is in neither, or a file that does not parse, is laid to every function of its file. A function that calls one that cannot be built cannot be built either. A test that ends up so is reported as `FAIL`, with `not built:` and the reason, and is not called.
-- **`runner.ruka` writes the function the test program starts in**, `runtime.run_tests`, straight in the linear form. Everything known before the tests run is text in it: the headings, each name made as wide as its column, each test's place. For a test it calls the runtime's `test_start`, and where that gives true it calls the test, then `test_passed`, or `test_failed` with the error in a box. The runtime times each test, counts, and prints, and `tests_end` gives the exit code.
+- **A test that cannot be built is left out, and the rest run.** Emit surveys every function: why it cannot be emitted, if it cannot, and what it calls. A check error, or something Lower does not handle yet, is laid to the function or the test it is in; an error that is in neither, or a file that does not parse, is laid to every function of its file. A function that calls one that cannot be built cannot be built either. A test that ends up so is reported as `FAIL`, through the runtime's `test_not_run`, with `not built:` and the reason, and is not called.
+- **`runner.ruka` writes the function the test program starts in**, `runtime.run_tests`, straight in the linear form. Everything known before the tests run is text in it: each file's heading, each name made as wide as its column, each test's place. For a test it calls the runtime's `test_start`, and where that gives true it calls the test, then `test_passed`, or `test_failed` with the error in a box. The runtime times each test, counts, and prints, and `tests_end` gives the exit code.
 - **Each test runs in a copy of the program.** `test_start` makes the copy with `fork` and gives true in it; the copy runs the test, prints its line, and ends with a code that says whether it passed. The program itself waits, counts the test, and goes on to the next. So a test that panics, or ends the program any other way, ends only its copy: it is reported as `FAIL` with the panic's message, the signal that stopped it, or the exit code it gave, and where the test is. What the copy writes to standard error comes back through a pipe, which is how the message of a panic is told from the rest. A test cannot change what the next one sees.
 - **The variables of files are set once, before any test.** `runtime.run_tests` calls `runtime.set_variables` first. Each test then runs in its own copy of the program, so it starts with every variable as it was written, whatever another test did.
 - **The program is written to `.ruka/build/tests`** and run with `std.process.run`; the tool ends with its exit code.

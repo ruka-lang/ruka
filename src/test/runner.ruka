@@ -116,6 +116,16 @@ const print_line (var self: writer) = (text: string) {
     self.tell("test_line", {operand.held(self.line)})
 }
 
+/**
+ * Reports a test, or the tests of a file, that failed without being run: the
+ * runtime prints `FAIL`, in colour when it may, and then the text.
+ */
+const not_run (var self: writer) = (indent: string, text: string) {
+    self.set_text(self.indent, indent)
+    self.set_text(self.line, text)
+    self.tell("test_not_run", {operand.held(self.run), operand.held(self.indent), operand.held(self.line)})
+}
+
 /** The temporary the result of a test goes in, which tests of one result type share. */
 const holder_of (var self: writer) = (result: type_id): temporary {
     if (some(found) = self.result_holders.get(result)) return found
@@ -246,12 +256,16 @@ private padded = (text: string, width: int): string {
     made
 }
 
-/** The space before a line that is so many headings deep. */
-private indent_of = (depth: int): string {
+/** A file's headings as its one line of the report: joined by `/`, as `compiler/check`. */
+private heading_of = (sections: [&]string): string {
     var made = ""
 
-    for (0..depth) {
-        made = made + "    "
+    for (depth in 0..sections.len()) {
+        if (depth > 0) {
+            made = made + "/"
+        }
+
+        made = made + sections[depth]
     }
 
     made
@@ -380,7 +394,7 @@ const with_runner = (
         arguments = {operand.whole({magnitude = $cast(not_run), is_negative = false})}
     }))
 
-    var headings: []string = {}
+    var first_heading = ""
 
     for (one in files) {
         var width = name_width
@@ -400,33 +414,28 @@ const with_runner = (
 
         if (not has_tests) continue
 
-        // Only the headings the file before did not share are printed, with a blank
-        // line before a new first heading.
-        var first_new = 0
+        // A file named on its own has no headings, and its tests are not indented.
+        // Files under another first heading than the file before are set apart by a
+        // blank line.
+        var indent = ""
 
-        while (first_new < one.sections.len() and first_new < headings.len()) {
-            if (headings[first_new] != one.sections[first_new]) break
+        if (one.sections.len() > 0) {
+            if (first_heading != "" and first_heading != one.sections[0]) {
+                made.print_line("")
+            }
 
-            first_new = first_new + 1
+            first_heading = one.sections[0]
+            indent = "    "
+
+            made.print_line(heading_of(one.sections))
         }
 
-        if (first_new == 0 and headings.len() > 0) {
-            made.print_line("")
-        }
-
-        for (depth in first_new..one.sections.len()) {
-            made.print_line(indent_of(depth) + one.sections[depth])
-        }
-
-        headings = one.sections.clone()
-
-        let indent = indent_of(one.sections.len())
         let detail = indent + "      "
 
         if (some(problem) = one.problem) {
             let line = lower.line_of(one.source, problem.start)
 
-            made.print_line("{indent}FAIL  the file does not {problem.stage}")
+            made.not_run(indent, "the file does not {problem.stage}")
             made.print_line(detail + problem.message)
             made.print_line("{detail}{one.shown}:{line}")
 
@@ -441,7 +450,7 @@ const with_runner = (
             let place = "{one.shown}:{line}"
 
             if (some(reason) = reasons[block.function]) {
-                made.print_line("{indent}FAIL  {written.name}")
+                made.not_run(indent, written.name)
                 // What is wrong in a function the test calls already says which.
                 let is_own =
                     found.problems[block.function] != none or faults[block.function] != none
@@ -537,11 +546,9 @@ test "a test is called, and its pass or its error goes to the runtime" {
             "function runtime.run_tests(): int\n" +
             "block0:\n" +
             "    t0 = call runtime.tests_begin(0)\n" +
-            "    t1 = string \"tests\"\n" +
+            "    t1 = string \"tests/sums\"\n" +
             "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"    sums\"\n" +
-            "    call runtime.test_line(t1)\n" +
-            "    t2 = string \"        \"\n" +
+            "    t2 = string \"    \"\n" +
             "    t3 = string \"one is one                              \"\n" +
             "    t4 = string \"tests/sums.ruka:1\"\n" +
             "    t7 = call runtime.test_start(t0, t2, t3, t4)\n" +
@@ -593,16 +600,15 @@ test "a test that cannot be built is reported and not called" {
             "function runtime.run_tests(): int\n" +
             "block0:\n" +
             "    t0 = call runtime.tests_begin(1)\n" +
-            "    t1 = string \"tests\"\n" +
+            "    t1 = string \"tests/sums\"\n" +
             "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"    sums\"\n" +
-            "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"        FAIL  halves\"\n" +
-            "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"              count is not built: it uses a value of type u128, " +
+            "    t2 = string \"    \"\n" +
+            "    t1 = string \"halves\"\n" +
+            "    call runtime.test_not_run(t0, t2, t1)\n" +
+            "    t1 = string \"          count is not built: it uses a value of type u128, " +
             "which is not handled yet\"\n" +
             "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"              tests/sums.ruka:15\"\n" +
+            "    t1 = string \"          tests/sums.ruka:15\"\n" +
             "    call runtime.test_line(t1)\n" +
             "    t8 = call runtime.tests_end(t0)\n" +
             "    return t8"
@@ -622,15 +628,14 @@ test "the tests of a file with errors are one failure" {
             "function runtime.run_tests(): int\n" +
             "block0:\n" +
             "    t0 = call runtime.tests_begin(1)\n" +
-            "    t1 = string \"tests\"\n" +
+            "    t1 = string \"tests/sums\"\n" +
             "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"    sums\"\n" +
+            "    t2 = string \"    \"\n" +
+            "    t1 = string \"the file does not check\"\n" +
+            "    call runtime.test_not_run(t0, t2, t1)\n" +
+            "    t1 = string \"          something is wrong\"\n" +
             "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"        FAIL  the file does not check\"\n" +
-            "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"              something is wrong\"\n" +
-            "    call runtime.test_line(t1)\n" +
-            "    t1 = string \"              tests/sums.ruka:1\"\n" +
+            "    t1 = string \"          tests/sums.ruka:1\"\n" +
             "    call runtime.test_line(t1)\n" +
             "    t8 = call runtime.tests_end(t0)\n" +
             "    return t8"
