@@ -26,7 +26,7 @@ The language server is part of the same binary, so it is always the same version
 
 | Command | Does |
 | --- | --- |
-| `ruka build [file]` | Compiles and writes the executable. |
+| `ruka build [file]` | Compiles and writes the executable. `--target name` builds for another machine. |
 | `ruka run [file or program] [-- arguments]` | Builds, then runs what was built. What follows `--` is given to the program. |
 | `ruka check [file]` | Reports every error and writes nothing. |
 | `ruka test [section[/file]]` | Builds and runs the tests, and prints the report under [Tests](#tests). |
@@ -41,7 +41,7 @@ The language server is part of the same binary, so it is always the same version
 - **With no file, a command works on the package the current folder is in:** the nearest folder, going upward, that holds a `package.ruka`.
 - **With a file, it works on that file alone:** `ruka run notes.ruka`, `ruka test notes.ruka`. A lone file may import `std` and other files by relative path, but no other package.
 - **An argument of `ruka run` that does not end in `.ruka`** names one of the package's programs, when it has more than one.
-- **Everything the tool makes goes in a hidden `.ruka/` folder,** beside the manifest, or in the current folder for a lone file. `ruka build` in the package `shapes` writes `.ruka/build/shapes`; `ruka build notes.ruka` writes `.ruka/build/notes`. Deleting `.ruka/` loses nothing that cannot be made again.
+- **Everything the tool makes goes in a hidden `.ruka/` folder,** beside the manifest, or in the current folder for a lone file. `ruka build` in the package `shapes` writes `.ruka/build/shapes`; `ruka build notes.ruka` writes `.ruka/build/notes`. With `--target`, a program goes in a folder of the target's name, as `.ruka/build/aarch64-linux/notes`. Deleting `.ruka/` loses nothing that cannot be made again.
 - **The exit code** is 0 when the command did what it was asked, 1 when the code has errors or a test failed, and 2 when the command itself was wrong. `ruka run` gives the program's own exit code.
 
 ## The installed toolchain
@@ -363,8 +363,10 @@ A build compiles the whole program, every package included, in one run and write
 | Check | `check.ruka` | syntax trees of all files | names resolved, a type for every node |
 | Lower | `lower.ruka` | checked trees | linear form, one function at a time |
 | Evaluate | `evaluate.ruka` | linear form | the values of compile-time code, for Check and Lower |
-| Emit | `emit/aarch64.ruka` | linear form | machine code and a list of fixups |
-| Write | `write/macho.ruka` | machine code, fixups | the signed executable |
+| Emit | `emit/emit.ruka` | linear form | machine code and a list of fixups |
+| Write | `write/write.ruka` | machine code, fixups | the signed executable |
+
+**A target is a processor and a system** (`target.ruka`): `aarch64-macos`, `aarch64-linux` and `x86_64-linux`. The default is the machine the tool runs on. Check is given the target, and `$target()` gives it; Lower takes it from there, and only Emit and Write choose by it. `emit/image.ruka` is what Emit hands to Write: the instructions, and which of them wait for something to have a place. Write decides the places, and `emit/aarch64.ruka` finishes those instructions with them, so each file format does only what is its own. Programs for Linux are not built yet: they are checked, and then refused.
 
 Scan and Parse work on one file and know nothing of other files. Check is the first stage that sees the whole program. Lower and Emit work on one function and know nothing of other functions. That keeps each stage simple now, and lets files and functions be handled in parallel later.
 
@@ -484,7 +486,7 @@ Turns the linear form into aarch64 instructions. At first every temporary lives 
 
 A call to another function, or to a function in `libSystem`, cannot be finished until every function has a place. Emit leaves such a spot blank and records a fixup for it.
 
-Emit's instructions are values (`src/compiler/arm.ruka`), not bytes, and each prints as a line of assembly. The tests compare that text, and it is what is read when debugging:
+Emit's instructions are values (`src/compiler/emit/aarch64.ruka`), not bytes, and each prints as a line of assembly. The tests compare that text, and it is what is read when debugging:
 
 ```
 _f:
@@ -535,7 +537,7 @@ Lays the functions and data out in the executable, fills in the fixups, and writ
 - An executable must be loaded by `dyld` and reach the system through `libSystem`; fully static executables are not supported. Outside functions are therefore imports that `dyld` binds.
 - An executable must carry a code signature. An ad-hoc signature is enough, and this stage writes it.
 
-The file is a Mach-O executable, as small as the system accepts (`src/compiler/write.ruka`):
+The file is a Mach-O executable, as small as the system accepts (`src/compiler/write/macho.ruka`):
 
 | Part | Holds |
 | --- | --- |

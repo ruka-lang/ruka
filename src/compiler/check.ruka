@@ -30,6 +30,7 @@ const load = $import("load.ruka")
 const compile_time_files = $import("compile_time_files.ruka")
 const names = $import("names.ruka")
 const parse = $import("parse.ruka")
+const targets = $import("target.ruka")
 const token = $import("token.ruka")
 const tree = $import("tree.ruka")
 const types = $import("types.ruka")
@@ -249,6 +250,8 @@ const t = record {
     path: string,
     /** The folder compile-time code of the program may read below. */
     boundary: string = "",
+    /** What the program is built for, which `$target()` gives. */
+    built_for: targets.t,
     tree: tree.t,
     /**
      * The types of every file checked with this one, with the names of their
@@ -425,6 +428,8 @@ const checker = record {
     file_error: ?type_id = none,
     /** The folder compile-time code may read below: that of the program's start file, until packages. */
     boundary: string = "",
+    /** What the program is built for, which `$target()` gives. */
+    built_for: targets.t = targets.this_machine(),
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: []instance = {},
     /** The calls that made the instances being checked, the latest last. */
@@ -441,24 +446,34 @@ const file = (parsed: tree.t): t {
 /**
  * Checks the files of a program together, and gives what was found for each, in the
  * order they were given. Compile-time code may read files below the folder of the
- * first, which the program starts in.
+ * first, which the program starts in. The program is for the machine the tool runs on.
  */
 const program = (files: [&]load.source_file): []t {
+    program_for(files, targets.this_machine())
+}
+
+/** Checks the files of a program together, as `program` does, for the target given. */
+const program_for = (files: [&]load.source_file, built_for: targets.t): []t {
     if (files.len() == 0) return {}
 
-    program_within(files, load.folder_of(files[0].path))
+    program_within(files, load.folder_of(files[0].path), built_for)
 }
 
 /**
  * Checks the files of a program together, as `program` does, where compile-time code
  * may read files below the folder `boundary`, as the tests of a folder may below it.
  */
-const program_within = (files: [&]load.source_file, boundary: string): []t {
+const program_within = (
+    files: [&]load.source_file,
+    boundary: string,
+    built_for: targets.t
+): []t {
     if (files.len() == 0) return {}
 
     var state = new_checker(files)
 
     state.boundary = boundary
+    state.built_for = built_for
 
     for (place in 0..files.len()) {
         state.enter($cast(place))
@@ -615,6 +630,7 @@ const finish (var self: checker) = (): []t {
             file = $cast(place),
             path = found.path,
             boundary = self.boundary,
+            built_for = self.built_for,
             tree = found.tree,
             types = self.store,
             node_types,
@@ -1284,7 +1300,11 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
 
             let text = self.tree.prelude_text(literal)
 
-            if (text == "$target") return some(evaluate.encode(self.store, self.platform_types_of().target, target_known()))
+            if (text == "$target") {
+                let found = target_known(self.built_for)
+
+                return some(evaluate.encode(self.store, self.platform_types_of().target, found))
+            }
 
             if (text == "$location") {
                 let place: int = $cast(self.tree.spans[id].start)
@@ -1388,9 +1408,15 @@ const file_error_type (var self: checker) = (): type_id {
     made
 }
 
-/** What `$target()` gives, as its parts: the program is built only for macOS on aarch64 yet. */
-const target_known = (): evaluate.known {
-    evaluate.known.parts({evaluate.known.tagged({tag = 0, payload = none}), evaluate.known.tagged({tag = 0, payload = none})})
+/** What `$target()` gives, as its parts: the tags of `os` and `arch`, by their places. */
+const target_known = (built_for: targets.t): evaluate.known {
+    let system = if (built_for.os == macos) 0 else 1
+    let processor = if (built_for.arch == aarch64) 0 else 1
+
+    evaluate.known.parts({
+        evaluate.known.tagged({tag = system, payload = none}),
+        evaluate.known.tagged({tag = processor, payload = none})
+    })
 }
 
 /** The type `$location()` and `$caller()` give: `record \{ file: string, line: u32 \}`. */
@@ -3307,6 +3333,7 @@ const checked_so_far (self: checker) = (): []t {
             file = $cast(place),
             path = found.path,
             boundary = self.boundary,
+            built_for = self.built_for,
             tree = found.tree,
             types = self.store,
             node_types = found.node_types,
@@ -13774,11 +13801,39 @@ test "$target gives what the program is built for, and $location where it is wri
         | \}
         |"
 
+    let files: []load.source_file = {{path = "", tree = parse.file(source)}}
+
     std.check.equal(
-        messages(source),
+        messages_of(program_for(files, targets.named("aarch64-macos")!)[0]),
         "$location takes nothing, but 1 was given\n" +
             "$target takes nothing, but 2 were given\n"
     )?
+}
+
+test "$target gives the target a program is checked for" {
+    let source =
+        |"
+        | const chosen = const if ($target().os == linux) "linux" else 1
+        |
+        | const size = (): int \{
+        |     const if ($target().arch == x86_64) \{
+        |         "text"
+        |     \} else \{
+        |         8
+        |     \}
+        | \}
+        |"
+
+    let files: []load.source_file = {{path = "", tree = parse.file(source)}}
+    let on_mac = program_for(files, targets.named("aarch64-macos")!)[0]
+    let on_linux = program_for(files, targets.named("aarch64-linux")!)[0]
+    let on_x86 = program_for(files, targets.named("x86_64-linux")!)[0]
+
+    std.check.equal(on_mac.print(), "chosen: int\nsize: () -> int")?
+    std.check.equal(on_linux.print(), "chosen: string\nsize: () -> int")?
+    std.check.equal(messages_of(on_linux), "")?
+    std.check.equal(messages_of(on_x86), "expected an int, found a string\n")?
+    std.check.equal(on_x86.built_for.name(), "x86_64-linux")?
 }
 
 test "$caller gives where the function it is written in was called from, and is written in one" {

@@ -1,0 +1,176 @@
+/*!
+ * What Emit hands to Write: the instructions of a program, and what is needed to
+ * place them in a file and finish them.
+ *
+ * An instruction that reaches something outside its own function cannot be
+ * finished until everything has a place, which is for Write to decide. The image
+ * says which instructions those are, and what each of them reaches.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+
+/** Where a function's code starts in an image, counted in instructions. */
+const symbol = record {
+    name: string,
+    start: u32
+}
+
+/**
+ * A call that could not be finished, because where its target is was not known.
+ * The instruction at `place` is encoded as a call that goes nowhere.
+ */
+const fixup = record {
+    place: u32,
+    symbol: string,
+    /** Whether the instruction takes the function's address, and does not call it. */
+    takes_address: bool
+}
+
+/**
+ * An instruction that could not be finished, because where what it reaches is was
+ * not known, as a text: the one that takes its page, or the one that adds its place
+ * in the page.
+ */
+const reach = record {
+    place: u32,
+    /** Where it starts among all of its kind, as a text among the bytes of every text. */
+    offset: u32,
+    is_page: bool
+}
+
+/**
+ * An instruction that could not be finished, because where the slot of a function
+ * from outside is was not known: the one that takes the slot's page, or the one
+ * that reads the slot.
+ */
+const outside_fixup = record {
+    place: u32,
+    /** Which of the image's outside functions it is. */
+    outside: u32,
+    is_page: bool
+}
+
+/**
+ * The instructions of a program as the machine reads them, one function after
+ * another, with what Write needs in order to place them and finish their calls.
+ */
+const t = record {
+    words: []u32,
+    symbols: []symbol,
+    fixups: []fixup,
+    /** The bytes of every text the program has written out, one after another. */
+    text: []u8,
+    text_fixups: []reach,
+    /** The symbol of each function from outside that the program calls, once. */
+    outside: []string,
+    outside_fixups: []outside_fixup,
+    /** How many bytes the variables of the program's files take, which start as zeros. */
+    data_size: u64,
+    /**
+     * The instructions that reach a variable of a file, which are finished as those
+     * that reach a text are. `offset` is where the variable is among the variables.
+     */
+    data_fixups: []reach,
+    /**
+     * The values worked out while the program was built, one after another, each at
+     * a place that is a whole word. Each place in `constant_pointers` holds a
+     * pointer, written as how far into `constant` it points, which Write moves on
+     * to where `constant` is when the program is loaded.
+     */
+    constant: []u8 = {},
+    constant_pointers: []u64 = {},
+    /**
+     * The instructions that reach a value in `constant`, which are finished as those
+     * that reach a text are. `offset` is where the value is in `constant`.
+     */
+    constant_fixups: []reach = {}
+}
+
+/**
+ * Where everything an instruction may reach is in a program, in bytes from where
+ * the program is put: its code, its texts, the slots of the functions from outside,
+ * the values worked out while it was built, and the variables of its files.
+ */
+const places = record {
+    code: int,
+    text: int,
+    slots: int,
+    constant: int,
+    data: int
+}
+
+/** Where each symbol's code starts, counted in instructions. The first of a name counts. */
+const starts (self: t) = (): std.map(string, int) {
+    var found = std.map(string, int).empty()
+
+    for (one in self.symbols) {
+        if (not found.has(one.name)) found.set(one.name, one.start)
+    }
+
+    found
+}
+
+/** A word as the eight digits it is written with in base 16. */
+const hex = (word: u32): string {
+    let digits = "0123456789abcdef"
+    var printed = ""
+    var shift: u32 = 32
+
+    while (shift > 0) {
+        shift = shift - 4
+
+        let digit = (word >> shift) & 15
+
+        printed = printed + digits[digit..digit + 1]
+    }
+
+    printed
+}
+
+/** An image as text: each function's words under its symbol, then the calls to finish. */
+const print (self: t) = (): string {
+    var printed = ""
+
+    for (place in 0..self.symbols.len()) {
+        let found = self.symbols[place]
+
+        let end =
+            if (place + 1 < self.symbols.len()) self.symbols[place + 1].start
+            else self.words.len()
+
+        if (place > 0) {
+            printed = printed + "\n"
+        }
+
+        printed = printed + found.name + ":"
+
+        for (at in found.start..end) {
+            printed = printed + "\n    " + hex(self.words[at])
+        }
+    }
+
+    for (found in self.fixups) {
+        printed = printed + "\ncall at {found.place}: {found.symbol}"
+    }
+
+    for (found in self.text_fixups) {
+        let wanted = if (found.is_page) "the page of" else "the place in its page of"
+
+        printed = printed + "\ntext at {found.place}: {wanted} byte {found.offset}"
+    }
+
+    if (self.text.len() > 0) {
+        printed = printed + "\ntext: {self.text.len()} bytes"
+    }
+
+    for (found in self.outside_fixups) {
+        let wanted = if (found.is_page) "the page of the slot of" else "the slot of"
+
+        printed = printed + "\noutside at {found.place}: {wanted} {self.outside[found.outside]}"
+    }
+
+    printed
+}

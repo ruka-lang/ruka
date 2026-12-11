@@ -3,7 +3,8 @@
  *
  * The commands in docs/toolchain.md are being built. So far `ruka check <file>`
  * prints the errors in a file and in every file it imports, `ruka build <file>`
- * writes the program to `.ruka/build/`, and `ruka test` builds and runs the tests
+ * writes the program to `.ruka/build/`, for this machine or the one `--target`
+ * names, and `ruka test` builds and runs the tests
  * of the folder it is run in. Two more show what the first stages of the
  * compiler make of a file: `ruka tokens <file>` prints its tokens, and
  * `ruka tree <file>` its syntax tree.
@@ -14,7 +15,7 @@
 
 const std = $import("std")
 const check = $import("compiler/check.ruka")
-const emit = $import("compiler/emit.ruka")
+const emit = $import("compiler/emit/emit.ruka")
 const error = $import("compiler/error.ruka")
 const load = $import("compiler/load.ruka")
 const lower = $import("compiler/lower.ruka")
@@ -22,10 +23,14 @@ const parse = $import("compiler/parse.ruka")
 const position = $import("compiler/position.ruka")
 const scan = $import("compiler/scan.ruka")
 const server = $import("lsp/server.ruka")
+const targets = $import("compiler/target.ruka")
 const testing = $import("test/run.ruka")
 const types = $import("compiler/types.ruka")
 const version = $import("version.ruka")
-const write = $import("compiler/write.ruka")
+const write = $import("compiler/write/write.ruka")
+
+/** Where the programs that are built go, below the folder the tool is run in. */
+const build_folder = ".ruka/build/"
 
 const main = (): !void {
     let arguments = std.process.arguments()
@@ -51,6 +56,17 @@ const main = (): !void {
         return
     }
 
+    if (arguments.len() > 0 and arguments[0] == "build") {
+        let wanted = read_order(arguments[1..]) catch (message) {
+            std.console.error.println(message)
+            print_usage()
+        }
+
+        build_program(wanted)?
+
+        return
+    }
+
     if (arguments.len() != 2) {
         print_usage()
     }
@@ -60,13 +76,7 @@ const main = (): !void {
     // The runtime is checked with the program, since compile-time code may run its
     // functions, as building the program would.
     if (arguments[0] == "check") {
-        check_program(path, {load.runtime_root})
-
-        return
-    }
-
-    if (arguments[0] == "build") {
-        build_program(path)?
+        check_program(path, {load.runtime_root}, targets.this_machine())
 
         return
     }
@@ -116,12 +126,70 @@ const read_source = (path: string): ?string {
     }
 }
 
+/** What `ruka build` is asked for. */
+const build_order = record {
+    path: string,
+    built_for: targets.t,
+    /** The folder the program is written to, with its last `/`. */
+    folder: string
+}
+
+/**
+ * Reads what is written after `ruka build`: a file, and a target if one is named. A
+ * program for a target that is named is kept in a folder of the target's name, so
+ * that one for another machine does not take the place of one for this.
+ */
+const read_order = (arguments: [&]string): build_order!string {
+    var path: ?string = none
+    var target: ?targets.t = none
+    var place = 0
+
+    while (place < arguments.len()) {
+        let found = arguments[place]
+
+        place = place + 1
+
+        if (found == "--target") {
+            if (target != none) return err("--target is given twice")
+            if (place == arguments.len()) return err("--target takes the name of a target")
+
+            target = targets.named(arguments[place])
+
+            if (target == none) {
+                return err(
+                    "there is no target named {arguments[place]}: there are {targets.listed()}"
+                )
+            }
+
+            place = place + 1
+
+            continue
+        }
+
+        if (found.len() > 2 and found[0..2] == "--") return err("ruka build has no option {found}")
+        if (path != none) return err("ruka build takes one file")
+
+        path = some(found)
+    }
+
+    let named = path or return err("ruka build takes a file")
+
+    match (target) {
+        some(wanted) => ok({
+            path = named,
+            built_for = wanted,
+            folder = "{build_folder}{wanted.name()}/"
+        }),
+        none => ok({path = named, built_for = targets.this_machine(), folder = build_folder})
+    }
+}
+
 /**
  * Checks the program that starts in the file at `path`, with the files in `also`,
- * which nothing in it imports. Prints every error in it, and ends the program if
- * there were any.
+ * which nothing in it imports, for the target `built_for`. Prints every error in
+ * it, and ends the program if there were any.
  */
-const check_program = (path: string, also: [&]string): []check.t {
+const check_program = (path: string, also: [&]string, built_for: targets.t): []check.t {
     let files = load.program(path, also, read_source)
 
     if (files.len() == 0) {
@@ -135,7 +203,7 @@ const check_program = (path: string, also: [&]string): []check.t {
         count = count + print_errors(parsed.path, parsed.tree.source, parsed.tree.errors)
     }
 
-    let every = check.program(files)
+    let every = check.program_for(files, built_for)
 
     for (checked in every) {
         count = count + print_errors(checked.path, checked.tree.source, checked.errors)
@@ -165,13 +233,15 @@ const program_name = (path: string): string {
 }
 
 /**
- * Builds the program that starts in the file at `path`, and writes it to
- * `.ruka/build/` under the name of the file. Ends the program if the code has
- * errors, or uses what the compiler does not handle yet.
+ * Builds the program an order asks for, and writes it to the order's folder under
+ * the name of its file. Ends the program if the code has errors, or uses what the
+ * compiler does not handle yet.
  */
-const build_program = (path: string): void!std.files.error {
+const build_program = (wanted: build_order): void!std.files.error {
+    let path = wanted.path
+
     // A program that is built carries the runtime, which it does not import.
-    let checked = check_program(path, {load.runtime_root})
+    let checked = check_program(path, {load.runtime_root}, wanted.built_for)
     let lowered = lower.program(checked)
     var count = 0
 
@@ -219,13 +289,19 @@ const build_program = (path: string): void!std.files.error {
 
     let name = program_name(path)
 
-    let bytes = write.executable(code.assemble(), "_" + entry, name, gives_code) catch (message) {
+    let bytes = write.executable(
+        wanted.built_for,
+        code.assemble(),
+        "_" + entry,
+        name,
+        gives_code
+    ) catch (message) {
         std.console.error.println("{path}: {message}")
         std.process.exit(1)
     }
 
-    std.files.make_folder(".ruka/build")?
-    std.files.write_program(".ruka/build/" + name, bytes)?
+    std.files.make_folder(wanted.folder)?
+    std.files.write_program(wanted.folder + name, bytes)?
 }
 
 /** Says how the tool is used, and ends the program as a wrong command does. */
@@ -233,7 +309,7 @@ const print_usage = () {
     std.console.error.println("usage: ruka tokens <file>")
     std.console.error.println("       ruka tree <file>")
     std.console.error.println("       ruka check <file>")
-    std.console.error.println("       ruka build <file>")
+    std.console.error.println("       ruka build [--target name] <file>")
     std.console.error.println("       ruka test [section[/file]]")
     std.console.error.println("       ruka lsp")
     std.console.error.println("       ruka version")
@@ -261,4 +337,40 @@ const report = (path: string, source: string, errors: []error.t) {
     if (print_errors(path, source, errors) > 0) {
         std.process.exit(1)
     }
+}
+
+/** The order that is read from the words after `ruka build`, as text, or what is wrong with them. */
+private ordered = (arguments: [&]string): string {
+    match (read_order(arguments)) {
+        ok(found) => "{found.path} {found.built_for.name()} {found.folder}",
+        err(message) => message
+    }
+}
+
+test "ruka build takes a file, and a target before or after it" {
+    let here = targets.this_machine().name()
+
+    std.check.equal(ordered({"a.ruka"}), "a.ruka {here} .ruka/build/")?
+
+    std.check.equal(
+        ordered({"--target", "x86_64-linux", "a.ruka"}),
+        "a.ruka x86_64-linux .ruka/build/x86_64-linux/"
+    )?
+
+    std.check.equal(
+        ordered({"a.ruka", "--target", "aarch64-macos"}),
+        "a.ruka aarch64-macos .ruka/build/aarch64-macos/"
+    )?
+}
+
+test "what ruka build does not take is said" {
+    std.check.equal(ordered({}), "ruka build takes a file")?
+    std.check.equal(ordered({"a.ruka", "b.ruka"}), "ruka build takes one file")?
+    std.check.equal(ordered({"a.ruka", "--fast"}), "ruka build has no option --fast")?
+    std.check.equal(ordered({"a.ruka", "--target"}), "--target takes the name of a target")?
+
+    std.check.equal(
+        ordered({"--target", "windows", "a.ruka"}),
+        "there is no target named windows: there are aarch64-macos, aarch64-linux and x86_64-linux"
+    )?
 }
