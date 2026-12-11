@@ -23,7 +23,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | 0.2.0 | Compile-time evaluation and generics |
 | 0.2.1 | The tool's source in 0.2.0's Ruka |
 | 0.3.0 | Linux on aarch64 and x86-64 |
-| 0.3.1 | The tool's output, hovers and highlighting |
+| 0.3.1 | The tool's output and hovers |
 | 0.4.0 | The garbage collector, `local` and `move` |
 | 0.5.0 | Interfaces, iteration and comprehensions |
 | 0.6.0 | Packages, and the rest of the language server |
@@ -72,14 +72,14 @@ Linux, while the backend is still small, so that the collector and tasks are bui
 - **aarch64 Linux** with the aarch64 emitter, then **x86-64 Linux.** One emitter writes simple steps, which each processor's own part turns into instructions.
 - **Releases for the three targets.** A release holds an archive for each target, `rukaup` and `install.sh` pick the machine's own, and the pull request check runs the tests on each. The first Linux toolchains are built by the macOS one, since there is no Linux seed before them.
 
-### 0.3.1: the tool's output, hovers and highlighting
+### 0.3.1: the tool's output and hovers
 
-What the tool shows while it works, and what the editors show of a program, before the next large part.
+What the tool shows while it works, and what the editors show of a program, before the next large part. The [plan](./plans/0.3.1.md) has the details.
 
 - **Output as it happens.** `ruka build` and `ruka test` print as they go, not when they are done, and `ruka build` shows how far it has got, so that a long build can be seen to be working.
 - **The report of tests,** tidied: a file on one line, as `compiler/check`, with each test's status, name and time on one line under it, and the status in colour.
-- **Hovers:** a type shows its definition, cut short when it is long, in place of `: type`, and a method's receiver shows its type, where it shows nothing.
-- **Highlighting:** a name where a type is written is coloured as a type, in the tree-sitter grammar and so in the editor plugins.
+- **Hovers:** a type shows its definition, cut short when it is long, in place of `: type`, and a receiver, a method, a name inside a record or a variant, and the prelude's functions and types show what they are, where they show nothing.
+- **`raw.extern` for a function with a varying number of arguments,** which asking the terminal's width needs.
 
 ### 0.4.0: the garbage collector, `local` and `move`
 
@@ -111,7 +111,7 @@ The [packages](./toolchain.md#packages) of the toolchain, and the server working
 - **The manifest,** `package.ruka`, with its programs, library and dependencies.
 - **`ruka run`, `ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in.
 - **The lock file** and the shared folder of fetched packages.
-- **The language server works on a package,** and has the rows the first release left out: find references, rename and completion. It also answers only the last of several changes that arrive together.
+- **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
 
 ### 0.7.0: asynchronous code
 
