@@ -1718,16 +1718,40 @@ const runs_in_place (var self: machine) = (
     name: string,
     arguments: [&]operand
 ): bool {
-    if (name == "clear" and arguments.len() == 1) {
-        let header = self.word_of(running, arguments[0])
+    if (name == "push" and arguments.len() == 2) {
+        self.push(running, arguments[0], arguments[1])
+
+        return true
+    }
+
+    // The `_at` changes are given where the array or the string is held, which is
+    // made its own first, as the runtime makes it.
+    if (name == "clear_at" and arguments.len() == 3) {
+        let item_size = self.word_of(running, arguments[1])
+        let header = self.owned_at(running, arguments[0], item_size, self.word_of(running, arguments[2]))
 
         self.write_word(header + array_length, 8, 0)
 
         return true
     }
 
-    if (name == "push" and arguments.len() == 2) {
-        self.push(running, arguments[0], arguments[1])
+    if ((name == "append_at" or name == "push_rune_at") and arguments.len() == 2) {
+        let header = self.owned_at(running, arguments[0], 1, 0)
+        var bytes: []u8 = {}
+
+        if (name == "append_at") {
+            let from = self.start_of(running, arguments[1])
+
+            for (place in 0..self.length_of(running, arguments[1])) {
+                bytes.push(self.memory[from + place])
+            }
+        } else {
+            let code: u32 = $cast(self.word_of(running, arguments[1]))
+
+            bytes = rune_bytes(code)
+        }
+
+        self.append_bytes(header, bytes)
 
         return true
     }
@@ -1795,25 +1819,37 @@ const runs_in_place (var self: machine) = (
         return true
     }
 
+    // A copy that marks what its items hold at the words the marks say, as the
+    // runtime's `copy_marking` makes.
+    if (name == "copy_marking" and arguments.len() == 4) {
+        let found = self.word_of(running, arguments[0])
+        let item_size = self.word_of(running, arguments[1])
+        let marks = self.word_of(running, arguments[3])
+        let made = self.copied_array(found, item_size, self.word_of(running, arguments[2]))
+        let items = self.read_word(made + array_items, 8)
+
+        for (index in 0..self.read_word(made + array_length, 8)) {
+            for (word in 0..64) {
+                if ((marks >> word) & 1 == 0) continue
+
+                let block = self.read_word(items + index * item_size + word * 8, 8)
+                let header = block -% layout.word
+
+                self.write_word(header, layout.word, self.read_word(header, layout.word) | layout.shared_mark)
+            }
+        }
+
+        self.write_word(place, 8, made)
+
+        return true
+    }
+
     // A copy of an array's record and items, as the runtime's `copy_array` makes.
     if (name == "copy_array" and arguments.len() == 3) {
         let found = self.word_of(running, arguments[0])
         let item_size = self.word_of(running, arguments[1])
-        let length = self.read_word(found + array_length, 8)
-        let capacity = self.read_word(found + array_capacity, 8)
-        let header = self.allocate_block(24, layout.array_shape)
 
-        self.write_word(header + array_length, 8, length)
-        self.write_word(header + array_capacity, 8, capacity)
-
-        if (capacity > 0) {
-            let items = self.allocate_block(capacity * item_size, self.word_of(running, arguments[2]))
-
-            self.copy_bytes(self.read_word(found + array_items, 8), items, length * item_size)
-            self.write_word(header + array_items, 8, items)
-        }
-
-        self.write_word(place, 8, header)
+        self.write_word(place, 8, self.copied_array(found, item_size, self.word_of(running, arguments[2])))
 
         return true
     }
@@ -1929,6 +1965,95 @@ const push (var self: machine) = (running: frame, array: operand, item: operand)
 
     self.put(running, item, items + length * size, element)
     self.write_word(header + array_length, 8, length + 1)
+}
+
+/**
+ * The array or the string a place holds, made its own: when its block is marked
+ * shared, a copy is put in the place first, as the runtime's `own_at` does.
+ */
+const owned_at (var self: machine) = (running: frame, holder: operand, item_size: u64, shape: u64): u64 {
+    let place = self.word_of(running, holder)
+    let header = self.read_word(place, 8)
+
+    if (self.read_word(header -% layout.word, layout.word) & layout.shared_mark == 0) return header
+
+    let made = self.copied_array(header, item_size, shape)
+
+    self.write_word(place, 8, made)
+
+    made
+}
+
+/** A copy of an array's record and items, with room for as many items, as the runtime's `copy_array` makes. */
+const copied_array (var self: machine) = (header: u64, item_size: u64, shape: u64): u64 {
+    let length = self.read_word(header + array_length, 8)
+    let capacity = self.read_word(header + array_capacity, 8)
+    let made = self.allocate_block(24, layout.array_shape)
+
+    self.write_word(made + array_length, 8, length)
+    self.write_word(made + array_capacity, 8, capacity)
+
+    if (capacity > 0) {
+        let items = self.allocate_block(capacity * item_size, shape)
+
+        self.copy_bytes(self.read_word(header + array_items, 8), items, length * item_size)
+        self.write_word(made + array_items, 8, items)
+    }
+
+    made
+}
+
+/** Adds bytes to the end of a string's block, which is its own, with room that doubles. */
+const append_bytes (var self: machine) = (header: u64, bytes: []u8) {
+    let length = self.read_word(header + array_length, 8)
+    let capacity = self.read_word(header + array_capacity, 8)
+    let count: u64 = $cast(bytes.len())
+
+    if (length + count > capacity) {
+        var room = if (capacity == 0) first_capacity else capacity * 2
+
+        while (room < length + count) {
+            room = room * 2
+        }
+
+        let block = self.allocate_block(room, 0)
+
+        self.copy_bytes(self.read_word(header + array_items, 8), block, length)
+        self.write_word(header + array_items, 8, block)
+        self.write_word(header + array_capacity, 8, room)
+    }
+
+    let items = self.read_word(header + array_items, 8)
+
+    for (place in 0..count) {
+        self.memory[items + length + place] = bytes[place]
+    }
+
+    self.write_word(header + array_length, 8, length + count)
+}
+
+/** A rune as the one to four bytes UTF-8 writes it with. */
+const rune_bytes = (code: u32): []u8 {
+    if (code < 0x80) return {code.truncate(u8)}
+
+    if (code < 0x800) {
+        return {(0xC0 | (code >> 6)).truncate(u8), (0x80 | (code & 0x3F)).truncate(u8)}
+    }
+
+    if (code < 0x10000) {
+        return {
+            (0xE0 | (code >> 12)).truncate(u8),
+            (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
+            (0x80 | (code & 0x3F)).truncate(u8)
+        }
+    }
+
+    {
+        (0xF0 | (code >> 18)).truncate(u8),
+        (0x80 | ((code >> 12) & 0x3F)).truncate(u8),
+        (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
+        (0x80 | (code & 0x3F)).truncate(u8)
+    }
 }
 
 /** Makes the option a temporary holds `none`. */

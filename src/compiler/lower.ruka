@@ -2571,10 +2571,27 @@ const lower_prelude_method (var self: lowerer) = (
     arguments: node_range
 ): operand {
     let changes = name == "push" or name == "pop" or name == "clear" or name == "append"
-    let is_growing = match (self.store.kind_of(self.unit.node_types[target])) {
-        dynamic_array(element) => true,
-        type_kind.text => true,
-        else => false
+
+    // A string is laid out as an array of bytes that grows.
+    let growing = match (self.store.kind_of(self.unit.node_types[target])) {
+        dynamic_array(element) => some(element),
+        type_kind.text => some(self.store.integer(8, false)),
+        else => none
+    }
+
+    // A push or a pop on an array checks here whether the array is shared, as that
+    // check is shorter than the one a call of the runtime makes.
+    if (changes and name != "pop") {
+        if (some(element) = growing) {
+            if (name == "clear" or self.store.is_text(self.unit.node_types[target])) {
+                return self.change_in_place(id, target, name, arguments, element)
+            }
+        }
+    }
+
+    let is_growing = match (growing) {
+        some(element) => true,
+        none => false
     }
 
     let source = if (changes and is_growing) self.owned(target) else self.lower(target)
@@ -2612,29 +2629,12 @@ const lower_prelude_method (var self: lowerer) = (
             return self.call_runtime("string_of", {seen}, types.string_type)
         }
 
-        // The string was made its own above, as an array that grows is before a write.
-        if (name == "clear") return self.call_runtime("clear", {source}, types.void_type)
-
-        let only = self.only_argument(arguments) or return self.not_handled(id)
-
-        if (name == "append") {
-            let part = self.lower_strand(only)
-
-            return self.call_runtime("append_text", {source, part}, types.void_type)
-        }
-
-        if (name == "push") {
-            let added = self.typed(self.lower(only), types.rune_type)
-
-            return self.call_runtime("push_rune", {source, added}, types.void_type)
-        }
-
         return self.not_handled(id)
     }
 
     if (name == "clone" or name == "to_array") return self.lower_clone(id, source, own)
 
-    let is_known = name == "push" or name == "pop" or name == "clear" or name == "get"
+    let is_known = name == "push" or name == "pop" or name == "get"
 
     if (not is_known) return self.not_handled(id)
 
@@ -2663,6 +2663,47 @@ const lower_prelude_method (var self: lowerer) = (
     }
 
     self.call_runtime(name.to_string(), given, self.unit.found_types[id])
+}
+
+/**
+ * Lowers a clear of an array or a string, or a change to a string, as a call of the
+ * runtime given the address of the place that holds it. The runtime copies a block
+ * that is shared before it writes, and puts the copy in the place, so the check and
+ * the copy are written once, in the runtime, and not at each change. A clear keeps
+ * none of the items, so none of them needs a mark.
+ */
+const change_in_place (var self: lowerer) = (
+    id: node_id,
+    target: node_id,
+    name: strand,
+    arguments: node_range,
+    element: type_id
+): operand {
+    var layouts = layout.new(self.store)
+
+    let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
+    let shape = operand.whole({magnitude = layouts.shape_of(element), is_negative = false})
+
+    // What is added is worked out first, so a change it makes to the place is not
+    // made to an address taken before it.
+    var added = operand.nothing
+
+    if (name == "append") {
+        added = self.lower_strand(self.only_argument(arguments) or return self.not_handled(id))
+    }
+
+    if (name == "push") {
+        let value = self.only_argument(arguments) or return self.not_handled(id)
+
+        added = self.typed(self.lower(value), types.rune_type)
+    }
+
+    let holder = self.write_address(target)
+
+    if (name == "clear") return self.call_runtime("clear_at", {holder, size, shape}, types.void_type)
+    if (name == "append") return self.call_runtime("append_at", {holder, added}, types.void_type)
+
+    self.call_runtime("push_rune_at", {holder, added}, types.void_type)
 }
 
 /** Lowers `$fill(value)`: a fixed array with the value in every place. */
@@ -4456,6 +4497,64 @@ const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
 }
 
 /**
+ * The words of a value of a type that point to arrays or strings, which a copy of
+ * it marks, as bits, the first word lowest: as `share_value` marks them, where
+ * each is known now. There is none when an option or a variant says whether a
+ * word is one, or when one is past the bits.
+ */
+const marks_of (var self: lowerer) = (var layouts: layout.t, found: type_id): ?u64 {
+    if (not self.holds_array(found)) return some(0)
+
+    match (self.store.kind_of(found)) {
+        dynamic_array(element) => some(1),
+        type_kind.text => some(1),
+        record_of(place) or range_of(place) => {
+            let fields = self.store.fields_of(found)
+            var marks: u64 = 0
+
+            for (index in 0..fields.len()) {
+                let field_type = fields[index].field_type
+
+                // A field kept in a heap block is shared by every copy of its record already.
+                if (not self.holds_array(field_type) or self.is_boxed(found, field_type)) continue
+
+                let inner = self.marks_of(var layouts, field_type) or return none
+                let word = layouts.field_at(found, $cast(index)).offset / layout.word
+
+                if (not fits_in_marks(inner, word)) return none
+
+                marks = marks | (inner << word)
+            }
+
+            some(marks)
+        },
+        fixed_array(shape) => {
+            let inner = self.marks_of(var layouts, shape.element) or return none
+            let stride = layouts.of(shape.element).size / layout.word
+            var marks: u64 = 0
+
+            for (index in 0..shape.length) {
+                let word = index * stride
+
+                if (not fits_in_marks(inner, word)) return none
+
+                marks = marks | (inner << word)
+            }
+
+            some(marks)
+        },
+        else => none
+    }
+}
+
+/** Whether marks moved up by `word` words still fit in the bits. */
+const fits_in_marks = (marks: u64, word: u64): bool {
+    if (word >= 64) return marks == 0
+
+    word == 0 or marks >> (64 - word) == 0
+}
+
+/**
  * Marks what each of `count` items holds, the items being those of an array that
  * grows held by `source`, or those of a fixed array at the address `source` holds.
  */
@@ -4548,11 +4647,27 @@ const owned (var self: lowerer) = (array: node_id): operand {
     self.leave(instruction.branch({condition = operand.held(is_shared), then = copied_block, otherwise = done}))
     self.start(copied_block)
 
-    let made = self.call_runtime("copy_array", {held, size, shape}, owner)
+    // Where the items hold arrays at words known now, the runtime marks them as it
+    // copies, so the loop that does is written once, in the runtime.
+    var layouts_now = layout.new(self.store)
+    let marks = if (self.holds_array(element)) self.marks_of(var layouts_now, element) else some(0)
+
+    let made = match (marks) {
+        some(words) => {
+            if (words == 0) {
+                self.call_runtime("copy_array", {held, size, shape}, owner)
+            } else {
+                let mask = operand.whole({magnitude = words, is_negative = false})
+
+                self.call_runtime("copy_marking", {held, size, shape, mask}, owner)
+            }
+        },
+        none => self.call_runtime("copy_array", {held, size, shape}, owner)
+    }
 
     self.assign_operand(result, made)
 
-    if (self.holds_array(element)) {
+    if (marks == none) {
         self.share_each(made, self.length_of(made), element)
     }
 
@@ -4677,7 +4792,8 @@ const view_source (self: lowerer) = (id: node_id): ?node_id {
 const share_place (var self: lowerer) = (source: node_id) {
     if (not self.is_place(source)) return
 
-    let array = self.typed(self.lower(source), self.unit.found_types[source])
+    // The array as it is, and not as the view it is given as where it is used.
+    let array = self.typed(self.lower_node(source), self.unit.found_types[source])
     let _ = self.call_runtime("share", {array}, types.void_type)
 }
 
@@ -8335,6 +8451,21 @@ private mentions = (text: strand, part: strand): bool {
     false
 }
 
+/** How many times a text holds another. */
+private occurrences = (text: strand, part: strand): int {
+    if (part.len() > text.len()) return 0
+
+    var count = 0
+
+    for (start in 0..=text.len() - part.len()) {
+        if (text[start..start + part.len()] == part) {
+            count = count + 1
+        }
+    }
+
+    count
+}
+
 test "a view passed to a function that only reads it marks nothing" {
     let source =
         |"
@@ -8455,6 +8586,89 @@ test "a strand of a string marks the string only when it is kept" {
     }
 }
 
+test "clearing an array and changing a string are calls of the runtime given where it is held" {
+    let source =
+        |"
+        | const f = () \{
+        |     var numbers: []int = \{1\}
+        |     var text = "a"
+        |
+        |     numbers.clear()
+        |     text.append("b")
+        |     text.push('c')
+        |     text.clear()
+        | \}
+        |"
+
+    let printed = last_lowered(source)
+
+    // The runtime copies a shared block itself, so nothing is checked where the change is.
+    std.check.equal(mentions(printed, " = shared "), false)?
+
+    for (called in {"clear_at", "append_at", "push_rune_at"}) {
+        std.check.equal(mentions(printed, "call runtime.{called}("), true)?
+    }
+}
+
+test "a push or a pop on an array checks where it is whether the array is shared" {
+    let source =
+        |"
+        | const f = () \{
+        |     var numbers: []int = \{1\}
+        |
+        |     numbers.push(2)
+        |
+        |     let _ = numbers.pop()
+        | \}
+        |"
+
+    let printed = last_lowered(source)
+
+    // A call of the runtime checks more slowly than the check written here.
+    std.check.equal(occurrences(printed, " = shared "), 2)?
+    std.check.equal(mentions(printed, "call runtime.push("), true)?
+    std.check.equal(mentions(printed, "call runtime.pop("), true)?
+}
+
+test "a change to an array whose items hold arrays marks the items of the copy where it is" {
+    let source =
+        |"
+        | const f = () \{
+        |     var names: []string = \{"a"\}
+        |
+        |     names.push("b")
+        | \}
+        |"
+
+    let printed = last_lowered(source)
+
+    std.check.equal(mentions(printed, " = shared "), true)?
+    std.check.equal(mentions(printed, "call runtime.push("), true)?
+}
+
+test "a copy of an array whose items hold arrays at known words is marked by the runtime" {
+    let source =
+        |"
+        | const entry = record \{count: int, name: string, tags: []string\}
+        |
+        | const f = () \{
+        |     var names: []string = \{"a"\}
+        |     var entries: []entry = \{\}
+        |
+        |     names[0] = "b"
+        |     entries.push(\{count = 1, name = "c", tags = \{\}\})
+        | \}
+        |"
+
+    let printed = last_lowered(source)
+
+    // A string is the item's first word; an entry's name and tags are its second and third.
+    std.check.equal(occurrences(printed, "call runtime.copy_marking("), 2)?
+    std.check.equal(mentions(printed, ", 8, 262, 1)"), true)?
+    std.check.equal(mentions(printed, ", 24, 1550, 6)"), true)?
+    std.check.equal(mentions(printed, "runtime.copy_array("), false)?
+}
+
 test "printing a string or an array marks nothing, as the box it goes in is only read" {
     let source =
         |"
@@ -8471,6 +8685,30 @@ test "printing a string or an array marks nothing, as the box it goes in is only
         |"
 
     std.check.equal(mentions(last_lowered(source), "runtime.share"), false)?
+}
+
+test "an array passed as a view that is kept is marked as the array, not as the view" {
+    let source =
+        |"
+        | const box = record \{part: [&]int\}
+        |
+        | const held = (items: [&]int): box \{
+        |     \{part = items\}
+        | \}
+        |
+        | const g = (): int \{
+        |     var numbers: []int = \{1, 2, 3\}
+        |     let made = held(numbers)
+        |
+        |     made.part.len()
+        | \}
+        |"
+
+    let printed = last_lowered(source)
+
+    // The one view is the argument: the mark is put on the array's own block.
+    std.check.equal(mentions(printed, "runtime.share("), true)?
+    std.check.equal(occurrences(printed, "runtime.view("), 1)?
 }
 
 test "a function is a value that is passed on and called" {
@@ -9217,29 +9455,16 @@ test "a variable of a file is reached by its address, and set before the program
             "    t8 = copy t6\n" +
             "    branch t7, block1, block2\n" +
             "block1:\n" +
-            "    t9 = call runtime.copy_array(t6, 8, 262)\n" +
+            "    t9 = call runtime.copy_marking(t6, 8, 262, 1)\n" +
             "    t8 = copy t9\n" +
-            "    t10 = length t9\n" +
-            "    t11 = constant 0\n" +
-            "    jump block3\n" +
+            "    store t5, t9\n" +
+            "    jump block2\n" +
             "block2:\n" +
             "    call runtime.share(t0)\n" +
             "    call runtime.push(t8, t0)\n" +
-            "    t15 = variable_address hits\n" +
-            "    t16 = load t15\n" +
-            "    return t16\n" +
-            "block3:\n" +
-            "    t12 = less t11, t10\n" +
-            "    branch t12, block4, block5\n" +
-            "block4:\n" +
-            "    t14 = item_address t9, t11\n" +
-            "    t13 = load t14\n" +
-            "    call runtime.share(t13)\n" +
-            "    t11 = add checked t11, 1\n" +
-            "    jump block3\n" +
-            "block5:\n" +
-            "    store t5, t9\n" +
-            "    jump block2\n" +
+            "    t10 = variable_address hits\n" +
+            "    t11 = load t10\n" +
+            "    return t11\n" +
             "\n" +
             "function main(): int\n" +
             "block0:\n" +

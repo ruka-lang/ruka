@@ -224,15 +224,20 @@ const append_text = (header: raw.ptr(array), part: strand) {
     header.value.length = needed
 }
 
+/** Adds the bytes a strand sees to the end of the string a place holds, made its own first. */
+const append_at = (holder: raw.ptr(raw.ptr(array)), part: strand) {
+    append_text(own_at(holder, 1, no_pointers), part)
+}
+
 /**
- * Adds a rune to the end of a string, which is its own, as the bytes UTF-8 writes
- * it with. The string is given as its record, as to `append_text`.
+ * Adds a rune to the end of the string a place holds, made its own first, as the
+ * bytes UTF-8 writes it with.
  */
-const push_rune = (header: raw.ptr(array), code: u32) {
+const push_rune_at = (holder: raw.ptr(raw.ptr(array)), code: u32) {
     var written: [4]u8 = $fill(0)
     let count = rune_bytes(code, raw.items(written))
 
-    append_text(header, raw.text(raw.items(written), count))
+    append_text(own_at(holder, 1, no_pointers), raw.text(raw.items(written), count))
 }
 
 /** The bytes of `left` followed by the bytes of `right`, as a new string. */
@@ -1187,6 +1192,80 @@ const copy_array = (found: raw.ptr(array), item_size: uint, shape: uint): raw.pt
         let _ = system_copy(items, old, used * item_size)
 
         made.value.items = some(items)
+    }
+
+    made
+}
+
+/**
+ * The array a place holds, made its own: when its block is marked shared, a copy
+ * is put in the place first. The compiler gives the place's address to every
+ * change of an array or a string whose items hold no arrays, so the check and the
+ * copy are here once and not written out at each change. `shape` is the shape of a
+ * block of the items.
+ */
+const own_at = (holder: raw.ptr(raw.ptr(array)), item_size: uint, shape: uint): raw.ptr(array) {
+    let found = holder.value
+
+    if (header_of(found.cast(raw.ptr(u8))).value & 1 != 0) {
+        holder.value = copy_array(found, item_size, shape)
+    }
+
+    holder.value
+}
+
+/**
+ * Empties the array or the string a place holds, keeping its room. A block that is
+ * shared is not copied, since none of its items is kept: the place is given a new
+ * block with as much room.
+ */
+const clear_at = (holder: raw.ptr(raw.ptr(array)), item_size: uint, shape: uint) {
+    let found = holder.value
+
+    if (header_of(found.cast(raw.ptr(u8))).value & 1 == 0) {
+        found.value.length = 0
+
+        return
+    }
+
+    let capacity = found.value.capacity
+    let made = allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
+
+    made.value = {items = none, length = 0, capacity}
+
+    if (capacity > 0) {
+        let room: uint = $cast(capacity)
+
+        made.value.items = some(allocate(room * item_size, shape))
+    }
+
+    holder.value = made
+}
+
+/**
+ * A copy of an array, as `copy_array` makes, whose items hold arrays or strings at
+ * the words `marks` has bits for, the first word of an item lowest. Each of those
+ * is marked, since the old items hold them too. The compiler gives the marks where
+ * they are known when the program is built, so the loop is here once.
+ */
+const copy_marking = (found: raw.ptr(array), item_size: uint, shape: uint, marks: uint): raw.ptr(array) {
+    let made = copy_array(found, item_size, shape)
+    let items = made.value.items or return made
+    let words = items.cast(raw.ptr(uint))
+    let item_words: int = $cast(item_size / 8)
+
+    for (index in 0..made.value.length) {
+        var left = marks
+        var word = index * item_words
+
+        while (left != 0) {
+            if (left & 1 != 0) {
+                share(raw.from_address(words.offset(word).value))
+            }
+
+            left = left >> 1
+            word = word + 1
+        }
     }
 
     made
