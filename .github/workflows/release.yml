@@ -1,10 +1,13 @@
 name: Release
 
 # A release is made by pushing a tag that is the version in src/version.ruka
-# with a v before it, as in v0.1.0. It is published only when every target passes.
+# with a v before it, as in v0.1.0. A seed between versions, which builds the next
+# step of the tool's source, is made by pushing seed- and a number, as in seed-2;
+# its archives are named with src/version.ruka's version, the one it builds toward.
+# Either is published only when every target passes.
 on:
   push:
-    tags: [ "v[0-9]+.[0-9]+.[0-9]+" ]
+    tags: [ "v[0-9]+.[0-9]+.[0-9]+", "seed-[0-9]+" ]
 
 permissions:
   contents: read
@@ -15,7 +18,9 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    # A seed's tag is a number of its own, and names no version.
     - name: Check that the tag is the version
+      if: startsWith(github.ref_name, 'v')
       run: |
         version=$(sed -n 's/^const number = "\(.*\)"$/\1/p' src/version.ruka)
 
@@ -42,9 +47,19 @@ jobs:
         name: dist-aarch64-macos
         path: dist
 
+    # A seed is a pre-release, which GitHub never gives as the latest release, so
+    # rukaup and the install script, which install the latest, never install one.
     - name: Publish
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-          --title "Ruka ${GITHUB_REF_NAME#v}" --generate-notes
+        case "$GITHUB_REF_NAME" in
+          seed-*)
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "Ruka $GITHUB_REF_NAME" --generate-notes --prerelease
+            ;;
+          *)
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "Ruka ${GITHUB_REF_NAME#v}" --generate-notes
+            ;;
+        esac
