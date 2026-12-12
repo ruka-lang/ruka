@@ -112,15 +112,39 @@ const panic = (message: string): never {
     system_exit(panic_code)
 }
 
-/** A new block of memory of `size` bytes, which the program keeps until it ends. */
-const allocate = (size: uint): raw.ptr(u8) {
-    system_allocate(size) or panic("the program is out of memory")
+/**
+ * A new block of memory of `size` bytes, which the program keeps until it ends. It
+ * starts with a header word, just before the address given, that holds `shape`: the
+ * words of the block that may be pointers, as `shape_of` in the compiler's
+ * `layout.ruka` says them, and the mark that says the block is shared, which is
+ * clear in a new block.
+ */
+const allocate = (size: uint, shape: uint): raw.ptr(u8) {
+    let block = system_allocate(header_size + size) or panic("the program is out of memory")
+
+    block.cast(raw.ptr(uint)).value = shape
+
+    block.offset($cast(header_size))
+}
+
+/** How many bytes a block's header takes. */
+const header_size: uint = 8
+
+/** The shape of a block with no pointers in it, as the bytes of a string are. */
+const no_pointers: uint = 0
+
+/**
+ * The shape of a block of `words` words, which may hold pointers in the words that
+ * `pointers` has bits for, the first word lowest.
+ */
+const shape_of = (words: uint, pointers: uint): uint {
+    2 | (words << 2) | (pointers << 8)
 }
 
 /** The bytes of `left` followed by the bytes of `right`, as a new string. */
 const join = (left: string, right: string): string {
     let total = left.len() + right.len()
-    let block = allocate($cast(total))
+    let block = allocate($cast(total), no_pointers)
 
     let _ = system_copy(block, raw.bytes(left), $cast(left.len()))
     let _ = system_copy(block.offset(left.len()), raw.bytes(right), $cast(right.len()))
@@ -138,7 +162,7 @@ const string_equal = (left: string, right: string): bool {
 /** A whole number without a sign as the digits it is written with. */
 const text_of_unsigned = (value: uint): string {
     // The largest number has twenty digits, and they are found last digit first.
-    let block = allocate(20)
+    let block = allocate(20, no_pointers)
     var place = 20
     var left = value
 
@@ -166,7 +190,7 @@ const text_of_signed = (value: int): string {
 
 /** A rune as the one to four bytes that UTF-8 writes it with. */
 const text_of_rune = (code: u32): string {
-    let block = allocate(4)
+    let block = allocate(4, no_pointers)
 
     if (code < 0x80) {
         block.value = $cast(code)
@@ -209,9 +233,10 @@ const first_room = 64
 
 /** A builder with nothing in it. */
 const new_builder = (): raw.ptr(builder) {
-    let made = allocate($size_of(builder)).cast(raw.ptr(builder))
+    // A builder's bytes are its first word.
+    let made = allocate($size_of(builder), shape_of(3, 1)).cast(raw.ptr(builder))
 
-    made.value = {bytes = allocate($cast(first_room)), length = 0, capacity = first_room}
+    made.value = {bytes = allocate($cast(first_room), no_pointers), length = 0, capacity = first_room}
 
     made
 }
@@ -227,7 +252,7 @@ const append_bytes = (out: raw.ptr(builder), bytes: raw.ptr(u8), count: int) {
             capacity = capacity * 2
         }
 
-        let room = allocate($cast(capacity))
+        let room = allocate($cast(capacity), no_pointers)
         let _ = system_copy(room, held.bytes, $cast(held.length))
 
         out.value.bytes = room
@@ -1005,7 +1030,8 @@ const host_write = (handle: int, box: raw.ptr(uint)) {
 
 /** An array that grows, with nothing in it and no room yet. */
 const new_array = (): raw.ptr(array) {
-    let made = allocate($size_of(array)).cast(raw.ptr(array))
+    // An array's items are its first word.
+    let made = allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
 
     made.value = {items = none, length = 0, capacity = 0}
 
@@ -1014,13 +1040,14 @@ const new_array = (): raw.ptr(array) {
 
 /**
  * Gives an array room for twice the items it has room for, and moves its items
- * there. The old room is left as it is: nothing is given back yet.
+ * there. The old room is left as it is: nothing is given back yet. `shape` is the
+ * shape of a block of the array's items.
  */
-const grow = (found: raw.ptr(array), item_size: uint) {
+const grow = (found: raw.ptr(array), item_size: uint, shape: uint) {
     let held = found.value
     let capacity = if (held.capacity == 0) first_capacity else held.capacity * 2
     let room: uint = $cast(capacity)
-    let items = allocate(room * item_size)
+    let items = allocate(room * item_size, shape)
 
     if (some(old) = held.items) {
         let used: uint = $cast(held.length)
@@ -1033,11 +1060,12 @@ const grow = (found: raw.ptr(array), item_size: uint) {
 
 /**
  * Adds an item to the end of an array. The item is the `item_size` bytes at `item`,
- * which are copied, since the runtime cannot name the type of what an array holds.
+ * which are copied, since the runtime cannot name the type of what an array holds;
+ * `shape` is the shape of a block of such items.
  */
-const push = (found: raw.ptr(array), item: raw.ptr(u8), item_size: uint) {
+const push = (found: raw.ptr(array), item: raw.ptr(u8), item_size: uint, shape: uint) {
     if (found.value.length == found.value.capacity) {
-        grow(found, item_size)
+        grow(found, item_size, shape)
     }
 
     let held = found.value
@@ -1069,15 +1097,16 @@ const pop = (found: raw.ptr(array), item_size: uint): ?raw.ptr(u8) {
 /**
  * The items of an array of any kind, which is given as a view of them, in a new
  * array that grows. An item is `item_size` bytes, and is copied as it is: an item
- * that is itself an array that grows is still shared.
+ * that is itself an array that grows is still shared. `shape` is the shape of a
+ * block of the items.
  */
-const clone = (found: [&]u8, item_size: uint): raw.ptr(array) {
+const clone = (found: [&]u8, item_size: uint, shape: uint): raw.ptr(array) {
     let made = new_array()
 
     if (found.len() == 0) return made
 
     let count: uint = $cast(found.len())
-    let items = allocate(count * item_size)
+    let items = allocate(count * item_size, shape)
     let _ = system_copy(items, raw.items(found), count * item_size)
 
     made.value = {items = some(items), length = found.len(), capacity = found.len()}
@@ -1384,7 +1413,7 @@ const fits_unsigned = (operation: int, left: u64, right: u64, most: u64): bool {
 /** A text as C takes one: its bytes in a new block, with a zero byte after them. */
 const c_text = (text: strand): raw.ptr(u8) {
     let size: uint = $cast(text.len())
-    let block = allocate(size + 1)
+    let block = allocate(size + 1, no_pointers)
     let _ = system_copy(block, raw.bytes(text), size)
 
     block.offset(text.len()).value = 0
@@ -1483,7 +1512,8 @@ const test_failed_code: i32 = 201
  * the tests that could not be built.
  */
 const tests_begin = (failed: int): raw.ptr(test_run) {
-    let run = allocate($size_of(test_run)).cast(raw.ptr(test_run))
+    // A run is nine words, with the pipe's ends and the piece in the fifth and sixth.
+    let run = allocate($size_of(test_run), shape_of(9, 0x30)).cast(raw.ptr(test_run))
     let now = time_now()
 
     run.value = {
@@ -1491,8 +1521,8 @@ const tests_begin = (failed: int): raw.ptr(test_run) {
         failed,
         began = now,
         test_began = now,
-        ends = allocate(2 * $size_of(i32)).cast(raw.ptr(i32)),
-        piece = allocate(piece_size),
+        ends = allocate(2 * $size_of(i32), no_pointers).cast(raw.ptr(i32)),
+        piece = allocate(piece_size, no_pointers),
         is_coloured = may_colour(),
         terminal_width = terminal_width(),
         column = 0

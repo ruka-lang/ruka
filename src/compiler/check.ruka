@@ -6610,6 +6610,28 @@ const check_local_instance (var self: checker) = (made: declaration_id, value: n
 }
 
 /**
+ * Whether the body of a function that gives a type chooses it as it runs: with a
+ * `return`, or with an `if` or a `match`, `const` or not, among its statements.
+ */
+const chooses_type (self: checker) = (statements: [&]node_id): bool {
+    for (statement in statements) {
+        let written = match (self.tree.nodes[statement]) {
+            compile_time(inner) => inner,
+            else => statement
+        }
+
+        match (self.tree.nodes[written]) {
+            return_expression(value) => return true,
+            if_expression(parts) => return true,
+            match_expression(parts) => return true,
+            else => {}
+        }
+    }
+
+    false
+}
+
+/**
  * The type an instance of a function that gives a type built: the type its body
  * ends with. A record or a variant the instance made is the type built, named by
  * the instance, as `list(int)` is, so that two functions that build types with the
@@ -6627,21 +6649,29 @@ const built_by (var self: checker) = (
         else => return types.unknown_type
     }
 
-    let last = match (self.tree.nodes[body]) {
-        block(run) => {
-            let statements = self.tree.children(run)
+    let only: [1]node_id = {body}
 
-            if (statements.len() == 0) return types.unknown_type
-
-            statements[statements.len() - 1]
-        },
-        else => body
+    let statements: [&]node_id = match (self.tree.nodes[body]) {
+        block(run) => self.tree.children(run),
+        else => only
     }
 
-    // The value is a type where `type` is wanted, so its own type is the one it was found as.
-    let inner = match (self.store.kind_of(self.resolve(self.found_types[last]))) {
-        meta(found) => found,
-        else => return types.unknown_type
+    if (statements.len() == 0) return types.unknown_type
+
+    let last = statements[statements.len() - 1]
+
+    // A body that chooses its type as it runs is run, as a call of a function that
+    // gives a type without `const` parameters is. One that ends with the type is read.
+    let inner = if (self.chooses_type(statements)) {
+        let found = self.run_value(body, types.type_type) or return types.unknown_type
+
+        $cast(type_id, evaluate.word_of_value(self.store, found))
+    } else {
+        match (self.store.kind_of(self.resolve(self.found_types[last]))) {
+            // The value is a type where `type` is wanted, so its own type is the one it was found as.
+            meta(found) => found,
+            else => return types.unknown_type
+        }
     }
 
     for (found in self.instances) {
@@ -6978,6 +7008,8 @@ const check_condition (var self: checker) = (id: node_id) {
 
         self.check_pattern(pattern, value_type, false, false)
         self.node_types[id] = types.bool_type
+
+        if (binds_in_place(self.tree, pattern)) self.require_matched_holder(parts.value)
 
         return
     }
@@ -8384,6 +8416,9 @@ const check_match (var self: checker) = (
     var handles_everything = false
     var found = types.never_type
 
+    // The subject is reported once, however many arms bind a `var` in it.
+    var holder_required = false
+
     for (arm_id in self.tree.children(arms)) {
         let parts = match (self.tree.nodes[arm_id]) {
             arm(written) => written,
@@ -8397,6 +8432,12 @@ const check_match (var self: checker) = (
 
         if (some(pattern) = parts.pattern) {
             always_matches = self.check_pattern(pattern, subject_type, false, true)
+
+            if (binds_in_place(self.tree, pattern) and not holder_required) {
+                holder_required = true
+
+                self.require_matched_holder(subject)
+            }
         }
 
         // An arm with a guard may turn a value down, so it handles nothing for sure.
@@ -8674,6 +8715,73 @@ const join_alternative (var self: checker) = (first_names: [&]declaration_id, be
 }
 
 /** Whether `var` is among the `count` words written before the token `name`. */
+/**
+ * Whether a pattern binds a name written `var`, which is then the part of the value
+ * it matched, not a copy, so that a change to it changes the value.
+ */
+const binds_in_place = (home: tree.t, id: node_id): bool {
+    match (home.nodes[id]) {
+        bind_pattern(parts) => written_var(home, parts.name, parts.qualifiers),
+        tag_pattern(parts) => match (parts.payload) {
+            some(inner) => binds_in_place(home, inner),
+            none => false
+        },
+        collection_pattern(parts) => {
+            if (some(word) = parts.qualifier) {
+                if (home.token_text(word) == "var") return true
+            }
+
+            for (item in home.children(parts.items)) {
+                if (binds_in_place(home, item)) return true
+            }
+
+            false
+        },
+        as_pattern(parts) => binds_in_place(home, parts.left) or binds_in_place(home, parts.right),
+        alternatives_pattern(choices) => {
+            for (choice in home.children(choices)) {
+                if (binds_in_place(home, choice)) return true
+            }
+
+            false
+        },
+        else => false
+    }
+}
+
+/** Whether `var` is among the `count` words written before a name. */
+const written_var = (home: tree.t, name: token_id, count: u32): bool {
+    for (place in 0..count) {
+        if (home.token_text(name - count + place) == "var") return true
+    }
+
+    false
+}
+
+/** Reports a matched value that a pattern binds a `var` in, when nothing holds it or it cannot change. */
+const require_matched_holder (var self: checker) = (subject: node_id) {
+    self.require_holder(
+        subject,
+        "nothing holds this value, so the change made to it would be lost",
+        "put it in a var, and match that"
+    )
+}
+
+/**
+ * Reports what a pattern binds a `var` in when nothing holds it, as a value just
+ * made or a range does, or when it cannot be changed: the `var` is the part it
+ * matched, so a change to it is made there.
+ */
+const require_holder (var self: checker) = (subject: node_id, message: string, help: string) {
+    if (self.place_root(subject) == none and not self.is_through_pointer(subject)) {
+        self.fail_with_help(subject, message, help)
+
+        return
+    }
+
+    self.require_mutable(subject)
+}
+
 const has_var (self: checker) = (name: token_id, count: u32): bool {
     for (place in 0..count) {
         if (self.text_of(name - count + place) == "var") return true
@@ -9988,6 +10096,14 @@ const check_for (var self: checker) = (
 
     if (some(written) = pattern) {
         self.check_pattern(written, element, false, false)
+
+        if (binds_in_place(self.tree, written)) {
+            self.require_holder(
+                iterable,
+                "nothing holds these items, so a change made to one would be lost",
+                "loop without var, and keep what changes in a var of its own"
+            )
+        }
     }
 
     self.loop_depth = self.loop_depth + 1
@@ -12284,6 +12400,71 @@ test "what is passed to a var parameter is something that holds the change" {
         messages(source),
         "nothing holds this value, so the change made to it would be lost\n" +
             "nothing holds this value, so the change made to it would be lost\n"
+    )?
+}
+
+test "var in a loop or a pattern needs something that holds the change" {
+    let source =
+        |"
+        | const point = record \{x: int\}
+        |
+        | const made = (): ?int \{
+        |     none
+        | \}
+        |
+        | const good = (var points: []point, var found: ?int) \{
+        |     for (var each in points) \{
+        |         each.x = 1
+        |     \}
+        |
+        |     match (found) \{
+        |         some(var held) => \{
+        |             held = 2
+        |         \},
+        |         none => \{\}
+        |     \}
+        |
+        |     if (some(var held) = found) \{
+        |         held = 3
+        |     \}
+        |
+        |     for (each in points) \{\}
+        |
+        |     for (number in 0..3) \{\}
+        | \}
+        |
+        | const wrong = (points: []point, found: ?int) \{
+        |     for (var each in points) \{
+        |         each.x = 1
+        |     \}
+        |
+        |     match (found) \{
+        |         some(var held) => \{
+        |             held = 2
+        |         \},
+        |         none => \{\}
+        |     \}
+        |
+        |     for (var number in 0..3) \{
+        |         number = 1
+        |     \}
+        |
+        |     if (some(var held) = made()) \{
+        |         held = 4
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        messages_with_help(source),
+        "points cannot be changed\n" +
+            "help: a parameter can be changed only when it is marked var\n" +
+            "found cannot be changed\n" +
+            "help: a parameter can be changed only when it is marked var\n" +
+            "nothing holds these items, so a change made to one would be lost\n" +
+            "help: loop without var, and keep what changes in a var of its own\n" +
+            "nothing holds this value, so the change made to it would be lost\n" +
+            "help: put it in a var, and match that\n"
     )?
 }
 
@@ -14753,5 +14934,47 @@ test "where both readings parse, the left of ! being a type picks the type" {
         messages(source + "\nconst wrong = int!&missing\nconst also = 5! & 1"),
         "there is no type named missing\n" +
             "! cannot be used on a number\n"
+    )?
+}
+
+test "a function that gives a type may choose it by if, return or const if" {
+    let source =
+        |"
+        | const chosen = (const t: type): type \{
+        |     if (t == string) strand else t
+        | \}
+        |
+        | const returned = (const t: type): type \{
+        |     if (t == string) return strand
+        |
+        |     t
+        | \}
+        |
+        | const picked = (const t: type): type \{
+        |     const if (t == bool) \{
+        |         return u8
+        |     \}
+        |
+        |     t
+        | \}
+        |
+        | const f = (
+        |     a: chosen(string),
+        |     b: chosen(int),
+        |     c: returned(string),
+        |     d: returned(rune),
+        |     e: picked(bool)
+        | ) \{\}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "chosen: unknown\nchosen(string): () -> type\nchosen(int): () -> type\nt: type\nt: type\n" +
+            "returned: unknown\nreturned(string): () -> type\nreturned(rune): () -> type\n" +
+            "t: type\nt: type\n" +
+            "picked: unknown\npicked(bool): () -> type\nt: type\n" +
+            "f: (strand, int, strand, rune, u8) -> void\na: strand\nb: int\nc: strand\nd: rune\ne: u8"
     )?
 }

@@ -1752,7 +1752,9 @@ const box (var self: emitter) = (value: operand) {
 
     let room = if (self.is_scalar(held_as)) layout.word else self.slot_size(held_as)
 
+    // The description is in the program, so the box's pointers are those of the value.
     self.load_number(layout.word + room, register.argument(0))
+    self.load_number(self.layouts.shape_after(held_as, 1), register.argument(1))
 
     if (not self.call_runtime_directly("allocate")) return
 
@@ -1890,6 +1892,16 @@ const emit_for_array (var self: emitter) = (
         }))
 
         self.load_number(size, register.argument(2))
+
+        match (arguments[1]) {
+            held(found) => {
+                let shape = self.layouts.shape_of(self.current.temporaries[found])
+
+                self.load_number(shape, register.argument(3))
+            },
+            else => self.load_number(0, register.argument(3))
+        }
+
         self.call_runtime_directly("push")
 
         return true
@@ -2132,6 +2144,23 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             if (part.is_boxed) {
                 self.fail("it reaches a field kept on the heap, which is not handled yet")
+
+                return
+            }
+
+            self.read(parts.source, first)
+
+            if (part.offset > 0) {
+                self.add(step.address({target = first, base = first, offset = part.offset}))
+            }
+
+            self.store(first, parts.target)
+        },
+        payload_address(parts) => {
+            let part = self.layouts.payload_at(parts.owner, parts.place)
+
+            if (part.is_boxed) {
+                self.fail("it reaches what a variant holds on the heap, which is not handled yet")
 
                 return
             }
@@ -4351,6 +4380,7 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    str x2, [sp, #8]\n" +
             "L0:\n" +
             "    movz x0, #24\n" +
+            "    movz x1, #526\n" +
             "    bl _runtime.allocate\n" +
             "    adrp x9, text0@PAGE\n" +
             "    add x9, x9, text0@PAGEOFF\n" +
@@ -4362,6 +4392,7 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    bl _runtime.print\n" +
             "    bl _runtime.end_line\n" +
             "    movz x0, #16\n" +
+            "    movz x1, #0\n" +
             "    bl _runtime.allocate\n" +
             "    adrp x9, text1@PAGE\n" +
             "    add x9, x9, text1@PAGEOFF\n" +
@@ -4431,6 +4462,7 @@ test "an array that grows is a pointer: its items and length are read through it
             "    ldr x0, [sp, #16]\n" +
             "    add x1, sp, #64\n" +
             "    movz x2, #2\n" +
+            "    movz x3, #0\n" +
             "    bl _runtime.push\n" +
             "    ldr x10, [sp]\n" +
             "    ldr x9, [x10]\n" +

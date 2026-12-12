@@ -143,7 +143,7 @@ const work_out (var self: t) = (id: type_id): layout {
         // A pointer to the code and a pointer to what it captured.
         function(parts) => {size = 2 * word, alignment = word},
         pointer or reference => {size = word, alignment = word},
-        // A pointer to a heap block, whose header says what it holds.
+        // A pointer to a heap block that starts with a description of what it holds.
         type_kind.anything => {size = word, alignment = word},
         // A type, by its id.
         type_kind.type_value => {size = word, alignment = word},
@@ -343,6 +343,152 @@ const payload_at (var self: t) = (owner: type_id, place: u32): placed {
     part.offset = self.tagged_layout(owner).payload_offset
 
     part
+}
+
+/**
+ * Every heap block starts with a header word, just before the address a value
+ * holds, so that nothing that reads the block needs to step over it. Its lowest bit
+ * is the mark that says the block is shared, and the rest is the block's shape:
+ * which of its words may be pointers, for the collector.
+ *
+ * A block with no pointers has a shape of zero. Otherwise the second bit is set, the
+ * next six bits are how many words one item of the block is, and the bits above them
+ * each say whether a word of the item may be a pointer, the first word lowest. The
+ * block is so many items, one after another. A shape is a number the program has
+ * when it is built, so making a block needs nothing read from memory to give it.
+ *
+ * An item too large for the bits, or with a pointer past the words they cover, has
+ * a size of zero: any word of the block may be a pointer. The collector never moves
+ * a block, so a word it takes for a pointer and is not one only keeps a block alive.
+ */
+const shared_mark: u64 = 1
+const holds_pointers: u64 = 2
+
+/** The shape of an array's own block: where its items are, how many, and the room for them. */
+const array_shape: u64 = holds_pointers | (3 << 2) | (1 << 8)
+
+/** How many words of an item a shape can say are pointers, and how many it can count. */
+const mapped_words: u64 = 56
+const counted_words: u64 = 63
+
+/** The shape of a heap block that holds values of type `id`, as its header gives it. */
+const shape_of (var self: t) = (id: type_id): u64 {
+    self.shape_after(id, 0)
+}
+
+/**
+ * The shape of a heap block that holds `lead` words with no pointers in them, then
+ * one value of type `id`, as a box for a value of any type does.
+ */
+const shape_after (var self: t) = (id: type_id, lead: u64): u64 {
+    let words = lead + (self.of(id).size + word - 1) / word
+    var pointers: []bool = {}
+
+    for (0..words) {
+        pointers.push(false)
+    }
+
+    self.note_pointers(id, lead * word, var pointers)
+
+    var shape: u64 = 0
+
+    for (place in 0..words) {
+        if (not pointers[place]) continue
+
+        if (place >= mapped_words or words > counted_words) return holds_pointers
+
+        shape = shape | (1 << (8 + place))
+    }
+
+    if (shape == 0) return 0
+
+    shape | holds_pointers | (words << 2)
+}
+
+/**
+ * Notes which words of a value of type `id`, at `offset` bytes into a block, may be
+ * pointers to heap blocks. A word that is a pointer in what one tag holds and not
+ * in another's may be one, so it is noted.
+ */
+const note_pointers (var self: t) = (id: type_id, offset: u64, var pointers: []bool) {
+    match (self.types.kind_of(id)) {
+        type_kind.text or type_kind.text_view or view(element) or dynamic_array(element) => {
+            pointers[offset / word] = true
+        },
+        pointer or reference or type_kind.anything => {
+            pointers[offset / word] = true
+        },
+        // The code is in the program; what it captured is in a block.
+        function(parts) => {
+            pointers[offset / word + 1] = true
+        },
+        fixed_array(parts) => {
+            let size = self.of(parts.element).size
+
+            for (index in 0..parts.length) {
+                self.note_pointers(parts.element, offset + index * size, var pointers)
+            }
+        },
+        record_of(place) or range_of(place) => {
+            let fields = self.types.fields_of(id)
+
+            for (index in 0..fields.len()) {
+                let part = self.field_at(id, $cast(index))
+
+                self.note_part(fields[index].field_type, part, offset, var pointers)
+            }
+        },
+        variant_of or option or result => {
+            if (self.has_no_flag(id)) {
+                pointers[offset / word] = true
+
+                return
+            }
+
+            let payloads = self.payloads_of(id)
+
+            for (index in 0..payloads.len()) {
+                let part = self.payload_at(id, $cast(index))
+
+                self.note_part(payloads[index], part, offset, var pointers)
+            }
+        },
+        else => {}
+    }
+}
+
+/** Notes the pointers of one part of a record or a variant, which may be in a block of its own. */
+const note_part (var self: t) = (held_as: type_id, part: placed, offset: u64, var pointers: []bool) {
+    if (part.is_boxed) {
+        pointers[(offset + part.offset) / word] = true
+
+        return
+    }
+
+    self.note_pointers(held_as, offset + part.offset, var pointers)
+}
+
+/** A header word as text: what the shape says, and whether the block is marked shared. */
+const print_shape = (header: u64): string {
+    let shared = if (header & shared_mark != 0) ", shared" else ""
+
+    if (header & holds_pointers == 0) return "no pointers{shared}"
+
+    let words = (header >> 2) & counted_words
+
+    if (words == 0) return "any word may be a pointer{shared}"
+
+    var places = ""
+
+    for (place in 0..mapped_words) {
+        if ((header >> (8 + place)) & 1 == 0) continue
+
+        places = if (places.is_empty()) "{place}" else places + ", {place}"
+    }
+
+    let unit = if (words == 1) "word" else "words"
+
+    "{words} {unit}, pointers at {places}{shared}"
 }
 
 /** A number of bytes as it is said: `1 byte`, `8 bytes`. */
@@ -629,4 +775,56 @@ test "a part that holds the type it is in is stored in a heap block" {
             "    right at 8, 8 bytes, in a heap block\n" +
             "    depth at 16, 1 byte"
     )?
+}
+
+/** The shape a block of the type a file declares under `name` says it has, as text. */
+private shaped = (source: string, name: string): string {
+    let checked = check.file(parse.file(source))
+    var layouts = new(checked.types)
+
+    for (declared in checked.declarations) {
+        if (checked.types.names.text(declared.name) != name) continue
+
+        let found = match (checked.types.kind_of(declared.declared_type)) {
+            meta(inner) => inner,
+            else => declared.declared_type
+        }
+
+        return print_shape(layouts.shape_of(found))
+    }
+
+    "nothing is named {name}"
+}
+
+test "a block's header says which words of what it holds may be pointers" {
+    let source =
+        |"
+        | const a: int = 0
+        | const b = "text"
+        | const c: []int = \{\}
+        | const d = (action: (int) -> int) \{\}
+        | const mixed = record \{count: int, name: string, small: u8, items: []int\}
+        | const maybe = ?string
+        | const many = record \{numbers: [60]int, name: string\}
+        | const flat = record \{numbers: [60]int, other: int\}
+        | const node = record \{value: u8, next: ?node\}
+        |"
+
+    std.check.equal(shaped(source, "a"), "no pointers")?
+    std.check.equal(shaped(source, "b"), "2 words, pointers at 0")?
+    std.check.equal(shaped(source, "c"), "1 word, pointers at 0")?
+    std.check.equal(shaped(source, "d"), "2 words, pointers at 1")?
+    std.check.equal(shaped(source, "mixed"), "5 words, pointers at 1, 3")?
+    std.check.equal(shaped(source, "maybe"), "3 words, pointers at 1")?
+    std.check.equal(shaped(source, "many"), "any word may be a pointer")?
+    std.check.equal(shaped(source, "flat"), "no pointers")?
+    std.check.equal(shaped(source, "node"), "2 words, pointers at 0")?
+}
+
+test "a block's header is one word: the mark, then the shape" {
+    let mapped = holds_pointers | (3 << 2) | (1 << 8) | (1 << 10)
+
+    std.check.equal(print_shape(mapped), "3 words, pointers at 0, 2")?
+    std.check.equal(print_shape(shared_mark | holds_pointers), "any word may be a pointer, shared")?
+    std.check.equal(print_shape(shared_mark), "no pointers, shared")?
 }

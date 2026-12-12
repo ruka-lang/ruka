@@ -681,7 +681,7 @@ How each kind of value is stored. Lower, Emit and the runtime all rely on this.
 
 **A variant's tag is first,** in one byte for up to 256 tags, and what a tag holds starts at the first offset after it that suits every tag's payload. An option numbers `none` 0 and `some` 1, and a result `ok` 0 and `err` 1.
 
-**A value of any type,** which is what `std.console` takes to print, is one pointer to a heap block, whose header says what it holds.
+**A value of any type,** which is what `std.console` takes to print, is one pointer to a heap block that starts with the address of a description of the value's type, then holds the value.
 
 These rules are `src/compiler/layout.ruka`, which works out a size, an alignment and the offset of each part for any type, and prints them as the text its tests compare:
 
@@ -695,7 +695,18 @@ mixed: 32 bytes, aligned to 8
     small at 31, 1 byte
 ```
 
-**Every heap block starts with a header word** that names the type of what it holds. The collector will need it to find the pointers inside a block. How the collector finds pointers on the stack is decided when the collector is built.
+**Every heap block starts with a header word,** just before the address a value holds, so nothing that reads the block steps over it. The runtime's `allocate` writes it, given the block's size and shape, and Lower, Emit and the runtime work the shape out from the type, with `shape_of` in `layout.ruka`.
+
+| Bits | Hold |
+| --- | --- |
+| 0 | the mark that says the block is shared, which a write copies the block for first |
+| 1 | whether the block may hold pointers; when it is clear, the rest is zero |
+| 2 to 7 | how many words one item of the block is, from 1 to 63 |
+| 8 to 63 | one bit for each of the item's first 56 words, set where the word may be a pointer |
+
+The block is so many items, one after another: an array's items are, and a cell or a record's block is one item. A word is noted where it may be a pointer: one that is a pointer under one tag of a variant and not under another is noted, as is a function's captures. The code of a function and the bytes of a string literal are in the program, not the heap, and the collector ignores what does not point into the heap. An item of more than 63 words, or with a pointer past its 56th, has a size of zero, which says any word may be a pointer. The collector never moves a block, so such a word that is not a pointer can only keep a block alive.
+
+A shape is a number known when the program is built, so making a block reads nothing to find it. The blocks of a value worked out while the program is built are in the program's data, and their headers have the mark set, since nothing writes there. A block is a whole word after the header, not 16 bytes: nothing the emitters handle needs more, and `i128` and `u128` are not emitted yet. How the collector finds pointers on the stack is decided when the collector is built.
 
 ### Calls
 

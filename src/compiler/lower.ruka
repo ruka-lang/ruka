@@ -1395,11 +1395,8 @@ const lower_reference (var self: lowerer) = (id: node_id, arguments: node_range)
         else => last
     }
 
-    var layouts = layout.new(self.store)
-
-    let size = operand.whole({magnitude = layouts.of(held_type).size, is_negative = false})
     let lowered = self.typed(self.lower(value), held_type)
-    let handle = self.call_runtime("allocate", {size}, own)
+    let handle = self.allocate_for(held_type, own)
 
     self.add(instruction.store({address = handle, value = lowered}))
 
@@ -1834,12 +1831,22 @@ const copy_of (var self: lowerer) = (value: operand, held_type: type_id): tempor
     target
 }
 
-/** A value in a new cell of its own, which outlives the function that made it. */
-const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operand {
+/**
+ * A new heap block for a value of type `held_type`, whose header gives the shape of
+ * such a value. Gives the block's address, as a value of type `own`.
+ */
+const allocate_for (var self: lowerer) = (held_type: type_id, own: type_id): operand {
     var layouts = layout.new(self.store)
 
     let size = operand.whole({magnitude = layouts.of(held_type).size, is_negative = false})
-    let cell = self.call_runtime("allocate", {size}, self.store.add(type_kind.pointer(held_type)))
+    let shape = operand.whole({magnitude = layouts.shape_of(held_type), is_negative = false})
+
+    self.call_runtime("allocate", {size, shape}, own)
+}
+
+/** A value in a new cell of its own, which outlives the function that made it. */
+const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operand {
+    let cell = self.allocate_for(held_type, self.store.add(type_kind.pointer(held_type)))
 
     self.add(instruction.store({address = cell, value}))
 
@@ -1854,8 +1861,10 @@ const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operan
  */
 const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
     let slots = self.store.add(type_kind.pointer(types.uint_type))
-    let size = operand.whole({magnitude = $cast(carried.len() * 8), is_negative = false})
-    let block = self.call_runtime("allocate", {size}, slots)
+
+    // Each slot is the address of a cell.
+    let held_type = self.store.add(type_kind.fixed_array({length = $cast(carried.len()), element = slots}))
+    let block = self.allocate_for(held_type, slots)
 
     for (place in 0..carried.len()) {
         let declared = carried[place]
@@ -2674,6 +2683,7 @@ const lower_for (var self: lowerer) = (
     var start = operand.whole({magnitude = 0, is_negative = false})
     var limit = operand.nothing
     var source = operand.nothing
+    var in_place_source: ?operand = none
     var element: ?type_id = none
 
     // Whether the limit is one of the numbers, where that is known here, and where
@@ -2723,6 +2733,19 @@ const lower_for (var self: lowerer) = (
                 if (element == none) return self.not_handled(iterable)
 
                 source = self.lower(iterable)
+
+                // A fixed array holds its items itself, so a `var` that is one of its
+                // items is reached through where the array is, not a copy of it.
+                let is_fixed = match (self.store.kind_of(iterable_type)) {
+                    fixed_array(shape) => true,
+                    else => false
+                }
+
+                if (some(written) = pattern) {
+                    if (is_fixed and check.binds_in_place(self.tree, written)) {
+                        in_place_source = some(self.lower_address(iterable))
+                    }
+                }
             }
         }
     }
@@ -2789,11 +2812,16 @@ const lower_for (var self: lowerer) = (
     if (some(written) = pattern) {
         match (element) {
             some(item_type) => {
-                let address = self.item_address(source, operand.held(counter), item_type)
-                let item = self.new_temporary(item_type)
+                let address = self.item_address(in_place_source or source, operand.held(counter), item_type)
 
-                self.add(instruction.load({target = item, source = address}))
-                self.lower_pattern(written, operand.held(item), item_type, some(step_block))
+                if (check.binds_in_place(self.tree, written)) {
+                    self.lower_pattern_at(written, address, item_type, some(step_block))
+                } else {
+                    let item = self.new_temporary(item_type)
+
+                    self.add(instruction.load({target = item, source = address}))
+                    self.lower_pattern(written, operand.held(item), item_type, some(step_block))
+                }
             },
             none => self.lower_pattern(written, operand.held(counter), counted, some(step_block))
         }
@@ -2970,8 +2998,9 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
             var layouts = layout.new(self.store)
 
             let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
+            let shape = operand.whole({magnitude = layouts.shape_of(element), is_negative = false})
 
-            self.call_runtime("clone", {seen, size}, own)
+            self.call_runtime("clone", {seen, size, shape}, own)
         },
         record_of(place) => {
             let target = self.new_temporary(own)
@@ -3458,6 +3487,210 @@ const lower_pattern (var self: lowerer) = (
     }
 }
 
+/** Binds a name to an address: it is the place there, read and changed where it is. */
+const bind_at (var self: lowerer) = (declared: declaration_id, address: operand) {
+    let held_type = self.declarations[declared].declared_type
+    let holder = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+
+    self.assign(holder, address)
+    self.temporary_of[declared] = some(holder)
+    self.by_address[declared] = true
+}
+
+/**
+ * Matches the value at an address against a pattern that binds a `var`. Such a
+ * name is bound to the address of the part it matched, so a change to it is made
+ * there. A part that binds no `var` is read, and matched as any value is.
+ */
+const lower_pattern_at (var self: lowerer) = (
+    id: node_id,
+    address: operand,
+    owner: type_id,
+    on_fail: ?block_id
+) {
+    if (not check.binds_in_place(self.tree, id)) {
+        let value = self.new_temporary(owner)
+
+        self.add(instruction.load({target = value, source = address}))
+        self.lower_pattern(id, operand.held(value), owner, on_fail)
+
+        return
+    }
+
+    match (self.tree.nodes[id]) {
+        bind_pattern(parts) => match (self.references[id]) {
+            some(declared) => self.bind_at(declared, address),
+            none => {
+                let _ = self.not_handled(id)
+            }
+        },
+        tag_pattern(parts) => {
+            let last = parts.path.first + (parts.path.names - 1) * 2
+
+            let place = match (self.tag_place(owner, self.tree.token_text(last))) {
+                some(found) => found,
+                none => {
+                    self.not_handled(id)
+
+                    return
+                }
+            }
+
+            if (some(fail) = on_fail) {
+                let value = self.new_temporary(owner)
+
+                self.add(instruction.load({target = value, source = address}))
+                self.continue_if(self.has_tag(operand.held(value), place, true), fail)
+            }
+
+            let inner = match (parts.payload) {
+                some(found) => found,
+                none => return
+            }
+
+            let held_type = self.payload_type(owner, place)
+
+            if (self.is_boxed(owner, held_type)) {
+                self.not_handled(id)
+
+                return
+            }
+
+            let target = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+
+            self.add(instruction.payload_address({target, source = address, owner, place}))
+            self.lower_pattern_at(inner, operand.held(target), held_type, on_fail)
+        },
+        collection_pattern(parts) => {
+            let is_all_var = match (parts.qualifier) {
+                some(word) => self.tree.token_text(word) == "var",
+                none => false
+            }
+
+            self.lower_record_pattern_at(id, parts.items, is_all_var, address, owner, on_fail)
+        },
+        as_pattern(parts) => {
+            self.lower_pattern_at(parts.left, address, owner, on_fail)
+            self.lower_pattern_at(parts.right, address, owner, on_fail)
+        },
+        else => {
+            let _ = self.not_handled(id)
+        }
+    }
+}
+
+/**
+ * Matches the record or the fixed array at an address against a pattern that takes
+ * its parts, binding a `var` among them to where its part is. Every name is a `var`
+ * when the whole pattern is written `var`.
+ */
+const lower_record_pattern_at (var self: lowerer) = (
+    id: node_id,
+    items: node_range,
+    is_all_var: bool,
+    address: operand,
+    owner: type_id,
+    on_fail: ?block_id
+) {
+    let written = self.tree.children(items)
+
+    match (self.store.kind_of(owner)) {
+        fixed_array(shape) => {
+            for (place in 0..written.len()) {
+                let index = operand.whole({magnitude = $cast(place), is_negative = false})
+                let item = self.item_address(address, index, shape.element)
+
+                self.lower_part_at(written[place], is_all_var, item, shape.element, on_fail)
+            }
+
+            return
+        },
+        record_of(found) => {},
+        else => {
+            self.not_handled(id)
+
+            return
+        }
+    }
+
+    for (one in written) {
+        // `name` binds the field of that name; `name as pattern` matches the field
+        // against the pattern.
+        var name: ?token_id = none
+        var inner = one
+
+        match (self.tree.nodes[one]) {
+            bind_pattern(parts) => {
+                name = some(parts.name)
+            },
+            as_pattern(parts) => {
+                match (self.tree.nodes[parts.left]) {
+                    bind_pattern(left) => {
+                        name = some(left.name)
+                        inner = parts.right
+                    },
+                    else => {}
+                }
+            },
+            else => {}
+        }
+
+        let place = match (name) {
+            some(given) => match (self.field_place(owner, given)) {
+                some(found) => found,
+                none => {
+                    self.not_handled(one)
+
+                    continue
+                }
+            },
+            none => {
+                self.not_handled(one)
+
+                continue
+            }
+        }
+
+        let field_type = self.store.fields_of(owner)[place].field_type
+
+        if (self.is_boxed(owner, field_type)) {
+            self.not_handled(one)
+
+            continue
+        }
+
+        let field = self.new_temporary(self.store.add(type_kind.pointer(field_type)))
+
+        self.add(instruction.field_address({target = field, source = address, owner, place}))
+        self.lower_part_at(inner, is_all_var, operand.held(field), field_type, on_fail)
+    }
+}
+
+/**
+ * Matches one part of a record or a fixed array, at its address: a name is bound to
+ * the place when it is a `var`, and to what is there when it is not.
+ */
+const lower_part_at (var self: lowerer) = (
+    id: node_id,
+    is_all_var: bool,
+    address: operand,
+    owner: type_id,
+    on_fail: ?block_id
+) {
+    let is_name_held = match (self.tree.nodes[id]) {
+        bind_pattern(parts) => is_all_var and self.references[id] != none,
+        else => false
+    }
+
+    if (is_name_held) {
+        self.bind_at(self.references[id] or return, address)
+
+        return
+    }
+
+    self.lower_pattern_at(id, address, owner, on_fail)
+}
+
 /** Matches a value against a tag, and what it holds against the pattern in the tag. */
 const lower_tag_pattern (var self: lowerer) = (
     id: node_id,
@@ -3657,6 +3890,9 @@ const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: no
     let given = self.tree.children(arms)
     var reaches_end = false
 
+    // Where the subject is, taken once for the arms whose patterns bind a `var` in it.
+    var place_of_subject: ?operand = none
+
     for (place in 0..given.len()) {
         let parts = match (self.tree.nodes[given[place]]) {
             arm(found) => found,
@@ -3671,7 +3907,15 @@ const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: no
         }
 
         if (some(pattern) = parts.pattern) {
-            self.lower_pattern(pattern, value, owner, on_fail)
+            if (check.binds_in_place(self.tree, pattern)) {
+                if (place_of_subject == none) {
+                    place_of_subject = some(self.lower_address(subject))
+                }
+
+                self.lower_pattern_at(pattern, place_of_subject or operand.nothing, owner, on_fail)
+            } else {
+                self.lower_pattern(pattern, value, owner, on_fail)
+            }
         }
 
         if (some(guard) = parts.guard) {
@@ -3822,9 +4066,13 @@ const lower_test (var self: lowerer) = (head: node_id, on_true: block_id, on_fal
     match (self.tree.nodes[head]) {
         condition(parts) => {
             if (some(pattern) = parts.pattern) {
-                let subject = self.lower(parts.value)
+                let owner = self.node_types[parts.value]
 
-                self.lower_pattern(pattern, subject, self.node_types[parts.value], some(on_false))
+                if (check.binds_in_place(self.tree, pattern)) {
+                    self.lower_pattern_at(pattern, self.lower_address(parts.value), owner, some(on_false))
+                } else {
+                    self.lower_pattern(pattern, self.lower(parts.value), owner, some(on_false))
+                }
                 self.leave(instruction.jump(on_true))
 
                 return
@@ -5242,8 +5490,9 @@ const lower_clone (var self: lowerer) = (id: node_id, source: operand, own: type
     var layouts = layout.new(self.store)
 
     let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
+    let shape = operand.whole({magnitude = layouts.shape_of(element), is_negative = false})
 
-    self.call_runtime("clone", {seen, size}, self.found_types[id])
+    self.call_runtime("clone", {seen, size, shape}, self.found_types[id])
 }
 
 /** An integer in a temporary of another integer type, changed as `operation` says. */
@@ -7322,8 +7571,8 @@ test "a function written in place is a function of its own" {
             "\n" +
             "function g(t0: int): int\n" +
             "block0:\n" +
-            "    t1 = call runtime.allocate(8)\n" +
-            "    t2 = call runtime.allocate(8)\n" +
+            "    t1 = call runtime.allocate(8, 262)\n" +
+            "    t2 = call runtime.allocate(8, 0)\n" +
             "    store t2, t0\n" +
             "    t3 = item_address t1, 0\n" +
             "    store t3, t2\n" +
@@ -7885,7 +8134,7 @@ test "is_empty compares a length, and the runtime copies an array or counts rune
         "function f(t0: []u16, t1: string): bool\n" +
             "block0:\n" +
             "    t2 = call runtime.view(t0)\n" +
-            "    t3 = call runtime.clone(t2, 2)\n" +
+            "    t3 = call runtime.clone(t2, 2, 0)\n" +
             "    t4 = copy t3\n" +
             "    t5 = call runtime.rune_count(t1)\n" +
             "    t6 = copy t5\n" +
@@ -8076,15 +8325,15 @@ test "a closure is given the addresses of what it captured, and a captured var h
         "function f(t0: int): () -> int\n" +
             "block0:\n" +
             "    t1 = constant 0\n" +
-            "    t2 = call runtime.allocate(8)\n" +
+            "    t2 = call runtime.allocate(8, 0)\n" +
             "    store t2, t1\n" +
             "    t3 = load t2\n" +
             "    t4 = add checked t3, 1\n" +
             "    store t2, t4\n" +
-            "    t5 = call runtime.allocate(16)\n" +
+            "    t5 = call runtime.allocate(16, 778)\n" +
             "    t6 = item_address t5, 0\n" +
             "    store t6, t2\n" +
-            "    t7 = call runtime.allocate(8)\n" +
+            "    t7 = call runtime.allocate(8, 0)\n" +
             "    store t7, t0\n" +
             "    t8 = item_address t5, 1\n" +
             "    store t8, t7\n" +
