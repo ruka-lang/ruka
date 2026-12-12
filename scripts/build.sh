@@ -29,7 +29,7 @@ set -eu
 
 # The release whose `ruka` is the seed. It is raised to a release once that
 # release is published, so the source may use what its compiler knows.
-seed_version="0.3.0"
+seed_version="0.3.1"
 seed_release="v$seed_version"
 
 # The seed is the release's toolchain for this machine. There is none for a
