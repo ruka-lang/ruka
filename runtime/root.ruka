@@ -1465,6 +1465,9 @@ const test_run = record {
 const status_room = 6
 const time_room = 11
 
+/** What empties the line the cursor is on, and goes back to its start. */
+const emptied_line = "\r\u{1b}[K"
+
 /** How many bytes are read at a time of what a test wrote to standard error. */
 const piece_size: uint = 4096
 
@@ -1613,6 +1616,12 @@ const test_start = (run: raw.ptr(test_run), indent: string, name: string, place:
 
     if (system_pipe(ends) != 0) panic("a test could not be started: " + reason())
 
+    // On a terminal, the test is shown while it runs, on the line its result will
+    // be written over.
+    if (run.value.terminal_width > 0) {
+        write_to(standard_output, indent + "..    " + fitted(run, indent, name))
+    }
+
     run.value.test_began = time_now()
 
     let copy = system_fork()
@@ -1662,6 +1671,11 @@ const test_start = (run: raw.ptr(test_run), indent: string, name: string, place:
         write_to(standard_error, said)
 
         return false
+    }
+
+    // What the copy said is printed after the line of the test that was running.
+    if (run.value.terminal_width > 0) {
+        write_to(standard_output, emptied_line)
     }
 
     // A panic is the last thing a program says, so its message is the last line.
@@ -1726,8 +1740,14 @@ const test_ended = (run: raw.ptr(test_run), indent: string, passed: bool, name: 
     let taken = time_now() - run.value.test_began
     let status = status_of(run, passed)
     let shown = fitted(run, indent, name)
+    let line = indent + status + "  " + shown + "  " + text_of_time(taken, 1000000) + " ms"
 
-    test_line(indent + status + "  " + shown + "  " + text_of_time(taken, 1000000) + " ms")
+    // On a terminal, the line is written over the one that showed the test running.
+    if (run.value.terminal_width > 0) {
+        test_line(emptied_line + line)
+    } else {
+        test_line(line)
+    }
 }
 
 /**

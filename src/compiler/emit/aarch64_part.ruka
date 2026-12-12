@@ -483,10 +483,12 @@ const write (var self: writer) = (found: steps.step) {
 
             self.add(code.address({target, base = from.base, offset = from.offset}))
         },
-        function_address(parts) => self.add(code.function_address({
-            target = held_in(parts.target),
-            name = parts.name
-        })),
+        function_address(parts) => {
+            let target = held_in(parts.target)
+
+            self.add(code.function_page({target, name = parts.name}))
+            self.add(code.function_in_page({target, name = parts.name}))
+        },
         text_address(parts) => {
             let target = held_in(parts.target)
 
@@ -654,11 +656,22 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                function_address(parts) => {
+                function_page(parts) => {
                     fixups.push({
                         place = $cast(start + place * 4),
                         symbol = parts.name,
-                        takes_address = true
+                        takes_address = true,
+                        is_page = true
+                    })
+
+                    0
+                },
+                function_in_page(parts) => {
+                    fixups.push({
+                        place = $cast(start + place * 4),
+                        symbol = parts.name,
+                        takes_address = true,
+                        is_page = false
                     })
 
                     0
@@ -793,7 +806,7 @@ const bytes_of = (words: [&]u32): []u8 {
 }
 
 /** How many bytes `start_code` gives. */
-const start_size = 52
+const start_size = 56
 
 /**
  * The code a program for Linux starts at. The kernel leaves how many arguments
@@ -806,7 +819,7 @@ const start_size = 52
 const start_code = (at: int, main_at: int, slot_at: int): []u8 {
     let page = arm.reach_page_size
     let address_place = 6
-    let slot_place = 9
+    let slot_place = 10
 
     // There is no frame and no caller before this one, which zeroes say.
     let made: []u32 = {
@@ -828,9 +841,10 @@ const start_code = (at: int, main_at: int, slot_at: int): []u8 {
         arm.encode(code.address({target = 2, base = arm.stack, offset = 8}), 0),
         arm.encode(code.address({target = 6, base = arm.stack, offset = 0}), 0),
         arm.encode(
-            code.function_address({target = 0, name = ""}),
-            (main_at - at) / 4 - address_place
+            code.function_page({target = 0, name = ""}),
+            main_at / page - (at + address_place * 4) / page
         ),
+        arm.encode(code.function_in_page({target = 0, name = ""}), main_at % page),
         arm.encode(code.move_wide({target = 3, value = 0, shift = 0, keeps_rest = false}), 0),
         arm.encode(code.move_wide({target = 4, value = 0, shift = 0, keeps_rest = false}), 0),
         arm.encode(
@@ -942,14 +956,14 @@ test "what a closure captured is stored far off without losing it" {
 }
 
 test "a program for Linux starts by handing itself to glibc" {
-    // `main` is five instructions before, and the slot is in the third page on.
+    // `main` is in the same page, at its start, and the slot is in the third page on.
     let made = start_code(0x1014, 0x1000, 0x4018)
 
     std.check.equal(made.len(), start_size)?
 
     let expected: []u32 = {
-        0xd280001d, 0xd280001e, 0xaa0003e5, 0xf94003e1, 0x910023e2, 0x910003e6, 0x10fffea0,
-        0xd2800003, 0xd2800004, 0xf0000010, 0xf9400e10, 0xd63f0200, 0xd4200020
+        0xd280001d, 0xd280001e, 0xaa0003e5, 0xf94003e1, 0x910023e2, 0x910003e6, 0x90000000,
+        0x91000000, 0xd2800003, 0xd2800004, 0xf0000010, 0xf9400e10, 0xd63f0200, 0xd4200020
     }
 
     for (place in 0..expected.len()) {

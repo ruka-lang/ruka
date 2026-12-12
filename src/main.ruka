@@ -21,6 +21,7 @@ const load = $import("compiler/load.ruka")
 const lower = $import("compiler/lower.ruka")
 const parse = $import("compiler/parse.ruka")
 const position = $import("compiler/position.ruka")
+const progress = $import("progress.ruka")
 const scan = $import("compiler/scan.ruka")
 const server = $import("lsp/server.ruka")
 const targets = $import("compiler/target.ruka")
@@ -190,20 +191,30 @@ const read_order = (arguments: [&]string): build_order!string {
  * it, and ends the program if there were any.
  */
 const check_program = (path: string, also: [&]string, built_for: targets.t): []check.t {
+    progress.show("reading the files")
+
     let files = load.program(path, also, read_source)
 
     if (files.len() == 0) {
+        progress.clear()
         std.console.error.println("there is no file at {path}")
         std.process.exit(1)
     }
+
+    let boundary = load.folder_of(files[0].path)
+
+    let every = check.program_reporting(files, boundary, built_for, (done: int, total: int) {
+        progress.show("checking {done} of {total} files")
+    })
+
+    // The errors are printed once the line is emptied, so none starts after it.
+    progress.clear()
 
     var count = 0
 
     for (parsed in files) {
         count = count + print_errors(parsed.path, parsed.tree.source, parsed.tree.errors)
     }
-
-    let every = check.program_for(files, built_for)
 
     for (checked in every) {
         count = count + print_errors(checked.path, checked.tree.source, checked.errors)
@@ -242,8 +253,13 @@ const build_program = (wanted: build_order): void!std.files.error {
 
     // A program that is built carries the runtime, which it does not import.
     let checked = check_program(path, {load.runtime_root}, wanted.built_for)
+
+    progress.show("lowering")
+
     let lowered = lower.program(checked)
     var count = 0
+
+    progress.clear()
 
     for (problem in lowered.errors) {
         let home = checked[problem.file]
@@ -260,9 +276,13 @@ const build_program = (wanted: build_order): void!std.files.error {
         }
     }
 
+    progress.show("emitting")
+
     // Only what the entry reaches is built, so what the program does not use of a
     // library need not be something the compiler handles yet.
     let code = emit.reached_from(lowered.program, entry, wanted.built_for)
+
+    progress.clear()
 
     for (problem in code.errors) {
         std.console.error.println("{path}: {problem.function} is not built: {problem.message}")
@@ -289,6 +309,8 @@ const build_program = (wanted: build_order): void!std.files.error {
 
     let name = program_name(path)
 
+    progress.show("writing")
+
     let bytes = write.executable(
         wanted.built_for,
         code.assemble(),
@@ -296,12 +318,15 @@ const build_program = (wanted: build_order): void!std.files.error {
         name,
         gives_code
     ) catch (message) {
+        progress.clear()
         std.console.error.println("{path}: {message}")
         std.process.exit(1)
     }
 
     std.files.make_folder(wanted.folder)?
     std.files.write_program(wanted.folder + name, bytes)?
+
+    progress.clear()
 }
 
 /** Says how the tool is used, and ends the program as a wrong command does. */
