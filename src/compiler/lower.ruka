@@ -989,7 +989,7 @@ const is_simple (self: lowerer) = (found: type_id): bool {
         option(inner) => true,
         result(parts) => true,
         range_of(element) => true,
-        type_kind.text => true,
+        type_kind.text or type_kind.text_view => true,
         dynamic_array(element) => true,
         fixed_array(parts) => true,
         view(element) => true,
@@ -1270,7 +1270,7 @@ const element_of (var self: lowerer) = (found: type_id): ?type_id {
         dynamic_array(element) => some(element),
         fixed_array(parts) => some(parts.element),
         view(element) => some(element),
-        type_kind.text => some(self.store.integer(8, false)),
+        type_kind.text or type_kind.text_view => some(self.store.integer(8, false)),
         else => none
     }
 }
@@ -1457,6 +1457,9 @@ const fit (var self: lowerer) = (
 ): operand {
     if (own == wanted or own == types.unknown_type or own == types.never_type) return value
 
+    // A string and a strand are laid out alike, so one goes where the other is wanted as it is.
+    if (self.store.is_text(own) and self.store.is_text(wanted)) return value
+
     // A plain value given where an option or a result of it is wanted is held
     // under `some`, `ok` or `err`: the checker let it through because its type is
     // that of one side, as it is or once widened.
@@ -1550,6 +1553,8 @@ const widens (self: lowerer) = (own: type_id, wanted: type_id): bool {
     if (self.is_integer(own) or self.is_float(own)) {
         return self.is_integer(wanted) or self.is_float(wanted)
     }
+
+    if (self.store.is_text(own) and self.store.is_text(wanted)) return true
 
     match (self.store.kind_of(wanted)) {
         view(element) => match (self.store.kind_of(own)) {
@@ -2317,7 +2322,7 @@ const lower_string (var self: lowerer) = (parts: node_range): operand {
 
                 let value = self.lower(part)
 
-                if (self.node_types[part] == types.string_type) value
+                if (self.store.is_text(self.node_types[part])) value
                 else {
                     let shown = self.typed(value, self.node_types[part])
 
@@ -2476,15 +2481,18 @@ const lower_prelude_method (var self: lowerer) = (
     let own = self.node_types[target]
 
     // The runtime reads a string to count its runes, list them, or find its ends.
-    if (own == types.string_type) {
+    if (self.store.is_text(own)) {
         if (name == "rune_count" or name == "runes" or name == "trim") {
             return self.call_runtime(name, {source}, self.found_types[id])
         }
 
+        // A string cannot be changed yet, so a strand's bytes are a string's already.
+        if (name == "to_string") return source
+
         return self.not_handled(id)
     }
 
-    if (name == "clone") return self.lower_clone(id, source, own)
+    if (name == "clone" or name == "to_array") return self.lower_clone(id, source, own)
 
     let is_known = name == "push" or name == "pop" or name == "clear" or name == "get"
 
@@ -2708,7 +2716,7 @@ const lower_for (var self: lowerer) = (
                 limit = operand.held(last)
                 says_inclusive = some(flag)
             },
-            type_kind.text => return self.not_handled(iterable),
+            type_kind.text or type_kind.text_view => return self.not_handled(iterable),
             else => {
                 element = self.element_of(iterable_type)
 
@@ -3335,7 +3343,7 @@ const lower_pattern (var self: lowerer) = (
                 none => return
             }
 
-            if (owner == types.string_type) {
+            if (self.store.is_text(owner)) {
                 let given: []operand = {subject, self.lower(value)}
 
                 self.continue_if(self.call_runtime("string_equal", given, types.bool_type), fail)
@@ -4692,7 +4700,7 @@ const lower_binary (var self: lowerer) = (
     }
 
     // Strings are joined and compared by the runtime.
-    if (left_type == types.string_type and right_type == types.string_type) {
+    if (self.store.is_text(left_type) and self.store.is_text(right_type)) {
         let given: []operand = {self.lower(left), self.lower(right)}
 
         if (kind == token_kind.plus) return self.call_runtime("join", given, types.string_type)
@@ -5757,7 +5765,7 @@ const put_item (var self: lowerer) = (
                 return operand.nothing
             }
         },
-        type_kind.text => return self.not_handled(id),
+        type_kind.text or type_kind.text_view => return self.not_handled(id),
         else => {}
     }
 

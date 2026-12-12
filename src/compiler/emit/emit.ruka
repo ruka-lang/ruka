@@ -524,7 +524,7 @@ const is_handled (var self: emitter) = (found: type_id): bool {
         type_kind.anything => true,
         // What an array holds is elsewhere, as what a view shows is.
         dynamic_array(element) => true,
-        type_kind.text => true,
+        type_kind.text or type_kind.text_view => true,
         // What a view shows is elsewhere, and is only ever reached an item at a time.
         view(element) => true,
         // A function is where its code is; what it takes and gives is its own matter.
@@ -1526,7 +1526,7 @@ const start_of (var self: emitter) = (source: operand, target: register) {
         fixed_array(parts) => {
             self.add(step.address({target, base = from.base, offset = from.offset}))
         },
-        type_kind.text => self.load_word(from, target),
+        type_kind.text or type_kind.text_view => self.load_word(from, target),
         view(element) => self.load_word(from, target),
         // The address of a fixed array is the address of its first item.
         pointer or reference => self.load_word(from, target),
@@ -1554,8 +1554,9 @@ const length_into (var self: emitter) = (source: operand, target: register) {
 
     match (self.program.types.kind_of(self.current.temporaries[found])) {
         fixed_array(parts) => self.load_number(parts.length, target),
-        type_kind.text => self.load_word(further(self.slot_of(found), layout.word), target),
-        view(element) => self.load_word(further(self.slot_of(found), layout.word), target),
+        type_kind.text or type_kind.text_view or view => {
+            self.load_word(further(self.slot_of(found), layout.word), target)
+        },
         dynamic_array(element) => {
             self.load_word(self.slot_of(found), target)
             self.load_word({base = target, offset = array_length}, target)

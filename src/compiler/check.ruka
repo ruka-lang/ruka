@@ -2407,6 +2407,11 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
             view(seen) => self.unify(parts.element, seen),
             else => false
         },
+        // A string goes where a strand is wanted as an array goes where a view is.
+        // Until the tool's own source takes strands, a strand also becomes a string
+        // by itself; after that it does only through `to_string`.
+        type_kind.text => to == types.strand_type,
+        type_kind.text_view => to == types.string_type,
         // A function that never returns is called like one that gives any type:
         // whoever waits for what it gives is never given anything wrong.
         function(source) => match (self.store.kind_of(to)) {
@@ -4266,8 +4271,8 @@ const check_binary (var self: checker) = (
             // `+` also joins two strings.
             let joins_text =
                 symbol == "+" and
-                self.resolve(left_type) == types.string_type and
-                self.resolve(right_type) == types.string_type
+                self.store.is_text(self.resolve(left_type)) and
+                self.store.is_text(self.resolve(right_type))
 
             if (joins_text) return types.string_type
 
@@ -4327,7 +4332,7 @@ const is_type (self: checker) = (id: type_id): bool {
 const is_ordered (self: checker) = (id: type_id): bool {
     let top = self.resolve(id)
 
-    top == types.rune_type or top == types.string_type or self.is_numeric(top)
+    top == types.rune_type or self.store.is_text(top) or self.is_numeric(top)
 }
 
 /** `count` things, written with the word in the singular or the plural. */
@@ -9227,14 +9232,21 @@ const place_root (self: checker) = (target: node_id): ?node_id {
     none
 }
 
-/** The type of a method every string has, if `text` names one. */
-const text_method (var self: checker) = (text: string): ?type_id {
+/**
+ * The type of a method every string and strand has, if `text` names one. `trim`
+ * gives a part of what it is called on, so a strand.
+ */
+const text_method (var self: checker) = (own: type_id, text: string): ?type_id {
     if (text == "len" or text == "rune_count") {
         return some(self.store.function({}, types.int_type))
     }
 
     if (text == "is_empty") return some(self.store.function({}, types.bool_type))
-    if (text == "trim") return some(self.store.function({}, types.string_type))
+    if (text == "trim") return some(self.store.function({}, types.strand_type))
+
+    if (text == "to_string" and own == types.strand_type) {
+        return some(self.store.function({}, types.string_type))
+    }
 
     if (text == "runes") {
         let runes = self.store.add(type_kind.dynamic_array(types.rune_type))
@@ -9522,7 +9534,7 @@ const prelude_method (var self: checker) = (
         },
         fixed_array(parts) => parts.element,
         view(found) => found,
-        type_kind.text => return self.text_method(text),
+        type_kind.text or type_kind.text_view => return self.text_method(target_type, text),
         integer(parts) => return self.integer_method(target_type, text),
         else => return none
     }
@@ -9538,6 +9550,16 @@ const prelude_method (var self: checker) = (
         }
 
         return some(self.store.function({}, copy))
+    }
+
+    // Only a view is copied into an array: an array is copied by assigning it.
+    let is_view = match (self.store.kind_of(target_type)) {
+        view(found) => true,
+        else => false
+    }
+
+    if (text == "to_array" and is_view) {
+        return some(self.store.function({}, self.store.add(type_kind.dynamic_array(element))))
     }
 
     let maybe = self.store.add(type_kind.option(element))
@@ -9888,7 +9910,7 @@ const check_index (var self: checker) = (id: node_id, target: node_id, index: no
         dynamic_array(found) => found,
         fixed_array(parts) => parts.element,
         view(found) => found,
-        type_kind.text => self.store.integer(8, false),
+        type_kind.text or type_kind.text_view => self.store.integer(8, false),
         type_kind.unknown => types.unknown_type,
         variable(number) => {
             self.fail_with_help(
@@ -9916,7 +9938,7 @@ const check_index (var self: checker) = (id: node_id, target: node_id, index: no
                 self.check_bound(last)
             }
 
-            if (target_type == types.string_type) return types.string_type
+            if (self.store.is_text(target_type)) return types.strand_type
             if (element == types.unknown_type) return types.unknown_type
 
             return self.store.add(type_kind.view(element))
@@ -11388,7 +11410,74 @@ test "the mistakes of arrays" {
 test "a string is indexed by byte" {
     let source = "const f = (text: string) \{\n    let byte = text[0]\n    let part = text[1..text.len() - 1]\n\}"
 
-    std.check.equal(checked(source), "f: (string) -> void\ntext: string\nbyte: u8\npart: string")?
+    std.check.equal(checked(source), "f: (string) -> void\ntext: string\nbyte: u8\npart: strand")?
+    std.check.equal(messages(source), "")?
+}
+
+test "a strand reads as a string does, and is copied into one with to_string" {
+    let source =
+        |"
+        | const f = (text: string) \{
+        |     let part = text[1..3]
+        |     let a: int = part.len()
+        |     let b: bool = part.is_empty()
+        |     let c: int = part.rune_count()
+        |     let d: []rune = part.runes()
+        |     let e = part.trim()
+        |     let g: u8 = part[0]
+        |     let h = part[0..1]
+        |     let i = part.to_string()
+        |     let j = part + text
+        |     let k = text + part
+        |     let l: bool = part == "a"
+        |     let m = text.trim()
+        |     let n: strand = text
+        | \}
+        |"
+
+    std.check.equal(
+        checked(source),
+        "f: (string) -> void\ntext: string\npart: strand\na: int\nb: bool\nc: int\nd: []rune\n" +
+            "e: strand\ng: u8\nh: strand\ni: string\nj: string\nk: string\nl: bool\nm: strand\n" +
+            "n: strand"
+    )?
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = (text: string) \{\n    text.to_string()\n\}"),
+        "a string has no method named to_string\n"
+    )?
+}
+
+test "a string passes where a strand is wanted" {
+    let source =
+        |"
+        | const count = (input: strand): int \{
+        |     input.len()
+        | \}
+        |
+        | const f = (text: string): int \{
+        |     count(text) + count("abc") + count(text[1..])
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+// Only until the tool's own source takes strands: then a strand becomes a string
+// only through `to_string`.
+test "a strand becomes a string by itself, for now" {
+    let source =
+        |"
+        | const keep = (input: string): string \{
+        |     input
+        | \}
+        |
+        | const f = (text: string): string \{
+        |     keep(text[1..])
+        | \}
+        |"
+
     std.check.equal(messages(source), "")?
 }
 
@@ -12497,11 +12586,21 @@ test "arrays and strings say whether they are empty, and are copied or counted" 
         |     let e: bool = text.is_empty()
         |     let g: int = text.rune_count()
         |     let h: []rune = text.runes()
-        |     let i: string = text.trim()
+        |     let i: strand = text.trim()
+        |     let j: []u8 = part.to_array()
         | \}
         |"
 
     std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = (xs: []int) \{\n    xs.to_array()\n\}"),
+        "[]int has no method named to_array\n"
+    )?
+    std.check.equal(
+        messages("const f = (xs: [2]int) \{\n    xs.to_array()\n\}"),
+        "[2]int has no method named to_array\n"
+    )?
 
     std.check.equal(
         messages("const f = (text: string) \{\n    text.clone()\n\}"),

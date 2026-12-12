@@ -198,7 +198,7 @@ const holds_handle = (store: types.t, found: type_id): bool {
 
 /**
  * Whether a value of a type can be kept once the run that made it is over: one
- * made of numbers, bools, runes, strings, arrays, views, records and variants.
+ * made of numbers, bools, runes, strings, strands, arrays, views, records and variants.
  * A pointer, a function or a value in a box is not, as the program could not have
  * what they point at.
  */
@@ -207,7 +207,7 @@ const is_data = (store: types.t, found: type_id): bool {
     not store.has_part(found, (part: type_kind): types.search_step {
         match (part) {
             integer(parts) => if (parts.bits <= 64) look_inside else matches,
-            boolean or character or text or type_kind.nothing => look_inside,
+            boolean or character or text or text_view or type_kind.nothing => look_inside,
             // A type is its number in the table of types, as a run holds it.
             type_kind.type_value => look_inside,
             floating(bits) => look_inside,
@@ -261,7 +261,7 @@ const capture_parts (var self: machine) = (
     let store = self.program.types
 
     match (store.kind_of(held_as)) {
-        text => {
+        text or text_view => {
             let _ = self.capture_block(var captured, place, self.read_word(address, 8), self.read_word(address + 8, 8))
         },
         view(element) => {
@@ -709,7 +709,7 @@ const decode_part = (
         type_kind.boolean => some(known.whole(get_bytes(bytes, place, 1).truncate(i64))),
         type_kind.character => some(known.whole(get_bytes(bytes, place, 4).truncate(i64))),
         type_kind.type_value => some(known.whole(get_bytes(bytes, place, 8).truncate(i64))),
-        text => {
+        text or text_view => {
             let from = get_bytes(bytes, place, 8)
             let length = get_bytes(bytes, place + 8, 8)
             var copied: []u8 = {}
@@ -825,7 +825,7 @@ const print_part = (
     place: u64
 ): string {
     match (store.kind_of(held_as)) {
-        text => {
+        text or text_view => {
             let from = get_bytes(bytes, place, 8)
             let length = get_bytes(bytes, place + 8, 8)
             var copied: []u8 = {}

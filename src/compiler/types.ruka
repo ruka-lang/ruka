@@ -77,6 +77,7 @@ const raw_name = (found: raw_member): string {
  *   nothing more is reported about a value of this type.
  * - `nothing` and `no_return`: `void` and `never`.
  * - `boolean`, `character` and `text`: `bool`, `rune` and `string`.
+ * - `text_view`: `strand`, a read-only view of a string's bytes, which a part of a string is.
  * - `record_of` and `variant_of`: a record or a variant, known by the place of its
  *   definition in the table's `records` or `variants`.
  * - `meta`: the type of a type written as a value. It holds the type that was written,
@@ -90,6 +91,7 @@ const kind = variant {
     boolean,
     character,
     text,
+    text_view,
     integer: record {
         bits: u16,
         is_signed: bool,
@@ -222,6 +224,7 @@ const int_type: type_id = 6
 const uint_type: type_id = 7
 const float_type: type_id = 8
 const type_type: type_id = 9
+const strand_type: type_id = 10
 
 /** A table that holds the types every table starts with. */
 const new (t) = (): t {
@@ -254,6 +257,7 @@ const new (t) = (): t {
     table.add(kind.integer({bits = 64, is_signed = false, is_pointer_sized = true}))
     table.add(kind.floating(64))
     table.add(kind.type_value)
+    table.add(kind.text_view)
 
     table
 }
@@ -267,6 +271,7 @@ const key_of (self: t) = (made: kind): string {
         kind.boolean => "bool",
         kind.character => "rune",
         kind.text => "string",
+        kind.text_view => "strand",
         integer(parts) => {
             let letter = if (parts.is_signed) "i" else "u"
 
@@ -324,6 +329,14 @@ const add_with_key (var self: t) = (text: string, made: kind): type_id {
 }
 
 /** What the type `id` is. */
+/**
+ * Whether a type is text: a string, or a strand of one. The two are laid out alike,
+ * a pointer to the bytes and their length, until strings can grow.
+ */
+const is_text (self: t) = (id: type_id): bool {
+    id == string_type or id == strand_type
+}
+
 const kind_of (self: t) = (id: type_id): kind {
     self.kinds[id]
 }
@@ -594,6 +607,7 @@ const prelude (var self: t) = (name: string): ?type_id {
         "bool" => return some(bool_type),
         "rune" => return some(rune_type),
         "string" => return some(string_type),
+        "strand" => return some(strand_type),
         "void" => return some(void_type),
         "never" => return some(never_type),
         "type" => return some(type_type),
@@ -639,6 +653,7 @@ const print (self: t) = (id: type_id): string {
         kind.boolean => "bool",
         kind.character => "rune",
         kind.text => "string",
+        kind.text_view => "strand",
         integer(parts) => {
             let letter = if (parts.is_signed) "i" else "u"
 
@@ -752,7 +767,7 @@ const describe (self: t) = (id: type_id): string {
         kind.unknown => "a value of unknown type",
         variable(number) => "a value of unknown type",
         integer(parts) => if (parts.is_signed) "an " + printed else "a " + printed,
-        kind.nothing or kind.boolean or kind.character or kind.text => "a " + printed,
+        kind.nothing or kind.boolean or kind.character or kind.text or kind.text_view => "a " + printed,
         floating(bits) => "an " + printed,
         meta(inner) => "a type",
         module(place) => "a file",
