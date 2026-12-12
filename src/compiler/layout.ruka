@@ -119,8 +119,10 @@ const work_out (var self: t) = (id: type_id): layout {
     match (self.types.kind_of(id)) {
         type_kind.boolean => {size = 1, alignment = 1},
         type_kind.character => {size = 4, alignment = 4},
-        // A string is a pointer to its bytes and a length.
-        type_kind.text or type_kind.text_view => {size = 2 * word, alignment = word},
+        // A string is a pointer to a block laid out as an array's, and a strand is
+        // a pointer to its bytes and a length.
+        type_kind.text => {size = word, alignment = word},
+        type_kind.text_view => {size = 2 * word, alignment = word},
         integer(parts) => {
             let size = integer_size(parts.bits)
 
@@ -301,6 +303,7 @@ const has_no_flag (self: t) = (owner: type_id): bool {
         pointer(target) => true,
         reference(target) => true,
         dynamic_array(element) => true,
+        type_kind.text => true,
         else => false
     }
 }
@@ -527,7 +530,7 @@ const print (var self: t) = (id: type_id): string {
                     let part = parts[place]
 
                     if (part.offset == offset and part.size > 0) {
-                        let name = self.types.names.text(written[place].name)
+                        let name = self.types.tables.names.text(written[place].name)
 
                         printed = printed + print_part(name, part)
                     }
@@ -560,7 +563,7 @@ const print (var self: t) = (id: type_id): string {
         let name = match (self.types.kind_of(id)) {
             option(inner) => if (place == 0) "none" else "some",
             result(parts) => if (place == 0) "ok" else "err",
-            else => self.types.names.text(self.types.tags_of(id)[place].name)
+            else => self.types.tables.names.text(self.types.tags_of(id)[place].name)
         }
 
         printed = printed + print_part(name, self.payload_at(id, $cast(place)))
@@ -574,8 +577,8 @@ private laid_out = (source: string, name: string): string {
     let checked = check.file(parse.file(source))
     var layouts = new(checked.types)
 
-    for (declared in checked.declarations) {
-        if (checked.types.names.text(declared.name) != name) continue
+    for (declared in checked.program.declarations) {
+        if (checked.types.tables.names.text(declared.name) != name) continue
 
         match (checked.types.kind_of(declared.declared_type)) {
             meta(inner) => return layouts.print(inner),
@@ -620,7 +623,7 @@ test "strings, arrays and functions are pointers, and a fixed array is its items
         | const d = (items: [&]u8, action: (int) -> int) \{\}
         |"
 
-    std.check.equal(laid_out(source, "a"), "string: 16 bytes, aligned to 8")?
+    std.check.equal(laid_out(source, "a"), "string: 8 bytes, aligned to 8")?
     std.check.equal(laid_out(source, "b"), "[]u8: 8 bytes, aligned to 8")?
     std.check.equal(laid_out(source, "c"), "[5]u16: 10 bytes, aligned to 2")?
     std.check.equal(
@@ -647,22 +650,22 @@ test "a record's fields are stored largest alignment first" {
 
     std.check.equal(
         laid_out(source, "mixed"),
-        "mixed: 32 bytes, aligned to 8\n" +
+        "mixed: 24 bytes, aligned to 8\n" +
             "    count at 0, 8 bytes\n" +
-            "    name at 8, 16 bytes\n" +
-            "    letter at 24, 4 bytes\n" +
-            "    half at 28, 2 bytes\n" +
-            "    flag at 30, 1 byte\n" +
-            "    small at 31, 1 byte"
+            "    name at 8, 8 bytes\n" +
+            "    letter at 16, 4 bytes\n" +
+            "    half at 20, 2 bytes\n" +
+            "    flag at 22, 1 byte\n" +
+            "    small at 23, 1 byte"
     )?
 
     std.check.equal(laid_out(source, "empty"), "empty: 0 bytes, aligned to 1")?
 
     std.check.equal(
         laid_out(source, "pair"),
-        "pair: 40 bytes, aligned to 8\n" +
-            "    left at 0, 32 bytes\n" +
-            "    right at 32, 1 byte"
+        "pair: 32 bytes, aligned to 8\n" +
+            "    left at 0, 24 bytes\n" +
+            "    right at 24, 1 byte"
     )?
 }
 
@@ -676,11 +679,11 @@ test "a variant is a tag and room for the largest thing a tag holds" {
 
     std.check.equal(
         laid_out(source, "shape"),
-        "shape: 24 bytes, aligned to 8\n" +
+        "shape: 16 bytes, aligned to 8\n" +
             "    tag at 0, 1 byte\n" +
             "    dot holds nothing\n" +
             "    circle at 8, 8 bytes\n" +
-            "    label at 8, 16 bytes"
+            "    label at 8, 8 bytes"
     )?
 
     std.check.equal(
@@ -737,9 +740,9 @@ test "a result is stored as a variant of ok and err" {
 
     std.check.equal(
         laid_out(source, "made"),
-        "string!u8: 24 bytes, aligned to 8\n" +
+        "string!u8: 16 bytes, aligned to 8\n" +
             "    tag at 0, 1 byte\n" +
-            "    ok at 8, 16 bytes\n" +
+            "    ok at 8, 8 bytes\n" +
             "    err at 8, 1 byte"
     )?
 }
@@ -782,8 +785,8 @@ private shaped = (source: string, name: string): string {
     let checked = check.file(parse.file(source))
     var layouts = new(checked.types)
 
-    for (declared in checked.declarations) {
-        if (checked.types.names.text(declared.name) != name) continue
+    for (declared in checked.program.declarations) {
+        if (checked.types.tables.names.text(declared.name) != name) continue
 
         let found = match (checked.types.kind_of(declared.declared_type)) {
             meta(inner) => inner,
@@ -811,11 +814,11 @@ test "a block's header says which words of what it holds may be pointers" {
         |"
 
     std.check.equal(shaped(source, "a"), "no pointers")?
-    std.check.equal(shaped(source, "b"), "2 words, pointers at 0")?
+    std.check.equal(shaped(source, "b"), "1 word, pointers at 0")?
     std.check.equal(shaped(source, "c"), "1 word, pointers at 0")?
     std.check.equal(shaped(source, "d"), "2 words, pointers at 1")?
-    std.check.equal(shaped(source, "mixed"), "5 words, pointers at 1, 3")?
-    std.check.equal(shaped(source, "maybe"), "3 words, pointers at 1")?
+    std.check.equal(shaped(source, "mixed"), "4 words, pointers at 1, 2")?
+    std.check.equal(shaped(source, "maybe"), "1 word, pointers at 0")?
     std.check.equal(shaped(source, "many"), "any word may be a pointer")?
     std.check.equal(shaped(source, "flat"), "no pointers")?
     std.check.equal(shaped(source, "node"), "2 words, pointers at 0")?

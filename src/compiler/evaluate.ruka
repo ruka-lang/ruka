@@ -127,7 +127,7 @@ const machine = record {
  * found so far, in at most `limit` steps.
  */
 const constant = (
-    var lowering: lower.lowerer,
+    var lowering: &lower.lowerer,
     checked: [&]check.t,
     id: check.declaration_id,
     limit: u64
@@ -141,7 +141,7 @@ const constant = (
  * given to a `const` parameter. Its names are constants, or it is left out.
  */
 const expression = (
-    var lowering: lower.lowerer,
+    var lowering: &lower.lowerer,
     checked: [&]check.t,
     file: u32,
     value: tree.node_id,
@@ -152,7 +152,7 @@ const expression = (
 }
 
 /** Runs the last function of a program that was lowered to work out a value. */
-const run = (lowered: lower.t, lowering: lower.lowerer, limit: u64): outcome {
+const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64): outcome {
     if (lowered.errors.len() > 0) return outcome.left_out
 
     let functions = lowered.program.functions
@@ -261,7 +261,24 @@ const capture_parts (var self: machine) = (
     let store = self.program.types
 
     match (store.kind_of(held_as)) {
-        text or text_view => {
+        // A string's header is copied with room for its bytes alone, and the bytes after it.
+        text => {
+            let header = self.read_word(address, 8)
+            let length = self.read_word(header + array_length, 8)
+            let from = self.read_word(header + array_items, 8)
+            let copied = self.capture_block(var captured, place, header, 24, layout.array_shape)
+
+            set_bytes(var captured.bytes, copied + array_capacity, length)
+
+            if (length == 0) {
+                set_bytes(var captured.bytes, copied + array_items, 0)
+
+                return
+            }
+
+            let _ = self.capture_block(var captured, copied + array_items, from, length, 0)
+        },
+        text_view => {
             let from = self.read_word(address, 8)
             let _ = self.capture_block(var captured, place, from, self.read_word(address + 8, 8), 0)
         },
@@ -587,8 +604,35 @@ const encode_part = (
 
             put_word(var made.bytes, place, number.truncate(u64), size)
         },
+        // A string is laid out as an array that grows, and a strand as a view.
         text(written) => {
             let length: u64 = $cast(written.len())
+
+            let is_string = match (store.kind_of(held_as)) {
+                type_kind.text => true,
+                else => false
+            }
+
+            if (is_string) {
+                let header = add_block(var made, 24, layout.array_shape)
+
+                point_to(var made, place, header)
+                set_bytes(var made.bytes, header + array_length, length)
+                set_bytes(var made.bytes, header + array_capacity, length)
+
+                if (length == 0) return
+
+                let block = add_block(var made, length, 0)
+
+                for (index in 0..length) {
+                    made.bytes[block + index] = written[index]
+                }
+
+                point_to(var made, header + array_items, block)
+
+                return
+            }
+
             let block = add_block(var made, length, 0)
 
             for (index in 0..length) {
@@ -728,17 +772,7 @@ const decode_part = (
         type_kind.boolean => some(known.whole(get_bytes(bytes, place, 1).truncate(i64))),
         type_kind.character => some(known.whole(get_bytes(bytes, place, 4).truncate(i64))),
         type_kind.type_value => some(known.whole(get_bytes(bytes, place, 8).truncate(i64))),
-        text or text_view => {
-            let from = get_bytes(bytes, place, 8)
-            let length = get_bytes(bytes, place + 8, 8)
-            var copied: []u8 = {}
-
-            for (index in 0..length) {
-                copied.push(bytes[from + index])
-            }
-
-            some(known.text(raw.text(raw.items(copied), copied.len())))
-        },
+        text or text_view => some(known.text(text_at(store, bytes, held_as, place))),
         dynamic_array(element) => {
             let header = get_bytes(bytes, place, 8)
             let count = get_bytes(bytes, header + array_length, 8)
@@ -823,16 +857,44 @@ const decode_items = (
 }
 
 /** The text a value of type `string` holds. */
-const text_of_value = (found: value): string {
-    let from = get_bytes(found.bytes, 0, 8)
-    let length = get_bytes(found.bytes, 8, 8)
+const text_of_value = (store: types.t, found: value): string {
+    text_at(store, found.bytes, found.held_as, 0)
+}
+
+/**
+ * The text at `place` in the bytes of a value: a string points at a block laid out
+ * as an array's, and a strand is a pointer to its bytes and a length.
+ */
+const text_at = (store: types.t, bytes: [&]u8, held_as: type_id, place: u64): string {
+    var from = get_bytes(bytes, place, 8)
+    var length: u64 = 0
+
+    match (store.kind_of(held_as)) {
+        text => {
+            let header = from
+
+            length = get_bytes(bytes, header + array_length, 8)
+            from = if (length == 0) 0 else get_bytes(bytes, header + array_items, 8)
+        },
+        else => {
+            length = get_bytes(bytes, place + 8, 8)
+        }
+    }
+
     var copied: []u8 = {}
 
     for (index in 0..length) {
-        copied.push(found.bytes[from + index])
+        copied.push(bytes[from + index])
     }
 
-    raw.text(raw.items(copied), copied.len())
+    string_from(copied)
+}
+
+/** A string of the bytes given. */
+const string_from = (bytes: []u8): string {
+    let part: strand = raw.text(raw.items(bytes), bytes.len())
+
+    part.to_string()
 }
 
 /** The part of type `held_as` at `place` in the bytes of a value, as it is written in source. */
@@ -844,17 +906,7 @@ const print_part = (
     place: u64
 ): string {
     match (store.kind_of(held_as)) {
-        text or text_view => {
-            let from = get_bytes(bytes, place, 8)
-            let length = get_bytes(bytes, place + 8, 8)
-            var copied: []u8 = {}
-
-            for (index in 0..length) {
-                copied.push(bytes[from + index])
-            }
-
-            "\"" + raw.text(raw.items(copied), copied.len()) + "\""
-        },
+        text or text_view => "\"" + text_at(store, bytes, held_as, place) + "\"",
         dynamic_array(element) => {
             let header = get_bytes(bytes, place, 8)
             let items = get_bytes(bytes, header + array_items, 8)
@@ -875,7 +927,7 @@ const print_part = (
 
             for (index in 0..fields.len()) {
                 let part = layouts.field_at(held_as, $cast(index))
-                let name = store.names.text(fields[index].name)
+                let name = store.tables.names.text(fields[index].name)
                 let shown = print_held(store, var layouts, bytes, fields[index].field_type, part, place)
 
                 if (index > 0) {
@@ -910,7 +962,7 @@ const print_part = (
         variant_of(number) => {
             let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
             let found = store.tags_of(held_as)[tag]
-            let name = store.names.text(found.name)
+            let name = store.tables.names.text(found.name)
 
             if (found.payload == types.void_type) return name
 
@@ -1414,6 +1466,11 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
             return exit.finished
         },
         length(parts) => self.set_word(running, parts.target, self.length_of(running, parts.source)),
+        shared(parts) => {
+            let block = self.word_of(running, parts.source)
+
+            self.set_word(running, parts.target, self.read_word(block -% layout.word, layout.word) & layout.shared_mark)
+        },
         // An index below zero is a very large number when it is read without a sign.
         check_index(parts) => {
             if (self.word_of(running, parts.index) >= self.word_of(running, parts.length)) {
@@ -1509,8 +1566,9 @@ const start_of (var self: machine) = (running: frame, source: operand): u64 {
     match (self.program.types.kind_of(self.type_of(running, held))) {
         // A fixed array holds its items itself.
         fixed_array(parts) => from,
-        // The runtime keeps where the items of an array that grows are.
-        dynamic_array(element) => self.read_word(self.read_word(from, 8) + array_items, 8),
+        // The runtime keeps where the items of an array that grows are, and a
+        // string is laid out as one.
+        dynamic_array(_) or text => self.read_word(self.read_word(from, 8) + array_items, 8),
         else => self.read_word(from, 8)
     }
 }
@@ -1530,7 +1588,7 @@ const length_of (var self: machine) = (running: frame, source: operand): u64 {
 
     match (self.program.types.kind_of(self.type_of(running, held))) {
         fixed_array(parts) => parts.length,
-        dynamic_array(element) => self.read_word(self.read_word(from, 8) + array_length, 8),
+        dynamic_array(_) or text => self.read_word(self.read_word(from, 8) + array_length, 8),
         else => self.read_word(from + 8, 8)
     }
 }
@@ -1681,6 +1739,15 @@ const runs_in_place (var self: machine) = (
         return true
     }
 
+    // A block marked shared, as the runtime's `share` marks it: the first bit of its header.
+    if (name == "share" and arguments.len() == 1) {
+        let header = self.word_of(running, arguments[0]) -% layout.word
+
+        self.write_word(header, layout.word, self.read_word(header, layout.word) | layout.shared_mark)
+
+        return true
+    }
+
     let kept = match (target) {
         some(found) => found,
         none => return false
@@ -1724,6 +1791,50 @@ const runs_in_place (var self: machine) = (
             },
             else => self.leave_out()
         }
+
+        return true
+    }
+
+    // A copy of an array's record and items, as the runtime's `copy_array` makes.
+    if (name == "copy_array" and arguments.len() == 3) {
+        let found = self.word_of(running, arguments[0])
+        let item_size = self.word_of(running, arguments[1])
+        let length = self.read_word(found + array_length, 8)
+        let capacity = self.read_word(found + array_capacity, 8)
+        let header = self.allocate_block(24, layout.array_shape)
+
+        self.write_word(header + array_length, 8, length)
+        self.write_word(header + array_capacity, 8, capacity)
+
+        if (capacity > 0) {
+            let items = self.allocate_block(capacity * item_size, self.word_of(running, arguments[2]))
+
+            self.copy_bytes(self.read_word(found + array_items, 8), items, length * item_size)
+            self.write_word(header + array_items, 8, items)
+        }
+
+        self.write_word(place, 8, header)
+
+        return true
+    }
+
+    // A strand copied into a string: a record laid out as an array's, and its bytes.
+    if (name == "string_of" and arguments.len() == 1) {
+        let length = self.length_of(running, arguments[0])
+        let from = self.start_of(running, arguments[0])
+        let header = self.allocate_block(24, layout.array_shape)
+
+        self.write_word(header + array_length, 8, length)
+        self.write_word(header + array_capacity, 8, length)
+
+        if (length > 0) {
+            let bytes = self.allocate_block(length, 0)
+
+            self.copy_bytes(from, bytes, length)
+            self.write_word(header + array_items, 8, bytes)
+        }
+
+        self.write_word(place, 8, header)
 
         return true
     }
@@ -2369,22 +2480,22 @@ const load_data (var self: machine) = (running: frame, target: temporary, block:
     self.copy_bytes(address, running.places[target], self.size_of(self.type_of(running, target)))
 }
 
-/** The text a string operand holds. */
+/** The text a string or a strand operand holds. */
 const read_text (var self: machine) = (running: frame, given: operand): string {
-    let held = match (given) {
-        held(number) => running.places[number],
+    match (given) {
+        held(number) => {},
         else => return ""
     }
 
-    let address = self.read_word(held, 8)
-    let length = self.read_word(held + 8, 8)
+    let address = self.start_of(running, given)
+    let length = self.length_of(running, given)
     var bytes: []u8 = {}
 
     for (place in 0..length) {
         bytes.push(self.memory[address + place])
     }
 
-    raw.text(raw.items(bytes), bytes.len())
+    string_from(bytes)
 }
 
 /**
@@ -2395,8 +2506,8 @@ private worked_out = (source: string): string {
     let checked = check.file(parse.file(source))
     var printed = ""
 
-    for (found in checked.declarations) {
-        let name = checked.types.names.text(found.name)
+    for (found in checked.program.declarations) {
+        let name = checked.types.tables.names.text(found.name)
 
         if (some(known) = found.value) {
             printed = printed + "{name} = {print_value(checked.types, known)}\n"
@@ -2407,7 +2518,7 @@ private worked_out = (source: string): string {
         }
     }
 
-    for (problem in checked.errors) {
+    for (problem in checked.unit.errors) {
         printed = printed + "error: {problem.message}\n"
     }
 
@@ -2418,7 +2529,7 @@ private worked_out = (source: string): string {
 private helps = (source: string): string {
     var printed = ""
 
-    for (problem in check.file(parse.file(source)).errors) {
+    for (problem in check.file(parse.file(source)).unit.errors) {
         if (some(help) = problem.help) {
             printed = printed + help + "\n"
         }
@@ -2434,10 +2545,10 @@ private helps = (source: string): string {
 private limited = (source: string, name: string, limit: u64): string {
     let checked = check.file(parse.file(source))
 
-    for (id in 0..checked.declarations.len()) {
-        if (checked.types.names.text(checked.declarations[id].name) != name) continue
+    for (id in 0..checked.program.declarations.len()) {
+        if (checked.types.tables.names.text(checked.program.declarations[id].name) != name) continue
 
-        var lowering = lower.new_lowerer({checked})
+        var lowering = $ref(lower.new_lowerer({checked}))
 
         return match (constant(var lowering, {checked}, $cast(id), limit)) {
             worked_out(found) => print_value(checked.types, found),
@@ -3058,8 +3169,8 @@ private headers_of = (source: string, name: string): string {
     let checked = check.file(parse.file(source))
     var printed = ""
 
-    for (found in checked.declarations) {
-        if (checked.types.names.text(found.name) != name) continue
+    for (found in checked.program.declarations) {
+        if (checked.types.tables.names.text(found.name) != name) continue
 
         let known = found.value or return "{name} has no value"
 
@@ -3094,7 +3205,10 @@ test "the blocks of a value worked out when the program is built start with head
         | const table: [2]string = \{"one", "two"\}
         |"
 
-    std.check.equal(headers_of(source, "made"), "no pointers, shared\n")?
-    std.check.equal(headers_of(source, "picked"), "no pointers, shared\n")?
-    std.check.equal(headers_of(source, "table"), "no pointers, shared\nno pointers, shared\n")?
+    // A string is a record laid out as an array's, then its bytes.
+    let string_blocks = "3 words, pointers at 0, shared\nno pointers, shared\n"
+
+    std.check.equal(headers_of(source, "made"), string_blocks)?
+    std.check.equal(headers_of(source, "picked"), string_blocks)?
+    std.check.equal(headers_of(source, "table"), string_blocks + string_blocks)?
 }

@@ -13,7 +13,7 @@
  * starts with a letter that says what kind of type it is, and a number or a name
  * in it ends with a space:
  *
- *     t                        a string
+ *     t  n                     a string, a strand
  *     i8  u2                   a whole number with a sign or without, of that many bytes
  *     d8  d4                   a number with a fraction, of that many bytes
  *     b  c  v                  a bool, a rune, void
@@ -92,7 +92,8 @@ const entry_of (var self: describer) = (var layouts: layout.t, found: type_id): 
 /** The entry of one type. */
 const write (var self: describer) = (var layouts: layout.t, found: type_id): string {
     match (layouts.types.kind_of(found)) {
-        type_kind.text or type_kind.text_view => "t",
+        type_kind.text => "t",
+        type_kind.text_view => "n",
         type_kind.boolean => "b",
         type_kind.character => "c",
         type_kind.nothing => "v",
@@ -112,8 +113,8 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
         record_of(place) => {
             let fields = layouts.types.fields_of(found)
 
-            var written = match (layouts.types.records[place].name) {
-                some(name) => "r" + layouts.types.names.text(name) + " ",
+            var written = match (layouts.types.tables.records[place].name) {
+                some(name) => "r" + layouts.types.tables.names.text(name) + " ",
                 none => "r "
             }
 
@@ -124,7 +125,7 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
 
                 if (part.is_boxed) return self.cannot(found)
 
-                written = written + layouts.types.names.text(fields[index].name) + " " +
+                written = written + layouts.types.tables.names.text(fields[index].name) + " " +
                     number(part.offset) +
                     number(self.entry_of(var layouts, fields[index].field_type))
             }
@@ -148,7 +149,7 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
             for (index in 0..tags.len()) {
                 if (layouts.payload_at(found, $cast(index)).is_boxed) return self.cannot(found)
 
-                written = written + layouts.types.names.text(tags[index].name) + " " +
+                written = written + layouts.types.tables.names.text(tags[index].name) + " " +
                     number(self.entry_of(var layouts, tags[index].payload))
             }
 
@@ -222,8 +223,8 @@ private described = (source: string, name: string): string {
     let checked = check.file(parse.file(source))
     var layouts = layout.new(checked.types)
 
-    for (declared in checked.declarations) {
-        if (checked.types.names.text(declared.name) != name) continue
+    for (declared in checked.program.declarations) {
+        if (checked.types.tables.names.text(declared.name) != name) continue
 
         let found = match (checked.types.kind_of(declared.declared_type)) {
             meta(inner) => inner,
@@ -273,10 +274,11 @@ test "a record names its fields, with where each is and what it is" {
     std.check.equal(
         described(source, "point"),
         "000025000057000060000063\n" +
-            "rpoint 3 x 24 1 y 0 2 name 8 3 \n" +
+            "rpoint 3 x 16 1 y 0 2 name 8 3 \n" +
             "i2\n" +
             "i8\n" +
-            "t\n"
+            "t\n" +
+            ""
     )?
 }
 
@@ -324,13 +326,14 @@ test "an array says how large an item is, and a type that holds itself names its
 
     std.check.equal(
         described(source, "node"),
-        "000037000079000086000094000096000103\n" +
+        "000037000079000086000094000096000102\n" +
             "rnode 3 children 0 1 seen 24 2 names 8 4 \n" +
             "a32 0 \n" +
             "f3 1 3 \n" +
             "b\n" +
-            "w16 5 \n" +
-            "t\n"
+            "w8 5 \n" +
+            "t\n" +
+            ""
     )?
 
     // An option of an array that grows has no tag: zero is `none`.

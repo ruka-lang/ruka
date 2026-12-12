@@ -59,7 +59,7 @@ const errors_of = (entry: string, read: (string) -> ?string): []file_errors {
         var errors: []error.t = {}
 
         for (one in files[place].tree.errors) errors.push(one)
-        for (one in every[place].errors) errors.push(one)
+        for (one in every[place].unit.errors) errors.push(one)
 
         found.push({path = files[place].path, source = files[place].tree.source, errors})
     }
@@ -76,14 +76,14 @@ const name_at = (checked: check.t, byte: int): ?reference {
     var best: ?reference = none
     var best_length = 0
 
-    for (node in 0..checked.references.len()) {
-        let declared = match (checked.references[node]) {
+    for (node in 0..checked.unit.references.len()) {
+        let declared = match (checked.unit.references[node]) {
             some(found) => found,
             none => continue
         }
 
-        let start: int = checked.tree.spans[node].start
-        let end: int = checked.tree.spans[node].end
+        let start: int = checked.unit.tree.spans[node].start
+        let end: int = checked.unit.tree.spans[node].end
 
         if (byte < start or byte > end) continue
 
@@ -108,11 +108,11 @@ const definition = (entry: string, read: (string) -> ?string, byte: int): ?locat
     if (every.len() == 0) return none
 
     let found = name_at(every[0], byte)?
-    let declared = every[0].declarations[found.declared]
+    let declared = every[0].program.declarations[found.declared]
     let home = every[declared.file]
-    let place = home.tree.spans[declared.name_node]
+    let place = home.unit.tree.spans[declared.name_node]
 
-    some({path = home.path, source = home.tree.source, start = place.start, end = place.end})
+    some({path = home.path, source = home.unit.tree.source, start = place.start, end = place.end})
 }
 
 /** Whether a byte is a space, a tab or part of a line end. */
@@ -284,18 +284,18 @@ const is_on = (parsed: tree.t, token: tree.token_id, byte: int): bool {
  * else as its name and type, with the doc comment above it.
  */
 const described_declaration = (every: [&]check.t, found: reference): ?description {
-    let declared = every[0].declarations[found.declared]
+    let declared = every[0].program.declarations[found.declared]
     let home = every[declared.file]
-    let name = every[0].types.names.text(declared.name)
+    let name = every[0].types.tables.names.text(declared.name)
 
     if (name.len() == 0) return none
 
     var signature = name + ": " + every[0].types.print(declared.declared_type)
 
     if (declared.is_file_level and is_type(every[0].types, declared.declared_type)) {
-        match (home.tree.nodes[declared.node]) {
+        match (home.unit.tree.nodes[declared.node]) {
             declaration(parts) => {
-                signature = shortened(text_of(home.tree, declared.node))
+                signature = shortened(text_of(home.unit.tree, declared.node))
             },
             else => {}
         }
@@ -304,7 +304,7 @@ const described_declaration = (every: [&]check.t, found: reference): ?descriptio
     // Only what is declared at the top of a file has a comment of its own above it.
     let documentation =
         if (declared.is_file_level) {
-            comment_above(home.tree.source, home.tree.spans[declared.name_node].start)
+            comment_above(home.unit.tree.source, home.unit.tree.spans[declared.name_node].start)
         } else ""
 
     some({signature, documentation})
@@ -316,7 +316,7 @@ const described_declaration = (every: [&]check.t, found: reference): ?descriptio
  * Gives none for any other node.
  */
 const described_node = (checked: check.t, node: tree.node_id, byte: int): ?description {
-    let parsed = checked.tree
+    let parsed = checked.unit.tree
     let store = checked.types
 
     let signature = match (parsed.nodes[node]) {
@@ -325,14 +325,14 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
 
             let name = parsed.token_text(parts.name)
 
-            let typed = name + ": " + store.print(checked.node_types[node])
+            let typed = name + ": " + store.print(checked.unit.node_types[node])
 
             // A method of the prelude's types has no declaration to read a comment
             // from, so what it does comes from the server's own table.
-            let methods: [&]prelude.method = match (store.kind_of(checked.node_types[parts.target])) {
+            let methods: [&]prelude.method = match (store.kind_of(checked.unit.node_types[parts.target])) {
                 // A tag named on its variant, as `shape.circle`, is described by what it holds.
                 meta(inner) => {
-                    let tag = store.find_tag(inner, store.names.find(name)?)?
+                    let tag = store.find_tag(inner, store.tables.names.find(name)?)?
 
                     let held =
                         if (tag.payload == types.void_type) name.to_string()
@@ -367,14 +367,14 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
             let name = parsed.token_text(last)
 
             match (parts.payload) {
-                some(payload) => name + ": " + store.print(checked.node_types[payload]),
+                some(payload) => name + ": " + store.print(checked.unit.node_types[payload]),
                 none => name.to_string()
             }
         },
-        self_value => "self: " + store.print(checked.node_types[node]),
+        self_value => "self: " + store.print(checked.unit.node_types[node]),
         self_receiver(parts) => match (parts.declared_type) {
             some(written) => "self: " + text_of(parsed, written),
-            none => "self: " + store.print(checked.node_types[node])
+            none => "self: " + store.print(checked.unit.node_types[node])
         },
         prelude_name(token) => return from_prelude(parsed.token_text(token)),
         name(token) => return from_prelude(parsed.token_text(token)),
@@ -410,9 +410,9 @@ const describe = (entry: string, read: (string) -> ?string, byte: int): ?descrip
     var best: ?description = none
     var best_length = 0
 
-    for (node in 0..checked.tree.nodes.len()) {
-        let start: int = checked.tree.spans[node].start
-        let end: int = checked.tree.spans[node].end
+    for (node in 0..checked.unit.tree.nodes.len()) {
+        let start: int = checked.unit.tree.spans[node].start
+        let end: int = checked.unit.tree.spans[node].end
 
         if (byte < start or byte > end) continue
         if (best != none and end - start >= best_length) continue

@@ -476,11 +476,11 @@ const emit_stops (var self: emitter) = () {
     for (found in self.stops) {
         self.lines.push(steps.line.label(found.label))
 
-        if (some(callee) = self.runtime_function("panic")) {
+        if (some(callee) = self.runtime_function("panic_text")) {
             let text = self.texts.intern(found.message)
             let size: u64 = $cast(found.message.len())
 
-            // The message is a string, which is passed as its two words.
+            // The message is a strand, which is passed as its two words.
             self.add(step.text_address({target = register.argument(0), text}))
             self.load_number(size, register.argument(1))
             self.add(step.call(self.symbol_of(callee)))
@@ -1526,12 +1526,13 @@ const start_of (var self: emitter) = (source: operand, target: register) {
         fixed_array(parts) => {
             self.add(step.address({target, base = from.base, offset = from.offset}))
         },
-        type_kind.text or type_kind.text_view => self.load_word(from, target),
+        type_kind.text_view => self.load_word(from, target),
         view(element) => self.load_word(from, target),
         // The address of a fixed array is the address of its first item.
         pointer or reference => self.load_word(from, target),
-        // The runtime keeps where the items of an array that grows are.
-        dynamic_array(element) => {
+        // The runtime keeps where the items of an array that grows are, and a
+        // string is laid out as one.
+        dynamic_array(_) or type_kind.text => {
             self.load_word(from, target)
             self.load_word({base = target, offset = array_items}, target)
         },
@@ -1554,10 +1555,10 @@ const length_into (var self: emitter) = (source: operand, target: register) {
 
     match (self.program.types.kind_of(self.current.temporaries[found])) {
         fixed_array(parts) => self.load_number(parts.length, target),
-        type_kind.text or type_kind.text_view or view => {
+        type_kind.text_view or view => {
             self.load_word(further(self.slot_of(found), layout.word), target)
         },
-        dynamic_array(element) => {
+        dynamic_array(_) or type_kind.text => {
             self.load_word(self.slot_of(found), target)
             self.load_word({base = target, offset = array_length}, target)
         },
@@ -1799,7 +1800,7 @@ const emit_with_boxes (var self: emitter) = (
 
         if (not self.call_runtime_directly("text_of")) return true
 
-        if (some(kept) = target) self.store_pair(register.given(0), register.given(1), kept)
+        if (some(kept) = target) self.store(register.given(0), kept)
 
         return true
     }
@@ -2198,6 +2199,16 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.length_into(parts.source, first)
             self.store(first, parts.target)
         },
+        // The header is the word in front of the block.
+        shared(parts) => {
+            self.read(parts.source, first)
+            self.load_number(layout.word, second)
+            self.three(operation.subtract, first, first, second)
+            self.add(step.load({target = first, base = first, offset = 0, size = layout.word, is_signed = false}))
+            self.load_number(layout.shared_mark, second)
+            self.three(operation.bit_and, first, first, second)
+            self.store(first, parts.target)
+        },
         // An index below zero is a very large number when it is read without a sign.
         check_index(parts) => {
             self.read(parts.index, first)
@@ -2272,7 +2283,8 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.emit_call(parts.target, parts.name, reached.outside(parts.fixed), given, parts.arguments)
         },
         // The runtime prints the message and does not come back.
-        panic(message) => match (self.runtime_function("panic")) {
+        // The message is a strand, which the runtime's `panic_text` takes.
+        panic(message) => match (self.runtime_function("panic_text")) {
             some(callee) => {
                 let gives = types.void_type
 
@@ -3696,7 +3708,7 @@ test "a text that is written out is reached by its page, and an item is checked 
     std.check.equal(
         emitted(
             "const second = (): u8 \{\n" +
-                "    let text = \"hi\"\n" +
+                "    let text: strand = \"hi\"\n" +
                 "\n" +
                 "    text[1]\n" +
                 "\}"
@@ -3875,13 +3887,19 @@ test "a panic stops the program, and what waits on the runtime is reported" {
             "\n" +
             "text0:\n" +
             "    .ascii \"no\"\n" +
-            "error: both is not emitted: it needs runtime.join, and the program has no runtime"
+            "error: both is not emitted: it needs runtime.concatenate, and the program has no runtime"
     )?
 }
 
 test "an image holds the bytes of each text, and where the instructions that reach it are" {
     let made = lower.program({check.file(parse.file(
-        "const two = (): int \{\n    \"ab\".len() + \"cde\".len() + \"ab\".len()\n\}"
+        "const two = (): int \{\n" +
+            "    let first: strand = \"ab\"\n" +
+            "    let second: strand = \"cde\"\n" +
+            "    let again: strand = \"ab\"\n" +
+            "\n" +
+            "    first.len() + second.len() + again.len()\n" +
+            "\}"
     ))})
 
     let found = program(made.program).assemble()
@@ -4183,12 +4201,12 @@ test "with a runtime, a failed check says what failed, and what is left to it is
         |
         | const system_exit: (i32) -> never = raw.extern("exit")
         |
-        | const panic = (message: string): never \{
+        | const panic_text = (message: strand): never \{
         |     system_exit(1)
         | \}
         |
-        | const join = (left: string, right: string): string \{
-        |     left
+        | const concatenate = (left: strand, right: strand): string \{
+        |     ""
         | \}
         |"
 
@@ -4214,14 +4232,13 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    sub sp, sp, #96\n" +
             "    str x0, [sp]\n" +
             "    str x1, [sp, #8]\n" +
-            "    str x2, [sp, #16]\n" +
             "L0:\n" +
-            "    ldr x9, [sp, #16]\n" +
+            "    ldr x9, [sp, #8]\n" +
             "    movz x10, #1\n" +
             "    adds x9, x9, x10\n" +
             "    b.vs L3\n" +
-            "    str x9, [sp, #24]\n" +
-            "    ldr x9, [sp, #24]\n" +
+            "    str x9, [sp, #16]\n" +
+            "    ldr x9, [sp, #16]\n" +
             "    movz x10, #2\n" +
             "    cmp x9, x10\n" +
             "    cset x9, gt\n" +
@@ -4233,27 +4250,31 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    adrp x9, text0@PAGE\n" +
             "    add x9, x9, text0@PAGEOFF\n" +
             "    movz x10, #8\n" +
-            "    str x9, [sp, #32]\n" +
-            "    str x10, [sp, #40]\n" +
-            "    ldr x0, [sp, #32]\n" +
-            "    ldr x1, [sp, #40]\n" +
-            "    bl _runtime.panic\n" +
+            "    str x9, [sp, #24]\n" +
+            "    str x10, [sp, #32]\n" +
+            "    ldr x0, [sp, #24]\n" +
+            "    ldr x1, [sp, #32]\n" +
+            "    bl _runtime.panic_text\n" +
             "    brk #1\n" +
             "L2:\n" +
             "    adrp x9, text1@PAGE\n" +
             "    add x9, x9, text1@PAGEOFF\n" +
             "    movz x10, #3\n" +
-            "    str x9, [sp, #48]\n" +
-            "    str x10, [sp, #56]\n" +
-            "    ldr x0, [sp, #48]\n" +
-            "    ldr x1, [sp, #56]\n" +
-            "    ldr x2, [sp]\n" +
-            "    ldr x3, [sp, #8]\n" +
-            "    bl _runtime.join\n" +
-            "    str x0, [sp, #64]\n" +
-            "    str x1, [sp, #72]\n" +
-            "    ldr x0, [sp, #64]\n" +
-            "    ldr x1, [sp, #72]\n" +
+            "    str x9, [sp, #40]\n" +
+            "    str x10, [sp, #48]\n" +
+            "    ldr x9, [sp]\n" +
+            "    ldr x9, [x9]\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x10, [x10, #8]\n" +
+            "    str x9, [sp, #56]\n" +
+            "    str x10, [sp, #64]\n" +
+            "    ldr x0, [sp, #40]\n" +
+            "    ldr x1, [sp, #48]\n" +
+            "    ldr x2, [sp, #56]\n" +
+            "    ldr x3, [sp, #64]\n" +
+            "    bl _runtime.concatenate\n" +
+            "    str x0, [sp, #72]\n" +
+            "    ldr x0, [sp, #72]\n" +
             "    add sp, sp, #96\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -4261,10 +4282,10 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    adrp x0, text2@PAGE\n" +
             "    add x0, x0, text2@PAGEOFF\n" +
             "    movz x1, #47\n" +
-            "    bl _runtime.panic\n" +
+            "    bl _runtime.panic_text\n" +
             "    brk #1\n" +
             "\n" +
-            "_runtime.panic:\n" +
+            "_runtime.panic_text:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
@@ -4279,18 +4300,21 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "\n" +
-            "_runtime.join:\n" +
+            "_runtime.concatenate:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #32\n" +
+            "    sub sp, sp, #48\n" +
             "    str x0, [sp]\n" +
             "    str x1, [sp, #8]\n" +
             "    str x2, [sp, #16]\n" +
             "    str x3, [sp, #24]\n" +
             "L0:\n" +
-            "    ldr x0, [sp]\n" +
-            "    ldr x1, [sp, #8]\n" +
-            "    add sp, sp, #32\n" +
+            "    adrp x9, constant+0@PAGE\n" +
+            "    add x9, x9, constant+0@PAGEOFF\n" +
+            "    ldr x12, [x9]\n" +
+            "    str x12, [sp, #32]\n" +
+            "    ldr x0, [sp, #32]\n" +
+            "    add sp, sp, #48\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "\n" +
@@ -4374,21 +4398,18 @@ test "a value that is printed goes to the runtime in a box that says what it is"
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #48\n" +
-            "    strb w0, [sp, #32]\n" +
+            "    sub sp, sp, #32\n" +
+            "    strb w0, [sp, #16]\n" +
             "    str x1, [sp]\n" +
-            "    str x2, [sp, #8]\n" +
             "L0:\n" +
-            "    movz x0, #24\n" +
-            "    movz x1, #526\n" +
+            "    movz x0, #16\n" +
+            "    movz x1, #522\n" +
             "    bl _runtime.allocate\n" +
             "    adrp x9, text0@PAGE\n" +
             "    add x9, x9, text0@PAGEOFF\n" +
             "    str x9, [x0]\n" +
             "    ldr x12, [sp]\n" +
             "    str x12, [x0, #8]\n" +
-            "    ldr x12, [sp, #8]\n" +
-            "    str x12, [x0, #16]\n" +
             "    bl _runtime.print\n" +
             "    bl _runtime.end_line\n" +
             "    movz x0, #16\n" +
@@ -4397,14 +4418,12 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    adrp x9, text1@PAGE\n" +
             "    add x9, x9, text1@PAGEOFF\n" +
             "    str x9, [x0]\n" +
-            "    ldrb w9, [sp, #32]\n" +
+            "    ldrb w9, [sp, #16]\n" +
             "    str x9, [x0, #8]\n" +
             "    bl _runtime.text_of\n" +
-            "    str x0, [sp, #16]\n" +
-            "    str x1, [sp, #24]\n" +
-            "    ldr x0, [sp, #16]\n" +
-            "    ldr x1, [sp, #24]\n" +
-            "    add sp, sp, #48\n" +
+            "    str x0, [sp, #8]\n" +
+            "    ldr x0, [sp, #8]\n" +
+            "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
     )?
@@ -4422,6 +4441,10 @@ test "an array that grows is a pointer: its items and length are read through it
         |
         | const pop = (found: raw.ptr(u8), item_size: uint): ?raw.ptr(u8) \{
         |     none
+        | \}
+        |
+        | const copy_array = (found: raw.ptr(u8), item_size: uint, shape: uint): raw.ptr(u8) \{
+        |     found
         | \}
         |"
 
@@ -4450,92 +4473,142 @@ test "an array that grows is a pointer: its items and length are read through it
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #80\n" +
+            "    sub sp, sp, #112\n" +
             "    str x0, [sp]\n" +
             "    str x1, [sp, #8]\n" +
             "L0:\n" +
             "    ldr x10, [sp]\n" +
             "    ldr x9, [x10]\n" +
             "    str x9, [sp, #16]\n" +
-            "    movz x9, #7\n" +
-            "    strh w9, [sp, #64]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    movz x10, #8\n" +
+            "    sub x9, x9, x10\n" +
+            "    ldr x9, [x9]\n" +
+            "    movz x10, #1\n" +
+            "    and x9, x9, x10\n" +
+            "    strb w9, [sp, #108]\n" +
+            "    ldr x9, [sp, #16]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldrb w9, [sp, #108]\n" +
+            "    cbz x9, L2\n" +
+            "    b L1\n" +
+            "L1:\n" +
             "    ldr x0, [sp, #16]\n" +
-            "    add x1, sp, #64\n" +
+            "    movz x1, #2\n" +
+            "    movz x2, #0\n" +
+            "    bl _runtime.copy_array\n" +
+            "    str x0, [sp, #32]\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x9, [sp, #32]\n" +
+            "    str x9, [x10]\n" +
+            "    b L2\n" +
+            "L2:\n" +
+            "    movz x9, #7\n" +
+            "    strh w9, [sp, #96]\n" +
+            "    ldr x0, [sp, #24]\n" +
+            "    add x1, sp, #96\n" +
             "    movz x2, #2\n" +
             "    movz x3, #0\n" +
             "    bl _runtime.push\n" +
             "    ldr x10, [sp]\n" +
             "    ldr x9, [x10]\n" +
-            "    str x9, [sp, #24]\n" +
-            "    ldr x0, [sp, #24]\n" +
+            "    str x9, [sp, #40]\n" +
+            "    ldr x9, [sp, #40]\n" +
+            "    movz x10, #8\n" +
+            "    sub x9, x9, x10\n" +
+            "    ldr x9, [x9]\n" +
+            "    movz x10, #1\n" +
+            "    and x9, x9, x10\n" +
+            "    strb w9, [sp, #109]\n" +
+            "    ldr x9, [sp, #40]\n" +
+            "    str x9, [sp, #48]\n" +
+            "    ldrb w9, [sp, #109]\n" +
+            "    cbz x9, L4\n" +
+            "    b L3\n" +
+            "L3:\n" +
+            "    ldr x0, [sp, #40]\n" +
+            "    movz x1, #2\n" +
+            "    movz x2, #0\n" +
+            "    bl _runtime.copy_array\n" +
+            "    str x0, [sp, #56]\n" +
+            "    ldr x9, [sp, #56]\n" +
+            "    str x9, [sp, #48]\n" +
+            "    ldr x10, [sp]\n" +
+            "    ldr x9, [sp, #56]\n" +
+            "    str x9, [x10]\n" +
+            "    b L4\n" +
+            "L4:\n" +
+            "    ldr x0, [sp, #48]\n" +
             "    movz x1, #2\n" +
             "    bl _runtime.pop\n" +
-            "    cbz x0, L4\n" +
+            "    cbz x0, L8\n" +
             "    movz x10, #1\n" +
-            "    strb w10, [sp, #32]\n" +
+            "    strb w10, [sp, #64]\n" +
             "    ldrh w12, [x0]\n" +
-            "    strh w12, [sp, #34]\n" +
-            "    b L5\n" +
-            "L4:\n" +
-            "    strb wzr, [sp, #32]\n" +
-            "L5:\n" +
-            "    ldrb w9, [sp, #32]\n" +
-            "    strb w9, [sp, #76]\n" +
-            "    ldrb w9, [sp, #76]\n" +
+            "    strh w12, [sp, #66]\n" +
+            "    b L9\n" +
+            "L8:\n" +
+            "    strb wzr, [sp, #64]\n" +
+            "L9:\n" +
+            "    ldrb w9, [sp, #64]\n" +
+            "    strb w9, [sp, #110]\n" +
+            "    ldrb w9, [sp, #110]\n" +
             "    movz x10, #1\n" +
             "    cmp x9, x10\n" +
             "    cset x9, eq\n" +
-            "    strb w9, [sp, #77]\n" +
-            "    ldrb w9, [sp, #77]\n" +
-            "    cbz x9, L1\n" +
-            "    b L3\n" +
-            "L1:\n" +
+            "    strb w9, [sp, #111]\n" +
+            "    ldrb w9, [sp, #111]\n" +
+            "    cbz x9, L5\n" +
+            "    b L7\n" +
+            "L5:\n" +
             "    movz x9, #0\n" +
-            "    strh w9, [sp, #66]\n" +
-            "    b L2\n" +
-            "L2:\n" +
-            "    ldrsh x9, [sp, #66]\n" +
-            "    strh w9, [sp, #70]\n" +
+            "    strh w9, [sp, #98]\n" +
+            "    b L6\n" +
+            "L6:\n" +
+            "    ldrsh x9, [sp, #98]\n" +
+            "    strh w9, [sp, #102]\n" +
             "    ldr x10, [sp]\n" +
             "    ldr x9, [x10]\n" +
-            "    str x9, [sp, #40]\n" +
-            "    ldr x9, [sp, #40]\n" +
+            "    str x9, [sp, #72]\n" +
+            "    ldr x9, [sp, #72]\n" +
             "    ldr x9, [x9, #8]\n" +
-            "    str x9, [sp, #48]\n" +
+            "    str x9, [sp, #80]\n" +
             "    ldr x9, [sp, #8]\n" +
-            "    ldr x10, [sp, #48]\n" +
+            "    ldr x10, [sp, #80]\n" +
             "    cmp x9, x10\n" +
-            "    b.hs L6\n" +
-            "    ldr x9, [sp, #40]\n" +
+            "    b.hs L10\n" +
+            "    ldr x9, [sp, #72]\n" +
             "    ldr x9, [x9]\n" +
             "    ldr x10, [sp, #8]\n" +
             "    movz x11, #2\n" +
             "    mul x10, x10, x11\n" +
             "    add x9, x9, x10\n" +
-            "    str x9, [sp, #56]\n" +
-            "    ldr x10, [sp, #56]\n" +
+            "    str x9, [sp, #88]\n" +
+            "    ldr x10, [sp, #88]\n" +
             "    ldrsh x9, [x10]\n" +
-            "    strh w9, [sp, #72]\n" +
-            "    ldrsh x9, [sp, #72]\n" +
-            "    ldrsh x10, [sp, #70]\n" +
+            "    strh w9, [sp, #104]\n" +
+            "    ldrsh x9, [sp, #104]\n" +
+            "    ldrsh x10, [sp, #102]\n" +
             "    add x9, x9, x10\n" +
             "    orr x12, xzr, x9\n" +
             "    lsl x12, x12, #48\n" +
             "    asr x12, x12, #48\n" +
             "    cmp x9, x12\n" +
-            "    b.ne L6\n" +
-            "    strh w9, [sp, #74]\n" +
-            "    ldrsh x0, [sp, #74]\n" +
-            "    add sp, sp, #80\n" +
+            "    b.ne L10\n" +
+            "    strh w9, [sp, #106]\n" +
+            "    ldrsh x0, [sp, #106]\n" +
+            "    add sp, sp, #112\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
-            "L3:\n" +
-            "    ldrsh x9, [sp, #34]\n" +
-            "    strh w9, [sp, #68]\n" +
-            "    ldrsh x9, [sp, #68]\n" +
-            "    strh w9, [sp, #66]\n" +
-            "    b L2\n" +
-            "L6:\n" +
+            "L7:\n" +
+            "    ldrsh x9, [sp, #66]\n" +
+            "    strh w9, [sp, #100]\n" +
+            "    ldrsh x9, [sp, #100]\n" +
+            "    strh w9, [sp, #98]\n" +
+            "    b L6\n" +
+            "L10:\n" +
             "    brk #1"
     )?
 }

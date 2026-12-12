@@ -1,0 +1,134 @@
+/*!
+ * Language tests for strings that grow: `append`, `push` and `clear` change a
+ * `var` string in place, assignment copies one, and `+` gives a new string.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const std = $import("std")
+
+const label = record {
+    text: string
+}
+
+/** A greeting, written out, which every call gives as it is written. */
+const greeting = (): string {
+    "hello"
+}
+
+/** A text worked out when the program is built. */
+const built = (): string {
+    var made = "a"
+
+    for (0..3) {
+        made.append("b")
+    }
+
+    made
+}
+
+const built_text = built()
+
+test "a var string grows by append and push, and clear empties it" {
+    var text = "ab"
+
+    text.append("cd")
+    text.push('e')
+
+    std.check.equal(text, "abcde")?
+    std.check.equal(text.len(), 5)?
+
+    text.clear()
+
+    std.check.equal(text, "")?
+    std.check.equal(text.is_empty(), true)?
+
+    text.append("again")
+
+    std.check.equal(text, "again")?
+}
+
+test "push adds a rune as the bytes UTF-8 writes it with" {
+    var text = "caf"
+
+    text.push('é')
+
+    std.check.equal(text, "café")?
+    std.check.equal(text.len(), 5)?
+    std.check.equal(text.rune_count(), 4)?
+}
+
+test "a copy of a string changes on its own" {
+    var first = "one"
+    var second = first
+
+    second.append(" two")
+    first.push('!')
+
+    std.check.equal(first, "one!")?
+    std.check.equal(second, "one two")?
+}
+
+test "a string written out is the same each time, whatever a copy of it had added" {
+    var text = greeting()
+
+    text.append(", world")
+
+    std.check.equal(text, "hello, world")?
+    std.check.equal(greeting(), "hello")?
+}
+
+test "+ gives a new string, from strings and strands" {
+    let first = "left"
+    let part = "a middle part"[2..8]
+    let joined = first + part + "right"
+
+    std.check.equal(joined, "leftmiddleright")?
+    std.check.equal(first, "left")?
+}
+
+test "to_string copies a strand into a string of its own" {
+    var text = "hello"
+    var copy = text[0..2].to_string()
+
+    copy.append("!")
+    text.append("?")
+
+    std.check.equal(copy, "he!")?
+    std.check.equal(text, "hello?")?
+}
+
+test "a strand that is kept sees the bytes as they were when it was taken" {
+    var text = "hel"
+
+    // The string is the program's own once it has grown, and not the data it was written as.
+    text.append("lo")
+
+    let part = text[0..2]
+
+    text.clear()
+    text.append("xy")
+
+    std.check.equal(part, "he")?
+    std.check.equal(text, "xy")?
+}
+
+test "a string in a record is copied with the record" {
+    var first: label = {text = "name"}
+    var second = first
+
+    second.text.append("d")
+
+    std.check.equal(first.text, "name")?
+    std.check.equal(second.text, "named")?
+}
+
+test "a string worked out when the program is built is copied out when it is changed" {
+    var text = built_text
+
+    text.append("c")
+
+    std.check.equal(text, "abbbc")?
+    std.check.equal(built_text, "abbb")?
+}

@@ -105,6 +105,11 @@ const write_to = (handle: i32, text: strand) {
 
 /** Says why the program cannot go on, and ends it. Nothing deferred runs. */
 const panic = (message: string): never {
+    panic_text(message)
+}
+
+/** Says why the program cannot go on, from a strand, and ends it. */
+const panic_text = (message: strand): never {
     write_to(standard_error, "panic: ")
     write_to(standard_error, message)
     write_to(standard_error, "\n")
@@ -141,22 +146,121 @@ const shape_of = (words: uint, pointers: uint): uint {
     2 | (words << 2) | (pointers << 8)
 }
 
+/**
+ * Whether a string is one word, a pointer to a block laid out as an array, as the
+ * compiler of 0.4.0 lays it out. The compiler before it lays a string out as two
+ * words, as a strand is, and builds this runtime for the tool that is built next,
+ * so each function that makes a string works under both until the seed is raised.
+ */
+const one_word_strings = $size_of(string) == $size_of(uint)
+
+/** The string that points to an array record of bytes. */
+const string_at = (header: raw.ptr(array)): string {
+    var held = header
+
+    raw.address_of(var held).cast(raw.ptr(string)).value
+}
+
+/**
+ * A string of `length` bytes that are already in a block of their own, which
+ * nothing else writes: the bytes are not copied.
+ */
+const string_over = (bytes: raw.ptr(u8), length: int): string {
+    if (not one_word_strings) {
+        let seen: strand = raw.text(bytes, length)
+
+        return seen.to_string()
+    }
+
+    let header = allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
+
+    header.value = {items = some(bytes), length, capacity = length}
+
+    string_at(header)
+}
+
+/** A string of its own, with the bytes a strand sees copied into it. */
+const string_of = (text: strand): string {
+    if (not one_word_strings) return text.to_string()
+
+    let size: uint = $cast(text.len())
+    let block = allocate(size, no_pointers)
+    let _ = system_copy(block, raw.bytes(text), size)
+
+    string_over(block, text.len())
+}
+
+/**
+ * Adds the bytes a strand sees to the end of a string, which is its own. The
+ * compiler gives the string as the array record it points to, as it gives an array
+ * to `push`, so the string is not copied, which would mark it shared.
+ */
+const append_text = (header: raw.ptr(array), part: strand) {
+    let held = header.value
+    let needed = held.length + part.len()
+
+    if (needed > held.capacity) {
+        var capacity = if (held.capacity == 0) first_room else held.capacity * 2
+
+        while (capacity < needed) {
+            capacity = capacity * 2
+        }
+
+        let room: uint = $cast(capacity)
+        let bytes = allocate(room, no_pointers)
+
+        if (some(old) = held.items) {
+            let _ = system_copy(bytes, old, $cast(held.length))
+        }
+
+        header.value.items = some(bytes)
+        header.value.capacity = capacity
+    }
+
+    // The part may be a view of the string itself, whose old bytes are still there.
+    let items = header.value.items or return
+    let _ = system_copy(items.offset(held.length), raw.bytes(part), $cast(part.len()))
+
+    header.value.length = needed
+}
+
+/**
+ * Adds a rune to the end of a string, which is its own, as the bytes UTF-8 writes
+ * it with. The string is given as its record, as to `append_text`.
+ */
+const push_rune = (header: raw.ptr(array), code: u32) {
+    var written: [4]u8 = $fill(0)
+    let count = rune_bytes(code, raw.items(written))
+
+    append_text(header, raw.text(raw.items(written), count))
+}
+
 /** The bytes of `left` followed by the bytes of `right`, as a new string. */
-const join = (left: string, right: string): string {
+const concatenate = (left: strand, right: strand): string {
     let total = left.len() + right.len()
     let block = allocate($cast(total), no_pointers)
 
     let _ = system_copy(block, raw.bytes(left), $cast(left.len()))
     let _ = system_copy(block.offset(left.len()), raw.bytes(right), $cast(right.len()))
 
-    raw.text(block, total)
+    string_over(block, total)
 }
 
-/** Whether two strings hold the same bytes. */
-const string_equal = (left: string, right: string): bool {
+/** `concatenate` for the compiler before 0.4.0, which joins strings with it. */
+const join = (left: string, right: string): string {
+    concatenate(left, right)
+}
+
+/** Whether two texts hold the same bytes. */
+const text_equal = (left: strand, right: strand): bool {
     if (left.len() != right.len()) return false
 
     system_compare(raw.bytes(left), raw.bytes(right), $cast(left.len())) == 0
+}
+
+/** `text_equal` for the compiler before 0.4.0, which compares strings with it. */
+const string_equal = (left: string, right: string): bool {
+    text_equal(left, right)
 }
 
 /** A whole number without a sign as the digits it is written with. */
@@ -174,7 +278,7 @@ const text_of_unsigned = (value: uint): string {
         if (left == 0) break
     }
 
-    raw.text(block.offset(place), 20 - place)
+    string_over(block.offset(place), 20 - place)
 }
 
 /** A whole number as it is written, with `-` in front when it is below zero. */
@@ -192,17 +296,22 @@ const text_of_signed = (value: int): string {
 const text_of_rune = (code: u32): string {
     let block = allocate(4, no_pointers)
 
+    string_over(block, rune_bytes(code, block))
+}
+
+/** Writes a rune at `block` as the bytes UTF-8 writes it with, and gives how many there are. */
+const rune_bytes = (code: u32, block: raw.ptr(u8)): int {
     if (code < 0x80) {
         block.value = $cast(code)
 
-        return raw.text(block, 1)
+        return 1
     }
 
     if (code < 0x800) {
         block.value = $cast(0xC0 | (code >> 6))
         block.offset(1).value = $cast(0x80 | (code & 0x3F))
 
-        return raw.text(block, 2)
+        return 2
     }
 
     if (code < 0x10000) {
@@ -210,7 +319,7 @@ const text_of_rune = (code: u32): string {
         block.offset(1).value = $cast(0x80 | ((code >> 6) & 0x3F))
         block.offset(2).value = $cast(0x80 | (code & 0x3F))
 
-        return raw.text(block, 3)
+        return 3
     }
 
     block.value = $cast(0xF0 | (code >> 18))
@@ -218,7 +327,7 @@ const text_of_rune = (code: u32): string {
     block.offset(2).value = $cast(0x80 | ((code >> 6) & 0x3F))
     block.offset(3).value = $cast(0x80 | (code & 0x3F))
 
-    raw.text(block, 4)
+    4
 }
 
 /** Text that is being put together a piece at a time, in room that doubles. */
@@ -265,20 +374,23 @@ const append_bytes = (out: raw.ptr(builder), bytes: raw.ptr(u8), count: int) {
 }
 
 /** Adds a text to the end of what a builder holds. */
-const append = (out: raw.ptr(builder), text: string) {
+const append = (out: raw.ptr(builder), text: strand) {
     append_bytes(out, raw.bytes(text), text.len())
 }
 
 /** What a builder holds, as a string. The builder is not used again. */
 const built = (out: raw.ptr(builder)): string {
-    raw.text(out.value.bytes, out.value.length)
+    // A builder is laid out as the array record a string points to.
+    if (one_word_strings) return string_at(out.cast(raw.ptr(array)))
+
+    string_over(out.value.bytes, out.value.length)
 }
 
 /**
  * Adds a text between double quotes, as it is shown inside an array or a record:
  * a quote, a backslash and a control character are written with a backslash.
  */
-const append_quoted = (out: raw.ptr(builder), text: string) {
+const append_quoted = (out: raw.ptr(builder), text: strand) {
     let digits = "0123456789abcdef"
     let bytes = raw.bytes(text)
     var run_start = 0
@@ -528,8 +640,12 @@ const show = (
     let kind = description.offset(start).value
     let place = start + 1
 
-    if (kind == 't') {
-        let text = value.cast(raw.ptr(string)).value
+    if (kind == 't' or kind == 'n') {
+        var text: strand = value.cast(raw.ptr(strand)).value
+
+        if (kind == 't') {
+            text = value.cast(raw.ptr(string)).value
+        }
 
         if (is_inside) {
             append_quoted(out, text)
@@ -804,7 +920,11 @@ const same = (
     let place = start + 1
 
     if (kind == 't') {
-        return string_equal(first.cast(raw.ptr(string)).value, second.cast(raw.ptr(string)).value)
+        return text_equal(first.cast(raw.ptr(string)).value, second.cast(raw.ptr(string)).value)
+    }
+
+    if (kind == 'n') {
+        return text_equal(first.cast(raw.ptr(strand)).value, second.cast(raw.ptr(strand)).value)
     }
 
     if (kind == 'i' or kind == 'u') {
@@ -985,9 +1105,11 @@ const text_of = (box: raw.ptr(uint)): string {
     let value = box.offset(1).cast(raw.ptr(u8))
 
     // A string is shown as it is, so it need not be copied.
-    if (description.offset(entry_place(description, 0)).value == 't') {
-        return value.cast(raw.ptr(string)).value
-    }
+    let kind = description.offset(entry_place(description, 0)).value
+
+    if (kind == 't') return value.cast(raw.ptr(string)).value
+
+    if (kind == 'n') return string_of(value.cast(raw.ptr(strand)).value)
 
     let out = new_builder()
 
@@ -1026,6 +1148,48 @@ const end_line = () {
 /** Prints what a box holds to a handle of the system: `host.write`. */
 const host_write = (handle: int, box: raw.ptr(uint)) {
     write_to($cast(handle), text_of(box))
+}
+
+/** The header word of a block: the word just before the address a value holds. */
+const header_of = (block: raw.ptr(u8)): raw.ptr(uint) {
+    block.cast(raw.ptr(uint)).offset(-1)
+}
+
+/**
+ * Marks a block shared: two values hold it, so whichever is written first copies it
+ * and has a block of its own. A block that is marked already is left as it is,
+ * since a block of the program's data is never written.
+ */
+const share = (block: raw.ptr(u8)) {
+    let header = header_of(block)
+
+    if (header.value & 1 == 0) {
+        header.value = header.value | 1
+    }
+}
+
+/**
+ * A copy of an array and its items, which nothing else holds, to write in place of
+ * one that is shared. The items are copied as they are, so what they hold is shared
+ * with the old ones, and the compiler marks it after. `shape` is the shape of a
+ * block of the items.
+ */
+const copy_array = (found: raw.ptr(array), item_size: uint, shape: uint): raw.ptr(array) {
+    let held = found.value
+    let made = allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
+
+    made.value = {items = none, length = held.length, capacity = held.capacity}
+
+    if (some(old) = held.items) {
+        let room: uint = $cast(held.capacity)
+        let used: uint = $cast(held.length)
+        let items = allocate(room * item_size, shape)
+        let _ = system_copy(items, old, used * item_size)
+
+        made.value.items = some(items)
+    }
+
+    made
 }
 
 /** An array that grows, with nothing in it and no room yet. */
@@ -1115,7 +1279,7 @@ const clone = (found: [&]u8, item_size: uint, shape: uint): raw.ptr(array) {
 }
 
 /** How many runes a string holds: every byte but those that carry a rune on. */
-const rune_count = (text: string): int {
+const rune_count = (text: strand): int {
     var count = 0
 
     for (place in 0..text.len()) {
@@ -1163,7 +1327,7 @@ const rune_code = (text: strand, place: int, count: int): u32 {
 }
 
 /** The runes of a string, in an array that grows. */
-const runes = (text: string): []rune {
+const runes = (text: strand): []rune {
     var made: []rune = {}
     var place = 0
 
@@ -1423,7 +1587,7 @@ const c_text = (text: strand): raw.ptr(u8) {
 
 /** A text that C gave, which ends at its first zero byte. */
 const text_from_c = (bytes: raw.ptr(u8)): string {
-    raw.text(bytes, $cast(system_length(bytes)))
+    string_of(raw.text(bytes, $cast(system_length(bytes))))
 }
 
 /** The numbers the system gives for the failures that `std.files` names. */
@@ -1556,7 +1720,7 @@ const test_column = (run: raw.ptr(test_run), width: int) {
  * does not fit is cut and ends with `...`. Where the report is not going to a
  * terminal, nothing is cut.
  */
-const fitted = (run: raw.ptr(test_run), indent: string, name: string): string {
+const fitted = (run: raw.ptr(test_run), indent: strand, name: strand): string {
     var width = run.value.column
     let terminal = run.value.terminal_width
 
@@ -1568,7 +1732,7 @@ const fitted = (run: raw.ptr(test_run), indent: string, name: string): string {
         width = if (width < 8) 8 else width
     }
 
-    var made = name
+    var made = name.to_string()
 
     if (name.len() > width) {
         var kept = width - 3
@@ -1620,12 +1784,12 @@ const status_of = (run: raw.ptr(test_run), passed: bool): string {
  * Prints the line of a test, or of a file's tests, that failed without being run.
  * What went wrong is printed under it by the caller.
  */
-const test_not_run = (run: raw.ptr(test_run), indent: string, text: string) {
+const test_not_run = (run: raw.ptr(test_run), indent: strand, text: strand) {
     test_line(indent + status_of(run, false) + "  " + text)
 }
 
 /** Prints one line of a report of tests as it is. */
-const test_line = (text: string) {
+const test_line = (text: strand) {
     write_to(standard_output, text)
     write_to(standard_output, "\n")
 }
@@ -1641,7 +1805,7 @@ const test_line = (text: string) {
  * What the copy writes to standard error comes back through a pipe, so that the
  * message of a panic can be told from the rest and put in the report.
  */
-const test_start = (run: raw.ptr(test_run), indent: string, name: string, place: string): bool {
+const test_start = (run: raw.ptr(test_run), indent: strand, name: strand, place: strand): bool {
     let ends = run.value.ends
 
     if (system_pipe(ends) != 0) panic("a test could not be started: " + reason())
@@ -1766,7 +1930,7 @@ const text_of_time = (time: uint, unit: uint): string {
 }
 
 /** Prints the line of a test that has ended: its status, its name, and its time. */
-const test_ended = (run: raw.ptr(test_run), indent: string, passed: bool, name: string) {
+const test_ended = (run: raw.ptr(test_run), indent: strand, passed: bool, name: strand) {
     let taken = time_now() - run.value.test_began
     let status = status_of(run, passed)
     let shown = fitted(run, indent, name)
@@ -1784,7 +1948,7 @@ const test_ended = (run: raw.ptr(test_run), indent: string, passed: bool, name: 
  * Prints the line of a test that passed, and ends the copy of the program the test
  * ran in.
  */
-const test_passed = (run: raw.ptr(test_run), indent: string, name: string): never {
+const test_passed = (run: raw.ptr(test_run), indent: strand, name: strand): never {
     test_ended(run, indent, true, name)
     system_leave(test_passed_code)
 }
@@ -1797,10 +1961,10 @@ const test_passed = (run: raw.ptr(test_run), indent: string, name: string): neve
  */
 const test_failed = (
     run: raw.ptr(test_run),
-    indent: string,
-    name: string,
+    indent: strand,
+    name: strand,
     box: raw.ptr(uint),
-    place: string
+    place: strand
 ): never {
     test_ended(run, indent, false, name)
 

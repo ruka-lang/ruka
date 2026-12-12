@@ -1,0 +1,253 @@
+/*!
+ * Language tests for assignment, which always copies: what holds an array that
+ * grows, a string, a map or a set is a value of its own once it is assigned, and
+ * a view that is kept sees the items as they were when it was taken.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const std = $import("std")
+
+const holder = record {
+    items: []int
+}
+
+const shelf = record {
+    rows: [][]int
+}
+
+/** The items a holder holds, as a copy of its own. */
+const items_of = (given: holder): []int {
+    given.items
+}
+
+/** The first two items of a view, as a view of them. */
+const first_two = (items: [&]int): [&]int {
+    items[0..2]
+}
+
+/** Adds an item to the end of an array through a var parameter, which shares it. */
+const add = (var items: []int, item: int) {
+    items.push(item)
+}
+
+const table: []int = {1, 2}
+
+test "a copy of an array changes on its own, whichever of the two is written" {
+    var numbers = {1, 2}
+    var copied = numbers
+
+    numbers[0] = 9
+    copied.push(3)
+
+    std.check.equal(numbers, {9, 2})?
+    std.check.equal(copied, {1, 2, 3})?
+}
+
+test "a let keeps the array as it was when it was assigned" {
+    var numbers = {1, 2}
+    let kept = numbers
+
+    numbers.push(3)
+    numbers[0] = 7
+
+    std.check.equal(kept, {1, 2})?
+    std.check.equal(numbers, {7, 2, 3})?
+}
+
+test "a record that holds an array is copied with the array" {
+    var first = holder {items = {1}}
+    var second = first
+
+    second.items.push(2)
+
+    std.check.equal(first.items, {1})?
+    std.check.equal(second.items, {1, 2})?
+}
+
+test "an array of arrays is copied all the way down" {
+    var outer: [][]int = {{1}, {2}}
+    var copied = outer
+
+    copied[0].push(5)
+    outer[1][0] = 8
+
+    std.check.equal(outer, {{1}, {8}})?
+    std.check.equal(copied, {{1, 5}, {2}})?
+
+    var held = shelf {rows = {{1, 2}}}
+    var other = held
+
+    other.rows[0][1] = 6
+
+    std.check.equal(held.rows, {{1, 2}})?
+    std.check.equal(other.rows, {{1, 6}})?
+}
+
+test "what a function gives back from a field is a copy" {
+    var given = holder {items = {1, 2}}
+    var taken = items_of(given)
+
+    taken.push(3)
+    given.items.push(4)
+
+    std.check.equal(given.items, {1, 2, 4})?
+    std.check.equal(taken, {1, 2, 3})?
+}
+
+test "a var parameter changes the caller's array" {
+    var numbers = {1}
+
+    add(var numbers, 2)
+
+    std.check.equal(numbers, {1, 2})?
+}
+
+test "a map assigned is a map of its own" {
+    var first = std.map(string, int).empty()
+
+    first.set("a", 1)
+
+    var second = first
+
+    second.set("b", 2)
+
+    std.check.equal(first.has("b"), false)?
+    std.check.equal(second.has("a"), true)?
+}
+
+test "an array that is the program's data is copied out of it when it is changed" {
+    var numbers = table
+
+    numbers.push(3)
+    numbers[0] = 5
+
+    std.check.equal(numbers, {5, 2, 3})?
+    std.check.equal(table, {1, 2})?
+}
+
+test "a view that is kept sees the items as they were when it was taken" {
+    var numbers = {1, 2, 3}
+    let kept = numbers[0..2]
+    let given = first_two(numbers[1..3])
+
+    numbers[0] = 9
+    numbers[1] = 8
+
+    std.check.equal(kept, {1, 2})?
+    std.check.equal(given, {2, 3})?
+    std.check.equal(numbers, {9, 8, 3})?
+}
+
+test "a view of a fixed array follows it" {
+    var numbers: [3]int = {1, 2, 3}
+    let kept = numbers[0..2]
+
+    numbers[0] = 9
+
+    std.check.equal(kept, {9, 2})?
+}
+
+test "a function that captured a let keeps what it was" {
+    var numbers = {1, 2}
+    let kept = numbers
+    let count = (): int { kept.len() }
+
+    numbers.push(3)
+
+    std.check.equal(count(), 2)?
+}
+
+test "an item taken out of an array is a copy of its own" {
+    var rows: [][]int = {{1}}
+    var row = rows[0]
+
+    row.push(2)
+
+    std.check.equal(rows, {{1}})?
+    std.check.equal(row, {1, 2})?
+}
+
+/** A holder of two items, made by a call that is counted. */
+const counted_holder = (var calls: int): holder {
+    calls = calls + 1
+
+    {items = {1, 2}}
+}
+
+test "a for loop through a field of what a call gives makes the call once" {
+    var calls = 0
+    var total = 0
+
+    for (item in counted_holder(var calls).items) {
+        total = total + item
+    }
+
+    std.check.equal(calls, 1)?
+    std.check.equal(total, 3)?
+}
+
+test "a local kept in a loop is copied from what it was, for each pass after" {
+    var held: holder = {items = {}}
+    var made: []int = {}
+
+    for (round in 0..2) {
+        made.push(round)
+
+        if (round == 0) {
+            held.items = made
+        }
+    }
+
+    std.check.equal(held.items, {0})?
+    std.check.equal(made, {0, 1})?
+}
+
+/** Keeps the items in a holder, then adds to them in a defer, which runs after. */
+const keep_then_add = (var held: holder) {
+    var made: []int = {1}
+
+    defer made.push(2)
+
+    held.items = made
+}
+
+test "a local kept before a defer that changes it keeps what it was" {
+    var held: holder = {items = {}}
+
+    keep_then_add(var held)
+
+    std.check.equal(held.items, {1})?
+}
+
+/** Gives a local back, which a defer then adds to. */
+const given_then_added = (): []int {
+    var made: []int = {1}
+
+    defer made.push(2)
+
+    made
+}
+
+test "a local given back before a defer changes it is given as it was" {
+    std.check.equal(given_then_added(), {1})?
+}
+
+/** Takes the items out of one holder by a pattern, and keeps them in another. */
+const moved_by_pattern = (given: holder, var held: holder) {
+    let {items} = given
+
+    held.items = items
+}
+
+test "an array taken out of a record by a pattern and kept is its own" {
+    var first: holder = {items = {1}}
+    var second: holder = {items = {}}
+
+    moved_by_pattern(first, var second)
+    second.items.push(2)
+
+    std.check.equal(first.items, {1})?
+    std.check.equal(second.items, {1, 2})?
+}

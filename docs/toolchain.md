@@ -295,12 +295,12 @@ const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 | Written | Gives |
 | --- | --- |
 | `raw.items(buffer)` | a `raw.ptr(t)` to the first item of a fixed array, a dynamic array or a view |
-| `raw.bytes(text)` | a `raw.ptr(u8)` to the first byte of a string |
+| `raw.bytes(text)` | a `raw.ptr(u8)` to the first byte of a string or a strand |
 | `raw.address_of(var status)` | a pointer to a variable |
-| `raw.text(bytes, length)` | a `string` over `length` bytes that start at a `raw.ptr(u8)`; the inverse of `raw.bytes` |
+| `raw.text(bytes, length)` | a `strand` over `length` bytes that start at a `raw.ptr(u8)`; the inverse of `raw.bytes` |
 | `raw.view(items, count)` | a `[&]t` over `count` items that start at a `raw.ptr(t)`; the inverse of `raw.items` |
 
-`raw.text` and `raw.view` copy nothing and check nothing: the string or view is the pointer and the length they are given, and the bytes must stay as they are for as long as it is used.
+`raw.text` and `raw.view` copy nothing and check nothing: the strand or view is the pointer and the length they are given, and the bytes must stay as they are for as long as it is used. Where the text is kept, `.to_string()` copies it into a string of its own.
 
 ```ruka
 const read_some = (file: i32, var buffer: [4096]u8): !uint {

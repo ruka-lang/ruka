@@ -24,6 +24,11 @@ const array_header = (var items: []int): uint {
     header_at(raw.address_of(var items).cast(raw.ptr(uint)).value)
 }
 
+/** The header word of the block a string points at, which is laid out as an array's. */
+const string_header = (var text: string): uint {
+    header_at(raw.address_of(var text).cast(raw.ptr(uint)).value)
+}
+
 /** The shape of a block of `words` words, with pointers in the words `pointers` has bits for. */
 const shape = (words: uint, pointers: uint): uint {
     holds_pointers | (words << 2) | (pointers << 8)
@@ -35,17 +40,18 @@ test "an array's block and its items each start with a header that says where th
 
     std.check.equal(array_header(var numbers), shape(3, 1))?
     std.check.equal(header_at(raw.items(numbers).address()), 0)?
-    std.check.equal(header_at(raw.items(names).address()), shape(2, 1))?
+    std.check.equal(header_at(raw.items(names).address()), shape(1, 1))?
 }
 
 test "a string that was made, a reference and a closure's captures each start with a header" {
     let count = 4
-    let joined = "{count} items"
+    var joined = "{count} items"
     var held = $ref("shared")
     var action = (n: int): int { n + count }
 
+    std.check.equal(string_header(var joined), shape(3, 1))?
     std.check.equal(header_at(raw.bytes(joined).address()), 0)?
-    std.check.equal(header_at(raw.address_of(var held).cast(raw.ptr(uint)).value), shape(2, 1))?
+    std.check.equal(header_at(raw.address_of(var held).cast(raw.ptr(uint)).value), shape(1, 1))?
     std.check.equal(header_at(raw.address_of(var action).cast(raw.ptr(uint)).offset(1).value), shape(1, 1))?
     std.check.equal(action(1), 5)?
 }

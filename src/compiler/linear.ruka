@@ -155,6 +155,15 @@ const instruction = variant {
         target: temporary,
         source: operand
     },
+    /**
+     * Whether the block a handle points at is marked shared: bit 0 of the header
+     * word in front of it. An array that grows is copied before it is written when
+     * it is.
+     */
+    shared: record {
+        target: temporary,
+        source: operand
+    },
     /** Panics unless `index` is at least zero and less than `length`. */
     check_index: record {
         index: operand,
@@ -405,7 +414,7 @@ const mode_word = (mode: overflow): string {
 
 /** The name of the field at `place` among the fields of the record `owner`. */
 const field_name (self: program) = (owner: type_id, place: u32): string {
-    self.types.names.text(self.types.fields_of(owner)[place].name)
+    self.types.tables.names.text(self.types.fields_of(owner)[place].name)
 }
 
 /** Text as it is printed between quotes: a quote, a backslash and a line end are escaped. */
@@ -435,7 +444,7 @@ const tag_name (self: program) = (owner: type_id, place: u32): string {
     match (self.types.kind_of(owner)) {
         option(inner) => if (place == 0) "none" else "some",
         result(parts) => if (place == 0) "ok" else "err",
-        else => self.types.names.text(self.types.tags_of(owner)[place].name)
+        else => self.types.tables.names.text(self.types.tags_of(owner)[place].name)
     }
 }
 
@@ -475,6 +484,7 @@ const print_instruction (self: program) = (one: instruction): string {
         text(parts) => "t{parts.target} = string \"{escaped(parts.value)}\"",
         constant_data(parts) => "t{parts.target} = data {parts.data}",
         length(parts) => "t{parts.target} = length {print_operand(parts.source)}",
+        shared(parts) => "t{parts.target} = shared {print_operand(parts.source)}",
         check_index(parts) =>
             "check_index {print_operand(parts.index)}, {print_operand(parts.length)}",
         check_range(parts) =>

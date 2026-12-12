@@ -80,7 +80,9 @@ const loop_target = record {
     continue_to: block_id,
     break_to: block_id,
     /** How much was put off when the loop began: leaving it runs what came after. */
-    deferred: int
+    deferred: int,
+    /** Where the loop is written, so a local declared before it is told apart. */
+    start: u32
 }
 
 /** What a `defer` or an `errdefer` put off, which runs when its block is left. */
@@ -95,8 +97,8 @@ const deferral = record {
 /** Everything lowering changes as it goes. */
 const lowerer = record {
     files: [&]check.t,
-    declarations: []check.declaration,
-    members: []check.member,
+    /** The tables of every file, which the checker shares. */
+    program: &check.program_tables,
     /** The member each declaration with a receiver declares, as a place in `members`. */
     member_of: []?u32,
     /**
@@ -109,8 +111,6 @@ const lowerer = record {
      * it is kept in a heap block because it holds the type it is part of.
      */
     owners_box: std.map(type_id, bool),
-    /** What the functions written inside others carry with them, in every file. */
-    captures: []check.capture,
     /** Whether a function written inside the declaration's own names it. */
     is_captured: []bool,
     /** The variable of the program each declaration is, when it is a variable of a file. */
@@ -130,18 +130,9 @@ const lowerer = record {
     /** The temporary that holds each parameter and local, at its declaration's place. */
     temporary_of: []?temporary,
     errors: []failure,
-    /** The file being lowered, and its tables. */
+    /** The file being lowered, and its tables, which the checker shares. */
     file: u32,
-    tree: tree.t,
-    node_types: []type_id,
-    found_types: []type_id,
-    references: []?declaration_id,
-    /** What each `const if` and `const for` of the file being lowered was worked out to. */
-    chosen: std.map(node_id, []node_id) = std.map(node_id, []node_id).empty(),
-    /** The name each `$field` of the file being lowered reads. */
-    named_fields: std.map(node_id, string) = std.map(node_id, string).empty(),
-    /** What each `$read_file`, `$list_dir` and `$embed` of the file being lowered gave. */
-    worked_out: std.map(node_id, evaluate.value) = std.map(node_id, evaluate.value).empty(),
+    unit: &check.unit,
     /** The function being built. */
     temporaries: []type_id,
     blocks: []linear.block,
@@ -159,8 +150,6 @@ const lowerer = record {
     caller_holder: ?temporary = none,
     caller_is_address: bool = false,
     caller_written: node_id = 0,
-    /** The functions whose bodies use `$caller()`, by the node of each, in every file. */
-    caller_users: std.set(check.node_place),
     self_is_address: bool,
     /** The layouts of the types, for what is passed by its address. */
     layouts: layout.t,
@@ -204,8 +193,16 @@ const lowerer = record {
      * type or a value that holds one, which the program itself never does.
      */
     is_for_runs: bool = false,
+
     /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
     runtime_functions: std.map(string, function_id),
+    /** The data block of each string written out, by its text. */
+    literals: std.map(string, u32) = std.map(string, u32).empty(),
+    /**
+     * Which view parameters each function keeps, by its declaration: bit `n` for
+     * the parameter at place `n`.
+     */
+    kept_parameters: std.map(declaration_id, u64) = std.map(declaration_id, u64).empty(),
     /** The values worked out while the program was built that its functions read. */
     data: []linear.data_block = {},
     /** The block of data each constant's value is, at the constant's own place, once it has one. */
@@ -239,13 +236,13 @@ const program = (checked: [&]check.t): t {
     for (file in 0..checked.len()) {
         state.enter($cast(file))
 
-        let top = match (state.tree.nodes[state.tree.root]) {
-            file(found) => state.tree.children(found),
+        let top = match (state.unit.tree.nodes[state.unit.tree.root]) {
+            file(found) => state.unit.tree.children(found),
             else => continue
         }
 
         for (id in top) {
-            match (state.tree.nodes[id]) {
+            match (state.unit.tree.nodes[id]) {
                 test_block(parts) => state.lower_test_block(parts.description, parts.body),
                 else => {}
             }
@@ -275,7 +272,7 @@ const program = (checked: [&]check.t): t {
  * file its number, before any function is lowered, so that each can call any.
  */
 const place_from (var self: lowerer) = (start: int) {
-    for (id in start..self.declarations.len()) {
+    for (id in start..self.program.declarations.len()) {
         // A variable of a file is held by its address, as a `var` parameter is.
         if (self.is_variable($cast(id))) {
             self.variable_of[id] = some($cast(self.variables.len()))
@@ -284,7 +281,7 @@ const place_from (var self: lowerer) = (start: int) {
 
             self.variables.push({
                 name = self.name_of($cast(id)),
-                held_as = self.declarations[id].declared_type
+                held_as = self.program.declarations[id].declared_type
             })
         }
 
@@ -299,7 +296,7 @@ const place_from (var self: lowerer) = (start: int) {
         }
 
         self.owner_of[place] = some($cast(id))
-        self.homes.push(self.declarations[id].file)
+        self.homes.push(self.program.declarations[id].file)
 
         let name = self.name_of($cast(id))
 
@@ -307,9 +304,9 @@ const place_from (var self: lowerer) = (start: int) {
             if (not self.runtime_functions.has(name)) self.runtime_functions.set(name, $cast(place))
         }
 
-        let home = self.files[self.declarations[id].file]
+        let home = self.files[self.program.declarations[id].file]
 
-        self.starts.push(home.tree.spans[self.declarations[id].node].start)
+        self.starts.push(home.unit.tree.spans[self.program.declarations[id].node].start)
 
         self.functions.push({
             name,
@@ -335,16 +332,13 @@ const runtime_function (self: lowerer) = (name: string): ?function_id {
  */
 const catch_up (var self: lowerer) = (checked: [&]check.t) {
     // The tables are the checker's own, which goes on filling them.
-    var first = checked[0]
+    let first = checked[0]
 
     self.files = checked
-    self.declarations = first.declarations
-    self.members = first.members
-    self.captures = first.captures
-    self.caller_users = first.caller_users
+    self.program = first.program
     self.store = first.types
 
-    while (self.function_of.len() < self.declarations.len()) {
+    while (self.function_of.len() < self.program.declarations.len()) {
         self.variable_of.push(none)
         self.function_of.push(none)
         self.temporary_of.push(none)
@@ -353,18 +347,18 @@ const catch_up (var self: lowerer) = (checked: [&]check.t) {
         self.is_captured.push(false)
     }
 
-    for (place in self.members_seen..self.members.len()) {
-        self.member_of[self.members[place].declaration] = some($cast(place))
+    for (place in self.members_seen..self.program.members.len()) {
+        self.member_of[self.program.members[place].declaration] = some($cast(place))
     }
 
-    for (place in self.captures_seen..self.captures.len()) {
-        self.is_captured[self.captures[place].declared] = true
+    for (place in self.captures_seen..self.program.captures.len()) {
+        self.is_captured[self.program.captures[place].declared] = true
     }
 
-    self.members_seen = self.members.len()
-    self.captures_seen = self.captures.len()
+    self.members_seen = self.program.members.len()
+    self.captures_seen = self.program.captures.len()
     self.place_from(self.placed_up_to)
-    self.placed_up_to = self.declarations.len()
+    self.placed_up_to = self.program.declarations.len()
 }
 
 /**
@@ -377,10 +371,14 @@ const catch_up (var self: lowerer) = (checked: [&]check.t) {
  * all known: reaching one is reported as something not handled.
  */
 const for_constant (var self: lowerer) = (checked: [&]check.t, constant: declaration_id): t {
-    let declared = self.declarations[constant]
-    let home = self.files[declared.file].tree
+    // The declarations are a copy of the checker's, as they were when last caught up.
+    self.is_for_runs = true
+    self.catch_up(checked)
 
-    let value = match (home.nodes[declared.node]) {
+    let declared = self.program.declarations[constant]
+    let home = self.files[declared.file].unit
+
+    let value = match (home.tree.nodes[declared.node]) {
         declaration(written) => written.value,
         else => return self.finished_since(self.errors.len())
     }
@@ -411,7 +409,7 @@ const for_expression (var self: lowerer) = (
     self.begin(result)
     self.leave(instruction.give(self.typed(self.lower(value), result)))
     self.homes.push(file)
-    self.starts.push(self.tree.spans[value].start)
+    self.starts.push(self.unit.tree.spans[value].start)
 
     self.functions.push({
         name,
@@ -454,7 +452,7 @@ const for_expression (var self: lowerer) = (
             }
 
             // One the checker has not finished is tried again by a later run.
-            if (self.declarations[owner].state != check.progress.done) {
+            if (self.program.declarations[owner].state != check.progress.done) {
                 self.cannot_run(callee)
 
                 continue
@@ -552,7 +550,7 @@ const set_variables_name = "runtime.set_variables"
 
 /** Whether a declaration is a variable of a file: a `var` at the top of one. */
 const is_variable (self: lowerer) = (id: declaration_id): bool {
-    let declared = self.declarations[id]
+    let declared = self.program.declarations[id]
 
     declared.is_file_level and declared.is_mutable and declared.whole == none
 }
@@ -564,7 +562,7 @@ const is_variable (self: lowerer) = (id: declaration_id): bool {
  */
 const holder_of (var self: lowerer) = (found: declaration_id): ?temporary {
     let variable = self.variable_of[found] or return self.temporary_of[found]
-    let held_as = self.declarations[found].declared_type
+    let held_as = self.program.declarations[found].declared_type
     let target = self.new_temporary(self.store.add(type_kind.pointer(held_as)))
 
     self.add(instruction.variable_address({target, variable}))
@@ -584,11 +582,11 @@ const add_variable_setter (var self: lowerer) = () {
     self.begin(types.void_type)
 
     for (found in self.variable_owners) {
-        let declared = self.declarations[found]
+        let declared = self.program.declarations[found]
 
         self.enter(declared.file)
 
-        let value = match (self.tree.nodes[declared.node]) {
+        let value = match (self.unit.tree.nodes[declared.node]) {
             declaration(written) => written.value,
             else => continue
         }
@@ -604,7 +602,7 @@ const add_variable_setter (var self: lowerer) = () {
             none => {
                 let written = self.lower(value)
 
-                self.fit(value, written, self.node_types[value], declared.declared_type)
+                self.fit(value, written, self.unit.node_types[value], declared.declared_type)
             }
         }
 
@@ -731,7 +729,7 @@ const new_lowerer = (checked: [&]check.t): lowerer {
     var is_captured: []bool = {}
     var variable_of: []?u32 = {}
 
-    for (0..first.declarations.len()) {
+    for (0..first.program.declarations.len()) {
         variable_of.push(none)
         function_of.push(none)
         temporary_of.push(none)
@@ -740,23 +738,20 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         is_captured.push(false)
     }
 
-    for (found in first.captures) {
+    for (found in first.program.captures) {
         is_captured[found.declared] = true
     }
 
-    for (place in 0..first.members.len()) {
-        member_of[first.members[place].declaration] = some($cast(place))
+    for (place in 0..first.program.members.len()) {
+        member_of[first.program.members[place].declaration] = some($cast(place))
     }
 
     {
         files = checked,
-        declarations = first.declarations,
-        members = first.members,
+        program = first.program,
         member_of,
         by_address,
         owners_box = std.map(type_id, bool).empty(),
-        captures = first.captures,
-        caller_users = first.caller_users,
         is_captured,
         variable_of,
         variables = {},
@@ -771,13 +766,7 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         temporary_of,
         errors = {},
         file = 0,
-        tree = first.tree,
-        node_types = first.node_types,
-        found_types = first.found_types,
-        references = first.references,
-        chosen = first.chosen,
-        named_fields = first.named_fields,
-        worked_out = first.worked_out,
+        unit = first.unit,
         temporaries = {},
         blocks = {},
         self_holder = none,
@@ -791,28 +780,22 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         deferred = {},
         body = none,
         runtime_functions = std.map(string, function_id).empty(),
-        members_seen = first.members.len(),
-        captures_seen = first.captures.len()
+        members_seen = first.program.members.len(),
+        captures_seen = first.program.captures.len()
     }
 }
 
 /** Makes `id` the file being lowered. */
 const enter (var self: lowerer) = (id: u32) {
-    var found = self.files[id]
+    let found = self.files[id]
 
     self.file = id
-    self.tree = found.tree
-    self.node_types = found.node_types
-    self.found_types = found.found_types
-    self.references = found.references
-    self.chosen = found.chosen
-    self.named_fields = found.named_fields
-    self.worked_out = found.worked_out
+    self.unit = found.unit
 }
 
 /** Whether a declaration is one at the top of a file whose value is a function. */
 const is_function (self: lowerer) = (id: declaration_id): bool {
-    let declared = self.declarations[id]
+    let declared = self.program.declarations[id]
 
     // A function with a `const` parameter is lowered as each of its instances, but
     // for one that builds a type, which is used up when the program is built.
@@ -824,14 +807,14 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     if (not self.is_for_runs and declared.runs_when_built) return false
     if (declared.whole != none) return false
 
-    let home = self.files[declared.file].tree
+    let home = self.files[declared.file].unit
 
-    let written = match (home.nodes[declared.node]) {
+    let written = match (home.tree.nodes[declared.node]) {
         declaration(found) => found,
         else => return false
     }
 
-    match (home.nodes[written.value]) {
+    match (home.tree.nodes[written.value]) {
         function_literal(found) => true,
         else => false
     }
@@ -842,26 +825,26 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
  * top of a file whose value is `raw.extern(name)` or `raw.extern_varying(name, fixed)`.
  */
 const outside_of (self: lowerer) = (id: declaration_id): ?load.outside_function {
-    let declared = self.declarations[id]
+    let declared = self.program.declarations[id]
 
     if (not declared.is_file_level or declared.whole != none) return none
 
     let home = self.files[declared.file]
 
-    let written = match (home.tree.nodes[declared.node]) {
+    let written = match (home.unit.tree.nodes[declared.node]) {
         declaration(found) => found,
         else => return none
     }
 
-    let called = match (home.tree.nodes[written.value]) {
+    let called = match (home.unit.tree.nodes[written.value]) {
         call(found) => found,
         else => return none
     }
 
-    match (self.store.kind_of(home.node_types[called.callee])) {
+    match (self.store.kind_of(home.unit.node_types[called.callee])) {
         raw_member(which) => match (which) {
-            types.raw_member.outside => load.outside_of(home.tree, called.arguments, false),
-            types.raw_member.outside_varying => load.outside_of(home.tree, called.arguments, true),
+            types.raw_member.outside => load.outside_of(home.unit.tree, called.arguments, false),
+            types.raw_member.outside_varying => load.outside_of(home.unit.tree, called.arguments, true),
             else => none
         },
         else => none
@@ -873,20 +856,20 @@ const outside_of (self: lowerer) = (id: declaration_id): ?load.outside_function 
  * function of the runtime has `runtime.`, which is how Emit finds it.
  */
 const name_of (self: lowerer) = (id: declaration_id): string {
-    let name = self.store.names.text(self.declarations[id].name)
-    let path = self.files[self.declarations[id].file].path
+    let name = self.store.tables.names.text(self.program.declarations[id].name)
+    let path = self.files[self.program.declarations[id].file].path
 
     let home = if (path.len() > 8 and path[0..8] == "runtime:") "runtime." else ""
 
     match (self.member_of[id]) {
-        some(place) => home + self.store.print(self.members[place].owner) + "." + name,
+        some(place) => home + self.store.print(self.program.members[place].owner) + "." + name,
         none => home + name
     }
 }
 
 /** Reports something lowering does not handle yet, and gives no value. */
 const not_handled (var self: lowerer) = (id: node_id): operand {
-    let place = self.tree.spans[id]
+    let place = self.unit.tree.spans[id]
 
     self.errors.push({
         file = self.file,
@@ -903,7 +886,7 @@ const not_handled (var self: lowerer) = (id: node_id): operand {
 
 /** Reports a mistake at a node. */
 const report (var self: lowerer) = (id: node_id, message: string): operand {
-    let place = self.tree.spans[id]
+    let place = self.unit.tree.spans[id]
 
     self.errors.push({
         file = self.file,
@@ -915,7 +898,7 @@ const report (var self: lowerer) = (id: node_id, message: string): operand {
 
 /** Reports a value that exists only while the program is built, where the program would hold it. */
 const compile_time_only (var self: lowerer) = (id: node_id, found: type_id): operand {
-    let place = self.tree.spans[id]
+    let place = self.unit.tree.spans[id]
     let described = match (self.store.kind_of(found)) {
         meta(inner) => "a type",
         type_kind.type_value => "a type",
@@ -1024,7 +1007,7 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
     var trailing: ?node_id = none
 
     // A call written where a type goes has no function after it.
-    match (self.tree.nodes[id]) {
+    match (self.unit.tree.nodes[id]) {
         call(found) => {
             callee = found.callee
             arguments = found.arguments
@@ -1038,24 +1021,24 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
     }
 
     let skipped = self.compile_time_places(callee, arguments)
-    let written = self.tree.children(arguments)
+    let written = self.unit.tree.children(arguments)
 
     for (place in 0..written.len()) {
         let one = written[place]
 
         if (place < skipped.len() and skipped[place]) continue
 
-        match (self.tree.nodes[one]) {
+        match (self.unit.tree.nodes[one]) {
             argument(written) => {
                 // An argument passed to be changed is passed as its address. `move`
                 // is not handled yet.
                 let is_changed = match (written.mode) {
-                    some(word) => self.tree.token_text(word) == "var",
+                    some(word) => self.unit.tree.token_text(word) == "var",
                     none => false
                 }
 
                 if (is_changed) {
-                    given.push(self.lower_address(written.value))
+                    given.push(self.changed_argument(written.value))
                 } else if (written.mode != none) {
                     self.not_handled(one)
                 } else {
@@ -1078,25 +1061,25 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
 const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_range): []bool {
     let none_skipped: []bool = {}
 
-    let found = match (self.references[callee]) {
+    let found = match (self.unit.references[callee]) {
         some(declared) => declared,
         none => return none_skipped
     }
 
-    let generic = match (self.declarations[found].generic_of) {
+    let generic = match (self.program.declarations[found].generic_of) {
         some(declared) => declared,
         none => return none_skipped
     }
 
-    let declared = self.declarations[generic]
-    let home = self.files[declared.file].tree
+    let declared = self.program.declarations[generic]
+    let home = self.files[declared.file].unit
 
-    let literal = match (home.nodes[declared.node]) {
+    let literal = match (home.tree.nodes[declared.node]) {
         declaration(written) => written.value,
         else => return none_skipped
     }
 
-    let flags = check.const_parameters(home, literal)
+    let flags = check.const_parameters(home.tree, literal)
 
     if (flags.len() != arguments.length) return none_skipped
 
@@ -1108,17 +1091,17 @@ const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_ra
  * `target` names a constant that holds a record.
  */
 const known_part (var self: lowerer) = (target: node_id, text: strand): ?evaluate.value {
-    let found = match (self.tree.nodes[target]) {
-        name(literal) => self.references[target]?,
+    let found = match (self.unit.tree.nodes[target]) {
+        name(literal) => self.unit.references[target]?,
         else => return none
     }
 
     // A local or a parameter is held as the program runs, whatever it was given.
     if (self.temporary_of[found] != none or self.variable_of[found] != none) return none
 
-    let whole = self.declarations[found].value?
+    let whole = self.program.declarations[found].value?
     let fields = self.store.fields_of(whole.held_as)
-    let wanted = self.store.names.intern(text)
+    let wanted = self.store.tables.names.intern(text)
 
     let decoded = match (evaluate.decode(self.store, whole)?) {
         parts(each) => each,
@@ -1183,15 +1166,15 @@ const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text
  * of, or a value a type declares.
  */
 const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    let name = self.named_fields.get(id) or return self.not_handled(id)
-    let given = self.tree.children(arguments)
+    let name = self.unit.named_fields.get(id) or return self.not_handled(id)
+    let given = self.unit.tree.children(arguments)
 
-    let target = match (self.tree.nodes[given[0]]) {
+    let target = match (self.unit.tree.nodes[given[0]]) {
         argument(parts) => parts.value,
         else => given[0]
     }
 
-    let owner = self.node_types[target]
+    let owner = self.unit.node_types[target]
 
     match (self.store.kind_of(owner)) {
         meta(inner) => return self.lower_type_member(id, inner, name),
@@ -1200,7 +1183,7 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
         else => return self.not_handled(id)
     }
 
-    let wanted = self.store.names.intern(name)
+    let wanted = self.store.tables.names.intern(name)
     let fields = self.store.fields_of(owner)
     var place: ?u32 = none
 
@@ -1211,7 +1194,7 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
     }
 
     let found_place = place or return self.not_handled(id)
-    let made = self.new_temporary(self.found_types[id])
+    let made = self.new_temporary(self.unit.found_types[id])
 
     self.read_field(made, self.lower(target), owner, found_place)
 
@@ -1220,7 +1203,7 @@ const lower_named_field (var self: lowerer) = (id: node_id, arguments: node_rang
 
 /** Lowers the reading the checker took of an expression that parses two ways. */
 const lower_chosen_reading (var self: lowerer) = (id: node_id): operand {
-    let branches = self.chosen.get(id) or return self.not_handled(id)
+    let branches = self.unit.chosen.get(id) or return self.not_handled(id)
 
     self.lower(branches[0])
 }
@@ -1230,9 +1213,9 @@ const lower_chosen_reading (var self: lowerer) = (id: node_id): operand {
  * `const for` as the copy of its body for each item, one after another.
  */
 const lower_compile_time (var self: lowerer) = (id: node_id, inner: node_id): operand {
-    let taken = self.chosen.get(id) or return self.not_handled(id)
+    let taken = self.unit.chosen.get(id) or return self.not_handled(id)
 
-    match (self.tree.nodes[inner]) {
+    match (self.unit.tree.nodes[inner]) {
         if_expression(parts) => {
             if (taken.len() == 0) return operand.nothing
 
@@ -1296,11 +1279,92 @@ const call_runtime (var self: lowerer) = (
 
 /** Text that was written, as a value. */
 const text_value (var self: lowerer) = (value: string): operand {
-    let target = self.new_temporary(types.string_type)
+    let target = self.new_temporary(types.strand_type)
 
     self.add(instruction.text({target, value}))
 
     operand.held(target)
+}
+
+/**
+ * A string written out, as the program's data: a block laid out as an array that
+ * grows, with the shared mark set, so the first write to it copies it. The same
+ * text written twice is one block.
+ */
+const string_literal (var self: lowerer) = (value: string): operand {
+    let number = match (self.literals.get(value)) {
+        some(found) => found,
+        none => {
+            let known = evaluate.encode(self.store, types.string_type, evaluate.known.text(value))
+            let made: u32 = $cast(self.data.len())
+
+            self.data.push({bytes = known.bytes, pointers = known.pointers})
+            self.literals.set(value, made)
+
+            made
+        }
+    }
+
+    let target = self.new_temporary(types.string_type)
+
+    self.add(instruction.constant_data({target, data = number}))
+
+    operand.held(target)
+}
+
+/** A text as a strand: a string is seen as a view of its bytes, and a strand is one already. */
+const as_strand (var self: lowerer) = (value: operand, own: type_id): operand {
+    if (own != types.string_type) return value
+
+    match (value) {
+        held(found) => {
+            if (self.temporaries[found] == types.strand_type) return value
+        },
+        else => {}
+    }
+
+    self.call_runtime("view", {self.typed(value, own)}, types.strand_type)
+}
+
+/** Lowers a text where a strand is wanted: a string written out is a strand of its bytes. */
+const lower_strand (var self: lowerer) = (id: node_id): operand {
+    let own = self.unit.found_types[id]
+
+    match (self.unit.tree.nodes[id]) {
+        string_literal(parts) => {
+            if (self.is_plain_text(parts)) {
+                return self.text_value(self.plain_text(parts))
+            }
+        },
+        else => {}
+    }
+
+    self.as_strand(self.lower(id), own)
+}
+
+/** Whether a string is written without braces. */
+const is_plain_text (self: lowerer) = (parts: node_range): bool {
+    let all = self.unit.tree.children(parts)
+
+    if (all.len() == 0) return true
+    if (all.len() > 1) return false
+
+    match (self.unit.tree.nodes[all[0]]) {
+        string_text(literal) => true,
+        else => false
+    }
+}
+
+/** The text of a string written without braces. */
+const plain_text (self: lowerer) = (parts: node_range): string {
+    let all = self.unit.tree.children(parts)
+
+    if (all.len() == 0) return ""
+
+    match (self.unit.tree.nodes[all[0]]) {
+        string_text(literal) => tree.unescape(self.unit.tree.token_text(literal), true),
+        else => ""
+    }
 }
 
 /** How many items an array holds, or how many bytes a string does. */
@@ -1342,7 +1406,7 @@ const is_scalar (self: lowerer) = (found: type_id): bool {
 
 /** Whether what is written at a node is a shared reference, a handle to a value. */
 const is_reference (self: lowerer) = (id: node_id): bool {
-    match (self.store.kind_of(self.node_types[id])) {
+    match (self.store.kind_of(self.unit.node_types[id])) {
         reference(held) => true,
         else => false
     }
@@ -1363,14 +1427,14 @@ const behind (self: lowerer) = (found: type_id): type_id {
  */
 const receiver_value (var self: lowerer) = (target: node_id, changes_self: bool): operand {
     if (not self.is_reference(target)) {
-        return if (changes_self) self.lower_address(target) else self.argument_value(target)
+        return if (changes_self) self.write_address(target) else self.argument_value(target)
     }
 
     let handle = self.lower(target)
 
     if (changes_self) return handle
 
-    let read = self.new_temporary(self.behind(self.node_types[target]))
+    let read = self.new_temporary(self.behind(self.unit.node_types[target]))
 
     self.add(instruction.load({target = read, source = handle}))
 
@@ -1382,20 +1446,20 @@ const receiver_value (var self: lowerer) = (target: node_id, changes_self: bool)
  * address of the block.
  */
 const lower_reference (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    let own = self.found_types[id]
+    let own = self.unit.found_types[id]
     let held_type = self.behind(own)
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() == 0) return self.not_handled(id)
 
     let last = given[given.len() - 1]
 
-    let value = match (self.tree.nodes[last]) {
+    let value = match (self.unit.tree.nodes[last]) {
         argument(parts) => parts.value,
         else => last
     }
 
-    let lowered = self.typed(self.lower(value), held_type)
+    let lowered = self.typed(self.lower_kept(value), held_type)
     let handle = self.allocate_for(held_type, own)
 
     self.add(instruction.store({address = handle, value = lowered}))
@@ -1454,8 +1518,17 @@ const fit (var self: lowerer) = (
 ): operand {
     if (own == wanted or own == types.unknown_type or own == types.never_type) return value
 
-    // A string and a strand are laid out alike, so one goes where the other is wanted as it is.
-    if (self.store.is_text(own) and self.store.is_text(wanted)) return value
+    // A string goes where a strand is wanted as a view of its bytes. The checker
+    // refuses a strand where a string is wanted, but a run while the program is
+    // built may reach code it refused, so the strand is copied, and every value
+    // is still of the size its type has.
+    if (self.store.is_text(own) and self.store.is_text(wanted)) {
+        if (wanted == types.string_type and own == types.strand_type) {
+            return self.call_runtime("string_of", {self.typed(value, own)}, types.string_type)
+        }
+
+        return self.as_strand(value, own)
+    }
 
     // A plain value given where an option or a result of it is wanted is held
     // under `some`, `ok` or `err`: the checker let it through because its type is
@@ -1585,12 +1658,12 @@ const begin (var self: lowerer) = (result: type_id) {
 const lower_test_block (var self: lowerer) = (description: node_id, body: node_id) {
     var name = ""
 
-    match (self.tree.nodes[description]) {
+    match (self.unit.tree.nodes[description]) {
         string_literal(parts) => {
-            for (part in self.tree.children(parts)) {
-                match (self.tree.nodes[part]) {
+            for (part in self.unit.tree.children(parts)) {
+                match (self.unit.tree.nodes[part]) {
                     string_text(literal) => {
-                        name = name + tree.unescape(self.tree.token_text(literal), true)
+                        name = name + tree.unescape(self.unit.tree.token_text(literal), true)
                     },
                     else => {}
                 }
@@ -1599,7 +1672,7 @@ const lower_test_block (var self: lowerer) = (description: node_id, body: node_i
         else => {}
     }
 
-    let result = self.node_types[body]
+    let result = self.unit.node_types[body]
 
     self.begin(result)
 
@@ -1611,12 +1684,12 @@ const lower_test_block (var self: lowerer) = (description: node_id, body: node_i
     }
 
     self.homes.push(self.file)
-    self.starts.push(self.tree.spans[description].start)
+    self.starts.push(self.unit.tree.spans[description].start)
 
     self.tests.push({
         function = $cast(self.functions.len()),
         file = self.file,
-        start = self.tree.spans[description].start
+        start = self.unit.tree.spans[description].start
     })
 
     self.functions.push({
@@ -1636,24 +1709,24 @@ const lower_test_block (var self: lowerer) = (description: node_id, body: node_i
 const take_parameters (var self: lowerer) = (parameters: node_range): bool {
     var is_handled = true
 
-    for (parameter in self.tree.children(parameters)) {
+    for (parameter in self.unit.tree.children(parameters)) {
         // A `const` parameter is a constant of the instance, which the program does not pass.
-        if (check.is_const_parameter(self.tree, parameter)) continue
+        if (check.is_const_parameter(self.unit.tree, parameter)) continue
 
-        let found = match (self.references[parameter]) {
+        let found = match (self.unit.references[parameter]) {
             some(made) => made,
             none => continue
         }
 
-        let held_type = self.declarations[found].declared_type
+        let held_type = self.program.declarations[found].declared_type
 
         // A `var` parameter takes the address of the caller's value, and changes it there.
         var is_plain = false
         var is_changed = false
 
-        match (self.tree.nodes[parameter]) {
+        match (self.unit.tree.nodes[parameter]) {
             parameter(shape) => {
-                is_changed = shape.qualifiers == 1 and self.tree.token_text(shape.name - 1) == "var"
+                is_changed = shape.qualifiers == 1 and self.unit.tree.token_text(shape.name - 1) == "var"
                 is_plain = shape.qualifiers == 0 or is_changed
             },
             else => {}
@@ -1700,14 +1773,14 @@ const take_caller (var self: lowerer) = (literal: node_id): u32 {
 
 /** Whether the function written at `literal` in a file uses `$caller()`. */
 const uses_caller (self: lowerer) = (file: u32, literal: node_id): bool {
-    self.caller_users.has({file, node = literal})
+    self.program.caller_users.has({file, node = literal})
 }
 
 /** Whether a declaration is a function whose body uses `$caller()`, and so is told where each call is. */
 const declaration_uses_caller (self: lowerer) = (declared: declaration_id): bool {
-    let home = self.declarations[declared].file
+    let home = self.program.declarations[declared].file
 
-    match (self.files[home].tree.nodes[self.declarations[declared].node]) {
+    match (self.files[home].unit.tree.nodes[self.program.declarations[declared].node]) {
         declaration(written) => self.uses_caller(home, written.value),
         else => false
     }
@@ -1716,8 +1789,8 @@ const declaration_uses_caller (self: lowerer) = (declared: declaration_id): bool
 /** Where a node of the file being lowered is, as `$location()` gives it. */
 const place_value (var self: lowerer) = (id: node_id): operand {
     let place_type = check.location_type(var self.store)
-    let start: int = $cast(self.tree.spans[id].start)
-    let found = check.location_known(self.files[self.file].path, self.tree.source, start)
+    let start: int = $cast(self.unit.tree.spans[id].start)
+    let found = check.location_known(self.files[self.file].path, self.unit.tree.source, start)
 
     self.value_operand(id, evaluate.encode(self.store, place_type, found))
 }
@@ -1731,7 +1804,7 @@ const lower_caller (var self: lowerer) = (id: node_id): operand {
 
     if (not self.caller_is_address) return operand.held(holder)
 
-    let target = self.new_temporary(self.found_types[id])
+    let target = self.new_temporary(self.unit.found_types[id])
 
     self.add(instruction.load({target, source = operand.held(holder)}))
 
@@ -1806,8 +1879,8 @@ const is_read_only (self: lowerer) = (holder: temporary): bool {
  * not copied to be passed on.
  */
 const argument_value (var self: lowerer) = (id: node_id): operand {
-    let holder = match (self.tree.nodes[id]) {
-        name(literal) => match (self.references[id]) {
+    let holder = match (self.unit.tree.nodes[id]) {
+        name(literal) => match (self.unit.references[id]) {
             some(found) => self.temporary_of[found],
             none => none
         },
@@ -1878,9 +1951,9 @@ const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration
 
         if (not self.by_address[declared]) {
             // A name that may change and has no cell would be copied as it is now.
-            if (self.declarations[declared].is_mutable) return self.not_handled(id)
+            if (self.program.declarations[declared].is_mutable) return self.not_handled(id)
 
-            address = self.cell_of(address, self.declarations[declared].declared_type)
+            address = self.cell_of(address, self.program.declarations[declared].declared_type)
         }
 
         let index = operand.whole({magnitude = $cast(place), is_negative = false})
@@ -1902,7 +1975,7 @@ const lower_function_literal (var self: lowerer) = (
     parameters: node_range,
     body: node_id
 ): operand {
-    self.lower_inner_function(id, parameters, body, self.found_types[id], none)
+    self.lower_inner_function(id, parameters, body, self.unit.found_types[id], none)
 }
 
 /**
@@ -1914,7 +1987,7 @@ const lower_local_member (var self: lowerer) = (
     pattern: node_id,
     value: node_id
 ): operand {
-    let declared = match (self.references[pattern]) {
+    let declared = match (self.unit.references[pattern]) {
         some(found) => found,
         none => return self.not_handled(id)
     }
@@ -1922,12 +1995,12 @@ const lower_local_member (var self: lowerer) = (
     if (self.member_of[declared] == none) return self.not_handled(id)
 
     // A constant that belongs to a type is its value where it is named.
-    let parts = match (self.tree.nodes[value]) {
+    let parts = match (self.unit.tree.nodes[value]) {
         function_literal(found) => found,
         else => return operand.nothing
     }
 
-    let own = self.declarations[declared].declared_type
+    let own = self.program.declarations[declared].declared_type
 
     self.lower_inner_function(value, parts.parameters, parts.body, own, some(declared))
 
@@ -1954,7 +2027,7 @@ const lower_inner_function (var self: lowerer) = (
 
     var carried: []declaration_id = {}
 
-    for (found in self.captures) {
+    for (found in self.program.captures) {
         if (found.file == self.file and found.literal == id) {
             carried.push(found.declared)
         }
@@ -1991,7 +2064,7 @@ const lower_inner_function (var self: lowerer) = (
     let made: function_id = $cast(self.functions.len())
 
     self.homes.push(self.file)
-    self.starts.push(self.tree.spans[id].start)
+    self.starts.push(self.unit.tree.spans[id].start)
 
     self.functions.push({
         name = "function{made}",
@@ -2005,7 +2078,7 @@ const lower_inner_function (var self: lowerer) = (
     self.temporary_of = hidden
     self.begin(result)
 
-    var parameter_count: u32 = $cast(self.tree.children(parameters).len())
+    var parameter_count: u32 = $cast(self.unit.tree.children(parameters).len())
 
     // A member is called by its declaration, and a method takes its value first,
     // or the address of it when the method changes it.
@@ -2013,7 +2086,7 @@ const lower_inner_function (var self: lowerer) = (
         self.function_of[declared] = some(made)
 
         if (some(place) = self.member_of[declared]) {
-            let shape = self.members[place]
+            let shape = self.program.members[place]
 
             if (shape.takes_self) {
                 let is_address = shape.changes_self or self.is_passed_by_address(shape.owner)
@@ -2050,7 +2123,7 @@ const lower_inner_function (var self: lowerer) = (
 
         for (place in 0..carried.len()) {
             let declared = carried[place]
-            let held_type = self.declarations[declared].declared_type
+            let held_type = self.program.declarations[declared].declared_type
             let index = operand.whole({magnitude = $cast(place), is_negative = false})
             let slot = self.item_address(operand.held(block), index, types.uint_type)
             let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
@@ -2113,16 +2186,16 @@ const lower_inner_function (var self: lowerer) = (
 
 /** Lowers one function into the place it was given. */
 const lower_function (var self: lowerer) = (owner: declaration_id, id: function_id) {
-    let declared = self.declarations[owner]
+    let declared = self.program.declarations[owner]
 
     self.enter(declared.file)
 
-    let written = match (self.tree.nodes[declared.node]) {
+    let written = match (self.unit.tree.nodes[declared.node]) {
         declaration(found) => found,
         else => return
     }
 
-    let parts = match (self.tree.nodes[written.value]) {
+    let parts = match (self.unit.tree.nodes[written.value]) {
         function_literal(found) => found,
         else => return
     }
@@ -2140,7 +2213,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     // A method takes the value it is called on first, or the address of it when
     // the method changes it.
     if (some(place) = self.member_of[owner]) {
-        let own = self.members[place]
+        let own = self.program.members[place]
 
         if (own.takes_self) {
             let is_address = own.changes_self or self.is_passed_by_address(own.owner)
@@ -2162,8 +2235,8 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
 
     var written_count: u32 = 0
 
-    for (parameter in self.tree.children(parts.parameters)) {
-        if (not check.is_const_parameter(self.tree, parameter)) {
+    for (parameter in self.unit.tree.children(parts.parameters)) {
+        if (not check.is_const_parameter(self.unit.tree, parameter)) {
             written_count = written_count + 1
         }
     }
@@ -2175,7 +2248,13 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     if (is_handled) {
         self.body = some(parts.body)
 
-        let value = self.lower(parts.body)
+        var value = self.lower(parts.body)
+
+        // What the body gives may be what a place holds, as `self.items` is.
+        if (self.is_reachable and self.holds_array(result) and not self.gives_fresh(parts.body)) {
+            value = self.typed(value, result)
+            self.share_value(value, result)
+        }
 
         // A body that reaches its end gives its last value, or nothing.
         self.give_body(value, result)
@@ -2196,14 +2275,14 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
 
 /** Lowers an expression or a statement, and gives its value as where it goes wants it. */
 const lower (var self: lowerer) = (id: node_id): operand {
-    let wanted = self.node_types[id]
+    let wanted = self.unit.node_types[id]
 
-    if (not self.is_for_runs and check.is_compile_time_only(self.store, self.found_types[id])) {
-        return self.compile_time_only(id, self.found_types[id])
+    if (not self.is_for_runs and check.is_compile_time_only(self.store, self.unit.found_types[id])) {
+        return self.compile_time_only(id, self.unit.found_types[id])
     }
 
     // While the program is built, a type is held as its number in the table of types.
-    match (self.store.kind_of(self.found_types[id])) {
+    match (self.store.kind_of(self.unit.found_types[id])) {
         meta(inner) => return operand.whole({magnitude = $cast(inner), is_negative = false}),
         else => {}
     }
@@ -2212,12 +2291,12 @@ const lower (var self: lowerer) = (id: node_id): operand {
 
     let value = self.lower_node(id)
 
-    self.fit(id, value, self.found_types[id], wanted)
+    self.fit(id, value, self.unit.found_types[id], wanted)
 }
 
 /** Lowers a node by its kind, and gives its value as the type it has of itself. */
 const lower_node (var self: lowerer) = (id: node_id): operand {
-    match (self.tree.nodes[id]) {
+    match (self.unit.tree.nodes[id]) {
         integer_literal(literal) => self.lower_integer(id, literal),
         float_literal(literal) => self.lower_float(id, literal),
         rune_literal(literal) => self.lower_rune(literal),
@@ -2225,7 +2304,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         name(literal) => self.lower_name(id),
         node.self_value => self.lower_self(id),
         field(parts) => self.lower_field(id, parts.target, parts.name),
-        string_literal(parts) => self.lower_string(parts),
+        string_literal(parts) => self.lower_string(id, parts),
         function_literal(parts) => self.lower_function_literal(id, parts.parameters, parts.body),
         index(parts) => self.lower_index(id, parts.target, parts.index),
         for_expression(parts) => self.lower_for(
@@ -2266,7 +2345,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         },
         assignment(parts) => self.lower_assignment(id, parts.target, parts.value),
         if_expression(parts) => self.lower_if(id, parts.condition, parts.then, parts.otherwise),
-        while_expression(parts) => self.lower_while(parts.label, parts.condition, parts.body),
+        while_expression(parts) => self.lower_while(id, parts.label, parts.condition, parts.body),
         compile_time(inner) => self.lower_compile_time(id, inner),
         either_reading(parts) => self.lower_chosen_reading(id),
         return_expression(value) => self.lower_return(value),
@@ -2284,9 +2363,9 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
 /** A whole number that was written. */
 const lower_integer (var self: lowerer) = (id: node_id, literal: token_id): operand {
     // A whole number written where one with a fraction goes is one with a fraction.
-    if (self.is_float(self.found_types[id])) return self.lower_float(id, literal)
+    if (self.is_float(self.unit.found_types[id])) return self.lower_float(id, literal)
 
-    match (check.literal_value(self.tree.token_text(literal))) {
+    match (check.literal_value(self.unit.tree.token_text(literal))) {
         some(magnitude) => operand.whole({magnitude, is_negative = false}),
         none => self.not_handled(id)
     }
@@ -2297,64 +2376,86 @@ const lower_integer (var self: lowerer) = (id: node_id, literal: token_id): oper
  * text alone does not say whether it is an `f32` or an `f64`, and the temporary does.
  */
 const lower_float (var self: lowerer) = (id: node_id, literal: token_id): operand {
-    let own = self.found_types[id]
+    let own = self.unit.found_types[id]
 
     if (not self.is_float(own)) return self.not_handled(id)
 
-    self.copied(operand.decimal(self.tree.token_text(literal).to_string()), own)
+    self.copied(operand.decimal(self.unit.tree.token_text(literal).to_string()), own)
 }
 
 /**
  * A string: its text, or its text and the values in its braces joined in turn. A
  * value that is not a string is turned into one first.
  */
-const lower_string (var self: lowerer) = (parts: node_range): operand {
-    var whole: ?operand = none
+const lower_string (var self: lowerer) = (id: node_id, parts: node_range): operand {
+    // A string with nothing in braces is the program's data, or where a strand is
+    // wanted, a strand of its bytes, which needs no block of its own.
+    if (self.is_plain_text(parts)) {
+        let written = self.plain_text(parts)
 
-    for (part in self.tree.children(parts)) {
-        let piece = match (self.tree.nodes[part]) {
-            string_text(literal) => {
-                let written = self.tree.token_text(literal)
+        if (self.unit.node_types[id] == types.strand_type) return self.text_value(written)
 
-                self.text_value(tree.unescape(written, true))
-            },
-            else => {
-                // A type is shown by its name, which is known when the program is built.
-                match (self.store.kind_of(self.found_types[part])) {
-                    meta(inner) => {
-                        whole = some(self.joined(whole, self.text_value(self.store.print(inner))))
-
-                        continue
-                    },
-                    else => {}
-                }
-
-                let value = self.lower(part)
-
-                if (self.store.is_text(self.node_types[part])) value
-                else {
-                    let shown = self.typed(value, self.node_types[part])
-
-                    self.call_runtime("text_of", {shown}, types.string_type)
-                }
-            }
-        }
-
-        whole = some(self.joined(whole, piece))
+        return self.string_literal(written)
     }
 
-    match (whole) {
-        some(found) => found,
-        none => self.text_value("")
+    let all = self.unit.tree.children(parts)
+
+    // The parts are joined into a new string, which grows as each is added.
+    let whole = self.string_start(all[0])
+
+    for (place in 1..all.len()) {
+        let piece = self.string_piece(all[place])
+        let _ = self.call_runtime("append_text", {whole, piece}, types.void_type)
     }
+
+    whole
 }
 
-/** A string so far, if there is one yet, with `piece` after it. */
-const joined (var self: lowerer) = (so_far: ?operand, piece: operand): operand {
-    match (so_far) {
-        some(found) => self.call_runtime("join", {found, piece}, types.string_type),
-        none => piece
+/**
+ * The string the first part of a string written with braces starts: a value shown
+ * as text is a new string already, and any other part is copied into one.
+ */
+const string_start (var self: lowerer) = (part: node_id): operand {
+    let is_shown = match (self.unit.tree.nodes[part]) {
+        string_text(literal) => false,
+        else => match (self.store.kind_of(self.unit.found_types[part])) {
+            meta(inner) => false,
+            else => not self.store.is_text(self.unit.node_types[part])
+        }
     }
+
+    if (is_shown) return self.shown(part)
+
+    self.call_runtime("string_of", {self.string_piece(part)}, types.string_type)
+}
+
+/** A value that is not text, shown as text in a new string by the runtime. */
+const shown (var self: lowerer) = (part: node_id): operand {
+    let own = self.unit.node_types[part]
+
+    self.call_runtime("text_of", {self.typed(self.lower(part), own)}, types.string_type)
+}
+
+/** A part of a string written with braces, as a strand: its text, or a value shown as text. */
+const string_piece (var self: lowerer) = (part: node_id): operand {
+    match (self.unit.tree.nodes[part]) {
+        string_text(literal) => {
+            return self.text_value(tree.unescape(self.unit.tree.token_text(literal), true))
+        },
+        else => {}
+    }
+
+    // A type is shown by its name, which is known when the program is built.
+    match (self.store.kind_of(self.unit.found_types[part])) {
+        meta(inner) => return self.text_value(self.store.print(inner)),
+        else => {}
+    }
+
+    let own = self.unit.node_types[part]
+
+    if (self.store.is_text(own)) return self.lower_strand(part)
+
+    self.as_strand(self.shown(part), types.string_type)
 }
 
 /**
@@ -2362,7 +2463,7 @@ const joined (var self: lowerer) = (so_far: ?operand, piece: operand): operand {
  * the target that a range picks out.
  */
 const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: node_id): operand {
-    let element = match (self.element_of(self.node_types[target])) {
+    let element = match (self.element_of(self.unit.node_types[target])) {
         some(found) => found,
         none => return self.not_handled(id)
     }
@@ -2370,7 +2471,7 @@ const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: no
     let source = self.lower(target)
     let length = self.length_of(source)
 
-    match (self.tree.nodes[index]) {
+    match (self.unit.tree.nodes[index]) {
         range_expression(parts) => {
             let from = match (parts.from) {
                 some(written) => self.lower(written),
@@ -2398,7 +2499,7 @@ const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: no
 
             self.add(instruction.check_range({from, to, length}))
 
-            return self.call_runtime("slice", {source, from, to}, self.found_types[id])
+            return self.call_runtime("slice", {source, from, to}, self.unit.found_types[id])
         },
         else => {}
     }
@@ -2417,16 +2518,16 @@ const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: no
 
 /** Lowers an array written in braces. */
 const lower_array (var self: lowerer) = (id: node_id, items: node_range): operand {
-    let owner = self.found_types[id]
-    let given = self.tree.children(items)
+    let owner = self.unit.found_types[id]
+    let given = self.unit.tree.children(items)
     var values: []operand = {}
 
     for (one in given) {
-        match (self.tree.nodes[one]) {
+        match (self.unit.tree.nodes[one]) {
             item(parts) => {
                 if (parts.name != none) return self.not_handled(one)
 
-                values.push(self.lower(parts.value))
+                values.push(self.lower_kept(parts.value))
             },
             else => return self.not_handled(one)
         }
@@ -2469,7 +2570,14 @@ const lower_prelude_method (var self: lowerer) = (
     name: strand,
     arguments: node_range
 ): operand {
-    let source = self.lower(target)
+    let changes = name == "push" or name == "pop" or name == "clear" or name == "append"
+    let is_growing = match (self.store.kind_of(self.unit.node_types[target])) {
+        dynamic_array(element) => true,
+        type_kind.text => true,
+        else => false
+    }
+
+    let source = if (changes and is_growing) self.owned(target) else self.lower(target)
 
     if (name == "len") return self.length_of(source)
 
@@ -2487,16 +2595,39 @@ const lower_prelude_method (var self: lowerer) = (
         return operand.held(answer)
     }
 
-    let own = self.node_types[target]
+    let own = self.unit.node_types[target]
 
-    // The runtime reads a string to count its runes, list them, or find its ends.
+    // The runtime reads a string to count its runes, list them, or find its ends,
+    // and copies a strand's bytes into a string of their own.
     if (self.store.is_text(own)) {
         if (name == "rune_count" or name == "runes" or name == "trim") {
-            return self.call_runtime(name.to_string(), {source}, self.found_types[id])
+            let seen = self.as_strand(source, own)
+
+            return self.call_runtime(name.to_string(), {seen}, self.unit.found_types[id])
         }
 
-        // A string cannot be changed yet, so a strand's bytes are a string's already.
-        if (name == "to_string") return source
+        if (name == "to_string") {
+            let seen = self.as_strand(source, own)
+
+            return self.call_runtime("string_of", {seen}, types.string_type)
+        }
+
+        // The string was made its own above, as an array that grows is before a write.
+        if (name == "clear") return self.call_runtime("clear", {source}, types.void_type)
+
+        let only = self.only_argument(arguments) or return self.not_handled(id)
+
+        if (name == "append") {
+            let part = self.lower_strand(only)
+
+            return self.call_runtime("append_text", {source, part}, types.void_type)
+        }
+
+        if (name == "push") {
+            let added = self.typed(self.lower(only), types.rune_type)
+
+            return self.call_runtime("push_rune", {source, added}, types.void_type)
+        }
 
         return self.not_handled(id)
     }
@@ -2509,20 +2640,20 @@ const lower_prelude_method (var self: lowerer) = (
 
     var given: []operand = {source}
 
-    for (one in self.tree.children(arguments)) {
-        let value = match (self.tree.nodes[one]) {
+    for (one in self.unit.tree.children(arguments)) {
+        let value = match (self.unit.tree.nodes[one]) {
             argument(parts) => parts.value,
             else => one
         }
 
-        var passed = self.lower(value)
+        var passed = self.lower_kept(value)
 
         // The runtime copies a pushed item from where it is, so it is in a
         // temporary of the type the array holds.
         if (name == "push") {
-            if (some(element) = self.element_of(self.node_types[target])) {
+            if (some(element) = self.element_of(self.unit.node_types[target])) {
                 passed = self.typed(
-                    self.fit(value, passed, self.node_types[value], element),
+                    self.fit(value, passed, self.unit.node_types[value], element),
                     element
                 )
             }
@@ -2531,33 +2662,35 @@ const lower_prelude_method (var self: lowerer) = (
         given.push(passed)
     }
 
-    self.call_runtime(name.to_string(), given, self.found_types[id])
+    self.call_runtime(name.to_string(), given, self.unit.found_types[id])
 }
 
 /** Lowers `$fill(value)`: a fixed array with the value in every place. */
 const lower_fill (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return self.not_handled(id)
 
-    let value = match (self.tree.nodes[given[0]]) {
+    let value = match (self.unit.tree.nodes[given[0]]) {
         argument(parts) => self.lower(parts.value),
         else => self.lower(given[0])
     }
 
-    self.call_runtime("fill", {value}, self.found_types[id])
+    self.call_runtime("fill", {value}, self.unit.found_types[id])
 }
 
 /** Lowers `$panic(message)`, which ends the program. */
 const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return self.not_handled(id)
 
-    let message = match (self.tree.nodes[given[0]]) {
-        argument(parts) => self.lower(parts.value),
-        else => self.lower(given[0])
+    let written = match (self.unit.tree.nodes[given[0]]) {
+        argument(parts) => parts.value,
+        else => given[0]
     }
+
+    let message = self.lower_strand(written)
 
     self.leave(instruction.panic(message))
 
@@ -2570,7 +2703,7 @@ const lower_panic (var self: lowerer) = (id: node_id, arguments: node_range): op
  */
 const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, owner: type_id, name: string): operand {
     let place = self.tag_place(owner, name) or return self.not_handled(id)
-    let answer_type = self.found_types[id]
+    let answer_type = self.unit.found_types[id]
 
     let subject = self.typed(self.lower(target), owner)
     let answer = self.new_temporary(answer_type)
@@ -2596,15 +2729,15 @@ const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, own
  * the file it is written in and the folder compile-time code may read below.
  */
 const lower_file_read (var self: lowerer) = (id: node_id, text: string, arguments: node_range): operand {
-    if (some(found) = self.worked_out.get(id)) return self.value_operand(id, found)
+    if (some(found) = self.unit.worked_out.get(id)) return self.value_operand(id, found)
 
     if (not self.is_for_runs) return self.not_handled(id)
 
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return self.not_handled(id)
 
-    let path = match (self.tree.nodes[given[0]]) {
+    let path = match (self.unit.tree.nodes[given[0]]) {
         argument(parts) => self.lower(parts.value),
         else => self.lower(given[0])
     }
@@ -2612,7 +2745,7 @@ const lower_file_read (var self: lowerer) = (id: node_id, text: string, argument
     let reader = self.text_value(self.files[self.file].path)
     let boundary = self.text_value(self.files[0].boundary)
 
-    self.call_runtime(text[1..text.len()].to_string(), {path, reader, boundary}, self.found_types[id])
+    self.call_runtime(text[1..text.len()].to_string(), {path, reader, boundary}, self.unit.found_types[id])
 }
 
 /**
@@ -2620,11 +2753,11 @@ const lower_file_read (var self: lowerer) = (id: node_id, text: string, argument
  * program itself never holds one, as a function that may reach it is left out.
  */
 const lower_error (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return self.not_handled(id)
 
-    let message = match (self.tree.nodes[given[0]]) {
+    let message = match (self.unit.tree.nodes[given[0]]) {
         argument(parts) => self.lower(parts.value),
         else => self.lower(given[0])
     }
@@ -2645,15 +2778,15 @@ const lower_range (var self: lowerer) = (
 ): operand {
     let first = from or return self.not_handled(id)
     let last = to or return self.not_handled(id)
-    let owner = self.found_types[id]
+    let owner = self.unit.found_types[id]
 
     let element = match (self.store.kind_of(owner)) {
         range_of(found) => found,
         else => return self.not_handled(id)
     }
 
-    let start = self.fit(first, self.lower(first), self.node_types[first], element)
-    let end = self.fit(last, self.lower(last), self.node_types[last], element)
+    let start = self.fit(first, self.lower(first), self.unit.node_types[first], element)
+    let end = self.fit(last, self.lower(last), self.unit.node_types[last], element)
     let target = self.new_temporary(owner)
 
     self.write_field(target, owner, 0, start)
@@ -2675,7 +2808,7 @@ const lower_for (var self: lowerer) = (
     iterable: node_id,
     body: node_id
 ): operand {
-    let iterable_type = self.node_types[iterable]
+    let iterable_type = self.unit.node_types[iterable]
     let one = operand.whole({magnitude = 1, is_negative = false})
 
     // What is counted, where it starts, and what it must stay under.
@@ -2686,12 +2819,19 @@ const lower_for (var self: lowerer) = (
     var in_place_source: ?operand = none
     var element: ?type_id = none
 
+    // An array that grows, at a place, is read again on every pass: a write in the
+    // body may have copied it there. A view or a fixed array does not move.
+    let reads_again = self.is_place(iterable) and match (self.store.kind_of(iterable_type)) {
+        dynamic_array(found) => true,
+        else => false
+    }
+
     // Whether the limit is one of the numbers, where that is known here, and where
     // a range that was kept says it.
     var is_inclusive = false
     var says_inclusive: ?temporary = none
 
-    match (self.tree.nodes[iterable]) {
+    match (self.unit.tree.nodes[iterable]) {
         range_expression(parts) => {
             counted = match (self.store.kind_of(iterable_type)) {
                 range_of(found) => found,
@@ -2732,7 +2872,7 @@ const lower_for (var self: lowerer) = (
 
                 if (element == none) return self.not_handled(iterable)
 
-                source = self.lower(iterable)
+                source = if (reads_again) self.copied(self.lower(iterable), iterable_type) else self.lower(iterable)
 
                 // A fixed array holds its items itself, so a `var` that is one of its
                 // items is reached through where the array is, not a copy of it.
@@ -2742,8 +2882,8 @@ const lower_for (var self: lowerer) = (
                 }
 
                 if (some(written) = pattern) {
-                    if (is_fixed and check.binds_in_place(self.tree, written)) {
-                        in_place_source = some(self.lower_address(iterable))
+                    if (is_fixed and check.binds_in_place(self.unit.tree, written)) {
+                        in_place_source = some(self.write_address(iterable))
                     }
                 }
             }
@@ -2762,8 +2902,23 @@ const lower_for (var self: lowerer) = (
     self.leave(instruction.jump(head_block))
     self.start(head_block)
 
-    // An array's length is read on every pass, since the body may push to it.
+    // An array's length is read on every pass, since the body may push to it. The
+    // item a `var` is bound to is in the array the place holds after any copy.
     if (element != none) {
+        if (reads_again) {
+            let binds_place = match (pattern) {
+                some(written) => check.binds_in_place(self.unit.tree, written),
+                none => false
+            }
+
+            let current = if (binds_place) self.owned(iterable) else self.lower(iterable)
+
+            match (source) {
+                held(kept) => self.assign(kept, current),
+                else => {}
+            }
+        }
+
         limit = self.length_of(source)
     }
 
@@ -2814,7 +2969,7 @@ const lower_for (var self: lowerer) = (
             some(item_type) => {
                 let address = self.item_address(in_place_source or source, operand.held(counter), item_type)
 
-                if (check.binds_in_place(self.tree, written)) {
+                if (check.binds_in_place(self.unit.tree, written)) {
                     self.lower_pattern_at(written, address, item_type, some(step_block))
                 } else {
                     let item = self.new_temporary(item_type)
@@ -2831,7 +2986,8 @@ const lower_for (var self: lowerer) = (
         label = self.label_of(label),
         continue_to = step_block,
         break_to = end,
-        deferred = self.deferred.len()
+        deferred = self.deferred.len(),
+        start = self.unit.tree.spans[id].start
     })
     self.lower(body)
     self.loops.pop()
@@ -2881,7 +3037,7 @@ const is_at (var self: lowerer) = (counter: temporary, limit: operand): operand 
 
 /** A character that was written, which is the number of its code point. */
 const lower_rune (var self: lowerer) = (literal: token_id): operand {
-    let text = self.tree.token_text(literal)
+    let text = self.unit.tree.token_text(literal)
     let magnitude = check.code_point_of(tree.unescape(text[1..text.len() - 1], false))
 
     operand.whole({magnitude, is_negative = false})
@@ -2892,18 +3048,18 @@ const lower_rune (var self: lowerer) = (literal: token_id): operand {
  * constant it names.
  */
 const lower_name (var self: lowerer) = (id: node_id): operand {
-    let found = match (self.references[id]) {
+    let found = match (self.unit.references[id]) {
         some(declared) => declared,
         none => return self.lower_bare_tag(id)
     }
 
     let value = self.lower_named(id, found)
-    let own = self.found_types[id]
-    let declared_type = self.declarations[found].declared_type
+    let own = self.unit.found_types[id]
+    let declared_type = self.program.declarations[found].declared_type
 
     // A constant with a fraction is worked out as an `f64`, and is narrowed where
     // an `f32` is wanted of it.
-    if (self.declarations[found].is_fraction and self.is_float(own) and own != declared_type) {
+    if (self.program.declarations[found].is_fraction and self.is_float(own) and own != declared_type) {
         return self.resized(self.typed(value, declared_type), linear.conversion.narrow, own)
     }
 
@@ -3073,8 +3229,8 @@ const fresh_tagged_copy (var self: lowerer) = (source: operand, own: type_id, ta
 const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): operand {
 
     // A constant that is a whole number is that number, of the type it has here.
-    if (some(value) = self.declarations[found].folded) {
-        let own = self.found_types[id]
+    if (some(value) = self.program.declarations[found].folded) {
+        let own = self.unit.found_types[id]
 
         if (self.is_float(own)) return self.copied(operand.decimal("{value}"), own)
 
@@ -3082,7 +3238,7 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
     }
 
     // A constant worked out when the program was built is its value.
-    if (some(known) = self.declarations[found].value) {
+    if (some(known) = self.program.declarations[found].value) {
         if (some(given) = self.known_operand(found, known)) return given
     }
 
@@ -3093,7 +3249,7 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
 
     if (not self.by_address[found]) return operand.held(holder)
 
-    let target = self.new_temporary(self.declarations[found].declared_type)
+    let target = self.new_temporary(self.program.declarations[found].declared_type)
 
     self.add(instruction.load({target, source = operand.held(holder)}))
 
@@ -3102,7 +3258,7 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
 
 /** Whether a name is one whose temporary holds the address of its value. */
 const is_held_by_address (self: lowerer) = (id: node_id): bool {
-    match (self.references[id]) {
+    match (self.unit.references[id]) {
         some(found) => self.by_address[found],
         none => false
     }
@@ -3110,11 +3266,11 @@ const is_held_by_address (self: lowerer) = (id: node_id): bool {
 
 /** A name that nothing declares: `none`, or a tag of the variant that is wanted. */
 const lower_bare_tag (var self: lowerer) = (id: node_id): operand {
-    let owner = self.found_types[id]
+    let owner = self.unit.found_types[id]
 
-    let text = match (self.tree.nodes[id]) {
-        name(literal) => self.tree.token_text(literal),
-        field(parts) => self.tree.token_text(parts.name),
+    let text = match (self.unit.tree.nodes[id]) {
+        name(literal) => self.unit.tree.token_text(literal),
+        field(parts) => self.unit.tree.token_text(parts.name),
         else => return self.not_handled(id)
     }
 
@@ -3146,7 +3302,7 @@ const tag_place (var self: lowerer) = (owner: type_id, text: strand): ?u32 {
         else => return none
     }
 
-    let wanted = self.store.names.intern(text)
+    let wanted = self.store.tables.names.intern(text)
     let tags = self.store.tags_of(owner)
 
     for (place in 0..tags.len()) {
@@ -3310,12 +3466,12 @@ const write_field (var self: lowerer) = (
  * it: `none`, a bare tag, or one written through its type.
  */
 const written_tag (var self: lowerer) = (id: node_id, owner: type_id): ?u32 {
-    if (self.references[id] != none) return none
+    if (self.unit.references[id] != none) return none
 
-    let text = match (self.tree.nodes[id]) {
-        name(literal) => self.tree.token_text(literal),
-        field(parts) => match (self.store.kind_of(self.node_types[parts.target])) {
-            meta(inner) => self.tree.token_text(parts.name),
+    let text = match (self.unit.tree.nodes[id]) {
+        name(literal) => self.unit.tree.token_text(literal),
+        field(parts) => match (self.store.kind_of(self.unit.node_types[parts.target])) {
+            meta(inner) => self.unit.tree.token_text(parts.name),
             else => return none
         },
         else => return none
@@ -3343,17 +3499,17 @@ const lower_pattern (var self: lowerer) = (
     owner: type_id,
     on_fail: ?block_id
 ) {
-    match (self.tree.nodes[id]) {
+    match (self.unit.tree.nodes[id]) {
         node.wildcard_pattern => {},
-        bind_pattern(parts) => match (self.references[id]) {
+        bind_pattern(parts) => match (self.unit.references[id]) {
             some(declared) => {
                 // A later alternative of a pattern binds the name the first declared,
                 // in the same place, so the arm reads it whichever alternative matched.
-                let is_first = self.declarations[declared].name_node == id
+                let is_first = self.program.declarations[declared].name_node == id
 
                 let target = match (self.temporary_of[declared]) {
-                    some(held) => if (is_first) self.new_temporary(self.declarations[declared].declared_type) else held,
-                    none => self.new_temporary(self.declarations[declared].declared_type)
+                    some(held) => if (is_first) self.new_temporary(self.program.declarations[declared].declared_type) else held,
+                    none => self.new_temporary(self.program.declarations[declared].declared_type)
                 }
 
                 self.temporary_of[declared] = some(target)
@@ -3361,7 +3517,7 @@ const lower_pattern (var self: lowerer) = (
             },
             // A bare name that binds nothing is a tag of the value's variant.
             none => {
-                let text = self.tree.token_text(parts.name)
+                let text = self.unit.tree.token_text(parts.name)
 
                 self.lower_tag_pattern(id, text, none, subject, owner, on_fail)
             }
@@ -3373,9 +3529,10 @@ const lower_pattern (var self: lowerer) = (
             }
 
             if (self.store.is_text(owner)) {
-                let given: []operand = {subject, self.lower(value)}
+                let written = self.lower_strand(value)
+                let given: []operand = {self.as_strand(subject, owner), written}
 
-                self.continue_if(self.call_runtime("string_equal", given, types.bool_type), fail)
+                self.continue_if(self.call_runtime("text_equal", given, types.bool_type), fail)
 
                 return
             }
@@ -3445,7 +3602,7 @@ const lower_pattern (var self: lowerer) = (
         tag_pattern(parts) => {
             let last = parts.path.first + (parts.path.names - 1) * 2
 
-            let text = self.tree.token_text(last)
+            let text = self.unit.tree.token_text(last)
 
             self.lower_tag_pattern(id, text, parts.payload, subject, owner, on_fail)
         },
@@ -3463,7 +3620,7 @@ const lower_pattern (var self: lowerer) = (
         alternatives_pattern(choices) => {
             // The last alternative is tried with what the whole pattern does when it
             // does not match, which is nothing where the match is known to hold.
-            let given = self.tree.children(choices)
+            let given = self.unit.tree.children(choices)
             let matched = self.new_block()
 
             for (place in 0..given.len()) {
@@ -3489,7 +3646,7 @@ const lower_pattern (var self: lowerer) = (
 
 /** Binds a name to an address: it is the place there, read and changed where it is. */
 const bind_at (var self: lowerer) = (declared: declaration_id, address: operand) {
-    let held_type = self.declarations[declared].declared_type
+    let held_type = self.program.declarations[declared].declared_type
     let holder = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
 
     self.assign(holder, address)
@@ -3508,7 +3665,7 @@ const lower_pattern_at (var self: lowerer) = (
     owner: type_id,
     on_fail: ?block_id
 ) {
-    if (not check.binds_in_place(self.tree, id)) {
+    if (not check.binds_in_place(self.unit.tree, id)) {
         let value = self.new_temporary(owner)
 
         self.add(instruction.load({target = value, source = address}))
@@ -3517,8 +3674,8 @@ const lower_pattern_at (var self: lowerer) = (
         return
     }
 
-    match (self.tree.nodes[id]) {
-        bind_pattern(parts) => match (self.references[id]) {
+    match (self.unit.tree.nodes[id]) {
+        bind_pattern(parts) => match (self.unit.references[id]) {
             some(declared) => self.bind_at(declared, address),
             none => {
                 let _ = self.not_handled(id)
@@ -3527,7 +3684,7 @@ const lower_pattern_at (var self: lowerer) = (
         tag_pattern(parts) => {
             let last = parts.path.first + (parts.path.names - 1) * 2
 
-            let place = match (self.tag_place(owner, self.tree.token_text(last))) {
+            let place = match (self.tag_place(owner, self.unit.tree.token_text(last))) {
                 some(found) => found,
                 none => {
                     self.not_handled(id)
@@ -3563,7 +3720,7 @@ const lower_pattern_at (var self: lowerer) = (
         },
         collection_pattern(parts) => {
             let is_all_var = match (parts.qualifier) {
-                some(word) => self.tree.token_text(word) == "var",
+                some(word) => self.unit.tree.token_text(word) == "var",
                 none => false
             }
 
@@ -3592,7 +3749,7 @@ const lower_record_pattern_at (var self: lowerer) = (
     owner: type_id,
     on_fail: ?block_id
 ) {
-    let written = self.tree.children(items)
+    let written = self.unit.tree.children(items)
 
     match (self.store.kind_of(owner)) {
         fixed_array(shape) => {
@@ -3619,12 +3776,12 @@ const lower_record_pattern_at (var self: lowerer) = (
         var name: ?token_id = none
         var inner = one
 
-        match (self.tree.nodes[one]) {
+        match (self.unit.tree.nodes[one]) {
             bind_pattern(parts) => {
                 name = some(parts.name)
             },
             as_pattern(parts) => {
-                match (self.tree.nodes[parts.left]) {
+                match (self.unit.tree.nodes[parts.left]) {
                     bind_pattern(left) => {
                         name = some(left.name)
                         inner = parts.right
@@ -3677,13 +3834,13 @@ const lower_part_at (var self: lowerer) = (
     owner: type_id,
     on_fail: ?block_id
 ) {
-    let is_name_held = match (self.tree.nodes[id]) {
-        bind_pattern(parts) => is_all_var and self.references[id] != none,
+    let is_name_held = match (self.unit.tree.nodes[id]) {
+        bind_pattern(parts) => is_all_var and self.unit.references[id] != none,
         else => false
     }
 
     if (is_name_held) {
-        self.bind_at(self.references[id] or return, address)
+        self.bind_at(self.unit.references[id] or return, address)
 
         return
     }
@@ -3737,7 +3894,7 @@ const lower_array_pattern (var self: lowerer) = (
         else => false
     }
 
-    let written = self.tree.children(items)
+    let written = self.unit.tree.children(items)
 
     for (place in 0..written.len()) {
         let index = operand.whole({magnitude = $cast(place), is_negative = false})
@@ -3811,18 +3968,18 @@ const lower_record_pattern (var self: lowerer) = (
         return
     }
 
-    for (one in self.tree.children(items)) {
+    for (one in self.unit.tree.children(items)) {
         // `name` binds the field of that name; `name as pattern` matches the field
         // against the pattern.
         var name: ?token_id = none
         var inner = one
 
-        match (self.tree.nodes[one]) {
+        match (self.unit.tree.nodes[one]) {
             bind_pattern(parts) => {
                 name = some(parts.name)
             },
             as_pattern(parts) => {
-                match (self.tree.nodes[parts.left]) {
+                match (self.unit.tree.nodes[parts.left]) {
                     bind_pattern(left) => {
                         name = some(left.name)
                         inner = parts.right
@@ -3856,7 +4013,7 @@ const lower_record_pattern (var self: lowerer) = (
 
         if (inner == one) {
             // The name is the field's own, so it is bound to what was just read.
-            match (self.references[one]) {
+            match (self.unit.references[one]) {
                 some(declared) => {
                     self.temporary_of[declared] = some(target)
                 },
@@ -3876,8 +4033,8 @@ const lower_record_pattern (var self: lowerer) = (
  * the last arm's pattern is not tested.
  */
 const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: node_range): operand {
-    let own = self.found_types[id]
-    let owner = self.node_types[subject]
+    let own = self.unit.found_types[id]
+    let owner = self.unit.node_types[subject]
     let value = self.lower(subject)
 
     var result: ?temporary = none
@@ -3887,14 +4044,14 @@ const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: no
     }
 
     let end = self.new_block()
-    let given = self.tree.children(arms)
+    let given = self.unit.tree.children(arms)
     var reaches_end = false
 
     // Where the subject is, taken once for the arms whose patterns bind a `var` in it.
     var place_of_subject: ?operand = none
 
     for (place in 0..given.len()) {
-        let parts = match (self.tree.nodes[given[place]]) {
+        let parts = match (self.unit.tree.nodes[given[place]]) {
             arm(found) => found,
             else => continue
         }
@@ -3907,9 +4064,9 @@ const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: no
         }
 
         if (some(pattern) = parts.pattern) {
-            if (check.binds_in_place(self.tree, pattern)) {
+            if (check.binds_in_place(self.unit.tree, pattern)) {
                 if (place_of_subject == none) {
-                    place_of_subject = some(self.lower_address(subject))
+                    place_of_subject = some(self.write_address(subject))
                 }
 
                 self.lower_pattern_at(pattern, place_of_subject or operand.nothing, owner, on_fail)
@@ -3952,7 +4109,7 @@ const lower_match (var self: lowerer) = (id: node_id, subject: node_id, arms: no
  * ends the program.
  */
 const lower_propagate (var self: lowerer) = (inner: node_id, passes_on: bool): operand {
-    let owner = self.node_types[inner]
+    let owner = self.unit.node_types[inner]
     let subject = self.lower(inner)
 
     let is_option = match (self.store.kind_of(owner)) {
@@ -3993,8 +4150,8 @@ const lower_propagate (var self: lowerer) = (inner: node_id, passes_on: bool): o
  * value of the body, which may name the error.
  */
 const lower_catch (var self: lowerer) = (id: node_id, inner: node_id, body: node_id): operand {
-    let owner = self.node_types[inner]
-    let own = self.found_types[id]
+    let owner = self.unit.node_types[inner]
+    let own = self.unit.found_types[id]
     let subject = self.lower(inner)
 
     var result: ?temporary = none
@@ -4016,7 +4173,7 @@ const lower_catch (var self: lowerer) = (id: node_id, inner: node_id, body: node
     self.start(failed)
 
     // The checker declares the name the error is bound to at the `catch` itself.
-    if (some(declared) = self.references[id]) {
+    if (some(declared) = self.unit.references[id]) {
         match (self.take_payload(subject, owner, 1)) {
             held(problem) => {
                 self.temporary_of[declared] = some(problem)
@@ -4038,8 +4195,8 @@ const lower_catch (var self: lowerer) = (id: node_id, inner: node_id, body: node
 
 /** Lowers `option or fallback`: what the option holds, or the fallback when it is `none`. */
 const lower_fallback (var self: lowerer) = (id: node_id, left: node_id, right: node_id): operand {
-    let owner = self.node_types[left]
-    let own = self.found_types[id]
+    let owner = self.unit.node_types[left]
+    let own = self.unit.found_types[id]
     let subject = self.lower(left)
     let result = self.new_temporary(own)
     let missing = self.new_block()
@@ -4063,13 +4220,13 @@ const lower_fallback (var self: lowerer) = (id: node_id, left: node_id, right: n
 const lower_test (var self: lowerer) = (head: node_id, on_true: block_id, on_false: block_id) {
     var value = head
 
-    match (self.tree.nodes[head]) {
+    match (self.unit.tree.nodes[head]) {
         condition(parts) => {
             if (some(pattern) = parts.pattern) {
-                let owner = self.node_types[parts.value]
+                let owner = self.unit.node_types[parts.value]
 
-                if (check.binds_in_place(self.tree, pattern)) {
-                    self.lower_pattern_at(pattern, self.lower_address(parts.value), owner, some(on_false))
+                if (check.binds_in_place(self.unit.tree, pattern)) {
+                    self.lower_pattern_at(pattern, self.write_address(parts.value), owner, some(on_false))
                 } else {
                     self.lower_pattern(pattern, self.lower(parts.value), owner, some(on_false))
                 }
@@ -4093,7 +4250,7 @@ const lower_test (var self: lowerer) = (head: node_id, on_true: block_id, on_fal
  * what needs no working out, so its value is lowered again wherever it is used.
  */
 const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id): operand {
-    let declared = self.declarations[found]
+    let declared = self.program.declarations[found]
 
     if (not declared.is_file_level or declared.whole != none) return self.not_handled(id)
 
@@ -4103,14 +4260,14 @@ const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id):
         // through the value cannot say where it is.
         if (self.declaration_uses_caller(found)) return self.placed_function_value(id, callee)
 
-        let target = self.new_temporary(self.found_types[id])
+        let target = self.new_temporary(self.unit.found_types[id])
 
         self.add(instruction.function_value({target, callee, captured = operand.nothing}))
 
         return operand.held(target)
     }
 
-    let value = match (self.files[declared.file].tree.nodes[declared.node]) {
+    let value = match (self.files[declared.file].unit.tree.nodes[declared.node]) {
         declaration(written) => written.value,
         else => return self.not_handled(id)
     }
@@ -4144,7 +4301,7 @@ const lower_self (var self: lowerer) = (id: node_id): operand {
 
     if (not self.is_address(holder)) return operand.held(holder)
 
-    let target = self.new_temporary(self.found_types[id])
+    let target = self.new_temporary(self.unit.found_types[id])
 
     self.add(instruction.load({target, source = operand.held(holder)}))
 
@@ -4161,7 +4318,7 @@ const is_address (self: lowerer) = (holder: temporary): bool {
 
 /** The place of a field among the fields of a record, by the name it is written with. */
 const field_place (var self: lowerer) = (owner: type_id, name: token_id): ?u32 {
-    let wanted = self.store.names.intern(self.tree.token_text(name))
+    let wanted = self.store.tables.names.intern(self.unit.tree.token_text(name))
     let fields = self.store.fields_of(owner)
 
     for (place in 0..fields.len()) {
@@ -4176,7 +4333,7 @@ const field_place (var self: lowerer) = (owner: type_id, name: token_id): ?u32 {
  * it, or a field of such a place.
  */
 const is_through_address (self: lowerer) = (id: node_id): bool {
-    match (self.tree.nodes[id]) {
+    match (self.unit.tree.nodes[id]) {
         node.self_value => self.self_is_address,
         name(literal) => self.is_held_by_address(id),
         field(parts) =>
@@ -4186,14 +4343,14 @@ const is_through_address (self: lowerer) = (id: node_id): bool {
         // The items of a dynamic array or a view are shared, so one is changed
         // where it is. A fixed array holds its own.
         index(parts) => {
-            let is_slice = match (self.tree.nodes[parts.index]) {
+            let is_slice = match (self.unit.tree.nodes[parts.index]) {
                 range_expression(found) => true,
                 else => false
             }
 
             if (is_slice) return false
 
-            match (self.store.kind_of(self.node_types[parts.target])) {
+            match (self.store.kind_of(self.unit.node_types[parts.target])) {
                 dynamic_array(element) => true,
                 view(element) => true,
                 else => false
@@ -4205,22 +4362,725 @@ const is_through_address (self: lowerer) = (id: node_id): bool {
 
 /** Whether what is written at a node is a pointer, whose `value` is what it points at. */
 const is_pointer (self: lowerer) = (id: node_id): bool {
-    match (self.store.kind_of(self.node_types[id])) {
+    match (self.store.kind_of(self.unit.node_types[id])) {
         pointer(held) => true,
         else => false
     }
 }
 
 /**
+ * Whether a value of a type holds an array that grows, or a string, whose block is
+ * marked when the value is copied. A view, a shared reference and a pointer lead to what they
+ * share on purpose, and a function's captures are its own, so none is looked in.
+ */
+const holds_array (self: lowerer) = (found: type_id): bool {
+    self.store.has_part(found, (part: type_kind): types.search_step {
+        match (part) {
+            dynamic_array(element) => matches,
+            type_kind.text => matches,
+            view(inside) or reference(inside) or pointer(inside) => pass_over,
+            function(parts) => pass_over,
+            else => look_inside
+        }
+    })
+}
+
+/**
+ * Marks shared each array that grows that a value holds, as it is copied: the
+ * value and what it was copied from hold the same blocks, so whichever is written
+ * first copies its own.
+ */
+const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
+    if (not self.holds_array(held_type)) return
+
+    match (self.store.kind_of(held_type)) {
+        dynamic_array(element) => {
+            let _ = self.call_runtime("share", {value}, types.void_type)
+        },
+        type_kind.text => {
+            let _ = self.call_runtime("share", {value}, types.void_type)
+        },
+        record_of(place) or range_of(place) => {
+            let fields = self.store.fields_of(held_type)
+
+            for (index in 0..fields.len()) {
+                let field_type = fields[index].field_type
+
+                // A field kept in a heap block is shared by every copy of its record already.
+                if (not self.holds_array(field_type) or self.is_boxed(held_type, field_type)) continue
+
+                let part = self.new_temporary(field_type)
+
+                self.read_field(part, value, held_type, $cast(index))
+                self.share_value(operand.held(part), field_type)
+            }
+        },
+        fixed_array(shape) => {
+            let whole = match (self.typed(value, held_type)) {
+                held(found) => found,
+                else => return
+            }
+
+            let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+            let count = operand.whole({magnitude = shape.length, is_negative = false})
+
+            self.add(instruction.address_of({target = address, source = whole}))
+            self.share_each(operand.held(address), count, shape.element)
+        },
+        option or result or variant_of => {
+            let layouts = layout.new(self.store)
+            let tags = layouts.payloads_of(held_type).len()
+
+            for (place in 0..tags) {
+                let payload = self.payload_type(held_type, $cast(place))
+
+                if (not self.holds_array(payload) or self.is_boxed(held_type, payload)) continue
+
+                let has_it = self.new_block()
+                let after = self.new_block()
+
+                self.leave(instruction.branch({
+                    condition = self.has_tag(value, $cast(place), true),
+                    then = has_it,
+                    otherwise = after
+                }))
+
+                self.start(has_it)
+                self.share_value(self.take_payload(value, held_type, $cast(place)), payload)
+                self.leave(instruction.jump(after))
+                self.start(after)
+            }
+        },
+        else => {}
+    }
+}
+
+/**
+ * Marks what each of `count` items holds, the items being those of an array that
+ * grows held by `source`, or those of a fixed array at the address `source` holds.
+ */
+const share_each (var self: lowerer) = (source: operand, count: operand, element: type_id) {
+    let counter = self.new_temporary(types.int_type)
+    let goes_on = self.new_temporary(types.bool_type)
+    let item = self.new_temporary(element)
+    let head = self.new_block()
+    let body = self.new_block()
+    let end = self.new_block()
+
+    self.assign(counter, operand.whole({magnitude = 0, is_negative = false}))
+    self.leave(instruction.jump(head))
+    self.start(head)
+
+    self.add(instruction.binary({
+        target = goes_on,
+        operation = binary_operation.less,
+        mode = overflow.checked,
+        left = operand.held(counter),
+        right = count
+    }))
+
+    self.leave(instruction.branch({condition = operand.held(goes_on), then = body, otherwise = end}))
+    self.start(body)
+
+    self.add(instruction.load({target = item, source = self.item_address(source, operand.held(counter), element)}))
+    self.share_value(operand.held(item), element)
+
+    self.add(instruction.binary({
+        target = counter,
+        operation = binary_operation.add,
+        mode = overflow.checked,
+        left = operand.held(counter),
+        right = operand.whole({magnitude = 1, is_negative = false})
+    }))
+
+    self.leave(instruction.jump(head))
+    self.start(end)
+}
+
+/**
+ * The array that grows at the place `array`, made its own before it is written:
+ * when it is marked shared, it is copied, the copy is put where it was, and what
+ * the copied items hold is marked, since the old items hold it too.
+ */
+const owned (var self: lowerer) = (array: node_id): operand {
+    let owner = self.unit.node_types[array]
+
+    // A string is laid out as an array of bytes that grows.
+    let element = match (self.store.kind_of(owner)) {
+        dynamic_array(found) => found,
+        type_kind.text => self.store.integer(8, false),
+        else => return self.lower(array)
+    }
+
+    var layouts = layout.new(self.store)
+
+    let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
+    let shape = operand.whole({magnitude = layouts.shape_of(element), is_negative = false})
+
+    // Where the place is reached through an address, the copy is put back there.
+    var address: ?operand = none
+
+    if (self.is_through_address(array)) {
+        address = some(self.write_address(array))
+    }
+
+    let held = match (address) {
+        some(found) => {
+            let read = self.new_temporary(owner)
+
+            self.add(instruction.load({target = read, source = found}))
+
+            operand.held(read)
+        },
+        none => self.typed(self.lower(array), owner)
+    }
+
+    let is_shared = self.new_temporary(types.bool_type)
+
+    self.add(instruction.shared({target = is_shared, source = held}))
+
+    let copied_block = self.new_block()
+    let done = self.new_block()
+
+    // The handle the place holds after: the copy, when one is made.
+    let result = self.copied(held, owner)
+
+    self.leave(instruction.branch({condition = operand.held(is_shared), then = copied_block, otherwise = done}))
+    self.start(copied_block)
+
+    let made = self.call_runtime("copy_array", {held, size, shape}, owner)
+
+    self.assign_operand(result, made)
+
+    if (self.holds_array(element)) {
+        self.share_each(made, self.length_of(made), element)
+    }
+
+    match (address) {
+        some(found) => self.add(instruction.store({address = found, value = made})),
+        none => self.put_back(array, made)
+    }
+
+    self.leave(instruction.jump(done))
+    self.start(done)
+
+    result
+}
+
+/** Puts a value in the temporary an operand holds. */
+const assign_operand (var self: lowerer) = (target: operand, value: operand) {
+    match (target) {
+        held(found) => self.assign(found, value),
+        else => {}
+    }
+}
+
+/** Puts a value back in a place that is not reached through an address: a local, a field of one, or an item. */
+const put_back (var self: lowerer) = (target: node_id, value: operand) {
+    match (self.unit.tree.nodes[target]) {
+        index(parts) => {
+            let _ = self.put_item(target, parts.target, parts.index, value)
+        },
+        else => self.put(target, value)
+    }
+}
+
+/**
+ * Whether a value is one nothing else holds: one just made by a literal, an
+ * operator or a call, or a constant whose blocks are marked already. A function
+ * that gives what a place holds marks it when it gives it. Anything else may be
+ * what a place holds, and is marked when it is kept.
+ */
+const is_fresh (self: lowerer) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        integer_literal or float_literal or boolean_literal or rune_literal => true,
+        string_literal(parts) => true,
+        data_literal(parts) => true,
+        unary(parts) => true,
+        binary(parts) => true,
+        range_expression(parts) => true,
+        function_literal(parts) => true,
+        // A constant worked out while the program was built is the program's data,
+        // whose blocks are marked already.
+        name(literal) => match (self.unit.references[id]) {
+            some(declared) => match (self.program.declarations[declared].value) {
+                some(found) => true,
+                none => false
+            },
+            none => false
+        },
+        // A part of a fresh value is held by nothing else either.
+        field(parts) => self.is_fresh(parts.target),
+        index(parts) => self.is_fresh(parts.target),
+        call(parts) => match (self.unit.tree.nodes[parts.callee]) {
+            // `get` gives a copy of an item, which the array still holds.
+            field(callee) => self.unit.tree.token_text(callee.name) != "get",
+            else => true
+        },
+        else => false
+    }
+}
+
+/**
+ * Whether a node is a place that can be read again without running anything: a
+ * name, `self`, or a field or item of one, at an index that is a name or a number.
+ */
+const is_place (self: lowerer) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        name(literal) => true,
+        node.self_value => true,
+        field(parts) => self.is_place(parts.target),
+        index(parts) => {
+            let simple_index = match (self.unit.tree.nodes[parts.index]) {
+                name(literal) => true,
+                integer_literal(literal) => true,
+                else => false
+            }
+
+            simple_index and self.is_place(parts.target)
+        },
+        else => false
+    }
+}
+
+/**
+ * The array that grows a view is of, when the view is a part cut from one, or the
+ * array itself passed where a view is wanted. A strand of a string is such a view. A view of a fixed array follows it,
+ * and a view held in a name marked its array when it was kept.
+ */
+const view_source (self: lowerer) = (id: node_id): ?node_id {
+    match (self.store.kind_of(self.unit.node_types[id])) {
+        view(element) => {},
+        type_kind.text_view => {},
+        else => return none
+    }
+
+    let source = match (self.unit.tree.nodes[id]) {
+        index(parts) => match (self.unit.tree.nodes[parts.index]) {
+            range_expression(found) => parts.target,
+            else => return none
+        },
+        else => id
+    }
+
+    match (self.store.kind_of(self.unit.found_types[source])) {
+        dynamic_array(element) => some(source),
+        type_kind.text => some(source),
+        else => none
+    }
+}
+
+/**
+ * Marks the array that grows at a place shared, so that a write to it copies. An
+ * array that is not at a place is held by nothing else, so it needs no mark.
+ */
+const share_place (var self: lowerer) = (source: node_id) {
+    if (not self.is_place(source)) return
+
+    let array = self.typed(self.lower(source), self.unit.found_types[source])
+    let _ = self.call_runtime("share", {array}, types.void_type)
+}
+
+/**
+ * Marks the arrays that the views passed to a call are of, when the function keeps
+ * what it is given: a view that is kept sees the items as they were. A function
+ * that is not known, as one called through a value, is taken to keep it.
+ */
+const mark_kept_views (var self: lowerer) = (call: node_id, callee: ?declaration_id) {
+    let arguments = match (self.unit.tree.nodes[call]) {
+        call(parts) => self.unit.tree.children(parts.arguments),
+        else => return
+    }
+
+    for (place in 0..arguments.len()) {
+        let value = match (self.unit.tree.nodes[arguments[place]]) {
+            argument(parts) => {
+                // An argument passed to be changed is written, not kept.
+                if (parts.mode != none) continue
+
+                parts.value
+            },
+            else => arguments[place]
+        }
+
+        let source = self.view_source(value) or continue
+
+        let is_kept = match (callee) {
+            some(found) => self.keeps_parameter(found, place),
+            none => true
+        }
+
+        if (is_kept) self.share_place(source)
+    }
+}
+
+/**
+ * Whether a function keeps what is passed as its parameter at `place`, a view:
+ * whether its body holds the view, or a part of it, in a name, a field or an
+ * item, gives it back, passes it to a function that keeps it, or captures it in a
+ * function written inside. What cannot be told is taken to keep it.
+ */
+const keeps_parameter (var self: lowerer) = (callee: declaration_id, place: int): bool {
+    if (place >= 64) return true
+
+    let found = self.aliased(callee)
+
+    let kept = match (self.kept_parameters.get(found)) {
+        some(known) => known,
+        none => {
+            // A call of the function from its own body, while it is looked at,
+            // is taken to keep what it is given.
+            self.kept_parameters.set(found, 0xffffffffffffffff)
+
+            let worked_out = self.parameters_kept(found)
+
+            self.kept_parameters.set(found, worked_out)
+
+            worked_out
+        }
+    }
+
+    (kept >> $cast(u64, place)) & 1 != 0
+}
+
+/** The view parameters a function keeps, as `keeps_parameter` says, one bit each. */
+const parameters_kept (var self: lowerer) = (callee: declaration_id): u64 {
+    let every: u64 = 0xffffffffffffffff
+    let declared = self.program.declarations[callee]
+    let home = self.files[declared.file].unit
+
+    let literal = match (home.tree.nodes[declared.node]) {
+        declaration(parts) => parts.value,
+        else => return every
+    }
+
+    let parts = match (home.tree.nodes[literal]) {
+        function_literal(found) => found,
+        else => return every
+    }
+
+    // The nodes of the function are those read before its literal, back to the
+    // first that is written inside it.
+    let whole = home.tree.spans[literal]
+    var first = literal
+
+    while (first > 0 and home.tree.spans[first - 1].start >= whole.start and home.tree.spans[first - 1].end <= whole.end) {
+        first = first - 1
+    }
+
+    let parameters = home.tree.children(parts.parameters)
+    var kept: u64 = 0
+
+    for (place in 0..parameters.len()) {
+        let parameter = home.references[parameters[place]] or continue
+
+        match (self.store.kind_of(self.program.declarations[parameter].declared_type)) {
+            view(element) => {},
+            else => continue
+        }
+
+        if (self.is_kept_in(home, first, literal, parts.body, parameter)) {
+            kept = kept | (1 << $cast(u64, place))
+        }
+    }
+
+    kept
+}
+
+/**
+ * Whether the nodes from `first` up to `last`, a function's, keep what a parameter
+ * holds: in a name, an assignment, a `return`, a literal, a call that keeps it, a
+ * pattern that may bind a part of it, or the value the body gives.
+ */
+const is_kept_in (var self: lowerer) = (
+    home: &check.unit,
+    first: node_id,
+    last: node_id,
+    body: node_id,
+    parameter: declaration_id
+): bool {
+    for (found in self.program.captures) {
+        if (found.declared == parameter) return true
+    }
+
+    if (self.derives(home, body, parameter)) return true
+
+    for (node in first..last) {
+        let is_kept = match (home.tree.nodes[node]) {
+            declaration(parts) => self.derives(home, parts.value, parameter),
+            assignment(parts) => self.derives(home, parts.value, parameter),
+            return_expression(value) => match (value) {
+                some(given) => self.derives(home, given, parameter),
+                none => false
+            },
+            item(parts) => self.derives(home, parts.value, parameter),
+            data_literal(parts) => self.any_derives(home, parts.items, parameter),
+            call(parts) => self.call_keeps(home, parts.callee, parts.arguments, parameter),
+            condition(parts) => parts.pattern != none and self.derives(home, parts.value, parameter),
+            match_expression(parts) => self.derives(home, parts.subject, parameter),
+            else => false
+        }
+
+        if (is_kept) return true
+    }
+
+    false
+}
+
+/** Whether a call keeps a view of what a parameter holds, passed as one of its arguments. */
+const call_keeps (var self: lowerer) = (
+    home: &check.unit,
+    callee: node_id,
+    arguments: node_range,
+    parameter: declaration_id
+): bool {
+    match (home.tree.nodes[callee]) {
+        prelude_name(literal) => {
+            return home.tree.prelude_text(literal) == "$ref" and self.any_derives(home, arguments, parameter)
+        },
+        // A method of the prelude keeps only what `push` adds.
+        field(parts) => if (home.references[callee] == none) {
+            return home.tree.token_text(parts.name) == "push" and self.any_derives(home, arguments, parameter)
+        },
+        else => {}
+    }
+
+    let target = match (home.references[callee]) {
+        some(found) => found,
+        none => return self.any_derives(home, arguments, parameter)
+    }
+
+    let written = home.tree.children(arguments)
+
+    for (place in 0..written.len()) {
+        if (self.derives(home, written[place], parameter) and self.keeps_parameter(target, place)) return true
+    }
+
+    false
+}
+
+/** Whether any of a run of nodes is a view of what a parameter holds. */
+const any_derives (var self: lowerer) = (home: &check.unit, run: node_range, parameter: declaration_id): bool {
+    for (one in home.tree.children(run)) {
+        if (self.derives(home, one, parameter)) return true
+    }
+
+    false
+}
+
+/**
+ * Whether a value is a view of what a parameter holds: the parameter, a part cut
+ * from it, a block, branch or arm that gives one, or a call that gives back one
+ * it is passed.
+ */
+const derives (var self: lowerer) = (home: &check.unit, value: node_id, parameter: declaration_id): bool {
+    match (home.tree.nodes[value]) {
+        name(literal) => home.references[value] == some(parameter),
+        argument(parts) => self.derives(home, parts.value, parameter),
+        item(parts) => self.derives(home, parts.value, parameter),
+        index(parts) => match (home.tree.nodes[parts.index]) {
+            range_expression(found) => self.derives(home, parts.target, parameter),
+            else => false
+        },
+        block(run) => {
+            let all = home.tree.children(run)
+
+            all.len() > 0 and self.derives(home, all[all.len() - 1], parameter)
+        },
+        if_expression(parts) => {
+            if (self.derives(home, parts.then, parameter)) return true
+
+            match (parts.otherwise) {
+                some(other) => self.derives(home, other, parameter),
+                none => false
+            }
+        },
+        match_expression(parts) => self.any_derives(home, parts.arms, parameter),
+        arm(parts) => self.derives(home, parts.body, parameter),
+        catch_expression(parts) => self.derives(home, parts.operand, parameter) or self.derives(home, parts.body, parameter),
+        call(parts) => match (home.tree.nodes[parts.callee]) {
+            prelude_name(literal) => false,
+            field(found) => home.references[parts.callee] != none and self.call_keeps(home, parts.callee, parts.arguments, parameter),
+            else => self.call_keeps(home, parts.callee, parts.arguments, parameter)
+        },
+        else => false
+    }
+}
+
+/**
+ * Whether a node is the name of a local at its last use: nothing reads the local
+ * after, so what it holds is kept without being marked. The local is a `let` or a
+ * `var` of one name declared in the function, which no function captures and
+ * nothing holds by its address. A name in a loop that began after the local was
+ * declared may be read again on the next pass, and a `defer` waiting to run may
+ * read it after, so neither is a last use.
+ *
+ * Nodes are numbered as they are read, so the nodes after the name, up to the
+ * first that begins before the local's declaration, are the rest of its scope.
+ */
+const is_last_use (self: lowerer) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        name(literal) => {},
+        else => return false
+    }
+
+    let declared = self.unit.references[id] or return false
+
+    if (self.is_captured[declared] or self.by_address[declared]) return false
+    if (self.deferred.len() > 0) return false
+
+    let named = self.program.declarations[declared]
+
+    if (named.file != self.file or named.is_file_level) return false
+
+    // A name bound by a pattern holds a part of a value that was not marked.
+    let pattern = match (self.unit.tree.nodes[named.node]) {
+        declaration(parts) => parts.pattern,
+        else => return false
+    }
+
+    match (self.unit.tree.nodes[pattern]) {
+        bind_pattern(parts) => {},
+        else => return false
+    }
+
+    let declared_at = self.unit.tree.spans[named.node].start
+
+    for (around in self.loops) {
+        if (around.start > declared_at) return false
+    }
+
+    var next = id + 1
+
+    while (next < self.unit.tree.nodes.len() and self.unit.tree.spans[next].start >= declared_at) {
+        if (self.unit.references[next] == some(declared)) return false
+
+        next = next + 1
+    }
+
+    true
+}
+
+/**
+ * Whether what a function's body gives needs no mark: a fresh value, or a local at
+ * its last use, as the last statement when the body is a block.
+ */
+const gives_fresh (self: lowerer) = (body: node_id): bool {
+    match (self.unit.tree.nodes[body]) {
+        block(statements) => {
+            let all = self.unit.tree.children(statements)
+
+            if (all.len() == 0) return true
+
+            let last = all[all.len() - 1]
+
+            if (self.is_fresh(last) or self.holds_nothing_shared(last)) return true
+
+            // The body's deferrals ran before its value is marked here, so a
+            // local it gives is at its last use only when none of them was written.
+            for (statement in all) {
+                match (self.unit.tree.nodes[statement]) {
+                    defer_statement(inner) => return false,
+                    errdefer_statement(parts) => return false,
+                    else => {}
+                }
+            }
+
+            self.is_last_use(last)
+        },
+        else => self.is_fresh(body) or self.holds_nothing_shared(body)
+    }
+}
+
+/**
+ * Whether a value holds no array or string as it is written, before it is widened
+ * to the type it is given as: an `int` given as `ok` of a result whose error is a
+ * string holds nothing to mark.
+ */
+const holds_nothing_shared (self: lowerer) = (id: node_id): bool {
+    let own = self.unit.found_types[id]
+
+    own != types.unknown_type and not self.holds_array(own)
+}
+
+/**
+ * What is passed for an argument marked `var`: the address of the place. A part of
+ * an array, as in `sort(var xs[0..5])`, is a view of its items, after the array is
+ * made its own so that the writes show only in it, and is passed by the address of
+ * the view.
+ */
+const changed_argument (var self: lowerer) = (value: node_id): operand {
+    let parts = match (self.unit.tree.nodes[value]) {
+        index(found) => found,
+        else => return self.write_address(value)
+    }
+
+    let is_slice = match (self.unit.tree.nodes[parts.index]) {
+        range_expression(found) => true,
+        else => false
+    }
+
+    if (not is_slice) return self.write_address(value)
+
+    let _ = self.owned(parts.target)
+
+    let view_type = self.unit.node_types[value]
+    let seen = self.copied(self.lower(value), view_type)
+
+    let whole = match (seen) {
+        held(found) => found,
+        else => return self.not_handled(value)
+    }
+
+    let address = self.new_temporary(self.store.add(type_kind.pointer(view_type)))
+
+    self.add(instruction.address_of({target = address, source = whole}))
+
+    operand.held(address)
+}
+
+/**
+ * Lowers a value that is kept: put in a name, a field or an item, or given back.
+ * One that may be what a place holds has the arrays in it marked shared.
+ */
+const lower_kept (var self: lowerer) = (id: node_id): operand {
+    let value = self.lower(id)
+    let held_type = self.unit.node_types[id]
+
+    if (some(source) = self.view_source(id)) self.share_place(source)
+
+    if (self.is_fresh(id) or self.is_last_use(id) or not self.holds_array(held_type)) return value
+
+    let kept = self.typed(value, held_type)
+
+    self.share_value(kept, held_type)
+
+    kept
+}
+
+/**
  * The address of a place: of a local or a parameter, of `self`, or of a field of
- * one of those.
+ * one of those, to read what is there.
  */
 const lower_address (var self: lowerer) = (id: node_id): operand {
-    match (self.tree.nodes[id]) {
+    self.place_address(id, false)
+}
+
+/**
+ * The address of a place, to write what is there: an array that grows on the way
+ * to it is made its own first, so the write changes no other value.
+ */
+const write_address (var self: lowerer) = (id: node_id): operand {
+    self.place_address(id, true)
+}
+
+/** The address of a place, for `lower_address` or `write_address` as `is_write` says. */
+const place_address (var self: lowerer) = (id: node_id, is_write: bool): operand {
+    match (self.unit.tree.nodes[id]) {
         name(literal) => {
             // A `var` parameter already holds the address.
             if (self.is_held_by_address(id)) {
-                if (some(found) = self.references[id]) {
+                if (some(found) = self.unit.references[id]) {
                     if (some(holder) = self.holder_of(found)) return operand.held(holder)
                 }
             }
@@ -4253,15 +5113,15 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             operand.held(target)
         },
         index(parts) => {
-            let element = match (self.element_of(self.node_types[parts.target])) {
+            let element = match (self.element_of(self.unit.node_types[parts.target])) {
                 some(found) => found,
                 none => return self.not_handled(id)
             }
 
             // A fixed array holds its items itself, so an item is where the array is.
-            match (self.store.kind_of(self.node_types[parts.target])) {
+            match (self.store.kind_of(self.unit.node_types[parts.target])) {
                 fixed_array(shape) => {
-                    let source = self.lower_address(parts.target)
+                    let source = self.place_address(parts.target, is_write)
                     let place = self.lower(parts.index)
                     let length = operand.whole({magnitude = shape.length, is_negative = false})
 
@@ -4274,7 +5134,12 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
 
             if (not self.is_through_address(id)) return self.not_handled(id)
 
-            let source = self.lower(parts.target)
+            let is_growing = match (self.store.kind_of(self.unit.node_types[parts.target])) {
+                dynamic_array(found) => true,
+                else => false
+            }
+
+            let source = if (is_write and is_growing) self.owned(parts.target) else self.lower(parts.target)
             let place = self.lower(parts.index)
 
             self.add(instruction.check_index({index = place, length = self.length_of(source)}))
@@ -4285,7 +5150,7 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             // What a pointer points at is at the address the pointer holds.
             if (self.is_pointer(parts.target)) return self.lower(parts.target)
 
-            let owner = self.behind(self.node_types[parts.target])
+            let owner = self.behind(self.unit.node_types[parts.target])
 
             let place = match (self.field_place(owner, parts.name)) {
                 some(found) => found,
@@ -4301,7 +5166,7 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
             // A shared reference is the address of the record already.
             let source =
                 if (self.is_reference(parts.target)) self.lower(parts.target)
-                else self.lower_address(parts.target)
+                else self.place_address(parts.target, is_write)
             let target = self.new_temporary(self.store.add(type_kind.pointer(field_type)))
 
             self.add(instruction.field_address({target, source, owner, place}))
@@ -4314,24 +5179,24 @@ const lower_address (var self: lowerer) = (id: node_id): operand {
 
 /** Whether every parameter a function is written with is a plain one, with no qualifier. */
 const has_plain_parameters (self: lowerer) = (declared: declaration_id): bool {
-    let found = self.declarations[declared]
-    let home = self.files[found.file].tree
+    let found = self.program.declarations[declared]
+    let home = self.files[found.file].unit
 
-    let written = match (home.nodes[found.node]) {
+    let written = match (home.tree.nodes[found.node]) {
         declaration(parts) => parts,
         else => return false
     }
 
-    let parameters = match (home.nodes[written.value]) {
+    let parameters = match (home.tree.nodes[written.value]) {
         function_literal(parts) => parts.parameters,
         else => return false
     }
 
-    for (one in home.children(parameters)) {
-        match (home.nodes[one]) {
+    for (one in home.tree.children(parameters)) {
+        match (home.tree.nodes[one]) {
             parameter(shape) => {
                 let is_changed =
-                    shape.qualifiers == 1 and home.token_text(shape.name - 1) == "var"
+                    shape.qualifiers == 1 and home.tree.token_text(shape.name - 1) == "var"
 
                 if (shape.qualifiers != 0 and not is_changed) return false
             },
@@ -4368,7 +5233,7 @@ const lower_method_value (var self: lowerer) = (
     declared: declaration_id,
     own: check.member
 ): operand {
-    let made_type = self.found_types[id]
+    let made_type = self.unit.found_types[id]
 
     let shape = match (self.store.kind_of(made_type)) {
         function(found) => found,
@@ -4433,7 +5298,7 @@ const lower_method_value (var self: lowerer) = (
     let made: function_id = $cast(self.functions.len())
 
     self.homes.push(self.file)
-    self.starts.push(self.tree.spans[id].start)
+    self.starts.push(self.unit.tree.spans[id].start)
 
     self.functions.push({
         name = "function{made}",
@@ -4458,7 +5323,7 @@ const lower_method_value (var self: lowerer) = (
  * carries that place, and passes it on to `callee` after the arguments it is given.
  */
 const placed_function_value (var self: lowerer) = (id: node_id, callee: function_id): operand {
-    let made_type = self.found_types[id]
+    let made_type = self.unit.found_types[id]
 
     let shape = match (self.store.kind_of(made_type)) {
         function(found) => found,
@@ -4510,7 +5375,7 @@ const placed_function_value (var self: lowerer) = (id: node_id, callee: function
     let made: function_id = $cast(self.functions.len())
 
     self.homes.push(self.file)
-    self.starts.push(self.tree.spans[id].start)
+    self.starts.push(self.unit.tree.spans[id].start)
 
     self.functions.push({
         name = "function{made}",
@@ -4531,23 +5396,23 @@ const placed_function_value (var self: lowerer) = (id: node_id, callee: function
 
 /** Lowers `target.name` where it reads a field of a record. */
 const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: token_id): operand {
-    let owner = self.behind(self.node_types[target])
+    let owner = self.behind(self.unit.node_types[target])
 
     // A field of a value worked out when the program was built is that part alone.
-    if (some(part) = self.known_part(target, self.tree.token_text(name))) {
+    if (some(part) = self.known_part(target, self.unit.tree.token_text(name))) {
         return self.value_operand(id, part)
     }
 
     // A method that is read and not called is a function that keeps the value.
-    if (some(found) = self.references[id]) {
+    if (some(found) = self.unit.references[id]) {
         if (some(place) = self.member_of[found]) {
             let is_through_type = match (self.store.kind_of(owner)) {
                 meta(inner) => true,
                 else => false
             }
 
-            if (self.members[place].takes_self and not is_through_type) {
-                return self.lower_method_value(id, target, found, self.members[place])
+            if (self.program.members[place].takes_self and not is_through_type) {
+                return self.lower_method_value(id, target, found, self.program.members[place])
             }
         }
     }
@@ -4556,14 +5421,14 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
         record_of(place) => true,
         // A constant of another file, reached through the file, or a variable of
         // one, which is read from where it is.
-        module(home) => match (self.references[id]) {
+        module(home) => match (self.unit.references[id]) {
             some(found) => {
                 let holder = match (self.holder_of(found)) {
                     some(held) => held,
                     none => return self.lower_constant(id, self.aliased(found))
                 }
 
-                let read = self.new_temporary(self.declarations[found].declared_type)
+                let read = self.new_temporary(self.program.declarations[found].declared_type)
 
                 self.add(instruction.load({target = read, source = operand.held(holder)}))
 
@@ -4572,13 +5437,13 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
             none => return self.not_handled(id)
         },
         // A constant that belongs to a type, or a tag written through its type.
-        meta(inner) => match (self.references[id]) {
+        meta(inner) => match (self.unit.references[id]) {
             some(found) => return self.lower_constant(id, found),
-            none => return self.lower_type_member(id, inner, self.tree.token_text(name))
+            none => return self.lower_type_member(id, inner, self.unit.tree.token_text(name))
         },
         // What a pointer points at is read from the address it holds.
         pointer(held) => {
-            let read = self.new_temporary(self.found_types[id])
+            let read = self.new_temporary(self.unit.found_types[id])
 
             self.add(instruction.load({target = read, source = self.lower(target)}))
 
@@ -4594,7 +5459,7 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
         none => return self.not_handled(id)
     }
 
-    let made = self.new_temporary(self.found_types[id])
+    let made = self.new_temporary(self.unit.found_types[id])
 
     // Through an address, only the field is read, not the whole record it is in.
     if (self.is_through_address(target) or self.is_reference(target)) {
@@ -4614,7 +5479,7 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: tok
 
 /** Lowers a record written in braces: a new temporary, and each field put in it. */
 const lower_literal (var self: lowerer) = (id: node_id, items: node_range): operand {
-    let owner = self.found_types[id]
+    let owner = self.unit.found_types[id]
 
     let is_record = match (self.store.kind_of(owner)) {
         record_of(place) => true,
@@ -4623,14 +5488,14 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
 
     if (not is_record) return self.lower_array(id, items)
 
-    let given = self.tree.children(items)
+    let given = self.unit.tree.children(items)
     let target = self.new_temporary(owner)
     var is_given: []bool = {}
 
     for (expected in self.store.fields_of(owner)) is_given.push(false)
 
     for (one in given) {
-        let parts = match (self.tree.nodes[one]) {
+        let parts = match (self.unit.tree.nodes[one]) {
             item(found) => found,
             else => return self.not_handled(one)
         }
@@ -4638,7 +5503,7 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
         // `\{x\}` is short for `\{x = x\}`.
         let name = match (parts.name) {
             some(written) => written,
-            none => match (self.tree.nodes[parts.value]) {
+            none => match (self.unit.tree.nodes[parts.value]) {
                 name(literal) => literal,
                 else => return self.not_handled(one)
             }
@@ -4649,7 +5514,7 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
             none => return self.not_handled(one)
         }
 
-        let value = self.lower(parts.value)
+        let value = self.lower_kept(parts.value)
 
         self.write_field(target, owner, place, value)
         is_given[place] = true
@@ -4677,19 +5542,19 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
 
 /** Lowers `$cast`, which changes a number or a rune into one of another type. */
 const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): operand {
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() == 0) return self.not_handled(id)
 
     let last = given[given.len() - 1]
 
-    let value = match (self.tree.nodes[last]) {
+    let value = match (self.unit.tree.nodes[last]) {
         argument(parts) => parts.value,
         else => last
     }
 
-    let from = self.node_types[value]
-    let to = self.found_types[id]
+    let from = self.unit.node_types[value]
+    let to = self.unit.found_types[id]
 
     if (self.is_backed(from)) return self.lower_tag_number(value, from, to)
     if (self.is_backed(to)) return self.lower_number_tag(value, to)
@@ -4729,7 +5594,7 @@ const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): ope
 /** Whether a type is a variant that gives its tags values, which a cast converts. */
 const is_backed (self: lowerer) = (found: type_id): bool {
     match (self.store.kind_of(found)) {
-        variant_of(place) => self.store.variants[place].backing != none,
+        variant_of(place) => self.store.tables.variants[place].backing != none,
         else => false
     }
 }
@@ -4788,7 +5653,7 @@ const lower_tag_number (var self: lowerer) = (
  */
 const lower_number_tag (var self: lowerer) = (value: node_id, owner: type_id): operand {
     let tags = self.store.tags_of(owner)
-    let number_type = self.node_types[value]
+    let number_type = self.unit.node_types[value]
     let source = self.lower(value)
     let target = self.new_temporary(owner)
     let done = self.new_block()
@@ -4829,11 +5694,11 @@ const lower_number_tag (var self: lowerer) = (value: node_id, owner: type_id): o
 
 /** Lowers `-value` or `not value`. */
 const lower_unary (var self: lowerer) = (id: node_id, operator: token_id, inner: node_id): operand {
-    let is_minus = self.tree.tokens[operator].kind == token_kind.minus
+    let is_minus = self.unit.tree.tokens[operator].kind == token_kind.minus
 
     // A minus sign in front of a number that was written makes a negative number.
     if (is_minus) {
-        match (self.tree.nodes[inner]) {
+        match (self.unit.tree.nodes[inner]) {
             integer_literal(literal) => match (self.lower_integer(inner, literal)) {
                 whole(written) => return operand.whole({
                     magnitude = written.magnitude,
@@ -4846,7 +5711,7 @@ const lower_unary (var self: lowerer) = (id: node_id, operator: token_id, inner:
     }
 
     let source = self.lower(inner)
-    let target = self.new_temporary(self.found_types[id])
+    let target = self.new_temporary(self.unit.found_types[id])
 
     let operation =
         if (is_minus) linear.unary_operation.negate
@@ -4877,7 +5742,7 @@ const lower_binary (var self: lowerer) = (
     left: node_id,
     right: node_id
 ): operand {
-    let kind = self.tree.tokens[operator].kind
+    let kind = self.unit.tree.tokens[operator].kind
 
     if (kind == token_kind.keyword_and) return self.lower_short_circuit(id, left, right, true)
     if (kind == token_kind.keyword_or) return self.lower_short_circuit(id, left, right, false)
@@ -4921,9 +5786,9 @@ const lower_binary (var self: lowerer) = (
         else => return self.not_handled(id)
     }
 
-    let own = self.found_types[id]
-    let left_type = self.node_types[left]
-    let right_type = self.node_types[right]
+    let own = self.unit.found_types[id]
+    let left_type = self.unit.node_types[left]
+    let right_type = self.unit.node_types[right]
 
     if (kind == token_kind.equal_equal or kind == token_kind.bang_equal) {
         let is_equal = kind == token_kind.equal_equal
@@ -4949,12 +5814,14 @@ const lower_binary (var self: lowerer) = (
 
     // Strings are joined and compared by the runtime.
     if (self.store.is_text(left_type) and self.store.is_text(right_type)) {
-        let given: []operand = {self.lower(left), self.lower(right)}
+        let first = self.lower_strand(left)
+        let second = self.lower_strand(right)
+        let given: []operand = {first, second}
 
-        if (kind == token_kind.plus) return self.call_runtime("join", given, types.string_type)
+        if (kind == token_kind.plus) return self.call_runtime("concatenate", given, types.string_type)
 
         if (kind == token_kind.equal_equal or kind == token_kind.bang_equal) {
-            let same = self.call_runtime("string_equal", given, types.bool_type)
+            let same = self.call_runtime("text_equal", given, types.bool_type)
 
             return if (kind == token_kind.equal_equal) same else self.inverted(same)
         }
@@ -5039,9 +5906,9 @@ const lower_binary (var self: lowerer) = (
  * is then narrowed to its own type, which panics when the answer does not fit.
  */
 const lower_power (var self: lowerer) = (id: node_id, left: node_id, right: node_id): operand {
-    let own = self.found_types[id]
-    let base = self.fit(left, self.lower(left), self.node_types[left], own)
-    let exponent = self.fit(right, self.lower(right), self.node_types[right], own)
+    let own = self.unit.found_types[id]
+    let base = self.fit(left, self.lower(left), self.unit.node_types[left], own)
+    let exponent = self.fit(right, self.lower(right), self.unit.node_types[right], own)
 
     if (own == types.float_type) {
         let given: []operand = {self.typed(base, own), self.typed(exponent, own)}
@@ -5076,7 +5943,7 @@ const lower_short_circuit (var self: lowerer) = (
     is_and: bool
 ): operand {
     // With an option on the left, `or` gives a fallback for `none`.
-    if (self.node_types[left] != types.bool_type) return self.lower_fallback(id, left, right)
+    if (self.unit.node_types[left] != types.bool_type) return self.lower_fallback(id, left, right)
 
     let target = self.new_temporary(types.bool_type)
 
@@ -5127,19 +5994,19 @@ const lower_call (var self: lowerer) = (
     arguments: node_range,
     trailing: ?node_id
 ): operand {
-    match (self.store.kind_of(self.node_types[callee])) {
+    match (self.store.kind_of(self.unit.node_types[callee])) {
         raw_member(which) => return self.lower_raw_call(id, which, arguments),
         // The same address, in a temporary of the other pointer type.
-        pointer_cast(from) => match (self.tree.nodes[callee]) {
-            field(parts) => return self.copied(self.lower(parts.target), self.found_types[id]),
+        pointer_cast(from) => match (self.unit.tree.nodes[callee]) {
+            field(parts) => return self.copied(self.lower(parts.target), self.unit.found_types[id]),
             else => return self.not_handled(id)
         },
         // The low bits of the number, in a temporary of the type written.
-        truncation(from) => match (self.tree.nodes[callee]) {
+        truncation(from) => match (self.unit.tree.nodes[callee]) {
             field(parts) => {
                 let source = self.typed(self.lower(parts.target), from)
 
-                return self.resized(source, linear.conversion.wrap, self.found_types[id])
+                return self.resized(source, linear.conversion.wrap, self.unit.found_types[id])
             },
             else => return self.not_handled(id)
         },
@@ -5149,9 +6016,9 @@ const lower_call (var self: lowerer) = (
     // The value a method is called on, when the callee is written `value.name`.
     var receiver: ?node_id = none
 
-    match (self.tree.nodes[callee]) {
+    match (self.unit.tree.nodes[callee]) {
         prelude_name(literal) => {
-            let text = self.tree.prelude_text(literal)
+            let text = self.unit.tree.prelude_text(literal)
 
             if (text == "$cast") return self.lower_cast(id, arguments)
             if (text == "$ref") return self.lower_reference(id, arguments)
@@ -5168,16 +6035,16 @@ const lower_call (var self: lowerer) = (
             if (text == "$target") {
                 let found = check.target_known(self.files[self.file].built_for)
 
-                return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], found))
+                return self.value_operand(id, evaluate.encode(self.store, self.unit.found_types[id], found))
             }
 
             if (text == "$caller") return self.lower_caller(id)
 
             if (text == "$location") {
-                let place: int = $cast(self.tree.spans[id].start)
-                let found = check.location_known(self.files[self.file].path, self.tree.source, place)
+                let place: int = $cast(self.unit.tree.spans[id].start)
+                let found = check.location_known(self.files[self.file].path, self.unit.tree.source, place)
 
-                return self.value_operand(id, evaluate.encode(self.store, self.found_types[id], found))
+                return self.value_operand(id, evaluate.encode(self.store, self.unit.found_types[id], found))
             }
 
             if (text == "$size_of" or text == "$align_of") {
@@ -5188,13 +6055,13 @@ const lower_call (var self: lowerer) = (
             if (text == "$print" or text == "$println") {
                 var given: []operand = {}
 
-                for (one in self.tree.children(arguments)) {
-                    let value = match (self.tree.nodes[one]) {
+                for (one in self.unit.tree.children(arguments)) {
+                    let value = match (self.unit.tree.nodes[one]) {
                         argument(parts) => parts.value,
                         else => one
                     }
 
-                    given.push(self.typed(self.lower(value), self.node_types[value]))
+                    given.push(self.typed(self.lower(value), self.unit.node_types[value]))
                 }
 
                 return self.call_runtime(text[1..text.len()].to_string(), given, types.void_type)
@@ -5203,7 +6070,7 @@ const lower_call (var self: lowerer) = (
             return self.not_handled(id)
         },
         name(literal) => {
-            match (self.references[callee]) {
+            match (self.unit.references[callee]) {
                 // A local or a parameter that holds a function.
                 some(found) => {
                     let is_held =
@@ -5212,24 +6079,24 @@ const lower_call (var self: lowerer) = (
                     if (is_held) return self.lower_value_call(id, callee, arguments)
                 },
                 none => {
-                    let text = self.tree.token_text(literal)
+                    let text = self.unit.tree.token_text(literal)
 
                     return self.lower_tag_call(id, text, arguments)
                 }
             }
         },
         field(parts) => {
-            if (self.references[callee] == none) {
-                let text = self.tree.token_text(parts.name)
+            if (self.unit.references[callee] == none) {
+                let text = self.unit.tree.token_text(parts.name)
 
-                match (self.store.kind_of(self.node_types[parts.target])) {
+                match (self.store.kind_of(self.unit.node_types[parts.target])) {
                     // The layer under std is the runtime's.
                     type_kind.host_module => {
                         var given: []operand = {}
 
                         self.lower_arguments(id, var given)
 
-                        return self.call_runtime("host." + text, given, self.found_types[id])
+                        return self.call_runtime("host." + text, given, self.unit.found_types[id])
                     },
                     // A field that holds a function.
                     record_of(place) => return self.lower_value_call(id, callee, arguments),
@@ -5239,11 +6106,11 @@ const lower_call (var self: lowerer) = (
                     else => {}
                 }
 
-                if (self.element_of(self.node_types[parts.target]) != none) {
+                if (self.element_of(self.unit.node_types[parts.target]) != none) {
                     return self.lower_prelude_method(id, parts.target, text, arguments)
                 }
 
-                if (self.is_integer(self.node_types[parts.target])) {
+                if (self.is_integer(self.unit.node_types[parts.target])) {
                     return self.lower_integer_method(id, parts.target, text, arguments)
                 }
 
@@ -5257,7 +6124,7 @@ const lower_call (var self: lowerer) = (
         else => return self.not_handled(callee)
     }
 
-    let declared = match (self.references[callee]) {
+    let declared = match (self.unit.references[callee]) {
         some(found) => self.aliased(found),
         none => return self.not_handled(callee)
     }
@@ -5267,7 +6134,7 @@ const lower_call (var self: lowerer) = (
 
         self.lower_arguments(id, var passed)
 
-        let given_back = self.found_types[id]
+        let given_back = self.unit.found_types[id]
         let name = outside.name
         let fixed = outside.fixed
 
@@ -5284,7 +6151,7 @@ const lower_call (var self: lowerer) = (
         return operand.held(kept)
     }
 
-    if (not self.is_for_runs and self.declarations[declared].runs_when_built) {
+    if (not self.is_for_runs and self.program.declarations[declared].runs_when_built) {
         return self.report(id, "{self.name_of(declared)} runs only while the program is built, as it may reach $error")
     }
 
@@ -5298,13 +6165,13 @@ const lower_call (var self: lowerer) = (
     // A function reached through a file or a type takes nothing in front; a method
     // takes the value it is called on, or its address when the method changes it.
     if (some(place) = self.member_of[declared]) {
-        let own = self.members[place]
+        let own = self.program.members[place]
 
         if (own.takes_self) {
             // Named through its type, or by another name, the method is given its
             // value as an argument.
             if (some(target) = receiver) {
-                let is_through_type = match (self.store.kind_of(self.node_types[target])) {
+                let is_through_type = match (self.store.kind_of(self.unit.node_types[target])) {
                     meta(inner) => true,
                     module(home) => true,
                     else => false
@@ -5318,13 +6185,14 @@ const lower_call (var self: lowerer) = (
     }
 
     self.lower_arguments(id, var given)
+    self.mark_kept_views(id, some(declared))
 
     // A function whose body uses `$caller()` is told where this call is.
     if (self.declaration_uses_caller(declared)) given.push(self.place_value(id))
 
     given = self.passed(given)
 
-    let own = self.found_types[id]
+    let own = self.unit.found_types[id]
 
     if (not self.gives_value(own)) {
         self.add(instruction.call({target = none, callee = target_function, arguments = given}))
@@ -5363,11 +6231,11 @@ const copied (var self: lowerer) = (value: operand, held_as: type_id): operand {
 
 /** The one value written in the arguments of a call, if there is just one. */
 const only_argument (self: lowerer) = (arguments: node_range): ?node_id {
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return none
 
-    match (self.tree.nodes[given[0]]) {
+    match (self.unit.tree.nodes[given[0]]) {
         argument(parts) => some(parts.value),
         else => some(given[0])
     }
@@ -5391,7 +6259,7 @@ const lower_raw_call (var self: lowerer) = (
 
         self.lower_arguments(id, var given)
 
-        return self.call_runtime("pair", given, self.found_types[id])
+        return self.call_runtime("pair", given, self.unit.found_types[id])
     }
 
     let value = match (self.only_argument(arguments)) {
@@ -5401,11 +6269,11 @@ const lower_raw_call (var self: lowerer) = (
 
     match (which) {
         // A number that is an address is the pointer.
-        types.raw_member.from_address => self.copied(self.lower(value), self.found_types[id]),
+        types.raw_member.from_address => self.copied(self.lower(value), self.unit.found_types[id]),
         // The address of a fixed array is the address of its first item, and a
         // view or an array that grows keeps the address of its items.
-        types.raw_member.items => match (self.store.kind_of(self.node_types[value])) {
-            fixed_array(parts) => self.copied(self.lower_address(value), self.found_types[id]),
+        types.raw_member.items => match (self.store.kind_of(self.unit.node_types[value])) {
+            fixed_array(parts) => self.copied(self.lower_address(value), self.unit.found_types[id]),
             dynamic_array(element) => {
                 let first = operand.whole({magnitude = 0, is_negative = false})
 
@@ -5418,12 +6286,14 @@ const lower_raw_call (var self: lowerer) = (
             },
             else => self.not_handled(id)
         },
+        // A string's bytes are reached as a strand's are, so it is not seen as one first.
         types.raw_member.bytes => {
             let first = operand.whole({magnitude = 0, is_negative = false})
+            let text = self.typed(self.lower_node(value), self.unit.found_types[value])
 
-            self.item_address(self.lower(value), first, self.store.integer(8, false))
+            self.item_address(text, first, self.store.integer(8, false))
         },
-        types.raw_member.address_of => self.lower_address(value),
+        types.raw_member.address_of => self.write_address(value),
         else => self.not_handled(id)
     }
 }
@@ -5454,11 +6324,11 @@ const lower_pointer_method (var self: lowerer) = (
 
 /** Lowers `$size_of(type)` and `$align_of(type)`, which are numbers known here. */
 const lower_size (var self: lowerer) = (id: node_id, name: string, arguments: node_range): operand {
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return self.not_handled(id)
 
-    let measured = match (self.store.kind_of(self.node_types[given[0]])) {
+    let measured = match (self.store.kind_of(self.unit.node_types[given[0]])) {
         meta(inner) => inner,
         else => return self.not_handled(id)
     }
@@ -5492,7 +6362,7 @@ const lower_clone (var self: lowerer) = (id: node_id, source: operand, own: type
     let size = operand.whole({magnitude = layouts.of(element).size, is_negative = false})
     let shape = operand.whole({magnitude = layouts.shape_of(element), is_negative = false})
 
-    self.call_runtime("clone", {seen, size, shape}, self.found_types[id])
+    self.call_runtime("clone", {seen, size, shape}, self.unit.found_types[id])
 }
 
 /** An integer in a temporary of another integer type, changed as `operation` says. */
@@ -5540,7 +6410,7 @@ const lower_integer_method (var self: lowerer) = (
     name: strand,
     arguments: node_range
 ): operand {
-    let own = self.node_types[target]
+    let own = self.unit.node_types[target]
     let bits: u64 = $cast(self.bits_of(own))
 
     if (bits > 64) return self.not_handled(id)
@@ -5563,7 +6433,7 @@ const lower_integer_method (var self: lowerer) = (
         none => return self.not_handled(id)
     }
 
-    let fitted = self.fit(value, self.lower(value), self.node_types[value], own)
+    let fitted = self.fit(value, self.lower(value), self.unit.node_types[value], own)
     let other = self.typed(fitted, own)
 
     if (name == "mod") {
@@ -5622,7 +6492,7 @@ const lower_integer_method (var self: lowerer) = (
     }
 
     // An answer that fits is the one wrapping gives, and is held under `some`.
-    let maybe = self.found_types[id]
+    let maybe = self.unit.found_types[id]
     let answer = self.new_temporary(maybe)
     let fits = self.call_runtime("fits" + ending, given, types.bool_type)
     let inside = self.new_block()
@@ -5679,10 +6549,11 @@ const lower_value_call (var self: lowerer) = (
     var given: []operand = {}
 
     self.lower_arguments(id, var given)
+    self.mark_kept_views(id, none)
 
     given = self.passed(given)
 
-    let own = self.found_types[id]
+    let own = self.unit.found_types[id]
 
     if (not self.gives_value(own)) {
         self.add(instruction.call_value({target = none, callee = held, arguments = given}))
@@ -5706,14 +6577,14 @@ const lower_tag_call (var self: lowerer) = (
     text: strand,
     arguments: node_range
 ): operand {
-    let owner = self.found_types[id]
+    let owner = self.unit.found_types[id]
 
     let place = match (self.tag_place(owner, text)) {
         some(found) => found,
         none => return self.not_handled(id)
     }
 
-    let given = self.tree.children(arguments)
+    let given = self.unit.tree.children(arguments)
 
     if (given.len() != 1) return self.not_handled(id)
 
@@ -5722,7 +6593,7 @@ const lower_tag_call (var self: lowerer) = (
         return self.make(owner, place, operand.nothing)
     }
 
-    let value = match (self.tree.nodes[given[0]]) {
+    let value = match (self.unit.tree.nodes[given[0]]) {
         argument(parts) => parts.value,
         else => given[0]
     }
@@ -5735,20 +6606,20 @@ const lower_tag_call (var self: lowerer) = (
  * `const \{half\} = $import("math.ruka")`, stands for the one the file declares.
  */
 const aliased (self: lowerer) = (id: declaration_id): declaration_id {
-    let declared = self.declarations[id]
+    let declared = self.program.declarations[id]
 
     let whole = match (declared.whole) {
         some(found) => found,
         none => return id
     }
 
-    let home = match (self.store.kind_of(self.declarations[whole].declared_type)) {
+    let home = match (self.store.kind_of(self.program.declarations[whole].declared_type)) {
         module(place) => place,
         else => return id
     }
 
-    for (place in 0..self.declarations.len()) {
-        let candidate = self.declarations[place]
+    for (place in 0..self.program.declarations.len()) {
+        let candidate = self.program.declarations[place]
 
         let is_it =
             candidate.file == home and
@@ -5769,18 +6640,20 @@ const aliased (self: lowerer) = (id: declaration_id): declaration_id {
 const lower_block (var self: lowerer) = (id: node_id, statements: node_range): operand {
     let depth = self.deferred.len()
     var last = operand.nothing
+    var marks = false
 
-    for (statement in self.tree.children(statements)) {
+    for (statement in self.unit.tree.children(statements)) {
         // What follows a `return` or a `break` in the same block cannot run.
         if (not self.is_reachable) break
 
         last = self.lower(statement)
+        marks = not self.is_fresh(statement) and not self.holds_nothing_shared(statement)
     }
 
     if (self.deferred.len() == depth) return last
 
     if (self.is_reachable) {
-        last = self.kept(last)
+        last = self.kept(last, marks)
 
         // The end of a function's body is where it gives its value, which may
         // be an error. The end of any other block gives nothing back.
@@ -5805,11 +6678,20 @@ const lower_block (var self: lowerer) = (id: node_id, statements: node_range): o
 
 /**
  * A value in a temporary nothing else changes. What is put off runs after the value
- * it follows is worked out, and may change the variable the value was read from.
+ * it follows is worked out, and may change the variable the value was read from:
+ * when `marks`, the arrays the value holds are marked, so a change made to them
+ * then copies. A value nothing else holds needs no mark.
  */
-const kept (var self: lowerer) = (value: operand): operand {
+const kept (var self: lowerer) = (value: operand, marks: bool): operand {
     match (value) {
-        held(found) => self.copied(value, self.temporaries[found]),
+        held(found) => {
+            let held_type = self.temporaries[found]
+            let copy = self.copied(value, held_type)
+
+            if (marks) self.share_value(copy, held_type)
+
+            copy
+        },
         else => value
     }
 }
@@ -5836,7 +6718,7 @@ const run_deferred (var self: lowerer) = (depth: int, runs_errors: bool, problem
             self.deferred.pop()
         }
 
-        if (some(declared) = self.references[found.statement]) {
+        if (some(declared) = self.unit.references[found.statement]) {
             match (problem) {
                 held(holder) => {
                     self.temporary_of[declared] = some(holder)
@@ -5895,33 +6777,33 @@ const run_leaving (var self: lowerer) = (depth: int, value: operand) {
 
 /** Lowers `let` or `var`: the name gets a temporary, which holds its value. */
 const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: node_id): operand {
-    let is_plain_name = match (self.tree.nodes[pattern]) {
+    let is_plain_name = match (self.unit.tree.nodes[pattern]) {
         bind_pattern(parts) => true,
         else => false
     }
 
     // A pattern in a declaration always matches, so it only takes the value apart.
     if (not is_plain_name) {
-        let whole = self.lower(value)
+        let whole = self.lower_kept(value)
 
-        self.lower_pattern(pattern, whole, self.node_types[value], none)
+        self.lower_pattern(pattern, whole, self.unit.node_types[value], none)
 
         return operand.nothing
     }
 
-    let declared = match (self.references[pattern]) {
+    let declared = match (self.unit.references[pattern]) {
         some(found) => found,
         none => return self.not_handled(pattern)
     }
 
-    let held_type = self.declarations[declared].declared_type
+    let held_type = self.program.declarations[declared].declared_type
 
     // A constant that names a type, or holds one, is known only while the program is
     // built, so it holds nothing as the program runs. Anything else is a value of
     // the program, which cannot be one.
     if (check.is_compile_time_only(self.store, held_type)) {
-        let is_constant = match (self.tree.nodes[id]) {
-            declaration(parts) => self.tree.token_text(parts.keyword) == "const",
+        let is_constant = match (self.unit.tree.nodes[id]) {
+            declaration(parts) => self.unit.tree.token_text(parts.keyword) == "const",
             else => false
         }
 
@@ -5932,11 +6814,11 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
 
     if (not self.is_simple(held_type)) return self.not_handled(id)
 
-    let given = self.lower(value)
+    let given = self.lower_kept(value)
 
     // A variable that a function written here names is in a cell from the start,
     // so that the two share it, and it is still there when this function has ended.
-    if (self.is_captured[declared] and self.declarations[declared].is_mutable) {
+    if (self.is_captured[declared] and self.program.declarations[declared].is_mutable) {
         match (self.cell_of(self.typed(given, held_type), held_type)) {
             held(cell) => {
                 self.temporary_of[declared] = some(cell)
@@ -5962,17 +6844,17 @@ const lower_assignment (var self: lowerer) = (
     target: node_id,
     value: node_id
 ): operand {
-    let given = self.lower(value)
+    let given = self.lower_kept(value)
 
     // An item is written where it is, after a check that it is there.
-    match (self.tree.nodes[target]) {
+    match (self.unit.tree.nodes[target]) {
         index(parts) => return self.put_item(id, parts.target, parts.index, given),
         else => {}
     }
 
     // Through an address, the value is written where the field is.
     if (self.is_through_address(target)) {
-        let address = self.lower_address(target)
+        let address = self.write_address(target)
 
         self.add(instruction.store({address, value = given}))
 
@@ -5994,16 +6876,16 @@ const put_item (var self: lowerer) = (
     index: node_id,
     given: operand
 ): operand {
-    let element = match (self.element_of(self.node_types[array])) {
+    let element = match (self.element_of(self.unit.node_types[array])) {
         some(found) => found,
         none => return self.not_handled(id)
     }
 
     // A fixed array holds its items itself, so only one a local holds is
     // changed where it is; the others share their items with every copy.
-    match (self.store.kind_of(self.node_types[array])) {
+    match (self.store.kind_of(self.unit.node_types[array])) {
         fixed_array(shape) => {
-            let is_local = match (self.tree.nodes[array]) {
+            let is_local = match (self.unit.tree.nodes[array]) {
                 name(literal) => not self.is_through_address(array),
                 else => false
             }
@@ -6018,7 +6900,7 @@ const put_item (var self: lowerer) = (
         else => {}
     }
 
-    let source = self.lower(array)
+    let source = self.owned(array)
     let place = self.lower(index)
 
     self.add(instruction.check_index({index = place, length = self.length_of(source)}))
@@ -6048,7 +6930,7 @@ const lower_held_item (var self: lowerer) = (
     self.add(instruction.check_index({index = place, length}))
 
     if (self.is_through_address(target)) {
-        let source = self.lower_address(target)
+        let source = self.write_address(target)
 
         self.add(instruction.store({
             address = self.item_address(source, place, element),
@@ -6074,13 +6956,13 @@ const lower_held_item (var self: lowerer) = (
  * back in its own place.
  */
 const put (var self: lowerer) = (target: node_id, value: operand) {
-    match (self.tree.nodes[target]) {
+    match (self.unit.tree.nodes[target]) {
         name(literal) => match (self.lower_name(target)) {
             held(holder) => self.assign(holder, value),
             else => {}
         },
         field(parts) => {
-            let owner = self.node_types[parts.target]
+            let owner = self.unit.node_types[parts.target]
 
             let place = match (self.field_place(owner, parts.name)) {
                 some(found) => found,
@@ -6099,7 +6981,7 @@ const put (var self: lowerer) = (target: node_id, value: operand) {
             self.write_field(holder, owner, place, value)
 
             // A local is changed where it is; anything else is put back.
-            match (self.tree.nodes[parts.target]) {
+            match (self.unit.tree.nodes[parts.target]) {
                 name(literal) => {},
                 else => self.put(parts.target, operand.held(holder))
             }
@@ -6122,7 +7004,7 @@ const lower_if (var self: lowerer) = (
     then: node_id,
     otherwise: ?node_id
 ): operand {
-    let own = self.found_types[id]
+    let own = self.unit.found_types[id]
 
     var result: ?temporary = none
 
@@ -6186,7 +7068,7 @@ const lower_side (var self: lowerer) = (
     if (not self.is_reachable) return false
 
     if (some(holder) = result) {
-        self.assign(holder, self.fit(body, value, self.node_types[body], own))
+        self.assign(holder, self.fit(body, value, self.unit.node_types[body], own))
     }
 
     self.leave(instruction.jump(end))
@@ -6196,6 +7078,7 @@ const lower_side (var self: lowerer) = (
 
 /** Lowers a `while`: a block for its condition, which its body jumps back to. */
 const lower_while (var self: lowerer) = (
+    id: node_id,
     label: ?token_id,
     head: node_id,
     body: node_id
@@ -6213,7 +7096,8 @@ const lower_while (var self: lowerer) = (
         label = self.label_of(label),
         continue_to = head_block,
         break_to = end,
-        deferred = self.deferred.len()
+        deferred = self.deferred.len(),
+        start = self.unit.tree.spans[id].start
     })
     self.lower(body)
     self.loops.pop()
@@ -6257,12 +7141,13 @@ const lower_return (var self: lowerer) = (value: ?node_id): operand {
     }
 
     var given = match (value) {
-        some(found) => self.lower(found),
+        some(found) => self.lower_kept(found),
         none => if (gives_ok) self.make(self.result_type, 0, operand.nothing) else operand.nothing
     }
 
+    // `lower_kept` marked what the value holds already, when it needed to be.
     if (self.deferred.len() > 0) {
-        given = self.kept(given)
+        given = self.kept(given, false)
         self.run_leaving(0, given)
     }
 
@@ -6275,7 +7160,7 @@ const lower_return (var self: lowerer) = (value: ?node_id): operand {
 const label_of (self: lowerer) = (written: ?token_id): ?string {
     let found = written or return none
 
-    some(self.tree.token_text(found).to_string())
+    some(self.unit.tree.token_text(found).to_string())
 }
 
 /**
@@ -7060,37 +7945,43 @@ test "a string is its text, joined with the values in its braces" {
         "function f(t0: string, t1: int): bool\n" +
             "block0:\n" +
             "    t2 = string \"hello, \"\n" +
-            "    t3 = call runtime.join(t2, t0)\n" +
-            "    t4 = string \": \"\n" +
-            "    t5 = call runtime.join(t3, t4)\n" +
+            "    t3 = call runtime.string_of(t2)\n" +
+            "    t4 = call runtime.view(t0)\n" +
+            "    call runtime.append_text(t3, t4)\n" +
+            "    t5 = string \": \"\n" +
+            "    call runtime.append_text(t3, t5)\n" +
             "    t6 = call runtime.text_of(t1)\n" +
-            "    t7 = call runtime.join(t5, t6)\n" +
-            "    t8 = copy t7\n" +
-            "    t9 = call runtime.join(t8, t0)\n" +
-            "    t10 = copy t9\n" +
-            "    t13 = string \"\"\n" +
-            "    t14 = call runtime.string_equal(t10, t13)\n" +
-            "    t15 = not t14\n" +
-            "    t12 = copy t15\n" +
-            "    branch t12, block1, block2\n" +
+            "    t7 = call runtime.view(t6)\n" +
+            "    call runtime.append_text(t3, t7)\n" +
+            "    t8 = copy t3\n" +
+            "    t9 = call runtime.view(t8)\n" +
+            "    t10 = call runtime.view(t0)\n" +
+            "    t11 = call runtime.concatenate(t9, t10)\n" +
+            "    t12 = copy t11\n" +
+            "    t15 = call runtime.view(t12)\n" +
+            "    t16 = string \"\"\n" +
+            "    t17 = call runtime.text_equal(t15, t16)\n" +
+            "    t18 = not t17\n" +
+            "    t14 = copy t18\n" +
+            "    branch t14, block1, block2\n" +
             "block1:\n" +
-            "    t16 = length t10\n" +
-            "    t17 = greater t16, t1\n" +
-            "    t12 = copy t17\n" +
+            "    t19 = length t12\n" +
+            "    t20 = greater t19, t1\n" +
+            "    t14 = copy t20\n" +
             "    jump block2\n" +
             "block2:\n" +
-            "    t11 = copy t12\n" +
-            "    branch t11, block3, block4\n" +
+            "    t13 = copy t14\n" +
+            "    branch t13, block3, block4\n" +
             "block3:\n" +
-            "    t18 = length t10\n" +
-            "    check_index 0, t18\n" +
-            "    t19 = item_address t10, 0\n" +
-            "    t20 = load t19\n" +
-            "    t21 = equal t20, 104\n" +
-            "    t11 = copy t21\n" +
+            "    t21 = length t12\n" +
+            "    check_index 0, t21\n" +
+            "    t22 = item_address t12, 0\n" +
+            "    t23 = load t22\n" +
+            "    t24 = equal t23, 104\n" +
+            "    t13 = copy t24\n" +
             "    jump block4\n" +
             "block4:\n" +
-            "    return t11"
+            "    return t13"
     )?
 }
 
@@ -7135,31 +8026,50 @@ test "an array is built, read, changed and cut" {
             "    t9 = copy t5\n" +
             "    t10 = call runtime.fill(0)\n" +
             "    t11 = copy t10\n" +
-            "    t12 = length t0\n" +
-            "    check_index 0, t12\n" +
-            "    t13 = item_address t0, 0\n" +
-            "    t14 = load t13\n" +
-            "    call runtime.push(t4, t14)\n" +
-            "    t15 = length t9\n" +
-            "    check_index 2, t15\n" +
-            "    t16 = item_address t9, 2\n" +
+            "    t12 = shared t4\n" +
+            "    t13 = copy t4\n" +
+            "    branch t12, block1, block2\n" +
+            "block1:\n" +
+            "    t14 = call runtime.copy_array(t4, 8, 0)\n" +
+            "    t13 = copy t14\n" +
+            "    t4 = copy t14\n" +
+            "    jump block2\n" +
+            "block2:\n" +
+            "    t15 = length t0\n" +
+            "    check_index 0, t15\n" +
+            "    t16 = item_address t0, 0\n" +
             "    t17 = load t16\n" +
-            "    t18 = length t4\n" +
-            "    check_index 1, t18\n" +
-            "    t19 = item_address t4, 1\n" +
-            "    store t19, t17\n" +
-            "    t20 = length t9\n" +
-            "    check_index 0, t20\n" +
-            "    t21 = item_address t9, 0\n" +
-            "    store t21, 7\n" +
-            "    t22 = length t4\n" +
-            "    check_range 1, t22, t22\n" +
-            "    t23 = call runtime.slice(t4, 1, t22)\n" +
-            "    t24 = copy t23\n" +
-            "    t25 = length t24\n" +
-            "    t26 = length t4\n" +
-            "    t27 = add checked t25, t26\n" +
-            "    return t27\n" +
+            "    call runtime.push(t13, t17)\n" +
+            "    t18 = length t9\n" +
+            "    check_index 2, t18\n" +
+            "    t19 = item_address t9, 2\n" +
+            "    t20 = load t19\n" +
+            "    t21 = shared t4\n" +
+            "    t22 = copy t4\n" +
+            "    branch t21, block3, block4\n" +
+            "block3:\n" +
+            "    t23 = call runtime.copy_array(t4, 8, 0)\n" +
+            "    t22 = copy t23\n" +
+            "    t4 = copy t23\n" +
+            "    jump block4\n" +
+            "block4:\n" +
+            "    t24 = length t22\n" +
+            "    check_index 1, t24\n" +
+            "    t25 = item_address t22, 1\n" +
+            "    store t25, t20\n" +
+            "    t26 = length t9\n" +
+            "    check_index 0, t26\n" +
+            "    t27 = item_address t9, 0\n" +
+            "    store t27, 7\n" +
+            "    t28 = length t4\n" +
+            "    check_range 1, t28, t28\n" +
+            "    t29 = call runtime.slice(t4, 1, t28)\n" +
+            "    call runtime.share(t4)\n" +
+            "    t30 = copy t29\n" +
+            "    t31 = length t30\n" +
+            "    t32 = length t4\n" +
+            "    t33 = add checked t31, t32\n" +
+            "    return t33\n" +
             "\n" +
             "function g(): int\n" +
             "block0:\n" +
@@ -7296,8 +8206,9 @@ test "strings are matched, and variants compared, by what they hold" {
             "    return 9\n" +
             "block2:\n" +
             "    t7 = string \"let\"\n" +
-            "    t8 = call runtime.string_equal(t0, t7)\n" +
-            "    branch t8, block5, block4\n" +
+            "    t8 = call runtime.view(t0)\n" +
+            "    t9 = call runtime.text_equal(t8, t7)\n" +
+            "    branch t9, block5, block4\n" +
             "block3:\n" +
             "    return t6\n" +
             "block4:\n" +
@@ -7336,18 +8247,230 @@ test "a field of an item of an array is changed where it is" {
             "block0:\n" +
             "    t1 = call runtime.new_array()\n" +
             "    t2 = copy t1\n" +
-            "    t3 = length t2\n" +
-            "    check_index t0, t3\n" +
-            "    t4 = item_address t2, t0\n" +
-            "    t5 = field_address t4, x\n" +
-            "    store t5, 5\n" +
-            "    t7 = length t2\n" +
-            "    check_index t0, t7\n" +
-            "    t8 = item_address t2, t0\n" +
-            "    t9 = field_address t8, y\n" +
-            "    t6 = load t9\n" +
-            "    return t6"
+            "    t3 = shared t2\n" +
+            "    t4 = copy t2\n" +
+            "    branch t3, block1, block2\n" +
+            "block1:\n" +
+            "    t5 = call runtime.copy_array(t2, 16, 0)\n" +
+            "    t4 = copy t5\n" +
+            "    t2 = copy t5\n" +
+            "    jump block2\n" +
+            "block2:\n" +
+            "    t6 = length t4\n" +
+            "    check_index t0, t6\n" +
+            "    t7 = item_address t4, t0\n" +
+            "    t8 = field_address t7, x\n" +
+            "    store t8, 5\n" +
+            "    t10 = length t2\n" +
+            "    check_index t0, t10\n" +
+            "    t11 = item_address t2, t0\n" +
+            "    t12 = field_address t11, y\n" +
+            "    t9 = load t12\n" +
+            "    return t9"
     )?
+}
+
+test "a local kept where it is used for the last time is not marked, as nothing reads it after" {
+    let source =
+        |"
+        | const box = record \{items: []int\}
+        |
+        | const fill = (var held: box) \{
+        |     var made: []int = \{\}
+        |
+        |     made.push(1)
+        |     held.items = made
+        | \}
+        |
+        | const keep_twice = (var held: box): int \{
+        |     var made: []int = \{\}
+        |
+        |     held.items = made
+        |
+        |     made.len()
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function fill(t0: raw.ptr(box)): void\n" +
+            "block0:\n" +
+            "    t1 = call runtime.new_array()\n" +
+            "    t2 = copy t1\n" +
+            "    t3 = shared t2\n" +
+            "    t4 = copy t2\n" +
+            "    branch t3, block1, block2\n" +
+            "block1:\n" +
+            "    t5 = call runtime.copy_array(t2, 8, 0)\n" +
+            "    t4 = copy t5\n" +
+            "    t2 = copy t5\n" +
+            "    jump block2\n" +
+            "block2:\n" +
+            "    t6 = constant 1\n" +
+            "    call runtime.push(t4, t6)\n" +
+            "    t7 = field_address t0, items\n" +
+            "    store t7, t2\n" +
+            "    return\n" +
+            "\n" +
+            "function keep_twice(t0: raw.ptr(box)): int\n" +
+            "block0:\n" +
+            "    t1 = call runtime.new_array()\n" +
+            "    t2 = copy t1\n" +
+            "    call runtime.share(t2)\n" +
+            "    t3 = field_address t0, items\n" +
+            "    store t3, t2\n" +
+            "    t4 = length t2\n" +
+            "    return t4"
+    )?
+}
+
+/** Whether a text holds another anywhere in it. */
+private mentions = (text: strand, part: strand): bool {
+    if (part.len() > text.len()) return false
+
+    for (start in 0..=text.len() - part.len()) {
+        if (text[start..start + part.len()] == part) return true
+    }
+
+    false
+}
+
+test "a view passed to a function that only reads it marks nothing" {
+    let source =
+        |"
+        | const sum = (items: [&]int): int \{
+        |     var total = 0
+        |
+        |     for (item in items) total = total + item
+        |
+        |     total + items[0] + items.len()
+        | \}
+        |
+        | const f = (): int \{
+        |     var numbers: []int = \{1, 2, 3\}
+        |     let first = sum(numbers[0..2])
+        |     let all = sum(numbers)
+        |
+        |     numbers.push(4)
+        |
+        |     first + all
+        | \}
+        |"
+
+    std.check.equal(mentions(last_lowered(source), "runtime.share"), false)?
+}
+
+test "a view passed to a function that keeps it marks the array it was cut from" {
+    let source =
+        |"
+        | const box = record \{part: [&]int\}
+        |
+        | const first_two = (items: [&]int): [&]int \{
+        |     items[0..2]
+        | \}
+        |
+        | const held = (items: [&]int): box \{
+        |     \{part = items\}
+        | \}
+        |
+        | const named = (items: [&]int): int \{
+        |     let kept = items
+        |
+        |     kept.len()
+        | \}
+        |
+        | const f = (): int \{
+        |     var numbers: []int = \{1, 2, 3\}
+        |     let part = first_two(numbers[1..3])
+        |
+        |     numbers.push(4)
+        |
+        |     part.len()
+        | \}
+        |
+        | const g = (): int \{
+        |     var numbers: []int = \{1, 2, 3\}
+        |     let made = held(numbers)
+        |
+        |     made.part.len()
+        | \}
+        |
+        | const h = (): int \{
+        |     var numbers: []int = \{1, 2, 3\}
+        |
+        |     named(numbers[0..1])
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+    let functions = made.program.functions
+
+    for (place in 0..functions.len()) {
+        let name = functions[place].name
+
+        if (name == "f" or name == "g" or name == "h") {
+            std.check.equal(mentions(made.program.print_function($cast(place)), "runtime.share"), true)?
+        }
+    }
+}
+
+test "a strand of a string marks the string only when it is kept" {
+    let source =
+        |"
+        | const kept = (): int \{
+        |     var text = "hel"
+        |
+        |     text.append("lo")
+        |
+        |     let part = text[0..2]
+        |
+        |     text.clear()
+        |
+        |     part.len()
+        | \}
+        |
+        | const read = (): int \{
+        |     var text = "hel"
+        |
+        |     text.append("lo")
+        |
+        |     let size = text[0..2].len()
+        |
+        |     text.clear()
+        |
+        |     size
+        | \}
+        |"
+
+    let made = program({check.file(parse.file(source))})
+    let functions = made.program.functions
+
+    for (place in 0..functions.len()) {
+        let name = functions[place].name
+        let printed = made.program.print_function($cast(place))
+
+        if (name == "kept") std.check.equal(mentions(printed, "runtime.share"), true)?
+
+        if (name == "read") std.check.equal(mentions(printed, "runtime.share"), false)?
+    }
+}
+
+test "printing a string or an array marks nothing, as the box it goes in is only read" {
+    let source =
+        |"
+        | const f = () \{
+        |     var text = "hel"
+        |     var numbers: []int = \{1\}
+        |
+        |     text.append("lo")
+        |     $println(text)
+        |     $println(numbers)
+        |     text.append("!")
+        |     numbers.push(2)
+        | \}
+        |"
+
+    std.check.equal(mentions(last_lowered(source), "runtime.share"), false)?
 }
 
 test "a function is a value that is passed on and called" {
@@ -7435,13 +8558,15 @@ test "printing and the layer under std are calls of the runtime" {
             "block0:\n" +
             "    t1 = call runtime.box(t0)\n" +
             "    call show(t1)\n" +
-            "    t2 = string \"text\"\n" +
+            "    t2 = data 0\n" +
             "    t3 = call runtime.box(t2)\n" +
             "    call show(t3)\n" +
             "    t4 = string \"n is \"\n" +
-            "    t5 = call runtime.text_of(t0)\n" +
-            "    t6 = call runtime.join(t4, t5)\n" +
-            "    call runtime.println(t6)\n" +
+            "    t5 = call runtime.string_of(t4)\n" +
+            "    t6 = call runtime.text_of(t0)\n" +
+            "    t7 = call runtime.view(t6)\n" +
+            "    call runtime.append_text(t5, t7)\n" +
+            "    call runtime.println(t5)\n" +
             "    call runtime.print(t0)\n" +
             "    return\n" +
             "\n" +
@@ -7613,20 +8738,18 @@ test "a function that uses $caller is given the place of each call after its arg
 
     std.check.equal(
         made.program.print(),
-        "function line_of_call(t0: int, t1: raw.ptr(record \{file: string, line: u32\})): u32\n" +
+        "function line_of_call(t0: int, t1: record \{file: string, line: u32\}): u32\n" +
             "block0:\n" +
-            "    t3 = load t1\n" +
-            "    t2 = field t3, line\n" +
-            "    t4 = narrow t0\n" +
-            "    t5 = add checked t2, t4\n" +
-            "    return t5\n" +
+            "    t2 = field t1, line\n" +
+            "    t3 = narrow t0\n" +
+            "    t4 = add checked t2, t3\n" +
+            "    return t4\n" +
             "\n" +
             "function f(): u32\n" +
             "block0:\n" +
             "    t0 = data 0\n" +
-            "    t1 = address_of t0\n" +
-            "    t2 = call line_of_call(1, t1)\n" +
-            "    return t2"
+            "    t1 = call line_of_call(1, t0)\n" +
+            "    return t1"
     )?
 }
 
@@ -7892,7 +9015,7 @@ test "a return with no value, where a result of nothing is given, gives ok" {
             "    t2 = make_variant ok\n" +
             "    return t2\n" +
             "block2:\n" +
-            "    t3 = string \"small\"\n" +
+            "    t3 = data 0\n" +
             "    t4 = make_variant err, t3\n" +
             "    return t4"
     )?
@@ -8000,7 +9123,7 @@ test "a field a literal leaves out is given its default" {
         last_lowered(source),
         "function f(): u32\n" +
             "block0:\n" +
-            "    t1 = string \"app\"\n" +
+            "    t1 = data 0\n" +
             "    set_field t0, title, t1\n" +
             "    set_field t0, width, 800\n" +
             "    t2 = copy t0\n" +
@@ -8090,14 +9213,37 @@ test "a variable of a file is reached by its address, and set before the program
             "    store t4, t3\n" +
             "    t5 = variable_address names\n" +
             "    t6 = load t5\n" +
-            "    call runtime.push(t6, t0)\n" +
-            "    t7 = variable_address hits\n" +
-            "    t8 = load t7\n" +
-            "    return t8\n" +
+            "    t7 = shared t6\n" +
+            "    t8 = copy t6\n" +
+            "    branch t7, block1, block2\n" +
+            "block1:\n" +
+            "    t9 = call runtime.copy_array(t6, 8, 262)\n" +
+            "    t8 = copy t9\n" +
+            "    t10 = length t9\n" +
+            "    t11 = constant 0\n" +
+            "    jump block3\n" +
+            "block2:\n" +
+            "    call runtime.share(t0)\n" +
+            "    call runtime.push(t8, t0)\n" +
+            "    t15 = variable_address hits\n" +
+            "    t16 = load t15\n" +
+            "    return t16\n" +
+            "block3:\n" +
+            "    t12 = less t11, t10\n" +
+            "    branch t12, block4, block5\n" +
+            "block4:\n" +
+            "    t14 = item_address t9, t11\n" +
+            "    t13 = load t14\n" +
+            "    call runtime.share(t13)\n" +
+            "    t11 = add checked t11, 1\n" +
+            "    jump block3\n" +
+            "block5:\n" +
+            "    store t5, t9\n" +
+            "    jump block2\n" +
             "\n" +
             "function main(): int\n" +
             "block0:\n" +
-            "    t0 = string \"first\"\n" +
+            "    t0 = data 0\n" +
             "    t1 = call hit(t0)\n" +
             "    return t1\n" +
             "\n" +
@@ -8136,19 +9282,20 @@ test "is_empty compares a length, and the runtime copies an array or counts rune
             "    t2 = call runtime.view(t0)\n" +
             "    t3 = call runtime.clone(t2, 2, 0)\n" +
             "    t4 = copy t3\n" +
-            "    t5 = call runtime.rune_count(t1)\n" +
-            "    t6 = copy t5\n" +
-            "    t9 = length t4\n" +
-            "    t8 = equal t9, 0\n" +
-            "    t7 = copy t8\n" +
-            "    branch t7, block2, block1\n" +
+            "    t5 = call runtime.view(t1)\n" +
+            "    t6 = call runtime.rune_count(t5)\n" +
+            "    t7 = copy t6\n" +
+            "    t10 = length t4\n" +
+            "    t9 = equal t10, 0\n" +
+            "    t8 = copy t9\n" +
+            "    branch t8, block2, block1\n" +
             "block1:\n" +
-            "    t11 = length t1\n" +
-            "    t10 = equal t11, 0\n" +
-            "    t7 = copy t10\n" +
+            "    t12 = length t1\n" +
+            "    t11 = equal t12, 0\n" +
+            "    t8 = copy t11\n" +
             "    jump block2\n" +
             "block2:\n" +
-            "    return t7"
+            "    return t8"
     )?
 }
 
@@ -8429,7 +9576,7 @@ test "a plain value is held under some, ok or err where its type says which" {
             "    t1 = less t0, 0\n" +
             "    branch t1, block1, block2\n" +
             "block1:\n" +
-            "    t2 = string \"negative\"\n" +
+            "    t2 = data 0\n" +
             "    t3 = make_variant err, t2\n" +
             "    return t3\n" +
             "block2:\n" +
@@ -8526,7 +9673,7 @@ test "a value worked out when the program is built is read from the program's da
         | \}
         |
         | const make = (): point \{
-        |     \{x = 3, label = "abc"[0..2]\}
+        |     \{x = 3, label = "abc"[0..2].to_string()\}
         | \}
         |
         | const made = make()
@@ -8542,13 +9689,14 @@ test "a value worked out when the program is built is read from the program's da
         made.program.print_function($cast(made.program.functions.len() - 1)),
         "function read(): string\n" +
             "block0:\n" +
-            "    t0 = data 0\n" +
+            "    t0 = data 1\n" +
             "    return t0"
     )?
 
-    // Only the field read is in the data, and the pointer in it is its first word.
-    std.check.equal(made.program.data.len(), 1)?
-    std.check.equal(made.program.data[0].pointers, {0})?
+    // The data is the string written in make, and the field read. The field is a
+    // pointer to the string's record, whose first word points to its bytes.
+    std.check.equal(made.program.data.len(), 2)?
+    std.check.equal(made.program.data[1].pointers, {0, 16})?
 }
 
 test "a variable of a file is set to the value it was worked out to when the program was built" {
@@ -8559,7 +9707,7 @@ test "a variable of a file is set to the value it was worked out to when the pro
         | \}
         |
         | const label = (n: int): string \{
-        |     "abcdef"[0..n]
+        |     "abcdef"[0..n].to_string()
         | \}
         |
         | var count = double(4)
@@ -8572,7 +9720,7 @@ test "a variable of a file is set to the value it was worked out to when the pro
             "block0:\n" +
             "    t0 = variable_address count\n" +
             "    store t0, 8\n" +
-            "    t1 = data 0\n" +
+            "    t1 = data 1\n" +
             "    t2 = variable_address name\n" +
             "    store t2, t1\n" +
             "    return"
