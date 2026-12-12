@@ -325,15 +325,29 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
 
             let name = parsed.token_text(parts.name)
 
-            // A tag named on its variant, as `shape.circle`, is described by what it holds.
-            match (store.kind_of(checked.node_types[parts.target])) {
+            let typed = name + ": " + store.print(checked.node_types[node])
+
+            // A method of the prelude's types has no declaration to read a comment
+            // from, so what it does comes from the server's own table.
+            let methods: [&]prelude.method = match (store.kind_of(checked.node_types[parts.target])) {
+                // A tag named on its variant, as `shape.circle`, is described by what it holds.
                 meta(inner) => {
                     let tag = store.find_tag(inner, store.names.find(name)?)?
 
-                    if (tag.payload == types.void_type) name else name + ": " + store.print(tag.payload)
+                    let held =
+                        if (tag.payload == types.void_type) name
+                        else name + ": " + store.print(tag.payload)
+
+                    return some({signature = held, documentation = ""})
                 },
-                else => name + ": " + store.print(checked.node_types[node])
+                text => prelude.string_methods,
+                integer(found) => prelude.integer_methods,
+                dynamic_array(found) or view(found) => prelude.array_methods,
+                fixed_array(found) => prelude.array_methods,
+                else => return some({signature = typed, documentation = ""})
             }
+
+            return some({signature = typed, documentation = prelude.method_of(methods, name) or ""})
         },
         field_definition(parts) => {
             if (not is_on(parsed, parts.name, byte)) return none
@@ -587,6 +601,12 @@ const figures =
     |     \}
     | \}
     |
+    | const counted = (text: string, var items: []int): int \{
+    |     items.push(text.len())
+    |
+    |     items.len() + (0 - text.rune_count()).abs()
+    | \}
+    |
     | /** A name the tag `square` shares, which a pattern of the tag is not about. */
     | const square = 4
     |
@@ -671,4 +691,30 @@ test "the prelude's functions and types are described" {
     std.check.equal(casting.signature, "$cast(T, value)")?
     std.check.equal(whole.signature, "int")?
     std.check.equal(shown_at("(): int", 4), "int")?
+}
+
+/** What a hover shows at a place in `figures`, with its documentation after a line of `--`. */
+private described_at = (wanted: string, into: int): string {
+    let reading = (path: string): ?string {
+        if (path == "figures.ruka") return some(figures)
+
+        none
+    }
+
+    match (describe("figures.ruka", reading, find(figures, wanted) + into)) {
+        some(found) => found.signature + "\n--\n" + found.documentation,
+        none => "nothing"
+    }
+}
+
+test "a method of a string, an array or an integer is described with its type where it is called" {
+    std.check.equal(described_at("len())", 1), "len: () -> int\n--\nHow many bytes the string holds.")?
+
+    std.check.equal(
+        described_at("push(", 1),
+        "push: (int) -> void\n--\nAdds an item at the end. The array must be one that can be changed."
+    )?
+
+    std.check.equal(described_at("len() +", 1), "len: () -> int\n--\nHow many items the array holds.")?
+    std.check.equal(described_at("abs()", 1), "abs: () -> int\n--\nThe number without its sign.")?
 }
