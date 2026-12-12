@@ -104,11 +104,6 @@ const write_to = (handle: i32, text: strand) {
 }
 
 /** Says why the program cannot go on, and ends it. Nothing deferred runs. */
-const panic = (message: string): never {
-    panic_text(message)
-}
-
-/** Says why the program cannot go on, from a strand, and ends it. */
 const panic_text = (message: strand): never {
     write_to(standard_error, "panic: ")
     write_to(standard_error, message)
@@ -125,7 +120,7 @@ const panic_text = (message: strand): never {
  * clear in a new block.
  */
 const allocate = (size: uint, shape: uint): raw.ptr(u8) {
-    let block = system_allocate(header_size + size) or panic("the program is out of memory")
+    let block = system_allocate(header_size + size) or panic_text("the program is out of memory")
 
     block.cast(raw.ptr(uint)).value = shape
 
@@ -146,14 +141,6 @@ const shape_of = (words: uint, pointers: uint): uint {
     2 | (words << 2) | (pointers << 8)
 }
 
-/**
- * Whether a string is one word, a pointer to a block laid out as an array, as the
- * compiler of 0.4.0 lays it out. The compiler before it lays a string out as two
- * words, as a strand is, and builds this runtime for the tool that is built next,
- * so each function that makes a string works under both until the seed is raised.
- */
-const one_word_strings = $size_of(string) == $size_of(uint)
-
 /** The string that points to an array record of bytes. */
 const string_at = (header: raw.ptr(array)): string {
     var held = header
@@ -166,12 +153,6 @@ const string_at = (header: raw.ptr(array)): string {
  * nothing else writes: the bytes are not copied.
  */
 const string_over = (bytes: raw.ptr(u8), length: int): string {
-    if (not one_word_strings) {
-        let seen: strand = raw.text(bytes, length)
-
-        return seen.to_string()
-    }
-
     let header = allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
 
     header.value = {items = some(bytes), length, capacity = length}
@@ -181,8 +162,6 @@ const string_over = (bytes: raw.ptr(u8), length: int): string {
 
 /** A string of its own, with the bytes a strand sees copied into it. */
 const string_of = (text: strand): string {
-    if (not one_word_strings) return text.to_string()
-
     let size: uint = $cast(text.len())
     let block = allocate(size, no_pointers)
     let _ = system_copy(block, raw.bytes(text), size)
@@ -251,21 +230,11 @@ const concatenate = (left: strand, right: strand): string {
     string_over(block, total)
 }
 
-/** `concatenate` for the compiler before 0.4.0, which joins strings with it. */
-const join = (left: string, right: string): string {
-    concatenate(left, right)
-}
-
 /** Whether two texts hold the same bytes. */
 const text_equal = (left: strand, right: strand): bool {
     if (left.len() != right.len()) return false
 
     system_compare(raw.bytes(left), raw.bytes(right), $cast(left.len())) == 0
-}
-
-/** `text_equal` for the compiler before 0.4.0, which compares strings with it. */
-const string_equal = (left: string, right: string): bool {
-    text_equal(left, right)
 }
 
 /** A whole number without a sign as the digits it is written with. */
@@ -294,7 +263,7 @@ const text_of_signed = (value: int): string {
     // before its sign is turned.
     let nearer: uint = $cast(-(value + 1))
 
-    join("-", text_of_unsigned(nearer + 1))
+    concatenate("-", text_of_unsigned(nearer + 1))
 }
 
 /** A rune as the one to four bytes that UTF-8 writes it with. */
@@ -386,9 +355,7 @@ const append = (out: raw.ptr(builder), text: strand) {
 /** What a builder holds, as a string. The builder is not used again. */
 const built = (out: raw.ptr(builder)): string {
     // A builder is laid out as the array record a string points to.
-    if (one_word_strings) return string_at(out.cast(raw.ptr(array)))
-
-    string_over(out.value.bytes, out.value.length)
+    string_at(out.cast(raw.ptr(array)))
 }
 
 /**
@@ -1313,7 +1280,7 @@ const push = (found: raw.ptr(array), item: raw.ptr(u8), item_size: uint, shape: 
 
     let held = found.value
     let size: int = $cast(item_size)
-    let items = held.items or panic("an array has no room after it grew")
+    let items = held.items or panic_text("an array has no room after it grew")
     let _ = system_copy(items.offset(held.length * size), item, item_size)
 
     found.value.length = held.length + 1
@@ -1486,7 +1453,7 @@ const trim = (text: strand): strand {
  * panics as any product does.
  */
 const power_signed = (base: i64, exponent: i64): i64 {
-    if (exponent < 0) panic("a whole number cannot be raised to a negative power")
+    if (exponent < 0) panic_text("a whole number cannot be raised to a negative power")
 
     var answer: i64 = 1
     var factor = base
@@ -1887,7 +1854,7 @@ const test_line = (text: strand) {
 const test_start = (run: raw.ptr(test_run), indent: strand, name: strand, place: strand): bool {
     let ends = run.value.ends
 
-    if (system_pipe(ends) != 0) panic("a test could not be started: " + reason())
+    if (system_pipe(ends) != 0) panic_text("a test could not be started: " + reason())
 
     // On a terminal, the test is shown while it runs, on the line its result will
     // be written over.
@@ -1899,7 +1866,7 @@ const test_start = (run: raw.ptr(test_run), indent: strand, name: strand, place:
 
     let copy = system_fork()
 
-    if (copy < 0) panic("a test could not be started: " + reason())
+    if (copy < 0) panic_text("a test could not be started: " + reason())
 
     if (copy == 0) {
         let _ = system_duplicate(ends.offset(1).value, standard_error)

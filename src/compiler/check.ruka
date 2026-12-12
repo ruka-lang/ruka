@@ -2425,10 +2425,10 @@ const wraps (var self: checker) = (found: type_id, wanted: type_id): wrapping {
         result(parts) => {
             // Each side is tried from the same start, so that what trying one
             // decided of a type does not stand in the way of the other.
-            var before = self.bindings.clone()
+            var before = self.bindings
             let is_value = self.is_decided(parts.value) and self.fits(found, parts.value)
 
-            self.bindings = before.clone()
+            self.bindings = before
 
             let is_error = self.is_decided(parts.error) and self.fits(found, parts.error)
 
@@ -9663,16 +9663,6 @@ const prelude_method (var self: checker) = (
     if (text == "len") return some(self.store.function({}, types.int_type))
     if (text == "is_empty") return some(self.store.function({}, types.bool_type))
 
-    // A copy of a fixed array is another, and of anything else an array that grows.
-    if (text == "clone") {
-        let copy = match (self.store.kind_of(target_type)) {
-            fixed_array(parts) => target_type,
-            else => self.store.add(type_kind.dynamic_array(element))
-        }
-
-        return some(self.store.function({}, copy))
-    }
-
     // Only a view is copied into an array: an array is copied by assigning it.
     let is_view = match (self.store.kind_of(target_type)) {
         view(found) => true,
@@ -12162,7 +12152,7 @@ test "a function that ends in branches that disagree gives nothing" {
     let source =
         |"
         | const f = (flag: bool, xs: []int) \{
-        |     var items = xs.clone()
+        |     var items = xs
         |
         |     if (flag) \{
         |         $println("none")
@@ -12538,7 +12528,7 @@ test "an array held by a name that cannot change it is copied into a var" {
         |
         | const good = (given: []int, var open: box, view: [&]int, p: box) \{
         |     let same = given
-        |     var a = given.clone()
+        |     var a = given
         |     var b = open.items
         |     var c = a
         |     var d = numbers
@@ -12869,9 +12859,6 @@ test "arrays and strings say whether they are empty, and are copied or counted" 
         |"
         | const f = (xs: []int, part: [&]u8, fixed: [2]bool, text: string) \{
         |     let a: bool = xs.is_empty()
-        |     let b: []int = xs.clone()
-        |     let c: []u8 = part.clone()
-        |     let d: [2]bool = fixed.clone()
         |     let e: bool = text.is_empty()
         |     let g: int = text.rune_count()
         |     let h: []rune = text.runes()
@@ -12894,6 +12881,14 @@ test "arrays and strings say whether they are empty, and are copied or counted" 
     std.check.equal(
         messages("const f = (text: string) \{\n    text.clone()\n\}"),
         "a string has no method named clone\n"
+    )?
+
+    // Assignment copies, so nothing has a method that copies.
+    std.check.equal(
+        messages("const f = (xs: []int, part: [&]u8, fixed: [2]bool) \{\n    let _ = xs.clone()\n    let _ = part.clone()\n    let _ = fixed.clone()\n\}"),
+        "[]int has no method named clone\n" +
+            "[&]u8 has no method named clone\n" +
+            "[2]bool has no method named clone\n"
     )?
 }
 

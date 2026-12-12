@@ -194,7 +194,7 @@ const lowerer = record {
      */
     is_for_runs: bool = false,
 
-    /** The names of the runtime's functions, as `runtime.join`, and the place of each. */
+    /** The names of the runtime's functions, as `runtime.concatenate`, and the place of each. */
     runtime_functions: std.map(string, function_id),
     /** The data block of each string written out, by its text. */
     literals: std.map(string, u32) = std.map(string, u32).empty(),
@@ -2632,7 +2632,7 @@ const lower_prelude_method (var self: lowerer) = (
         return self.not_handled(id)
     }
 
-    if (name == "clone" or name == "to_array") return self.lower_clone(id, source, own)
+    if (name == "to_array") return self.lower_to_array(id, source, own)
 
     let is_known = name == "push" or name == "pop" or name == "get"
 
@@ -6363,7 +6363,7 @@ const lower_raw_call (var self: lowerer) = (
     which: types.raw_member,
     arguments: node_range
 ): operand {
-    // A string and a view are the two words they are given: a start and a length.
+    // A strand and a view are the two words they are given: a start and a length.
     let is_pair = match (which) {
         types.raw_member.text => true,
         types.raw_member.view => true,
@@ -6457,20 +6457,13 @@ const lower_size (var self: lowerer) = (id: node_id, name: string, arguments: no
 }
 
 /**
- * Lowers `array.clone()`. A fixed array is a value, so a copy of it is the value
- * again. The items of anything else are copied to a new array that grows, by the
- * runtime, which is given them as a view and told how large each one is.
+ * Lowers `view.to_array()`. The items are copied to a new array that grows, by the
+ * runtime, which is given the view and told how large each one is.
  */
-const lower_clone (var self: lowerer) = (id: node_id, source: operand, own: type_id): operand {
+const lower_to_array (var self: lowerer) = (id: node_id, seen: operand, own: type_id): operand {
     let element = match (self.store.kind_of(own)) {
-        fixed_array(parts) => return self.copied(source, own),
-        dynamic_array(found) or view(found) => found,
+        view(found) => found,
         else => return self.not_handled(id)
-    }
-
-    let seen = match (self.store.kind_of(own)) {
-        view(found) => source,
-        else => self.call_runtime("view", {source}, self.store.add(type_kind.view(element)))
     }
 
     var layouts = layout.new(self.store)
@@ -6818,7 +6811,7 @@ const kept (var self: lowerer) = (value: operand, marks: bool): operand {
  * unless `runs_errors`, and then the name it binds holds `problem`.
  */
 const run_deferred (var self: lowerer) = (depth: int, runs_errors: bool, problem: operand) {
-    var waiting = self.deferred.clone()
+    var waiting = self.deferred
     var place = waiting.len()
 
     while (place > depth) {
@@ -9489,11 +9482,11 @@ test "a variable of a file is reached by its address, and set before the program
     )?
 }
 
-test "is_empty compares a length, and the runtime copies an array or counts runes" {
+test "is_empty compares a length, and the runtime copies a view or counts runes" {
     let source =
         |"
-        | const f = (xs: []u16, text: string): bool \{
-        |     let copy = xs.clone()
+        | const f = (xs: [&]u16, text: string): bool \{
+        |     let copy = xs.to_array()
         |     let count = text.rune_count()
         |
         |     copy.is_empty() or text.is_empty()
@@ -9502,25 +9495,24 @@ test "is_empty compares a length, and the runtime copies an array or counts rune
 
     std.check.equal(
         lowered(source),
-        "function f(t0: []u16, t1: string): bool\n" +
+        "function f(t0: [&]u16, t1: string): bool\n" +
             "block0:\n" +
-            "    t2 = call runtime.view(t0)\n" +
-            "    t3 = call runtime.clone(t2, 2, 0)\n" +
-            "    t4 = copy t3\n" +
-            "    t5 = call runtime.view(t1)\n" +
-            "    t6 = call runtime.rune_count(t5)\n" +
-            "    t7 = copy t6\n" +
-            "    t10 = length t4\n" +
-            "    t9 = equal t10, 0\n" +
-            "    t8 = copy t9\n" +
-            "    branch t8, block2, block1\n" +
+            "    t2 = call runtime.clone(t0, 2, 0)\n" +
+            "    t3 = copy t2\n" +
+            "    t4 = call runtime.view(t1)\n" +
+            "    t5 = call runtime.rune_count(t4)\n" +
+            "    t6 = copy t5\n" +
+            "    t9 = length t3\n" +
+            "    t8 = equal t9, 0\n" +
+            "    t7 = copy t8\n" +
+            "    branch t7, block2, block1\n" +
             "block1:\n" +
-            "    t12 = length t1\n" +
-            "    t11 = equal t12, 0\n" +
-            "    t8 = copy t11\n" +
+            "    t11 = length t1\n" +
+            "    t10 = equal t11, 0\n" +
+            "    t7 = copy t10\n" +
             "    jump block2\n" +
             "block2:\n" +
-            "    return t8"
+            "    return t7"
     )?
 }
 
