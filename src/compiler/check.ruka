@@ -284,6 +284,11 @@ const program_tables = record {
 const unit = record {
     path: string,
     tree: tree.t,
+    /**
+     * Where each line of the file starts, worked out once, as `$location()` and
+     * `$caller()` give the line of a place at each call.
+     */
+    lines: position.lines,
     /** The type of each node, at the node's own place. */
     node_types: []type_id,
     /**
@@ -531,6 +536,7 @@ const new_checker = (files: [&]load.source_file): checker {
         units.push($ref(unit {
             path = found.path,
             tree = found.tree,
+            lines = position.of(found.tree.source),
             node_types,
             found_types,
             references,
@@ -712,7 +718,7 @@ const trail_of (self: checker) = (id: node_id): ?string {
         while (true) {
             let made_by = self.making[place]
             let unit = self.units[made_by.file]
-            let lines = position.of(unit.tree.source)
+            let lines = unit.lines
             let start: int = unit.tree.spans[made_by.call].start
             let line = lines.line_of(start) + 1
             let column = lines.columns(start) + 1
@@ -1276,7 +1282,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
 
             if (text == "$location") {
                 let place: int = $cast(self.unit.tree.spans[id].start)
-                let found = location_known(self.units[self.current].path, self.unit.tree.source, place)
+                let found = location_known(self.units[self.current].path, self.unit.lines, place)
 
                 return some(evaluate.encode(self.store, self.platform_types_of().location, found))
             }
@@ -1397,11 +1403,14 @@ const location_type = (var store: types.t): type_id {
     })
 }
 
-/** What `$location()` gives, as its parts, where it is written at `start` in the file at `path`. */
-const location_known = (path: string, source: string, start: int): evaluate.known {
+/**
+ * What `$location()` gives, as its parts, where it is written at `start` in the
+ * file at `path`, whose `lines` say where each of its lines starts.
+ */
+const location_known = (path: string, lines: position.lines, start: int): evaluate.known {
     evaluate.known.parts({
         evaluate.known.text(lower.shown_path(path)),
-        evaluate.known.whole($cast(lower.line_of(source, start)))
+        evaluate.known.whole($cast(lines.line_of(start) + 1))
     })
 }
 
@@ -14529,6 +14538,26 @@ test "$error reports where a const if keeps it, and where a run reaches it" {
             "sum_of takes a record, not bool\n" +
             "expected a string, found a number\n"
     )?
+}
+
+test "a place's line is counted from one, by where the lines of its file start" {
+    // The bytes are a, newline, b, c, newline, newline, d.
+    let lines = position.of("a\nbc\n\nd")
+
+    let starts: []int = {0, 4, 6}
+    let wanted: []i64 = {1, 2, 4}
+
+    for (place in 0..starts.len()) {
+        let line = match (location_known("main.ruka", lines, starts[place])) {
+            parts(found) => match (found[1]) {
+                whole(number) => number,
+                else => -1
+            },
+            else => -1
+        }
+
+        std.check.equal(line, wanted[place])?
+    }
 }
 
 test "$target gives what the program is built for, and $location where it is written" {
