@@ -76,9 +76,9 @@ Linux, while the backend is still small, so that the collector and tasks are bui
 
 What the tool shows while it works, and what the editors show of a program, before the next large part. The [plan](./plans/0.3.1.md) has the details.
 
-- **Output as it happens.** `ruka build` and `ruka test` print as they go, not when they are done, and `ruka build` shows how far it has got, so that a long build can be seen to be working.
+- **Output as it happens.** `ruka build` and `ruka test` print as they go, not when they are done, and show how far they have got, so that a long build can be seen to be working. `ruka test` shows the test that is running until it ends.
 - **The report of tests,** tidied: a file on one line, as `compiler/check`, with each test's status, name and time on one line under it, and the status in colour.
-- **Hovers:** a type shows its definition, cut short when it is long, in place of `: type`, and a receiver, a method, a name inside a record or a variant, and the prelude's functions and types show what they are, where they show nothing.
+- **Hovers:** a type shows its definition, cut short when it is long, in place of `: type`, and a receiver, a name inside a record or a variant, and the prelude's functions, types and methods, as a string's `len`, show what they are, where they show nothing.
 - **`raw.extern` for a function with a varying number of arguments,** which asking the terminal's width needs.
 
 ### 0.4.0: the garbage collector, `local` and `move`
