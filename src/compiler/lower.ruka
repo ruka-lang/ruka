@@ -1107,7 +1107,7 @@ const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_ra
  * The field named `text` of a value worked out when the program was built, when
  * `target` names a constant that holds a record.
  */
-const known_part (var self: lowerer) = (target: node_id, text: string): ?evaluate.value {
+const known_part (var self: lowerer) = (target: node_id, text: strand): ?evaluate.value {
     let found = match (self.tree.nodes[target]) {
         name(literal) => self.references[target]?,
         else => return none
@@ -1162,7 +1162,7 @@ const value_operand (var self: lowerer) = (id: node_id, known: evaluate.value): 
  * Lowers a name written through a type that is not a declaration: a value the
  * prelude's type declares, as `u8.max`, or a tag written through its variant.
  */
-const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text: string): operand {
+const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text: strand): operand {
     match (check.prelude_associated(self.store, owner, text)) {
         some(found) => match (found) {
             of_value(known) => {
@@ -2292,7 +2292,7 @@ const lower_float (var self: lowerer) = (id: node_id, literal: token_id): operan
 
     if (not self.is_float(own)) return self.not_handled(id)
 
-    self.copied(operand.decimal(self.tree.token_text(literal)), own)
+    self.copied(operand.decimal(self.tree.token_text(literal).to_string()), own)
 }
 
 /**
@@ -2457,7 +2457,7 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
 const lower_prelude_method (var self: lowerer) = (
     id: node_id,
     target: node_id,
-    name: string,
+    name: strand,
     arguments: node_range
 ): operand {
     let source = self.lower(target)
@@ -2483,7 +2483,7 @@ const lower_prelude_method (var self: lowerer) = (
     // The runtime reads a string to count its runes, list them, or find its ends.
     if (self.store.is_text(own)) {
         if (name == "rune_count" or name == "runes" or name == "trim") {
-            return self.call_runtime(name, {source}, self.found_types[id])
+            return self.call_runtime(name.to_string(), {source}, self.found_types[id])
         }
 
         // A string cannot be changed yet, so a strand's bytes are a string's already.
@@ -2522,7 +2522,7 @@ const lower_prelude_method (var self: lowerer) = (
         given.push(passed)
     }
 
-    self.call_runtime(name, given, self.found_types[id])
+    self.call_runtime(name.to_string(), given, self.found_types[id])
 }
 
 /** Lowers `$fill(value)`: a fixed array with the value in every place. */
@@ -2603,7 +2603,7 @@ const lower_file_read (var self: lowerer) = (id: node_id, text: string, argument
     let reader = self.text_value(self.files[self.file].path)
     let boundary = self.text_value(self.files[0].boundary)
 
-    self.call_runtime(text[1..text.len()], {path, reader, boundary}, self.found_types[id])
+    self.call_runtime(text[1..text.len()].to_string(), {path, reader, boundary}, self.found_types[id])
 }
 
 /**
@@ -3099,7 +3099,7 @@ const lower_bare_tag (var self: lowerer) = (id: node_id): operand {
  * The place of a tag among the tags of a variant, by its name. An option is `none`
  * then `some`, and a result is `ok` then `err`.
  */
-const tag_place (var self: lowerer) = (owner: type_id, text: string): ?u32 {
+const tag_place (var self: lowerer) = (owner: type_id, text: strand): ?u32 {
     match (self.store.kind_of(owner)) {
         option(inner) => {
             if (text == "none") return some(0)
@@ -3461,7 +3461,7 @@ const lower_pattern (var self: lowerer) = (
 /** Matches a value against a tag, and what it holds against the pattern in the tag. */
 const lower_tag_pattern (var self: lowerer) = (
     id: node_id,
-    text: string,
+    text: strand,
     inner: ?node_id,
     subject: operand,
     owner: type_id,
@@ -4949,7 +4949,7 @@ const lower_call (var self: lowerer) = (
                     given.push(self.typed(self.lower(value), self.node_types[value]))
                 }
 
-                return self.call_runtime(text[1..text.len()], given, types.void_type)
+                return self.call_runtime(text[1..text.len()].to_string(), given, types.void_type)
             }
 
             return self.not_handled(id)
@@ -5184,7 +5184,7 @@ const lower_raw_call (var self: lowerer) = (
 const lower_pointer_method (var self: lowerer) = (
     id: node_id,
     target: node_id,
-    name: string,
+    name: strand,
     held: type_id,
     arguments: node_range
 ): operand {
@@ -5268,7 +5268,7 @@ const resized (var self: lowerer) = (
 }
 
 /** How the runtime numbers the operations it is asked about. */
-const operation_code = (name: string): ?u64 {
+const operation_code = (name: strand): ?u64 {
     if (name.len() < 4) return none
 
     let ending = name[name.len() - 4..]
@@ -5288,7 +5288,7 @@ const operation_code = (name: string): ?u64 {
 const lower_integer_method (var self: lowerer) = (
     id: node_id,
     target: node_id,
-    name: string,
+    name: strand,
     arguments: node_range
 ): operand {
     let own = self.node_types[target]
@@ -5454,7 +5454,7 @@ const lower_value_call (var self: lowerer) = (
  */
 const lower_tag_call (var self: lowerer) = (
     id: node_id,
-    text: string,
+    text: strand,
     arguments: node_range
 ): operand {
     let owner = self.found_types[id]
@@ -6026,7 +6026,7 @@ const lower_return (var self: lowerer) = (value: ?node_id): operand {
 const label_of (self: lowerer) = (written: ?token_id): ?string {
     let found = written or return none
 
-    some(self.tree.token_text(found))
+    some(self.tree.token_text(found).to_string())
 }
 
 /**

@@ -249,7 +249,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With 0.3.1 as the seed, nothing the compiler has is held back.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-2` as the seed, nothing the compiler has is held back.
 
 **Not used until the compiler has them:**
 

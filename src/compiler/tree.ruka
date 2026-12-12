@@ -590,7 +590,7 @@ const is_hex_digit = (digit: u8): bool {
  * Reads the escape that starts with the backslash at `position` of `text`. Gives
  * `none` when it is not an escape, which the scanner has already reported.
  */
-const read_escape = (text: string, position: int, is_in_string: bool): ?escape {
+const read_escape = (text: strand, position: int, is_in_string: bool): ?escape {
     if (position + 1 >= text.len()) return none
 
     let letter = text[position + 1]
@@ -636,7 +636,7 @@ const read_escape = (text: string, position: int, is_in_string: bool): ?escape {
 }
 
 /** The text that `text` stands for once each of its escapes is replaced. */
-const unescape = (text: string, is_in_string: bool): string {
+const unescape = (text: strand, is_in_string: bool): string {
     var result = ""
     var run_start = 0
     var position = 0
@@ -698,7 +698,7 @@ const quote = (text: string): string {
 }
 
 /** The source text of a token. */
-const token_text (self: t) = (id: token_id): string {
+const token_text (self: t) = (id: token_id): strand {
     let start = self.tokens[id].start
     let end = start + self.tokens[id].length
 
@@ -712,7 +712,7 @@ const token_text (self: t) = (id: token_id): string {
 const prelude_text (self: t) = (id: token_id): string {
     let written = self.token_text(id)
 
-    if (written[0] == '$') return written
+    if (written[0] == '$') return written.to_string()
 
     "$" + written[1..]
 }
@@ -879,7 +879,7 @@ const print_string (self: t) = (parts: node_range): string {
 /** The node `id` and everything beneath it. */
 const print_node (self: t) = (id: node_id): string {
     match (self.nodes[id]) {
-        integer_literal(literal) or float_literal(literal) => self.token_text(literal),
+        integer_literal(literal) or float_literal(literal) => self.token_text(literal).to_string(),
         boolean_literal(value) => if (value) "true" else "false",
         rune_literal(literal) => {
             let text = self.token_text(literal)
@@ -888,9 +888,9 @@ const print_node (self: t) = (id: node_id): string {
         },
         string_literal(parts) => self.print_string(parts),
         string_text(literal) => quote(unescape(self.token_text(literal), true)),
-        name(literal) => self.token_text(literal),
+        name(literal) => self.token_text(literal).to_string(),
         node.self_value => "self",
-        prelude_name(literal) => self.token_text(literal),
+        prelude_name(literal) => self.token_text(literal).to_string(),
         unary(parts) => "({self.token_text(parts.operator)} {self.print_node(parts.operand)})",
         binary(parts) => {
             let operator = self.token_text(parts.operator)

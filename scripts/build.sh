@@ -30,11 +30,11 @@ set -eu
 # The release whose `ruka` is the seed, by its tag: `v` and a version, or `seed-`
 # and a number for a seed published between versions. It is raised once that
 # release is published, so the source may use what its compiler knows.
-seed_release="v0.3.1"
+seed_release="seed-2"
 
 # The version the seed's archives are named with. A seed between versions is
 # named with the version it was built toward.
-seed_version="0.3.1"
+seed_version="0.4.0"
 
 # The seed is the release's toolchain for this machine. There is none for a
 # machine the releases do not cover, and the fetch says so.

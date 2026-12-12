@@ -121,7 +121,7 @@ const is_blank = (byte: u8): bool {
 }
 
 /** A text without the blanks at its end. */
-const without_trailing_blanks = (text: string): string {
+const without_trailing_blanks = (text: strand): strand {
     var end = text.len()
 
     while (end > 0 and is_blank(text[end - 1])) {
@@ -132,7 +132,7 @@ const without_trailing_blanks = (text: string): string {
 }
 
 /** A line of a doc comment without the spaces and the `*` it starts with. */
-const comment_line = (line: string): string {
+const comment_line = (line: strand): strand {
     var start = 0
 
     while (start < line.len() and (line[start] == ' ' or line[start] == '\t')) {
@@ -188,7 +188,7 @@ const comment_above = (source: string, byte: int): string {
 
         let line = comment_line(inside[line_from..place])
 
-        lines.push(without_trailing_blanks(line))
+        lines.push(without_trailing_blanks(line).to_string())
         line_from = place + 1
     }
 
@@ -224,18 +224,18 @@ const most_lines = 10
  * lines, a line of `...`, and its last two, so that how it opens and how it closes
  * are both shown.
  */
-const shortened = (text: string): string {
+const shortened = (text: strand): string {
     var lines: []string = {}
     var line_start = 0
 
     for (place in 0..text.len() + 1) {
         if (place < text.len() and text[place] != '\n') continue
 
-        lines.push(text[line_start..place])
+        lines.push(text[line_start..place].to_string())
         line_start = place + 1
     }
 
-    if (lines.len() <= most_lines) return text
+    if (lines.len() <= most_lines) return text.to_string()
 
     let kept_first = most_lines - 3
     let cut = lines[kept_first]
@@ -264,7 +264,7 @@ const is_type = (store: types.t, found: types.type_id): bool {
 }
 
 /** The text of a node, as it is written. */
-const text_of = (parsed: tree.t, node: tree.node_id): string {
+const text_of = (parsed: tree.t, node: tree.node_id): strand {
     let place = parsed.spans[node]
 
     parsed.source[place.start..place.end]
@@ -335,7 +335,7 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
                     let tag = store.find_tag(inner, store.names.find(name)?)?
 
                     let held =
-                        if (tag.payload == types.void_type) name
+                        if (tag.payload == types.void_type) name.to_string()
                         else name + ": " + store.print(tag.payload)
 
                     return some({signature = held, documentation = ""})
@@ -352,12 +352,12 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
         field_definition(parts) => {
             if (not is_on(parsed, parts.name, byte)) return none
 
-            text_of(parsed, node)
+            text_of(parsed, node).to_string()
         },
         tag_definition(parts) => {
             if (not is_on(parsed, parts.name, byte)) return none
 
-            text_of(parsed, node)
+            text_of(parsed, node).to_string()
         },
         tag_pattern(parts) => {
             let last: tree.token_id = parts.path.first + parts.path.names - 1
@@ -368,7 +368,7 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
 
             match (parts.payload) {
                 some(payload) => name + ": " + store.print(checked.node_types[payload]),
-                none => name
+                none => name.to_string()
             }
         },
         self_value => "self: " + store.print(checked.node_types[node]),
@@ -390,7 +390,7 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
 }
 
 /** What the server says of a name of the prelude, if it is one. */
-const from_prelude = (name: string): ?description {
+const from_prelude = (name: strand): ?description {
     let found = prelude.entry_of(name)?
 
     some({signature = found.signature, documentation = found.documentation})
