@@ -469,6 +469,20 @@ const program_within = (
     boundary: string,
     built_for: targets.t
 ): []t {
+    program_reporting(files, boundary, built_for, (done: int, total: int) {})
+}
+
+/**
+ * Checks the files of a program together, as `program_within` does, and calls
+ * `report` as each file is checked, with how many are done and how many there are.
+ * Only the last pass over the files is counted, since it takes nearly all the time.
+ */
+const program_reporting = (
+    files: [&]load.source_file,
+    boundary: string,
+    built_for: targets.t,
+    report: (int, int) -> void
+): []t {
     if (files.len() == 0) return {}
 
     var state = new_checker(files)
@@ -500,6 +514,8 @@ const program_within = (
         for (index in 0..state.tests.len()) {
             state.check_test(state.tests[index])
         }
+
+        report(place + 1, files.len())
     }
 
     state.finish()
@@ -11725,6 +11741,27 @@ test "files may import each other" {
     std.check.equal(checked[0].print(), "b: file\none: int\nthree: int")?
     std.check.equal(checked[1].print(), "a: file\ntwo: int")?
     std.check.equal(messages_of(checked[0]) + messages_of(checked[1]), "")?
+}
+
+test "checking a program reports each file as it is checked, and how many there are" {
+    let first = "const b = $import(\"b.ruka\")\nconst one = b.two"
+    let second = "const two = 2"
+
+    var reported: []string = {}
+
+    let checked = program_reporting(
+        {{path = "a.ruka", tree = parse.file(first)}, {path = "b.ruka", tree = parse.file(second)}},
+        "",
+        targets.this_machine(),
+        (done: int, total: int) {
+            reported.push("{done} of {total}")
+        }
+    )
+
+    std.check.equal(checked.len(), 2)?
+    std.check.equal(reported.len(), 2)?
+    std.check.equal(reported[0], "1 of 2")?
+    std.check.equal(reported[1], "2 of 2")?
 }
 
 test "the mistakes of imports" {

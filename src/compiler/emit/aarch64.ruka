@@ -28,9 +28,6 @@ const frame: register = 29
 /** The stack pointer, where an instruction takes the register an address starts from. */
 const stack: register = 31
 
-/** How many instructions on or back the address of a function can be taken from. */
-const address_reach = 262144
-
 /** How many bytes the pages are that an instruction counts in to reach an address. */
 const reach_page_size = 4096
 
@@ -165,10 +162,17 @@ const code = variant {
         is_signed: bool
     },
     /**
-     * The address of a function of the program, which is encoded with how far on
-     * from this instruction the function is. It reaches a megabyte either way.
+     * The start of the page a function of the program is in, as `text_page` is for a
+     * text. With `function_in_page` after it, the address of the function is taken
+     * however far from it the function is, which one instruction reaches only a
+     * megabyte of.
      */
-    function_address: record {
+    function_page: record {
+        target: register,
+        name: string
+    },
+    /** Adds to a register how far into its page a function of the program is. */
+    function_in_page: record {
         target: register,
         name: string
     },
@@ -460,7 +464,8 @@ const print = (found: code): string {
         },
         address(parts) =>
             "add x{parts.target}, {print_base(parts.base)}, {print_amount(parts.offset)}",
-        function_address(parts) => "adr x{parts.target}, {parts.name}",
+        function_page(parts) => "adrp x{parts.target}, {parts.name}@PAGE",
+        function_in_page(parts) => "add x{parts.target}, x{parts.target}, {parts.name}@PAGEOFF",
         outside_page(parts) => "adrp x{parts.target}, {parts.name}@GOTPAGE",
         outside_address(parts) =>
             "ldr x{parts.target}, [x{parts.target}, {parts.name}@GOTPAGEOFF]",
@@ -740,12 +745,17 @@ const encode = (found: code, distance: int): u32 {
 
             base | (offset << 10) | (to << 5) | source
         },
-        // The distance is in instructions, each four bytes, so its two low bits,
-        // which have a place of their own in the instruction, are zero.
-        function_address(parts) => {
+        function_page(parts) => {
             let target: u32 = parts.target
+            let pages = distance_bits(distance, 21)
 
-            0x10000000 | (distance_bits(distance, 19) << 5) | target
+            0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
+        },
+        function_in_page(parts) => {
+            let target: u32 = parts.target
+            let within: u32 = $cast(distance)
+
+            0x91000000 | (within << 10) | (target << 5) | target
         },
         text_page(parts) => {
             let target: u32 = parts.target
@@ -923,23 +933,20 @@ const finished = (image: assembled.t, places: assembled.places): []u8!string {
 
         let place: int = found.place
 
-        // How far is counted in instructions, of four bytes each.
-        let distance = (target - place) / 4
-
         if (not found.takes_address) {
+            // How far a call goes is counted in instructions, of four bytes each.
+            let distance = (target - place) / 4
+
             assembled.set_word(var code_bytes, place, encode(code.call(found.symbol), distance))
 
             continue
         }
 
-        if (distance >= address_reach or 0 - distance > address_reach) {
-            return err("the address of {found.symbol} is taken too far from it")
-        }
+        let unfinished = assembled.word_at(code_bytes, place)
+        let from = places.code + place
+        let wanted = places.code + target
 
-        let taken_in: register = $cast(assembled.word_at(code_bytes, place) & 31)
-        let taken = code.function_address({target = taken_in, name = found.symbol})
-
-        assembled.set_word(var code_bytes, place, encode(taken, distance))
+        assembled.set_word(var code_bytes, place, finish_reach(unfinished, from, wanted, found.is_page))
     }
 
     for (found in image.outside_fixups) {
@@ -1308,12 +1315,43 @@ test "an amount past what one instruction reaches is given in units of 4096" {
     std.check.equal(print(room), "sub sp, sp, #2, lsl #12")?
 }
 
-test "the address of a function is counted from the instruction that takes it" {
-    let found = code.function_address({target = 9, name = "_double"})
+test "the address of a function is taken by its page, then its place in the page" {
+    let page = code.function_page({target = 9, name = "_double"})
+    let in_page = code.function_in_page({target = 9, name = "_double"})
 
-    std.check.equal(encode(found, 2), 0x10000049)?
-    std.check.equal(encode(found, -1), 0x10FFFFE9)?
-    std.check.equal(print(found), "adr x9, _double")?
+    std.check.equal(print(page), "adrp x9, _double@PAGE")?
+    std.check.equal(print(in_page), "add x9, x9, _double@PAGEOFF")?
+    std.check.equal(encode(page, 2), 0xD0000009)?
+    std.check.equal(encode(in_page, 0x18), 0x91006129)?
+}
+
+test "the address of a function is taken however far from it the function is" {
+    // The function is three megabytes on, further than one instruction reaches.
+    let unfinished: []u8 = {}
+    var code_bytes = unfinished.clone()
+
+    assembled.push_word(var code_bytes, encode(code.function_page({target = 9, name = ""}), 0))
+    assembled.push_word(var code_bytes, encode(code.function_in_page({target = 9, name = ""}), 0))
+
+    let image: assembled.t = {
+        code = code_bytes,
+        symbols = {{name = "_far", start = 0x300010}},
+        fixups = {
+            {place = 0, symbol = "_far", takes_address = true, is_page = true},
+            {place = 4, symbol = "_far", takes_address = true, is_page = false}
+        },
+        text = {},
+        text_fixups = {},
+        outside = {},
+        outside_fixups = {},
+        data_size = 0,
+        data_fixups = {}
+    }
+
+    let made = finished(image, {code = 0x1000, text = 0, slots = 0, constant = 0, data = 0})!
+
+    std.check.equal(assembled.word_at(made, 0), 0x90001809)?
+    std.check.equal(assembled.word_at(made, 4), 0x91004129)?
 }
 
 test "numbers with a fraction are worked on in registers of their own" {

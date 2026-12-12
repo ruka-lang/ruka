@@ -1,0 +1,53 @@
+/*!
+ * The line that shows what a command is doing while it works, on standard error.
+ * Each text is written over the one before it on the same line, and the line is
+ * emptied when the work is done. Where standard error is not a terminal, nothing is
+ * written, so that what a log or a pipe gets is what it got before.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+const raw = $import("raw")
+
+/**
+ * Whether a handle is a terminal: 1 when it is. The tool declares it itself, since
+ * the `std` of 0.3.0, which builds it first, has nothing that asks.
+ */
+const system_is_terminal: (i32) -> i32 = raw.extern("isatty")
+
+/** Whether standard error is a terminal, where a person reads it. */
+const is_terminal = (): bool {
+    system_is_terminal(2) == 1
+}
+
+/**
+ * What puts a text on the line in place of what was there: back to its start, then
+ * the text, then the rest of the line emptied.
+ */
+const line_of = (text: string): string {
+    "\r" + text + "\u{1b}[K"
+}
+
+/** What empties the line, and leaves what is printed next at its start. */
+const emptied = "\r\u{1b}[K"
+
+/** Shows a text on the line, in place of the one before. */
+const show = (text: string) {
+    if (is_terminal()) {
+        std.console.error.print(line_of(text))
+    }
+}
+
+/** Empties the line, before something else is printed or when the work is done. */
+const clear = () {
+    if (is_terminal()) {
+        std.console.error.print(emptied)
+    }
+}
+
+test "a line of progress is written over the one before, and emptied" {
+    std.check.equal(line_of("lowering"), "\rlowering\u{1b}[K")?
+    std.check.equal(emptied, "\r\u{1b}[K")?
+}

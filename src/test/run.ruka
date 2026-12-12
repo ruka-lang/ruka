@@ -21,6 +21,7 @@ const check = $import("../compiler/check.ruka")
 const emit = $import("../compiler/emit/emit.ruka")
 const load = $import("../compiler/load.ruka")
 const lower = $import("../compiler/lower.ruka")
+const progress = $import("../progress.ruka")
 const write = $import("../compiler/write/write.ruka")
 const runner = $import("runner.ruka")
 const targets = $import("../compiler/target.ruka")
@@ -284,8 +285,17 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
     // Tests are run as they are built, so they are built for this machine.
     let machine = targets.this_machine()
 
+    progress.show("reading the files")
+
+    let files = load.program(wanted[0].path, also, read)
+
     // The tests are under the folder the tool runs in, which is what they may read below.
-    let every = check.program_within(load.program(wanted[0].path, also, read), "", machine)
+    let every = check.program_reporting(files, "", machine, (done: int, total: int) {
+        progress.show("checking {done} of {total} files")
+    })
+
+    progress.show("lowering")
+
     let lowered = lower.program(every)
     var faults: []?string = {}
     var files: []runner.tested_file = {}
@@ -318,11 +328,20 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
         }
     }
 
+    progress.show("finding what can be built")
+
     let made = runner.with_runner(lowered, emit.survey(lowered.program, machine), faults, ordered)
 
-    if (made.count == 0) no_tests(filter)
+    if (made.count == 0) {
+        progress.clear()
+        no_tests(filter)
+    }
+
+    progress.show("emitting")
 
     let code = emit.reached_from(made.program, runner.name, machine)
+
+    progress.clear()
 
     for (problem in code.errors) {
         std.console.error.println("{problem.function} is not built: {problem.message}")
@@ -334,13 +353,18 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
 
     let entry = "_" + runner.name
 
+    progress.show("writing")
+
     let bytes = write.executable(machine, code.assemble(), entry, "tests", true) catch (message) {
+        progress.clear()
         std.console.error.println("the tests are not built: {message}")
         std.process.exit(1)
     }
 
     std.files.make_folder(program_folder)?
     std.files.write_program(program_path, bytes)?
+
+    progress.clear()
 
     let ended = std.process.run(program_path, {})?
 
