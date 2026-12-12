@@ -1,0 +1,340 @@
+/*!
+ * What a hover shows of the prelude's functions and types. The checker has no
+ * declaration for them, so the server keeps what is said of each here, from the
+ * reference's tables of the prelude: Prelude types and Prelude reference.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-11
+ */
+
+const std = $import("std")
+
+/** What is shown for one name of the prelude: how it is written, and what it is. */
+const entry = record {
+    name: string,
+    signature: string,
+    documentation: string
+}
+
+/** The prelude's functions, as the reference's Prelude reference lists them. */
+const functions = [_]entry{
+    {name = "$import", signature = "$import(path)", documentation = "Imports a file or package."},
+    {
+        name = "$print",
+        signature = "$print(value)",
+        documentation = "Writes a value to standard output."
+    },
+    {
+        name = "$println",
+        signature = "$println(value)",
+        documentation = "Writes a value to standard output, and ends the line."
+    },
+    {
+        name = "$all",
+        signature = "$all(tasks)",
+        documentation = "Waits for every task, and gives all the results."
+    },
+    {
+        name = "$first",
+        signature = "$first(tasks)",
+        documentation = "Waits for the first task to finish, and gives its result."
+    },
+    {
+        name = "$timeout",
+        signature = "$timeout(task, milliseconds)",
+        documentation = "Waits for a task for a limited time, and gives `?T`."
+    },
+    {
+        name = "$cast",
+        signature = "$cast(T, value)",
+        documentation = "Converts a value. `T` may come from where the result goes."
+    },
+    {
+        name = "$ref",
+        signature = "$ref(value), $ref(T, value)",
+        documentation = "A shared reference to a new copy of the value."
+    },
+    {
+        name = "$fill",
+        signature = "$fill(value)",
+        documentation = "A fixed array with every item equal to `value`. " +
+            "Its length comes from where it goes."
+    },
+    {name = "$type_of", signature = "$type_of(e)", documentation = "The type of an expression."},
+    {
+        name = "$type_info",
+        signature = "$type_info(t)",
+        documentation = "A description of a type, a `type_info`."
+    },
+    {name = "$type", signature = "$type(info)", documentation = "Builds a type from a description."},
+    {
+        name = "$field",
+        signature = "$field(value, name)",
+        documentation = "Reads or writes a field by a name known while the program is built. " +
+            "On a variant, gives `?` what a tag holds."
+    },
+    {
+        name = "$satisfies",
+        signature = "$satisfies(t, interface)",
+        documentation = "Checks while the program is built that a type satisfies an interface."
+    },
+    {
+        name = "$error",
+        signature = "$error(message)",
+        documentation = "Reports an error while the program is built."
+    },
+    {name = "$panic", signature = "$panic(message)", documentation = "Stops the program, saying why."},
+    {
+        name = "$embed",
+        signature = "$embed(path)",
+        documentation = "What a file holds, as a string known while the program is built."
+    },
+    {
+        name = "$read_file",
+        signature = "$read_file(path)",
+        documentation = "Reads a file while the program is built, and gives `string!file_error`."
+    },
+    {
+        name = "$list_dir",
+        signature = "$list_dir(path)",
+        documentation = "Lists a folder while the program is built, and gives `[]string!file_error`: " +
+            "the names in byte order, a folder's ending in `/`."
+    },
+    {
+        name = "$target",
+        signature = "$target()",
+        documentation = "The system and processor the program is built for, " +
+            "`record \{ os: os, arch: arch \}`."
+    },
+    {
+        name = "$size_of",
+        signature = "$size_of(t)",
+        documentation = "How many bytes a value of a type takes, as a `uint`."
+    },
+    {
+        name = "$align_of",
+        signature = "$align_of(t)",
+        documentation = "How many bytes a value of a type is aligned to, as a `uint`."
+    },
+    {
+        name = "$uint",
+        signature = "$uint(width)",
+        documentation = "An unsigned integer type of a width known while the program is built."
+    },
+    {
+        name = "$int",
+        signature = "$int(width)",
+        documentation = "A signed integer type of a width known while the program is built."
+    },
+    {name = "$location", signature = "$location()", documentation = "The file and line it is written on."},
+    {
+        name = "$caller",
+        signature = "$caller()",
+        documentation = "The file and line the function it is written in was called from."
+    }
+}
+
+/** The prelude's types that are named, as the reference's Prelude types lists them. */
+const types = [_]entry{
+    {name = "int", signature = "int", documentation = "A signed integer as wide as a pointer: 64 bits."},
+    {name = "uint", signature = "uint", documentation = "An unsigned integer as wide as a pointer: 64 bits."},
+    {name = "float", signature = "float", documentation = "A number with a fraction. It is always an `f64`."},
+    {name = "f32", signature = "f32", documentation = "A number with a fraction, of 32 bits."},
+    {name = "f64", signature = "f64", documentation = "A number with a fraction, of 64 bits."},
+    {name = "bool", signature = "bool", documentation = "`true` or `false`."},
+    {name = "rune", signature = "rune", documentation = "One Unicode scalar value."},
+    {name = "string", signature = "string", documentation = "Text, in UTF-8."},
+    {
+        name = "void",
+        signature = "void",
+        documentation = "No value: what a function that gives nothing gives."
+    },
+    {
+        name = "never",
+        signature = "never",
+        documentation = "What never gives a value, as a panic or a return does."
+    },
+    {
+        name = "type",
+        signature = "type",
+        documentation = "A type, as a value known while the program is built."
+    }
+}
+
+/**
+ * The width of an integer type written as `i` or `u` and its number of bits, as
+ * `u8` and `i17` are, if `name` is one.
+ */
+const integer_width = (name: string): ?string {
+    if (name.len() < 2 or (name[0] != 'i' and name[0] != 'u')) return none
+
+    for (place in 1..name.len()) {
+        if (name[place] < '0' or name[place] > '9') return none
+    }
+
+    some(name[1..name.len()])
+}
+
+/** What is shown for a name of the prelude, if it is one. */
+const entry_of = (name: string): ?entry {
+    for (found in functions) {
+        if (found.name == name) return some(found)
+    }
+
+    for (found in types) {
+        if (found.name == name) return some(found)
+    }
+
+    let bits = integer_width(name)?
+    let kind = if (name[0] == 'i') "A signed" else "An unsigned"
+
+    some({name, signature = name, documentation = "{kind} integer of {bits} bits."})
+}
+
+/** The texts in backticks in a cell of a table. */
+private quoted = (cell: string): []string {
+    var found: []string = {}
+    var start = -1
+
+    for (place in 0..cell.len()) {
+        if (cell[place] != '`') continue
+
+        if (start < 0) {
+            start = place + 1
+        } else {
+            found.push(cell[start..place])
+            start = -1
+        }
+    }
+
+    found
+}
+
+/** Whether a word is a plain name: lower-case letters, digits and `_`, after an optional `$`. */
+private is_plain_name = (word: string): bool {
+    if (word.len() == 0) return false
+
+    let first = if (word[0] == '$') 1 else 0
+
+    if (first >= word.len()) return false
+
+    for (place in first..word.len()) {
+        let byte = word[place]
+        let is_letter = byte >= 'a' and byte <= 'z'
+        let is_digit = byte >= '0' and byte <= '9'
+
+        if (not is_letter and not is_digit and byte != '_') return false
+    }
+
+    true
+}
+
+/**
+ * The names a quoted text of the reference stands for. A call stands for the
+ * function it calls, as `$cast(T, value)` does for `$cast`, and a list of names, as
+ * `i8 i16`, for each of them; anything else, as `[]T` or `async T`, for none.
+ */
+private names_in = (text: string): []string {
+    for (place in 0..text.len()) {
+        if (text[place] == '(') {
+            let called = text[0..place]
+            var named: []string = {}
+
+            if (is_plain_name(called)) named.push(called)
+
+            return named
+        }
+    }
+
+    var names: []string = {}
+    var start = 0
+
+    for (place in 0..text.len() + 1) {
+        if (place < text.len() and text[place] != ' ') continue
+
+        let word = text[start..place]
+
+        start = place + 1
+
+        if (word.len() == 0) continue
+        if (not is_plain_name(word)) return {}
+
+        names.push(word)
+    }
+
+    names
+}
+
+/**
+ * The names in one column of the table under a heading of the reference, counting
+ * the columns from 0.
+ */
+private names_under = (reference: string, heading: string, column: int): []string {
+    var names: []string = {}
+    var is_under = false
+    var line_start = 0
+
+    for (place in 0..reference.len() + 1) {
+        if (place < reference.len() and reference[place] != '\n') continue
+
+        let line = reference[line_start..place]
+
+        line_start = place + 1
+
+        if (line.len() > 2 and line[0..2] == "##") {
+            is_under = line == heading
+
+            continue
+        }
+
+        if (not is_under or line.len() == 0 or line[0] != '|') continue
+
+        // The cell is what is between the bars before and after it.
+        var bars = 0
+        var cell_start = 0
+
+        for (at in 1..line.len()) {
+            if (line[at] != '|') continue
+
+            if (bars == column) {
+                for (text in quoted(line[cell_start + 1..at])) {
+                    for (name in names_in(text)) names.push(name)
+                }
+
+                break
+            }
+
+            bars = bars + 1
+            cell_start = at
+        }
+    }
+
+    names
+}
+
+test "every function and named type of the reference's prelude is described" {
+    let reference = std.files.read("docs/reference.md")!
+    var missing = ""
+
+    for (name in names_under(reference, "## Prelude reference", 0)) {
+        if (entry_of(name) == none) {
+            missing = missing + name + " "
+        }
+    }
+
+    for (name in names_under(reference, "## Prelude types", 1)) {
+        if (entry_of(name) == none) {
+            missing = missing + name + " "
+        }
+    }
+
+    std.check.equal(missing, "")?
+    std.check.equal(names_under(reference, "## Prelude types", 1).len() > 20, true)?
+    std.check.equal(names_under(reference, "## Prelude reference", 0).len() > 20, true)?
+}
+
+test "an integer type of any width is described" {
+    std.check.equal(entry_of("u3")!.documentation, "An unsigned integer of 3 bits.")?
+    std.check.equal(entry_of("i17")!.documentation, "A signed integer of 17 bits.")?
+    std.check.equal(entry_of("item") == none, true)?
+}

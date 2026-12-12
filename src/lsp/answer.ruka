@@ -14,7 +14,9 @@ const std = $import("std")
 const check = $import("../compiler/check.ruka")
 const error = $import("../compiler/error.ruka")
 const load = $import("../compiler/load.ruka")
+const prelude = $import("prelude.ruka")
 const tree = $import("../compiler/tree.ruka")
+const types = $import("../compiler/types.ruka")
 
 /** A file of a program, and the errors found in it. */
 const file_errors = record {
@@ -214,20 +216,90 @@ const comment_above = (source: string, byte: int): string {
     text
 }
 
-/** What the name at a byte of the file at `entry` is, if it is a name. */
-const describe = (entry: string, read: (string) -> ?string, byte: int): ?description {
-    let every = check.program(load.program(entry, {load.runtime_root}, read))
+/** The most lines a hover shows of a type's declaration. */
+const most_lines = 10
 
-    if (every.len() == 0) return none
+/**
+ * A declaration's text, cut short when it has more than `most_lines` lines: its first
+ * lines, a line of `...`, and its last two, so that how it opens and how it closes
+ * are both shown.
+ */
+const shortened = (text: string): string {
+    var lines: []string = {}
+    var line_start = 0
 
-    let found = name_at(every[0], byte)?
+    for (place in 0..text.len() + 1) {
+        if (place < text.len() and text[place] != '\n') continue
+
+        lines.push(text[line_start..place])
+        line_start = place + 1
+    }
+
+    if (lines.len() <= most_lines) return text
+
+    let kept_first = most_lines - 3
+    let cut = lines[kept_first]
+    var indent = 0
+
+    while (indent < cut.len() and (cut[indent] == ' ' or cut[indent] == '\t')) {
+        indent = indent + 1
+    }
+
+    var made = ""
+
+    for (place in 0..kept_first) {
+        made = made + lines[place] + "\n"
+    }
+
+    made = made + cut[0..indent] + "...\n"
+    made + lines[lines.len() - 2] + "\n" + lines[lines.len() - 1]
+}
+
+/** Whether a type is the type of a type: what a name declared as one has. */
+const is_type = (store: types.t, found: types.type_id): bool {
+    match (store.kind_of(found)) {
+        meta(inner) => true,
+        else => false
+    }
+}
+
+/** The text of a node, as it is written. */
+const text_of = (parsed: tree.t, node: tree.node_id): string {
+    let place = parsed.spans[node]
+
+    parsed.source[place.start..place.end]
+}
+
+/** Whether a byte is in a token, or just after it, where a cursor at its end is. */
+const is_on = (parsed: tree.t, token: tree.token_id, byte: int): bool {
+    let found = parsed.tokens[token]
+    let start: int = found.start
+    let end: int = found.start + found.length
+
+    byte >= start and byte <= end
+}
+
+/**
+ * What a declaration a name refers to is: a type as it is declared, and anything
+ * else as its name and type, with the doc comment above it.
+ */
+const described_declaration = (every: [&]check.t, found: reference): ?description {
     let declared = every[0].declarations[found.declared]
     let home = every[declared.file]
     let name = every[0].types.names.text(declared.name)
 
     if (name.len() == 0) return none
 
-    let signature = name + ": " + every[0].types.print(declared.declared_type)
+    var signature = name + ": " + every[0].types.print(declared.declared_type)
+
+    if (declared.is_file_level and is_type(every[0].types, declared.declared_type)) {
+        match (home.tree.nodes[declared.node]) {
+            declaration(parts) => {
+                signature = shortened(text_of(home.tree, declared.node))
+            },
+            else => {}
+        }
+    }
 
     // Only what is declared at the top of a file has a comment of its own above it.
     let documentation =
@@ -236,6 +308,108 @@ const describe = (entry: string, read: (string) -> ?string, byte: int): ?descrip
         } else ""
 
     some({signature, documentation})
+}
+
+/**
+ * What a node at a byte is, where the name there refers to no declaration: a field
+ * or a tag, where it is declared or used, a receiver, or a name of the prelude.
+ * Gives none for any other node.
+ */
+const described_node = (checked: check.t, node: tree.node_id, byte: int): ?description {
+    let parsed = checked.tree
+    let store = checked.types
+
+    let signature = match (parsed.nodes[node]) {
+        field(parts) => {
+            if (not is_on(parsed, parts.name, byte)) return none
+
+            let name = parsed.token_text(parts.name)
+
+            // A tag named on its variant, as `shape.circle`, is described by what it holds.
+            match (store.kind_of(checked.node_types[parts.target])) {
+                meta(inner) => {
+                    let tag = store.find_tag(inner, store.names.find(name)?)?
+
+                    if (tag.payload == types.void_type) name else name + ": " + store.print(tag.payload)
+                },
+                else => name + ": " + store.print(checked.node_types[node])
+            }
+        },
+        field_definition(parts) => {
+            if (not is_on(parsed, parts.name, byte)) return none
+
+            text_of(parsed, node)
+        },
+        tag_definition(parts) => {
+            if (not is_on(parsed, parts.name, byte)) return none
+
+            text_of(parsed, node)
+        },
+        tag_pattern(parts) => {
+            let last: tree.token_id = parts.path.first + parts.path.names - 1
+
+            if (not is_on(parsed, last, byte)) return none
+
+            let name = parsed.token_text(last)
+
+            match (parts.payload) {
+                some(payload) => name + ": " + store.print(checked.node_types[payload]),
+                none => name
+            }
+        },
+        self_value => "self: " + store.print(checked.node_types[node]),
+        self_receiver(parts) => match (parts.declared_type) {
+            some(written) => "self: " + text_of(parsed, written),
+            none => "self: " + store.print(checked.node_types[node])
+        },
+        prelude_name(token) => return from_prelude(parsed.token_text(token)),
+        name(token) => return from_prelude(parsed.token_text(token)),
+        named_type(path) => {
+            if (path.names != 1) return none
+
+            return from_prelude(parsed.token_text(path.first))
+        },
+        else => return none
+    }
+
+    some({signature, documentation = ""})
+}
+
+/** What the server says of a name of the prelude, if it is one. */
+const from_prelude = (name: string): ?description {
+    let found = prelude.entry_of(name)?
+
+    some({signature = found.signature, documentation = found.documentation})
+}
+
+/** What the name at a byte of the file at `entry` is, if it is a name. */
+const describe = (entry: string, read: (string) -> ?string, byte: int): ?description {
+    let every = check.program(load.program(entry, {load.runtime_root}, read))
+
+    if (every.len() == 0) return none
+
+    if (some(found) = name_at(every[0], byte)) return described_declaration(every, found)
+
+    // Where no name refers to a declaration, the smallest node there that can be
+    // described is.
+    let checked = every[0]
+    var best: ?description = none
+    var best_length = 0
+
+    for (node in 0..checked.tree.nodes.len()) {
+        let start: int = checked.tree.spans[node].start
+        let end: int = checked.tree.spans[node].end
+
+        if (byte < start or byte > end) continue
+        if (best != none and end - start >= best_length) continue
+
+        if (some(found) = described_node(checked, $cast(node), byte)) {
+            best = some(found)
+            best_length = end - start
+        }
+    }
+
+    best
 }
 
 /** The two files the tests are about: one that imports the other. */
@@ -257,6 +431,11 @@ const shapes =
     | \}
     |
     | const plain = 3
+    |
+    | /** A point as far again from where it starts. */
+    | const doubled (self: point) = (): point \{
+    |     point \{x = self.x * 2, y = self.y * 2\}
+    | \}
     |"
 
 const main =
@@ -265,6 +444,8 @@ const main =
     |
     | const first = (): int \{
     |     let start = shapes.point \{x = 1, y = 2\}
+    |
+    |     let far = start.doubled()
     |
     |     shapes.along(start) + missing
     | \}
@@ -349,7 +530,7 @@ test "a name is described by its type and the comment above its declaration" {
 
     std.check.equal(along.signature, "along: (point) -> int")?
     std.check.equal(along.documentation, "How far along a point is.")?
-    std.check.equal(point.signature, "point: type")?
+    std.check.equal(point.signature, "const point = record \{\n    x: int,\n    y: int\n\}")?
     std.check.equal(point.documentation, "A place on a plane.\n\nBoth parts are whole numbers.")?
     std.check.equal(start.signature, "start: point")?
     std.check.equal(start.documentation, "")?
@@ -363,4 +544,131 @@ test "a comment is read only when it ends just above the declaration" {
     std.check.equal(comment_above("// plain\nconst a = 1", 12), "")?
     std.check.equal(comment_above("/* plain */\nconst a = 1", 14), "")?
     std.check.equal(comment_above("const a = 1", 6), "")?
+}
+
+/** A file of shapes, for the tests of what a hover shows inside types and of the prelude. */
+const figures =
+    |"
+    | /** A shape that can be drawn. */
+    | const shape = variant \{
+    |     circle: int,
+    |     square: place,
+    |     nothing
+    | \}
+    |
+    | const place = record \{
+    |     x: int,
+    |     origin: corner
+    | \}
+    |
+    | const corner = record \{
+    |     y: int
+    | \}
+    |
+    | const large = record \{
+    |     a: int,
+    |     b: int,
+    |     c: int,
+    |     d: int,
+    |     e: int,
+    |     f: int,
+    |     g: int,
+    |     h: int,
+    |     i: int,
+    |     j: int
+    | \}
+    |
+    | /** How big the shape is. */
+    | const size (self: shape) = (): int \{
+    |     match (self) \{
+    |         circle(radius) => radius,
+    |         square(found) => found.x,
+    |         else => 0
+    |     \}
+    | \}
+    |
+    | /** A name the tag `square` shares, which a pattern of the tag is not about. */
+    | const square = 4
+    |
+    | const measure = (found: shape, at: place): int \{
+    |     $println("measured")
+    |
+    |     let made = shape.circle(2)
+    |
+    |     found.size() + $cast(int, 1.5) + at.x
+    | \}
+    |"
+
+/** What a hover shows at the first place a text is found in `figures`, so many bytes into it. */
+private shown_at = (wanted: string, into: int): string {
+    let reading = (path: string): ?string {
+        if (path == "figures.ruka") return some(figures)
+
+        none
+    }
+
+    match (describe("figures.ruka", reading, find(figures, wanted) + into)) {
+        some(found) => found.signature,
+        none => "nothing"
+    }
+}
+
+test "a type is shown as it is declared, with its first and last lines when it is long" {
+    std.check.equal(
+        shown_at("shape = variant", 1),
+        "const shape = variant \{\n    circle: int,\n    square: place,\n    nothing\n\}"
+    )?
+
+    std.check.equal(
+        shown_at("large = record", 1),
+        "const large = record \{\n" +
+            "    a: int,\n    b: int,\n    c: int,\n    d: int,\n    e: int,\n    f: int,\n" +
+            "    ...\n" +
+            "    j: int\n\}"
+    )?
+}
+
+test "a field and a tag are described where they are declared, and a type written there" {
+    std.check.equal(shown_at("circle: int", 1), "circle: int")?
+    std.check.equal(shown_at("nothing\n", 1), "nothing")?
+    std.check.equal(shown_at("x: int", 0), "x: int")?
+    std.check.equal(shown_at("origin: corner", 1), "origin: corner")?
+    std.check.equal(shown_at("corner\n", 1), "const corner = record \{\n    y: int\n\}")?
+}
+
+test "a field read, a tag matched and a tag made are described" {
+    std.check.equal(shown_at("at.x", 3), "x: int")?
+    std.check.equal(shown_at("circle(radius)", 1), "circle: int")?
+    std.check.equal(shown_at("square(found)", 1), "square: place")?
+    std.check.equal(shown_at("circle(2)", 1), "circle: int")?
+}
+
+test "a receiver is described where it is declared and where it is used" {
+    std.check.equal(shown_at("self: shape", 1), "self: shape")?
+    std.check.equal(shown_at("(self) ", 2), "self: shape")?
+}
+
+test "a method of a type in another file is described where it is called" {
+    let doubled = describe("main.ruka", read, find(main, "doubled") + 1)!
+
+    std.check.equal(doubled.signature, "doubled: () -> point")?
+    std.check.equal(doubled.documentation, "A point as far again from where it starts.")?
+}
+
+test "the prelude's functions and types are described" {
+    let reading = (path: string): ?string {
+        if (path == "figures.ruka") return some(figures)
+
+        none
+    }
+
+    let printing = describe("figures.ruka", reading, find(figures, "$println") + 1)!
+    let casting = describe("figures.ruka", reading, find(figures, "$cast") + 1)!
+    let whole = describe("figures.ruka", reading, find(figures, "int, 1.5"))!
+
+    std.check.equal(printing.signature, "$println(value)")?
+    std.check.equal(printing.documentation, "Writes a value to standard output, and ends the line.")?
+    std.check.equal(casting.signature, "$cast(T, value)")?
+    std.check.equal(whole.signature, "int")?
+    std.check.equal(shown_at("(): int", 4), "int")?
 }
