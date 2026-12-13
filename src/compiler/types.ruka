@@ -112,7 +112,9 @@ const kind = variant {
     view: type_id,
     function: record {
         parameters: type_range,
-        result: type_id
+        result: type_id,
+        /** Whether it may be called once, as a `move` function that moves out what it captured may. */
+        is_once: bool = false
     },
     /**
      * A parameter that its function changes, as the first of `(var int, int) -> void`
@@ -294,7 +296,7 @@ const key_of (self: t) = (made: kind): string {
         fixed_array(parts) => "[{parts.length}]{parts.element}",
         view(element) => "[&]{element}",
         function(parts) => {
-            var key = "("
+            var key = if (parts.is_once) "move(" else "("
 
             for (place in 0..parts.parameters.length) {
                 key = key + "{self.tables.lists[parts.parameters.start + place]},"
@@ -359,13 +361,19 @@ const integer (var self: t) = (bits: u16, is_signed: bool): type_id {
 
 /** The type of a function with these parameters and this result. */
 const function (var self: t) = (parameters: []type_id, result: type_id): type_id {
+    self.function_called(parameters, result, false)
+}
+
+/** The type of a function with these parameters and this result, which may be called once or not. */
+const function_called (var self: t) = (parameters: []type_id, result: type_id, is_once: bool): type_id {
     let start = self.tables.lists.len()
 
     for (parameter in parameters) self.tables.lists.push(parameter)
 
     let made = kind.function({
         parameters = {start = $cast(start), length = $cast(parameters.len())},
-        result
+        result,
+        is_once
     })
 
     let count_before = self.tables.kinds.len()
@@ -389,6 +397,28 @@ const taken_by (self: t) = (parameter: type_id): type_id {
     match (self.tables.kinds[parameter]) {
         var_parameter(inner) or move_parameter(inner) => inner,
         else => parameter
+    }
+}
+
+/** The same type of function, as one that may be called only once. */
+const called_once (var self: t) = (function_type: type_id): type_id {
+    match (self.tables.kinds[function_type]) {
+        function(parts) => {
+            var parameters: []type_id = {}
+
+            for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
+
+            self.function_called(parameters, parts.result, true)
+        },
+        else => function_type
+    }
+}
+
+/** Whether a type is that of a function that may be called once. */
+const is_called_once (self: t) = (found: type_id): bool {
+    match (self.tables.kinds[found]) {
+        function(parts) => parts.is_once,
+        else => false
     }
 }
 
@@ -691,7 +721,7 @@ const print (self: t) = (id: type_id): string {
         fixed_array(parts) => "[{parts.length}]" + self.print(parts.element),
         view(element) => "[&]" + self.print(element),
         function(parts) => {
-            var printed = "("
+            var printed = if (parts.is_once) "move (" else "("
 
             for (place in 0..parts.parameters.length) {
                 if (place > 0) {

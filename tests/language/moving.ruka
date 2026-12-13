@@ -46,6 +46,16 @@ const applied = (use: (move []int) -> int): int {
     use(move made)
 }
 
+/** Calls a function once, where it is: the function stays in the frame of its caller. */
+const called = (step: () -> int): int {
+    step()
+}
+
+/** Calls a function that may be called once. */
+const run_once = (move action: move () -> int): int {
+    action()
+}
+
 test "a moved array is the callee's own, which it changes" {
     var items: []int = {1, 2, 3}
 
@@ -88,4 +98,23 @@ test "a move function holds what it captured as it was when it was made" {
     count = 5
     std.check.equal(kept(), 2)?
     std.check.equal(count, 5)?
+}
+
+test "a move function that stays in its frame changes its own copy" {
+    var count = 1
+
+    std.check.equal(called(move () {
+        count = count + 1
+        count
+    }), 2)?
+
+    count = 10
+    std.check.equal(count, 10)?
+}
+
+test "a move function that moves out what it captured is passed on and called once" {
+    var items: []int = {1, 2}
+    let once = move () { grown(move items) }
+
+    std.check.equal(run_once(move once), 3)?
 }

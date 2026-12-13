@@ -244,7 +244,9 @@ const node = variant {
     },
     function_type: record {
         parameters: node_range,
-        result: node_id
+        result: node_id,
+        /** Whether it is written after `move`, as the type of a function that may be called once. */
+        is_once: bool = false
     },
     /** A parameter in a function type that the function changes, as in `(var int) -> void`. */
     var_parameter_type: node_id,
@@ -493,7 +495,7 @@ const copy (var self: t) = (id: node_id): node_id {
             let parameters = self.copy_run(parts.parameters)
             let result = self.copy(parts.result)
 
-            node.function_type({parameters, result})
+            node.function_type({parameters, result, is_once = parts.is_once})
         },
         var_parameter_type(inner) => node.var_parameter_type(self.copy(inner)),
         move_parameter_type(inner) => node.move_parameter_type(self.copy(inner)),
@@ -1063,7 +1065,9 @@ const print_node (self: t) = (id: node_id): string {
         function_type(parts) => {
             let parameters = self.print_run(parts.parameters, "", ", ")
 
-            "({parameters}) -> {self.print_node(parts.result)}"
+            let word = if (parts.is_once) "move " else ""
+
+            "{word}({parameters}) -> {self.print_node(parts.result)}"
         },
         var_parameter_type(inner) => "var " + self.print_node(inner),
         move_parameter_type(inner) => "move " + self.print_node(inner),

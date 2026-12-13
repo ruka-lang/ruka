@@ -996,13 +996,33 @@ const parse_argument (var self: parser) = (): node_id {
         )
 
         self.index = self.index + 2
-    } else if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
+    } else if (self.at(kind.keyword_var)) {
+        mode = some(self.advance())
+    } else if (self.at(kind.keyword_move) and not self.starts_move_function()) {
         mode = some(self.advance())
     }
 
     let value = self.parse_expression()
 
     self.add(node.argument({mode, value}), start, self.end_of(value))
+}
+
+/**
+ * Whether `move` here starts a `move` function, which an argument may be, and not
+ * the mark of an argument passed by `move`. Only a function after it says so.
+ */
+const starts_move_function (var self: parser) = (): bool {
+    if (self.peek(1).kind != kind.left_parenthesis) return false
+
+    let saved = self.save()
+
+    self.index = self.index + 1
+
+    let is_function = self.try_function() != none
+
+    self.restore(saved, false)
+
+    is_function
 }
 
 /** Parses what an expression is built from: a literal, a name, or a keyword's form. */
@@ -1344,6 +1364,21 @@ const parse_type_primary (var self: parser) = (): node_id {
         made = self.parse_variant_type()
     } else if (found == kind.left_parenthesis) {
         made = self.parse_parenthesised_type()
+    } else if (found == kind.keyword_move and self.peek(1).kind == kind.left_parenthesis) {
+        self.index = self.index + 1
+        made = self.parse_parenthesised_type()
+
+        // Only a function's type is written after `move`: one that may be called once.
+        match (self.nodes[made]) {
+            function_type(parts) => {
+                var once = parts
+
+                once.is_once = true
+                self.nodes[made] = node.function_type(once)
+                self.spans[made].start = $cast(start)
+            },
+            else => self.add_error("only a function's type is written after move")
+        }
     } else {
         return self.missing_type()
     }
@@ -2649,6 +2684,8 @@ test "functions" {
     std.check.equal(printed("(local items) \{ items \}"), "(fn (local items) items)")?
     std.check.equal(printed("move (x) \{ x \}"), "(move fn (x) x)")?
     std.check.equal(printed("consume(move data)"), "(call consume (move data))")?
+    std.check.equal(printed("apply(move () \{ 1 \})"), "(call apply (move fn () 1))")?
+    std.check.equal(printed("consume(move (data))"), "(call consume (move data))")?
 }
 
 test "parentheses group" {
@@ -2876,6 +2913,10 @@ test "types as they are written" {
     std.check.equal(
         printed_file("const a: (move []u8, int) -> void = b"),
         "(const a: (move []u8, int) -> void b)"
+    )?
+    std.check.equal(
+        printed_file("const a: move (int) -> void = b"),
+        "(const a: move (int) -> void b)"
     )?
     std.check.equal(printed_file("const a: (int) = b"), "(const a: int b)")?
     std.check.equal(

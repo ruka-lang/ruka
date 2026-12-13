@@ -116,6 +116,16 @@ const of = (units: [&]&check.unit, program: &check.program_tables, store: types.
         state.file = $cast(file)
         state.visit(units[file].tree.root)
     }
+
+    // The body of a function with a `const` parameter is checked in each instance,
+    // a copy of it after every node of its file, which the walk from the top does
+    // not reach.
+    for (declared in program.declarations) {
+        if (declared.generic_of == none or declared.first_node == none) continue
+
+        state.file = declared.file
+        state.visit(declared.node)
+    }
 }
 
 /** Walks a node in the order its code runs, noting what it moves and checking what it uses. */
@@ -271,7 +281,7 @@ const visit_function (var self: mover) = (id: node_id, body: node_id, is_move: b
 
     for (declared in self.captures_of.get(place) or {}) {
         if (is_move) {
-            self.move_declaration(id, declared, none)
+            self.move_declaration(id, declared, "into a move function", "move function")
         } else {
             self.use(id, declared)
         }
@@ -317,6 +327,20 @@ const visit_call (var self: mover) = (
     }
 
     if (some(function) = trailing) self.visit(function)
+
+    // A function that may be called once is moved by its call.
+    match (found.nodes[callee]) {
+        name(literal) => {
+            let unit = self.units[self.file]
+
+            if (self.store.is_called_once(unit.node_types[callee])) {
+                if (some(declared) = unit.references[callee]) {
+                    self.move_declaration(callee, declared, "by calling it", by)
+                }
+            }
+        },
+        else => {}
+    }
 }
 
 /** Whether a call's callee is a method written `(move self)`. */
@@ -563,7 +587,9 @@ const move_value (var self: mover) = (value: node_id, by: string) {
 
     match (unit.tree.nodes[value]) {
         name(literal) => {
-            if (some(declared) = unit.references[value]) self.move_declaration(value, declared, some(by))
+            if (some(declared) = unit.references[value]) {
+                self.move_declaration(value, declared, "by " + by, by)
+            }
         },
         tree.node.self_value => {
             if (not self.owns_self) {
@@ -576,7 +602,7 @@ const move_value (var self: mover) = (value: node_id, by: string) {
                 return
             }
 
-            self.move_declaration(value, self.self_key, some(by))
+            self.move_declaration(value, self.self_key, "by " + by, by)
         },
         field(parts) => self.report_part(value),
         index(parts) => self.report_part(value),
@@ -595,9 +621,15 @@ const report_part (var self: mover) = (value: node_id) {
 
 /**
  * Moves a name, when it is one the function owns: a local, or a parameter it takes by
- * `move`. It is moved by the call named, or into a `move` function when none is.
+ * `move`. `by` says what moved it, as "by consume" does, and `call` names the call,
+ * for a deferred one.
  */
-const move_declaration (var self: mover) = (site: node_id, declared: declaration_id, callee: ?string) {
+const move_declaration (var self: mover) = (
+    site: node_id,
+    declared: declaration_id,
+    by: string,
+    call: string
+) {
     let name = self.name_of(declared)
 
     if (self.captured.has(declared)) {
@@ -635,14 +667,9 @@ const move_declaration (var self: mover) = (site: node_id, declared: declaration
 
         ending.push(declared)
         self.deferred.push(ending)
-        self.deferred_by.set(declared, callee or "call")
+        self.deferred_by.set(declared, call)
 
         return
-    }
-
-    let by = match (callee) {
-        some(text) => "by " + text,
-        none => "into a move function"
     }
 
     self.current.moved = with(self.current.moved, declared)
@@ -722,10 +749,17 @@ const name_of (self: mover) = (declared: declaration_id): string {
     self.store.tables.names.text(self.program.declarations[declared].name)
 }
 
-/** Adds an error about a node of the file walked to the file's errors. */
+/**
+ * Adds an error about a node of the file walked to the file's errors, once: each
+ * instance of a function is a copy at the same place, which would find it again.
+ */
 const report (var self: mover) = (node: node_id, message: string, help: string) {
     var unit = self.units[self.file]
     let span = unit.tree.spans[node]
+
+    for (found in unit.errors) {
+        if (found.start == span.start and found.message == message) return
+    }
     var made = error.t.new(message, $cast(span.start), $cast(span.end))
 
     made.help = some(help)
@@ -985,7 +1019,7 @@ test "a captured value cannot be moved, and a move function moves what it captur
         |     size()
         | \}
         |
-        | const taken = (): () -> int \{
+        | const taken = (): move () -> int \{
         |     var data: []int = \{1\}
         |     let kept = move () \{ consume(move data) \}
         |     let _ = data.len()
@@ -998,5 +1032,44 @@ test "a captured value cannot be moved, and a move function moves what it captur
         messages(consume + source),
         "data is captured by a function written here, so it cannot be moved\n" +
             "data was moved into a move function\n"
+    )?
+}
+
+test "the moves in a function with a const parameter are checked in each instance, and reported once" {
+    let source =
+        |"
+        | const counted = (const extra: int, move items: []int): int \{
+        |     let first = consume(move items)
+        |
+        |     first + items.len() + extra
+        | \}
+        |
+        | const f = (): int \{
+        |     counted(1, move \{1\}) + counted(2, move \{2\})
+        | \}
+        |"
+
+    std.check.equal(messages(consume + source), "items was moved by consume\n")?
+}
+
+test "a function that may be called once is moved by its call" {
+    let source =
+        |"
+        | const twice = (): int \{
+        |     var data: []int = \{1\}
+        |     let once = move () \{ consume(move data) \}
+        |
+        |     once() + once()
+        | \}
+        |
+        | const plain_parameter = (action: move () -> int): int \{
+        |     action()
+        | \}
+        |"
+
+    std.check.equal(
+        messages(consume + source),
+        "once was moved by calling it\n" +
+            "action is its caller's, so it cannot be moved\n"
     )?
 }

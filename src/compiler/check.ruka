@@ -2142,7 +2142,7 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
 
             if (is_same and result == parts.result) return top
 
-            self.store.function(parameters, result)
+            self.store.function_called(parameters, result, parts.is_once)
         },
         var_parameter(inner) => {
             let settled_inner = self.settled_as(inner, keeps_open)
@@ -2289,8 +2289,9 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
             range_of(other) => self.unify(element, other),
             else => false
         },
+        // A function that may be called once is not one that may be called again.
         function(parts) => match (right_kind) {
-            function(other) => self.unify_functions(
+            function(other) => parts.is_once == other.is_once and self.unify_functions(
                 parts.parameters,
                 parts.result,
                 other.parameters,
@@ -2406,8 +2407,15 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
         type_kind.text => to == types.strand_type,
         // A function that never returns is called like one that gives any type:
         // whoever waits for what it gives is never given anything wrong.
+        // A function that may be called again goes where one called once is wanted.
         function(source) => match (self.store.kind_of(to)) {
             function(target) => {
+                if (source.is_once and not target.is_once) return false
+
+                if (not source.is_once and target.is_once) {
+                    return self.unify_functions(source.parameters, source.result, target.parameters, target.result)
+                }
+
                 if (self.resolve(source.result) != types.never_type) return false
 
                 self.unify_parameters(source.parameters, target.parameters)
@@ -3728,6 +3736,10 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
             let signature = self.signature(id)
 
             self.check_body(id, signature)
+
+            // A `move` function that moves out what it captured holds it no longer
+            // once it has run, so it may be called once.
+            if (parts.is_move and self.moves_captured(id)) return self.store.called_once(signature)
 
             signature
         },
@@ -7152,6 +7164,91 @@ const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id
 }
 
 /**
+ * Whether a function written inside another moves out what it captured: passes it by
+ * `move`, calls a method written `(move self)` on it, calls it when it may be called
+ * once, or captures it in a `move` function of its own.
+ */
+const moves_captured (self: checker) = (id: node_id): bool {
+    var captured = std.set(declaration_id).empty()
+
+    for (found in self.program.captures) {
+        if (found.file == self.current and found.literal == id) captured.add(found.declared)
+    }
+
+    if (captured.len() == 0) return false
+
+    let tree = self.unit.tree
+    let whole = tree.spans[id]
+    var node = id
+
+    // The nodes of a function are read before its own, and are inside its text.
+    while (node > 0) {
+        node = node - 1
+
+        let span = tree.spans[node]
+
+        if (span.start < whole.start or span.end > whole.end) break
+
+        if (self.moves_out(node, captured)) return true
+    }
+
+    false
+}
+
+/** Whether a node of a function moves out one of the names it captured. */
+const moves_out (self: checker) = (node: node_id, captured: std.set(declaration_id)): bool {
+    let tree = self.unit.tree
+
+    match (tree.nodes[node]) {
+        argument(parts) => {
+            let is_moved = match (parts.mode) {
+                some(word) => self.text_of(word) == "move",
+                none => false
+            }
+
+            is_moved and self.names_one_of(parts.value, captured)
+        },
+        call(parts) => match (tree.nodes[parts.callee]) {
+            field(called) => {
+                let declared = self.unit.references[parts.callee] or return false
+                let own = self.member_for(declared) or return false
+
+                own.takes_by_move and self.names_one_of(called.target, captured)
+            },
+            name(literal) => {
+                let is_once = self.store.is_called_once(self.resolve(self.unit.node_types[parts.callee]))
+
+                is_once and self.names_one_of(parts.callee, captured)
+            },
+            else => false
+        },
+        function_literal(parts) => {
+            if (not parts.is_move) return false
+
+            for (found in self.program.captures) {
+                let is_inner = found.file == self.current and found.literal == node
+
+                if (is_inner and captured.has(found.declared)) return true
+            }
+
+            false
+        },
+        else => false
+    }
+}
+
+/** Whether a node is a name that refers to one of a set of declarations. */
+const names_one_of (self: checker) = (node: node_id, declared: std.set(declaration_id)): bool {
+    match (self.unit.tree.nodes[node]) {
+        name(literal) => match (self.unit.references[node]) {
+            some(found) => declared.has(found),
+            none => false
+        },
+        else => false
+    }
+}
+
+/**
  * The type of a function, from its first line: its parameters and what it gives.
  * Whatever is not written is a variable for the body to decide.
  */
@@ -7469,7 +7566,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
                 parameters.push(self.type_from(parameter))
             }
 
-            self.store.function(parameters, self.type_from(parts.result))
+            self.store.function_called(parameters, self.type_from(parts.result), parts.is_once)
         },
         var_parameter_type(inner) => self.store.add(type_kind.var_parameter(self.type_from(inner))),
         move_parameter_type(inner) => self.store.add(type_kind.move_parameter(self.type_from(inner))),
@@ -12586,6 +12683,46 @@ test "what a function takes by move is its own, which it changes without var" {
         |"
 
     std.check.equal(messages(source), "")?
+}
+
+test "a move function that moves out what it captured is called once, and has that in its type" {
+    let source =
+        |"
+        | const consume = (move items: []int): int \{
+        |     items.len()
+        | \}
+        |
+        | const run = (move action: move () -> int): int \{
+        |     action()
+        | \}
+        |
+        | const apply = (step: () -> int): int \{
+        |     step()
+        | \}
+        |
+        | const f = (): int \{
+        |     var data: []int = \{1\}
+        |     var other: []int = \{2\}
+        |     var count = 0
+        |
+        |     let once = move () \{ consume(move data) \}
+        |     let counter = move () \{ count + 1 \}
+        |     let _: move () -> int = move () \{ consume(move other) \}
+        |
+        |     apply(counter) + run(move counter) + run(move once)
+        | \}
+        |
+        | const g = (): int \{
+        |     var data: []int = \{1\}
+        |
+        |     apply(move () \{ consume(move data) \})
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "expected a function () -> int, found a function move () -> int\n"
+    )?
 }
 
 private raw_source =

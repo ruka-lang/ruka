@@ -1925,14 +1925,20 @@ const argument_value (var self: lowerer) = (id: node_id): operand {
 }
 
 /**
- * A value passed by `move`. One the function holds by its address is its own, as
- * only what it owns can be moved, so the address is passed on and the callee
- * changes the value there, with no copy.
+ * A value passed by `move`. One too large for registers that the function holds by
+ * its address is its own, as only what it owns can be moved, so the address is
+ * passed on and the callee changes the value there, with no copy. A smaller one is
+ * read, as it is passed in registers.
  */
 const moved_value (var self: lowerer) = (id: node_id): operand {
     let holder = match (self.unit.tree.nodes[id]) {
         name(literal) => match (self.unit.references[id]) {
-            some(found) => if (self.by_address[found]) self.temporary_of[found] else none,
+            some(found) => {
+                let held_type = self.program.declarations[found].declared_type
+                let is_large = self.is_passed_by_address(held_type)
+
+                if (self.by_address[found] and is_large) self.temporary_of[found] else none
+            },
             none => none
         },
         tree.node.self_value => if (self.self_is_address) self.self_holder else none,
@@ -1983,13 +1989,14 @@ const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operan
  */
 const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
     // A `move` function owns what it captured, as it was when the function was made:
-    // each is copied to a cell of its own, which goes wherever the function goes.
+    // each is copied, into the frame when the function stays there, and otherwise to
+    // a cell of its own, which goes wherever the function goes.
     let is_move = match (self.unit.tree.nodes[id]) {
         function_literal(parts) => parts.is_move,
         else => false
     }
 
-    if (not is_move and not self.literal_escapes(id)) return self.frame_environment(id, carried)
+    if (not self.literal_escapes(id)) return self.frame_environment(id, carried, is_move)
 
     let slots = self.store.add(type_kind.pointer(types.uint_type))
 
@@ -2029,15 +2036,32 @@ const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration
 
 /**
  * What a function written here that never outlives this one carries: a block of
- * the addresses of the locals it names, in the frame, each where it is.
+ * the addresses of the locals it names, in the frame, each where it is, or of a copy
+ * of each in the frame, for a `move` function.
  */
-const frame_environment (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
+const frame_environment (var self: lowerer) = (
+    id: node_id,
+    carried: [&]declaration_id,
+    copies: bool
+): operand {
     var addresses: []operand = {}
 
     for (declared in carried) {
         let holder = match (self.holder_of(declared)) {
             some(found) => found,
             none => return self.not_handled(id)
+        }
+
+        if (copies) {
+            let held_type = self.program.declarations[declared].declared_type
+            let value = self.read_held(holder, held_type, self.by_address[declared])
+            let copy = self.copy_of(self.typed(value, held_type), held_type)
+            let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
+
+            self.add(instruction.address_of({target = address, source = copy}))
+            addresses.push(operand.held(address))
+
+            continue
         }
 
         if (self.by_address[declared]) {
@@ -10172,6 +10196,82 @@ test "a move function holds a copy of what it captured, in a cell of its own" {
             "    return t5\n" +
             "\n" +
             "function function1(): int\n" +
+            "block0:\n" +
+            "    t0 = environment\n" +
+            "    t1 = item_address t0, 0\n" +
+            "    t2 = load t1\n" +
+            "    t3 = load t2\n" +
+            "    t4 = add checked t3, 1\n" +
+            "    return t4"
+    )?
+}
+
+test "a small value held by its address is read to be moved, as it is passed in registers" {
+    let source =
+        |"
+        | const count_of = (move items: []int): int \{
+        |     items.len()
+        | \}
+        |
+        | const f = (): int \{
+        |     var items: []int = \{1\}
+        |     let once = move () \{ count_of(move items) \}
+        |
+        |     once()
+        | \}
+        |"
+
+    let wanted =
+        "    t0 = environment\n" +
+            "    t1 = item_address t0, 0\n" +
+            "    t2 = load t1\n" +
+            "    t3 = load t2\n" +
+            "    t4 = call count_of(t3)\n" +
+            "    return t4"
+
+    let printed = lowered(source)
+
+    std.check.equal(printed[printed.len() - wanted.len()..printed.len()], wanted)?
+}
+
+test "a move function that stays in its frame holds its copies in the frame" {
+    let source =
+        |"
+        | const apply = (step: () -> int): int \{
+        |     step()
+        | \}
+        |
+        | const f = (): int \{
+        |     var count = 1
+        |     let total = apply(move () \{ count + 1 \})
+        |
+        |     count = 5
+        |     total
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function apply(t0: () -> int): int\n" +
+            "block0:\n" +
+            "    t1 = call_value t0()\n" +
+            "    return t1\n" +
+            "\n" +
+            "function f(): int\n" +
+            "block0:\n" +
+            "    t0 = constant 1\n" +
+            "    t1 = copy t0\n" +
+            "    t2 = address_of t1\n" +
+            "    t4 = address_of t3\n" +
+            "    t5 = item_address t4, 0\n" +
+            "    store t5, t2\n" +
+            "    t6 = function function2, with t4\n" +
+            "    t7 = call apply(t6)\n" +
+            "    t8 = copy t7\n" +
+            "    t0 = constant 5\n" +
+            "    return t8\n" +
+            "\n" +
+            "function function2(): int\n" +
             "block0:\n" +
             "    t0 = environment\n" +
             "    t1 = item_address t0, 0\n" +
