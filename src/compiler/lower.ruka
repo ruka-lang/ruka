@@ -572,16 +572,28 @@ const holder_of (var self: lowerer) = (found: declaration_id): ?temporary {
 
 /**
  * Adds the function that gives each variable of a file its first value, when the
- * program has any. The values are known when the program is built, so the order
- * they are set in changes nothing; they are set by code so that a first value may
- * be anything that code makes, an array that grows among them.
+ * program has any. The values are known when the program is built, and are set by
+ * code so that a first value may be anything that code makes, an array that grows
+ * among them. The runtime's variables are set first: they are what the heap is
+ * kept in, and setting another may allocate, which a heap set after would forget.
  */
 const add_variable_setter (var self: lowerer) = () {
     if (self.variables.len() == 0) return
 
     self.begin(types.void_type)
 
-    for (found in self.variable_owners) {
+    var in_order: []declaration_id = {}
+
+    for (is_runtime in {true, false}) {
+        for (found in self.variable_owners) {
+            let path = self.files[self.program.declarations[found].file].path
+            let in_runtime = path.len() > 8 and path[0..8] == "runtime:"
+
+            if (in_runtime == is_runtime) in_order.push(found)
+        }
+    }
+
+    for (found in in_order) {
         let declared = self.program.declarations[found]
 
         self.enter(declared.file)
@@ -9940,6 +9952,24 @@ test "a variable of a file is set to the value it was worked out to when the pro
             "    t1 = data 1\n" +
             "    t2 = variable_address name\n" +
             "    store t2, t1\n" +
+            "    return"
+    )?
+}
+
+test "the runtime's variables are set before those of the program's files, as setting one may allocate" {
+    let made = program(check.program({
+        {path = "main.ruka", tree = parse.file("var count = 4\n")},
+        {path = "runtime:root.ruka", tree = parse.file("var made: uint = 5\n")}
+    }))
+
+    std.check.equal(
+        made.program.print_function($cast(made.program.functions.len() - 1)),
+        "function runtime.set_variables(): void\n" +
+            "block0:\n" +
+            "    t0 = variable_address runtime.made\n" +
+            "    store t0, 5\n" +
+            "    t1 = variable_address count\n" +
+            "    store t1, 4\n" +
             "    return"
     )?
 }

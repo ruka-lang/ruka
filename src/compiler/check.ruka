@@ -10314,8 +10314,9 @@ const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id
 
 /**
  * What the runtime provides to `std.host`: `write`, which takes a value of any type
- * and shows it from a description of the type. Every other function of the layer
- * under std is written in `std/host.ruka`.
+ * and shows it from a description of the type, and `collect` and `in_use`, which
+ * reach the heap's collector. Every other function of the layer under std is
+ * written in `std/host.ruka`.
  */
 const host_member (var self: checker) = (id: node_id, text: strand): type_id {
     if (text == "write") {
@@ -10324,10 +10325,13 @@ const host_member (var self: checker) = (id: node_id, text: strand): type_id {
         return self.store.function({types.int_type, any_value}, types.void_type)
     }
 
+    if (text == "collect") return self.store.function({}, types.void_type)
+    if (text == "in_use") return self.store.function({}, types.int_type)
+
     self.fail_with_help(
         id,
         "the runtime provides nothing named {text}",
-        "it provides write; the rest of the layer is in std/host.ruka"
+        "it provides write, collect and in_use; the rest of the layer is in std/host.ruka"
     )
 
     types.unknown_type
@@ -12285,6 +12289,30 @@ test "std's host.ruka reaches what the runtime provides, which the checker knows
         "host is what the runtime provides to std, and only std's host.ruka imports it\n"
     )?
     std.check.equal(messages_of(checked[0]), "")?
+}
+
+test "the runtime provides collect and in_use to std's host.ruka, for std.memory" {
+    let library =
+        |"
+        | const provided = $import("host")
+        |
+        | const collect = () \{
+        |     provided.collect()
+        | \}
+        |
+        | const in_use = (): int \{
+        |     provided.in_use()
+        | \}
+        |"
+
+    let checked = check_sources({
+        "std:root.ruka",
+        "const host = $import(\"host.ruka\")\n",
+        "std:host.ruka",
+        library
+    })
+
+    std.check.equal(messages_of(checked[1]), "")?
 }
 
 test "a body that gives !void ends with a result or without one" {

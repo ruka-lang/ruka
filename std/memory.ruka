@@ -1,0 +1,58 @@
+/*!
+ * What a program can see of its memory: how much its blocks take, and a
+ * collection when it asks for one. The heap is collected as it grows without
+ * being asked, as far as `RUKA_GC` lets it grow.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const host = $import("host.ruka")
+const check = $import("check.ruka")
+
+/** Frees every block the program can no longer reach. */
+const collect = () {
+    host.collect()
+}
+
+/**
+ * How many bytes the program's blocks take, those it can no longer reach that no
+ * collection has freed yet counted.
+ */
+const in_use = (): int {
+    host.in_use()
+}
+
+/** Makes many texts and drops them, giving how many it made. */
+private make_and_drop = (): int {
+    var texts: []string = {}
+
+    for (index in 0..10000) {
+        texts.push("text {index}")
+    }
+
+    texts.len()
+}
+
+test "a collection frees what nothing holds, which in_use counts no more" {
+    let count = make_and_drop()
+    let grown = in_use()
+
+    collect()
+
+    check.equal(in_use() < grown, true)?
+    check.equal(count, 10000)?
+}
+
+test "what a program makes in a loop and drops is collected as it goes, so what is in use stays small" {
+    // Each round makes about 8 KB, as its array grows, so the rounds make about 32 MB together.
+    for (round in 0..4000) {
+        var numbers: []int = {}
+
+        for (index in 0..512) {
+            numbers.push(index + round)
+        }
+    }
+
+    check.equal(in_use() < 12582912, true)?
+}

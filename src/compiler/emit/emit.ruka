@@ -1307,6 +1307,8 @@ const emit_function (var self: emitter) = (found: linear.function) {
         self.fail("it gives a value of type {printed}, which is not handled yet")
     }
 
+    if (self.emit_filled(found.name)) return
+
     self.place_slots()
 
     if (self.problem != none) return
@@ -1350,6 +1352,40 @@ const emit_function (var self: emitter) = (found: linear.function) {
     // A failed check goes on to panic, so nothing the function holds is needed again.
     self.kept_at = none
     self.emit_stops()
+}
+
+/**
+ * Gives the body of a function of the runtime that the collector needs and Ruka
+ * cannot say, in place of the body the runtime writes for it, which is never run:
+ * `stack_maps` gives where the table of the program's stack maps is,
+ * `frame_start` where the frame of the function that called it starts, and
+ * `variables_start` where the program's variables are, or zero when it has none.
+ * Says whether the function is one of those.
+ */
+const emit_filled (var self: emitter) = (name: string): bool {
+    let given = register.given(0)
+
+    let made = if (name == "runtime.stack_maps") {
+        step.function_address({target = given, name = assembled.stack_maps_symbol})
+    } else if (name == "runtime.frame_start") {
+        // The frame pointer the function's own frame saved is its caller's.
+        step.load({target = given, base = register.frame, offset = 0, size = 8, is_signed = false})
+    } else if (name == "runtime.variables_start") {
+        if (self.program.variables.len() == 0) {
+            step.number({target = given, value = 0})
+        } else {
+            step.variable_address({target = given, offset = 0})
+        }
+    } else {
+        return false
+    }
+
+    self.frame = 0
+    self.add(step.enter(0))
+    self.add(made)
+    self.add(step.leave(0))
+
+    true
 }
 
 /**
@@ -5575,6 +5611,63 @@ test "a program without a runtime that allocates has no collector, and so no map
 
     std.check.equal(built.maps.len(), 0)?
     std.check.equal(kept_at_calls_of(built), "")?
+}
+
+test "the runtime's stack_maps, frame_start and variables_start are given by Emit, not by their bodies" {
+    let runtime =
+        |"
+        | const raw = $import("raw")
+        |
+        | const allocate = (size: uint, shape: uint): raw.ptr(u8) \{
+        |     raw.from_address(size)
+        | \}
+        |
+        | const stack_maps = (): uint \{
+        |     0
+        | \}
+        |
+        | const frame_start = (): uint \{
+        |     0
+        | \}
+        |
+        | const variables_start = (): uint \{
+        |     0
+        | \}
+        |"
+
+    let built = built_with_runtime("var count = 0\n", runtime)
+    var printed = ""
+
+    for (routine in built.routines) {
+        if (routine.symbol == "_runtime.stack_maps" or routine.symbol == "_runtime.frame_start" or
+            routine.symbol == "_runtime.variables_start") {
+            printed = printed + aarch64_part.print_routine(routine) + "\n"
+        }
+    }
+
+    std.check.equal(
+        printed,
+        "_runtime.stack_maps:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    adrp x0, _runtime:stack_maps@PAGE\n" +
+            "    add x0, x0, _runtime:stack_maps@PAGEOFF\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "_runtime.frame_start:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    ldr x0, [x29]\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "_runtime.variables_start:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    adrp x0, data+0@PAGE\n" +
+            "    add x0, x0, data+0@PAGEOFF\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n"
+    )?
 }
 
 /** The four bytes at a place of an image's code, as a number, lowest byte first. */

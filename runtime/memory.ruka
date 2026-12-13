@@ -19,6 +19,22 @@
  * which holds the block's shape, as `shape_of` in the compiler's `layout.ruka`
  * says it, and the mark that says it is shared.
  *
+ * The collector, which never moves a block, marks the blocks the program can still
+ * reach: from the words of each frame that the map of its call names, which the
+ * compiler writes in a table after the code, and from the variables of the
+ * program's files, then through each block by its shape. Each region has a bitmap
+ * of the blocks marked beside the one of those in use, and a sweep makes the marks
+ * the blocks in use, so it is a step for each region and not each block. The free
+ * blocks of a region are handed out again as runs, as a new region's are, and are
+ * zeroed when the run is taken, so that what a block held before keeps nothing
+ * alive. A large block nothing holds is given back to the system when it is swept,
+ * and the regions left empty beyond what the heap may grow by before the next
+ * collection are given back too, keeping their addresses.
+ *
+ * A collection starts when a run or a large block is taken and the heap has grown
+ * by as much as was alive after the last one, or a share of that which `RUKA_GC`
+ * sets, as a percentage, or `off`.
+ *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-12
  */
@@ -29,6 +45,10 @@ const system_map: (?raw.ptr(u8), uint, i32, i32, i32, int) -> uint = raw.extern(
 const system_unmap: (uint, uint) -> i32 = raw.extern("munmap")
 const system_write_error: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 const system_end: (i32) -> never = raw.extern("exit")
+const system_set: (raw.ptr(u8), i32, uint) -> raw.ptr(u8) = raw.extern("memset")
+const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+const system_advise: (uint, uint, i32) -> i32 = raw.extern("madvise")
+const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
 
 /** How many bytes a block's header takes. */
 const header_size: uint = 8
@@ -68,8 +88,25 @@ const region = record {
     count: uint,
     class: uint,
     /** One bit for each block, set where the block is in use. */
-    in_use: raw.ptr(uint)
+    in_use: raw.ptr(uint),
+    /** One bit for each block, set where a collection has found the block can be reached. */
+    marked: raw.ptr(uint),
+    /** The next region the heap has, as an address, or zero after the last: a sweep goes through them all. */
+    next: uint,
+    /** The next region of the list this one is on, of those with free blocks of its class or of those empty, or zero. */
+    next_free: uint,
+    /** The first block a search for free blocks in the region looks at. */
+    search: uint,
+    /** Whether the region's memory was given back to the system since it was last used. */
+    given_back: bool
 }
+
+/**
+ * How many bytes a bitmap of a region of small blocks takes: a bit for as many
+ * blocks as a region holds of the smallest class, since an empty region may be
+ * used again for any class.
+ */
+const small_bitmap_size: uint = 2048
 
 /** What a class hands blocks out from: a run of free blocks, of one region. */
 const class_state = record {
@@ -79,13 +116,18 @@ const class_state = record {
     limit: uint,
     /** How many bytes a block of the class is, its header counted. */
     block_size: uint,
-    /** What is known of the run's region, as an address, or zero before the class has one. */
-    current: uint
+    /** What is known of the run's region, as an address, or zero when the class has no run. */
+    current: uint,
+    /** The first of the class's regions that the last sweep left free blocks in, or zero. */
+    partial: uint
 }
+
+/** How many bytes what a class hands blocks out from takes. */
+const state_size: uint = 40
 
 /** How many bytes each part of the heap's tables takes. */
 const sizes_size: uint = 32768 + 8
-const states_size: uint = 79 * 32
+const states_size: uint = 79 * 40
 const parts_size: uint = 32768 * 8
 
 /**
@@ -111,6 +153,51 @@ private var spare_end: uint = 0
 /** The room that what is known of the regions is kept in: where the next record goes, and where it ends. */
 private var side_start: uint = 0
 private var side_end: uint = 0
+
+/** Every region the heap has, through `next`, and the empty ones, through `next_free`. */
+private var all_regions: uint = 0
+private var empty_regions: uint = 0
+
+/** What was known of large blocks given back, through `next_free`, to be used again for new ones. */
+private var spare_large: uint = 0
+
+/**
+ * The lowest address of the heap's regions, and the address past the highest: most
+ * words a collection looks at are not pointers into the heap, and these tell so
+ * with two comparisons.
+ */
+private var heap_low: uint = 18446744073709551615
+private var heap_high: uint = 0
+
+/** How many bytes of regions the heap holds of the system, those given back left out. */
+private var heap_bytes: uint = 0
+
+/**
+ * How many bytes of blocks were taken since the last collection, as whole runs and
+ * large blocks, and how many were in blocks still in use after it.
+ */
+private var taken_since: uint = 0
+private var alive_after: uint = 0
+
+/** How far the heap may grow past what was alive before a collection, as a percentage, and whether it collects at all. */
+private var growth_percent: uint = 100
+private var collects: bool = true
+private var settings_read: bool = false
+
+/**
+ * The blocks marked and not yet looked through: where the stack of their headers
+ * is, how many it holds, and how many it has room for. It is kept outside the heap,
+ * as a collection does not allocate.
+ */
+private var gray_start: uint = 0
+private var gray_count: uint = 0
+private var gray_room: uint = 0
+
+/**
+ * The least the heap grows by before a collection, at a setting of 100: a program
+ * that holds little would collect too often otherwise.
+ */
+const least_growth: uint = 4194304
 
 /**
  * Says the program is out of memory, and ends it. It cannot use the runtime's
@@ -229,7 +316,7 @@ private tables_start = (): uint {
 
 /** What a class hands blocks out from. */
 private state_of = (class: uint): raw.ptr(class_state) {
-    raw.from_address(tables_start() + sizes_size + class * 32)
+    raw.from_address(tables_start() + sizes_size + class * state_size)
 }
 
 /** The parts of the table of regions. */
@@ -268,35 +355,98 @@ private enter = (known: uint, start: uint, size: uint) {
 
 /**
  * A record of what is known of a new region of `count` blocks, entered in the
- * table, with every block marked in use.
+ * table and on the list of all regions, with every block marked in use. A record
+ * of a large block that was given back is used again when there is one.
  */
 private new_region = (start: uint, size: uint, block_size: uint, count: uint, class: uint): raw.ptr(region) {
-    let words = (count + 63) / 64
-    let known = side_allocate(8 * 5 + words * 8)
-    let in_use = words_at(known + 8 * 5)
+    let bitmap_size = if (class == large_class) 8 else small_bitmap_size
+    var known: uint = 0
+
+    if (class == large_class and spare_large != 0) {
+        let spare: raw.ptr(region) = raw.from_address(spare_large)
+
+        known = spare_large
+        spare_large = spare.value.next_free
+    } else {
+        known = side_allocate($size_of(region) + bitmap_size * 2)
+    }
+
+    let in_use = words_at(known + $size_of(region))
+    let marked = words_at(known + $size_of(region) + bitmap_size)
     let made: raw.ptr(region) = raw.from_address(known)
 
-    made.value = {start, block_size, count, class, in_use}
-
-    for (word in 0..$cast(int, count / 64)) {
-        in_use.offset(word).value = 18446744073709551615
+    made.value = {
+        start,
+        block_size,
+        count,
+        class,
+        in_use,
+        marked,
+        next = all_regions,
+        next_free = 0,
+        search = count,
+        given_back = false
     }
 
-    if (count % 64 != 0) {
-        in_use.offset($cast(int, count / 64)).value = (1 << (count % 64)) - 1
+    all_regions = known
+
+    if (start < heap_low) {
+        heap_low = start
     }
 
+    if (start + size > heap_high) {
+        heap_high = start + size
+    }
+
+    set_bits(in_use, 0, count)
+    marked.value = 0
     enter(known, start, size)
+    heap_bytes = heap_bytes + size
 
     made
 }
 
 /**
- * A block of a class whose run is used up, as the address of its header: a new
- * region, cut from the spare run, which is taken from the system when it is used
- * up, becomes the class's run. Its blocks hold the zeros the system gave.
+ * A block of a class whose run is used up, as the address of its header: the next
+ * run of free blocks the last sweep left in the class's regions, or else an empty
+ * region used again, or else a new region, cut from the spare run, which is taken
+ * from the system when it is used up. The run becomes the class's.
  */
 private take_block = (class: uint): uint {
+    let state = state_of(class)
+
+    while (state.value.partial != 0) {
+        let known: raw.ptr(region) = raw.from_address(state.value.partial)
+
+        if (some(header) = take_run(state, known)) return header
+
+        state.value.partial = known.value.next_free
+    }
+
+    let block_size = state.value.block_size
+    let count = region_size / block_size
+
+    if (empty_regions != 0) {
+        let known: raw.ptr(region) = raw.from_address(empty_regions)
+
+        empty_regions = known.value.next_free
+
+        // Its bitmaps are of the largest size, so it may hold blocks of any class now.
+        known.value.block_size = block_size
+        known.value.count = count
+        known.value.class = class
+        known.value.search = 0
+        known.value.next_free = 0
+        clear_bits(known.value.in_use, count)
+
+        if (known.value.given_back) {
+            known.value.given_back = false
+            heap_bytes = heap_bytes + region_size
+        }
+
+        if (some(header) = take_run(state, known)) return header
+    }
+
     if (spare_start == spare_end) {
         spare_start = map_aligned(region_size * regions_at_once, region_size)
         spare_end = spare_start + region_size * regions_at_once
@@ -306,33 +456,70 @@ private take_block = (class: uint): uint {
 
     spare_start = spare_start + region_size
 
-    let state = state_of(class)
-    let block_size = state.value.block_size
-    let count = region_size / block_size
+    // A new region's blocks hold the zeros the system gave, so they are not zeroed.
     let made = new_region(start, region_size, block_size, count, class)
 
-    state.value = {
-        cursor = start + block_size,
-        limit = start + count * block_size,
-        block_size,
-        current = made.address()
-    }
-
-    start
-}
-
-/** A large block, with a run of whole regions to itself, as the address of its header. */
-private take_large = (bytes: uint): uint {
-    let size = (bytes + region_size - 1) & (0 -% region_size)
-    let start = map_aligned(size, region_size)
-    let _ = new_region(start, size, size, 1, large_class)
+    state.value.cursor = start + block_size
+    state.value.limit = start + count * block_size
+    state.value.current = made.address()
+    taken_since = taken_since + count * block_size
 
     start
 }
 
 /**
- * A new block of `size` bytes, which the program keeps until it ends. Its header,
- * just before the address given, holds `shape`, and what it holds starts as zeros.
+ * The first run of free blocks in a region from where its search is, as the
+ * address of its first block's header, made the run a class hands blocks out
+ * from: its blocks are marked in use and zeroed. Gives `none` when the region has
+ * no free block left past its search.
+ */
+private take_run = (state: raw.ptr(class_state), known: raw.ptr(region)): ?uint {
+    let count = known.value.count
+    let first = next_clear(known.value.in_use, known.value.search, count)
+
+    if (first == count) {
+        known.value.search = count
+
+        return none
+    }
+
+    let end = next_set(known.value.in_use, first, count)
+    let block_size = known.value.block_size
+    let header = known.value.start + first * block_size
+    let bytes = (end - first) * block_size
+
+    set_bits(known.value.in_use, first, end)
+    known.value.search = end
+
+    let _ = system_set(raw.from_address(header), 0, bytes)
+
+    state.value.cursor = header + block_size
+    state.value.limit = header + bytes
+    state.value.current = known.address()
+    taken_since = taken_since + bytes
+
+    some(header)
+}
+
+/**
+ * A large block, with a run of whole regions to itself, as the address of its
+ * header. What is known of it says its blocks are as large as the bytes asked for,
+ * so that it is looked through no further than them.
+ */
+private take_large = (bytes: uint): uint {
+    let size = (bytes + region_size - 1) & (0 -% region_size)
+    let start = map_aligned(size, region_size)
+    let _ = new_region(start, size, bytes, 1, large_class)
+
+    taken_since = taken_since + bytes
+
+    start
+}
+
+/**
+ * A new block of `size` bytes, which the program keeps while it can reach it. Its
+ * header, just before the address given, holds `shape`, and what it holds starts
+ * as zeros.
  *
  * Most blocks are given out here, from their class's run, with nothing called;
  * the rest are given out by `allocate_slowly`.
@@ -362,9 +549,12 @@ const allocate = (size: uint, shape: uint): raw.ptr(u8) {
 
 /**
  * A new block of `bytes`, its header counted, for a class whose run is used up, a
- * large block, or the first block of all, before the heap's tables are made.
+ * large block, or the first block of all, before the heap's tables are made. The
+ * heap is collected first when it has grown by as much as the setting lets it.
  */
 private allocate_slowly = (bytes: uint, shape: uint): raw.ptr(u8) {
+    if (tables != 0 and collection_due()) collect()
+
     let header = if (bytes > largest_small) take_large(bytes) else take_block(class_for(bytes))
 
     words_at(header).value = shape
@@ -376,7 +566,7 @@ private allocate_slowly = (bytes: uint, shape: uint): raw.ptr(u8) {
 private class_for = (bytes: uint): uint {
     let state = words_at(tables_start() + bytes).value
 
-    (state - tables - sizes_size) / 32
+    (state - tables - sizes_size) / state_size
 }
 
 /**
@@ -395,17 +585,668 @@ const block_of = (address: uint): ?uint {
     let index = (address - start) / block_size
 
     if (index >= known.value.count) return none
-    if (known.value.in_use.offset($cast(int, index / 64)).value & (1 << (index % 64)) == 0) return none
+    if (not bit_is_set(known.value.in_use, index)) return none
 
     let header = start + index * block_size
 
-    if (known.value.class != large_class) {
-        let state = state_of(known.value.class)
-
-        if (state.value.current == found and header >= state.value.cursor) return none
-    }
+    if (is_not_given_yet(found, known, header)) return none
 
     some(header)
+}
+
+/**
+ * Whether a block is in the part of its class's run not given out yet, which is
+ * marked in use but holds nothing.
+ */
+private is_not_given_yet = (found: uint, known: raw.ptr(region), header: uint): bool {
+    if (known.value.class == large_class) return false
+
+    let state = state_of(known.value.class)
+
+    state.value.current == found and header >= state.value.cursor and header < state.value.limit
+}
+
+/** Whether the bit of a bitmap for a block is set. */
+private bit_is_set = (bits: raw.ptr(uint), index: uint): bool {
+    bits.offset($cast(int, index / 64)).value & (1 << (index % 64)) != 0
+}
+
+/** Sets the bits of a bitmap from `first` up to `end`. */
+private set_bits = (bits: raw.ptr(uint), first: uint, end: uint) {
+    var index = first
+
+    while (index < end) {
+        let word = bits.offset($cast(int, index / 64))
+
+        // A whole word is set at once where the bits go past it.
+        if (index % 64 == 0 and end - index >= 64) {
+            word.value = 18446744073709551615
+            index = index + 64
+        } else {
+            word.value = word.value | (1 << (index % 64))
+            index = index + 1
+        }
+    }
+}
+
+/** Clears the bits of a bitmap for `count` blocks. */
+private clear_bits = (bits: raw.ptr(uint), count: uint) {
+    for (word in 0..$cast(int, (count + 63) / 64)) {
+        bits.offset(word).value = 0
+    }
+}
+
+/** The first block from `from` whose bit is clear, or `count` when none is. */
+private next_clear = (bits: raw.ptr(uint), from: uint, count: uint): uint {
+    next_with(bits, from, count, 18446744073709551615)
+}
+
+/** The first block from `from` whose bit is set, or `count` when none is. */
+private next_set = (bits: raw.ptr(uint), from: uint, count: uint): uint {
+    next_with(bits, from, count, 0)
+}
+
+/**
+ * The first block from `from` whose bit, with `flip` applied to its word, is set,
+ * or `count` when none is. Words with no such bit are passed over whole.
+ */
+private next_with = (bits: raw.ptr(uint), from: uint, count: uint, flip: uint): uint {
+    var index = from
+
+    while (index < count) {
+        let looked = (bits.offset($cast(int, index / 64)).value ^ flip) >> (index % 64)
+
+        if (looked != 0) {
+            let found = index + lowest_bit(looked)
+
+            return if (found < count) found else count
+        }
+
+        index = (index / 64 + 1) * 64
+    }
+
+    count
+}
+
+/** Which bit is the lowest set in a word that is not zero, from 0, found by halves. */
+private lowest_bit = (word: uint): uint {
+    var rest = word
+    var bit: uint = 0
+
+    if (rest & 0xFFFFFFFF == 0) {
+        rest = rest >> 32
+        bit = bit + 32
+    }
+
+    if (rest & 0xFFFF == 0) {
+        rest = rest >> 16
+        bit = bit + 16
+    }
+
+    if (rest & 0xFF == 0) {
+        rest = rest >> 8
+        bit = bit + 8
+    }
+
+    if (rest & 0xF == 0) {
+        rest = rest >> 4
+        bit = bit + 4
+    }
+
+    if (rest & 0x3 == 0) {
+        rest = rest >> 2
+        bit = bit + 2
+    }
+
+    if (rest & 0x1 == 0) {
+        bit = bit + 1
+    }
+
+    bit
+}
+
+/** How many bits of a word are set. */
+private bits_set = (word: uint): uint {
+    var rest = word - ((word >> 1) & 0x5555555555555555)
+
+    rest = (rest & 0x3333333333333333) + ((rest >> 2) & 0x3333333333333333)
+    rest = (rest + (rest >> 4)) & 0x0F0F0F0F0F0F0F0F
+
+    (rest *% 0x0101010101010101) >> 56
+}
+
+/**
+ * Where the table of the program's stack maps is. The compiler gives this
+ * function's body, and the one written here is never run.
+ */
+private stack_maps = (): uint {
+    0
+}
+
+/**
+ * Where the frame of the function that called this one starts: the frame pointer
+ * it holds. The compiler gives this function's body, and the one written here is
+ * never run.
+ */
+private frame_start = (): uint {
+    0
+}
+
+/**
+ * Where the program's variables are, or zero when it has none. The compiler gives
+ * this function's body, and the one written here is never run.
+ */
+private variables_start = (): uint {
+    0
+}
+
+/** How many places calls return to share one fixed entry of the table of maps, as the compiler writes it. */
+const group_size: uint = 32
+
+/** The word at an address. */
+private word_at = (address: uint): uint {
+    words_at(address).value
+}
+
+/** The four bytes at an address, as a number, lowest byte first. */
+private number_of_four = (address: uint): uint {
+    let found: raw.ptr(u32) = raw.from_address(address)
+
+    $cast(found.value)
+}
+
+/** A number of the table of maps, written in as few bytes as it needs, and the place after it. */
+const read_number = record {
+    number: uint,
+    next: uint
+}
+
+/** The number written at a place of the table of maps, seven bits to a byte, the lowest first. */
+private number_at = (place: uint): read_number {
+    var number: uint = 0
+    var shift: uint = 0
+    var next = place
+
+    while (true) {
+        let byte: raw.ptr(u8) = raw.from_address(next)
+        let value: uint = $cast(byte.value)
+
+        number = number | ((value & 127) << shift)
+        shift = shift + 7
+        next = next + 1
+
+        if (value < 128) break
+    }
+
+    {number, next}
+}
+
+/**
+ * Where the map of the call that returns to `place` is, in the table at `table`, as
+ * the compiler's `stack_maps` in `image.ruka` lays it out, or `none` when no call
+ * of the program returns there.
+ */
+private map_of = (table: uint, place: uint): ?uint {
+    let calls = number_of_four(table)
+    let groups = number_of_four(table + 8)
+
+    if (calls == 0 or place >= table) return none
+
+    let before = table - place
+
+    // A group's first place is further before the table than any place after it.
+    if (number_of_four(table + 16) < before) return none
+
+    var low: uint = 0
+    var high = groups - 1
+
+    while (low < high) {
+        let middle = (low + high + 1) / 2
+
+        if (number_of_four(table + 16 + middle * 8) >= before) {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+
+    let maps = table + number_of_four(table + 12)
+    let in_group = if (calls - low * group_size < group_size) calls - low * group_size else group_size
+    var at = table + number_of_four(table + 16 + low * 8 + 4)
+    var current = table - number_of_four(table + 16 + low * 8)
+
+    for (0..$cast(int, in_group)) {
+        let distance = number_at(at)
+        let map = number_at(distance.next)
+
+        current = current + distance.number
+        at = map.next
+
+        if (current == place) return some(maps + map.number)
+        if (current > place) return none
+    }
+
+    none
+}
+
+/**
+ * Marks what the words a map names in a frame point to: the map is a list of
+ * distances, each from the one before, or the nearest word and a bit for each
+ * word from it, as the compiler's `push_map` writes it, in words below where the
+ * frame starts.
+ */
+private mark_map = (map: uint, frame: uint) {
+    let head = number_at(map)
+
+    if (head.number & 1 == 0) {
+        var at = head.next
+        var distance: uint = 0
+
+        for (0..$cast(int, head.number / 2)) {
+            let next = number_at(at)
+
+            distance = distance + next.number
+            at = next.next
+            mark(word_at(frame - distance * 8))
+        }
+
+        return
+    }
+
+    let nearest = number_at(head.next)
+
+    for (byte in 0..$cast(int, head.number / 2)) {
+        let bits: raw.ptr(u8) = raw.from_address(nearest.next + $cast(uint, byte))
+
+        for (bit in 0..8) {
+            if ((bits.value >> $cast(u8, bit)) & 1 != 0) {
+                let distance = nearest.number + $cast(uint, byte * 8 + bit)
+
+                mark(word_at(frame - distance * 8))
+            }
+        }
+    }
+}
+
+/**
+ * Marks what the frames of the program's functions hold, from the caller of this
+ * one up: each frame's start holds the start of its caller's, and the place its
+ * call returns to is just above it. The walk stops at the first call with no map,
+ * which is the C library's call of the program's start.
+ */
+private mark_stack = () {
+    let table = stack_maps()
+    var frame = frame_start()
+
+    while (frame != 0) {
+        let caller = word_at(frame)
+        let map = map_of(table, word_at(frame + 8)) or return
+
+        mark_map(map, caller)
+        frame = caller
+    }
+}
+
+/** Marks what the variables of the program's files hold, in the words the table of maps names. */
+private mark_variables = () {
+    let table = stack_maps()
+    let count = number_of_four(table + 4)
+    let words = table + 16 + number_of_four(table + 8) * 8
+    let start = variables_start()
+
+    for (index in 0..$cast(int, count)) {
+        mark(word_at(start + number_of_four(words + $cast(uint, index) * 4) * 8))
+    }
+}
+
+/**
+ * Marks the block in use that an address points into, if it is in one that is
+ * not marked yet, and keeps it to be looked through. It is called for every word
+ * that may be a pointer, so it calls nothing until it has a block to mark.
+ */
+private mark = (address: uint) {
+    if (address < heap_low or address >= heap_high) return
+
+    let number = address >> region_shift
+    let parts: raw.ptr(uint) = raw.from_address(tables + sizes_size + states_size)
+    let part = parts.offset($cast(int, number >> table_bits)).value
+
+    if (part == 0) return
+
+    let entries: raw.ptr(uint) = raw.from_address(part)
+    let found = entries.offset($cast(int, number & (table_entries - 1))).value
+
+    if (found == 0) return
+
+    let known: raw.ptr(region) = raw.from_address(found)
+    let index = (address - known.value.start) / known.value.block_size
+
+    if (index >= known.value.count) return
+
+    let word = $cast(int, index / 64)
+    let bit: uint = 1 << (index % 64)
+
+    if (known.value.in_use.offset(word).value & bit == 0) return
+
+    let marks = known.value.marked.offset(word)
+
+    if (marks.value & bit != 0) return
+
+    let header = known.value.start + index * known.value.block_size
+
+    // A block of the part of its class's run not given out yet holds nothing, as `is_not_given_yet` says.
+    if (known.value.class != large_class) {
+        let state: raw.ptr(class_state) = raw.from_address(tables + sizes_size + known.value.class * state_size)
+
+        if (state.value.current == found and header >= state.value.cursor and header < state.value.limit) return
+    }
+
+    marks.value = marks.value | bit
+
+    if (gray_count == gray_room) grow_gray()
+
+    let gray: raw.ptr(uint) = raw.from_address(gray_start)
+
+    gray.offset($cast(int, gray_count)).value = header
+    gray_count = gray_count + 1
+}
+
+/** Gives the stack of blocks to look through twice the room, outside the heap. */
+private grow_gray = () {
+    let room = if (gray_room == 0) 65536 else gray_room * 2
+    let made = map_aligned(room * 8, 4096)
+
+    if (gray_room > 0) {
+        let _ = system_copy(raw.from_address(made), raw.from_address(gray_start), gray_count * 8)
+        let _ = system_unmap(gray_start, gray_room * 8)
+    }
+
+    gray_start = made
+    gray_room = room
+}
+
+/**
+ * Marks what a block points to, in the words its shape says may be pointers: the
+ * block is items of so many words, and the shape has a bit for each of an item's
+ * first 56; an item of no size says any word may be one.
+ */
+private look_through = (header: uint) {
+    let shape = word_at(header)
+
+    if (shape & 2 == 0) return
+
+    let known: raw.ptr(region) = raw.from_address(region_at(header >> region_shift))
+    let words = (known.value.block_size - header_size) / 8
+    let first = header + header_size
+    let item_words = (shape >> 2) & 63
+
+    let values: raw.ptr(uint) = raw.from_address(first)
+
+    // A word outside the heap's addresses is passed over here, without a call.
+    if (item_words == 0) {
+        for (place in 0..$cast(int, words)) {
+            let value = values.offset(place).value
+
+            if (value >= heap_low and value < heap_high) mark(value)
+        }
+
+        return
+    }
+
+    var item: uint = 0
+
+    while (item + item_words <= words) {
+        var left = shape >> 8
+        var place = $cast(int, item)
+
+        while (left != 0) {
+            if (left & 1 != 0) {
+                let value = values.offset(place).value
+
+                if (value >= heap_low and value < heap_high) mark(value)
+            }
+
+            left = left >> 1
+            place = place + 1
+        }
+
+        item = item + item_words
+    }
+}
+
+/** Marks every block the program can reach, from its frames and its variables. */
+private mark_all = () {
+    mark_stack()
+    mark_variables()
+
+    while (gray_count > 0) {
+        gray_count = gray_count - 1
+        look_through(word_at(gray_start + gray_count * 8))
+    }
+}
+
+/**
+ * Frees every block the program cannot reach. The blocks marked are the blocks in
+ * use after it, every class's run ends, so that what was not given out of it is
+ * free too, and memory beyond what the heap may grow by before the next
+ * collection is given back.
+ */
+const collect = () {
+    // A program built by a compiler that does not give the table finds no roots, so it keeps every block.
+    if (tables == 0 or stack_maps() == 0) return
+
+    mark_all()
+    sweep()
+
+    for (class in 0..$cast(int, class_count)) {
+        let state = state_of($cast(class))
+
+        state.value.cursor = 0
+        state.value.limit = 0
+        state.value.current = 0
+    }
+
+    taken_since = 0
+    give_back()
+}
+
+/**
+ * Makes each region's marks its blocks in use, and clears them. A region with
+ * free blocks goes on its class's list, an empty one on the list of those, and a
+ * large block nothing reached is given back to the system.
+ */
+private sweep = () {
+    alive_after = 0
+    empty_regions = 0
+
+    for (class in 0..$cast(int, class_count)) {
+        state_of($cast(class)).value.partial = 0
+    }
+
+    var before: uint = 0
+    var found = all_regions
+
+    while (found != 0) {
+        let known: raw.ptr(region) = raw.from_address(found)
+        let next = known.value.next
+
+        if (known.value.class == large_class) {
+            if (known.value.marked.value == 0) {
+                if (before == 0) {
+                    all_regions = next
+                } else {
+                    let previous: raw.ptr(region) = raw.from_address(before)
+
+                    previous.value.next = next
+                }
+
+                free_large(found)
+                found = next
+
+                continue
+            }
+
+            known.value.marked.value = 0
+            alive_after = alive_after + known.value.block_size
+        } else {
+            let count = known.value.count
+            var alive: uint = 0
+
+            for (word in 0..$cast(int, (count + 63) / 64)) {
+                let marks = known.value.marked.offset(word).value
+
+                known.value.in_use.offset(word).value = marks
+                known.value.marked.offset(word).value = 0
+                alive = alive + bits_set(marks)
+            }
+
+            known.value.search = 0
+            alive_after = alive_after + alive * known.value.block_size
+
+            if (alive == 0) {
+                known.value.next_free = empty_regions
+                empty_regions = found
+            } else if (alive < count) {
+                let state = state_of(known.value.class)
+
+                known.value.next_free = state.value.partial
+                state.value.partial = found
+            }
+        }
+
+        before = found
+        found = next
+    }
+}
+
+/** Gives a large block's regions back to the system, and keeps what was known of it to be used again. */
+private free_large = (found: uint) {
+    let known: raw.ptr(region) = raw.from_address(found)
+    let start = known.value.start
+    let size = (known.value.block_size + region_size - 1) & (0 -% region_size)
+
+    enter(0, start, size)
+
+    let _ = system_unmap(start, size)
+
+    heap_bytes = heap_bytes - size
+    known.value.next_free = spare_large
+    spare_large = found
+}
+
+/**
+ * Gives back to the system the memory of the empty regions beyond what the heap
+ * may grow by before the next collection. Their addresses are kept, and the system
+ * gives the memory again when a region is used.
+ */
+private give_back = () {
+    let advice: i32 = const if ($target().os == linux) 4 else 5
+    let wanted = growth_allowed()
+    var kept: uint = 0
+    var found = empty_regions
+
+    while (found != 0) {
+        let known: raw.ptr(region) = raw.from_address(found)
+
+        if (kept < wanted) {
+            kept = kept + region_size
+        } else if (not known.value.given_back) {
+            let _ = system_advise(known.value.start, region_size, advice)
+
+            known.value.given_back = true
+            heap_bytes = heap_bytes - region_size
+        }
+
+        found = known.value.next_free
+    }
+}
+
+/** How many bytes the heap may be given out past what was alive before the next collection. */
+private growth_allowed = (): uint {
+    let base = if (alive_after > least_growth) alive_after else least_growth
+
+    base / 100 * growth_percent
+}
+
+/** Whether the heap has grown enough since the last collection for another. */
+private collection_due = (): bool {
+    if (not settings_read) read_settings()
+
+    collects and taken_since >= growth_allowed()
+}
+
+/** Reads `RUKA_GC`, once. */
+private read_settings = () {
+    settings_read = true
+
+    let text = system_variable(raw.bytes("RUKA_GC\0")) or return
+
+    match (growth_of(text)) {
+        some(percent) => {
+            growth_percent = percent
+        },
+        none => {
+            collects = false
+        }
+    }
+}
+
+/**
+ * What a setting of `RUKA_GC` says, given as C gives it: how far the heap grows
+ * past what was alive, as a percentage, or `none` for `off`, which never collects
+ * but when the program asks. A setting that is neither leaves the share at 100.
+ */
+const growth_of = (text: raw.ptr(u8)): ?uint {
+    if (text.value == 111 and text.offset(1).value == 102 and text.offset(2).value == 102 and
+        text.offset(3).value == 0) {
+        return none
+    }
+
+    var percent: uint = 0
+    var place = 0
+
+    while (text.offset(place).value != 0) {
+        let digit = text.offset(place).value
+
+        if (digit < 48 or digit > 57 or place >= 9) return some(100)
+
+        percent = percent * 10 + $cast(uint, digit - 48)
+        place = place + 1
+    }
+
+    if (place == 0) return some(100)
+
+    some(percent)
+}
+
+/**
+ * How many bytes the blocks in use take, their headers and what their classes
+ * round them up to counted: what was alive after the last collection, and what
+ * was given out since.
+ */
+const in_use = (): uint {
+    if (tables == 0) return 0
+
+    var given = alive_after + taken_since
+
+    for (class in 0..$cast(int, class_count)) {
+        let state = state_of($cast(class))
+
+        if (state.value.limit > state.value.cursor) {
+            given = given - (state.value.limit - state.value.cursor)
+        }
+    }
+
+    given
+}
+
+/**
+ * Stops the heap collecting as it grows, whatever `RUKA_GC` says, for a test that
+ * keeps blocks only as numbers, which a collection would free.
+ */
+private without_collecting = () {
+    settings_read = true
+    collects = false
 }
 
 /** Gives an error that says what was found where something else was wanted. */
@@ -492,6 +1333,8 @@ test "a large block has whole regions, and is found from anywhere in it" {
 }
 
 test "a class that fills a region goes on in another" {
+    without_collecting()
+
     var blocks: [20]uint = $fill(0)
 
     for (place in 0..20) {
@@ -509,4 +1352,157 @@ test "a block of the largest class is one of a region's blocks, not a large bloc
     let second = allocate(size, 0)
 
     expect(second.address() - first.address(), largest_small, "the distance between blocks")?
+}
+
+/** Whether the block an address points into is marked. */
+private is_marked = (address: uint): bool {
+    let header = block_of(address) or return false
+    let known: raw.ptr(region) = raw.from_address(region_at(header >> region_shift))
+
+    bit_is_set(known.value.marked, (header - known.value.start) / known.value.block_size)
+}
+
+/** The address of a new block, kept only as a number, so that nothing holds the block. */
+private made_at = (size: uint): uint {
+    let block = allocate(size, 0)
+
+    for (place in 0..$cast(int, size)) {
+        block.offset(place).value = 7
+    }
+
+    block.address()
+}
+
+/**
+ * Whether the stack is marked through two frames: this one holds a block through a
+ * call, and the one it calls marks the stack.
+ */
+private marked_two_calls_down = (): bool {
+    let held = allocate(24, 0)
+    let found = marked_one_call_down(held.address())
+
+    held.value = 1
+
+    found
+}
+
+/** Whether a block that only a frame above holds is marked from the stack. */
+private marked_one_call_down = (address: uint): bool {
+    mark_stack()
+
+    is_marked(address)
+}
+
+test "a block held through a call is marked from the stack, and one kept only as a number is not" {
+    let kept = allocate(24, 0)
+    let dropped = made_at(24)
+
+    mark_stack()
+
+    expect_that(is_marked(kept.address()), "the block held through the call")?
+    expect_that(not is_marked(dropped), "the block kept only as a number")?
+    expect_that(marked_two_calls_down(), "a block held by a frame further up")?
+}
+
+test "a block is marked through the words its shape says may be pointers, and no others" {
+    without_collecting()
+
+    let reached = made_at(8)
+    let passed_over = made_at(8)
+
+    // Items of two words, the first of which may be a pointer.
+    let holder = allocate(16, 2 | (2 << 2) | (1 << 8)).cast(raw.ptr(uint))
+
+    holder.value = reached
+    holder.offset(1).value = passed_over
+
+    mark_all()
+
+    expect_that(is_marked(reached), "the block the first word points to")?
+    expect_that(not is_marked(passed_over), "the block the second word points to")?
+    expect(holder.value, reached, "the holder")?
+}
+
+/** A variable of this file that holds a block, which a test marks through. */
+private var held_by_variable: ?raw.ptr(u8) = none
+
+test "a block a variable of a file holds is marked" {
+    let held = made_at(8)
+
+    held_by_variable = some(raw.from_address(held))
+
+    mark_all()
+
+    expect_that(is_marked(held), "the block the variable holds")?
+}
+
+test "a collection frees the blocks nothing holds, and gives them out again as zeros" {
+    let kept = allocate(24, 0)
+    let freed = made_at(24)
+
+    collect()
+
+    expect_that(block_of(freed) == none, "the block nothing holds")?
+    expect_that(block_of(kept.address()) != none, "the block held through the collection")?
+
+    // The class's free blocks are given out again in the order they are in.
+    var given_again = false
+
+    for (0..20000) {
+        let block = allocate(24, 0)
+
+        if (block.address() == freed) {
+            given_again = true
+
+            for (place in 0..24) {
+                expect(block.offset(place).value, 0, "a byte of a block given again")?
+            }
+
+            break
+        }
+    }
+
+    expect_that(given_again, "the freed block is given out again")?
+}
+
+test "a large block nothing holds is given back to the system" {
+    let before = heap_bytes
+    let freed = made_at(600000)
+
+    expect_that(heap_bytes > before, "the large block's regions are the heap's")?
+
+    collect()
+
+    expect_that(block_of(freed) == none, "the large block nothing holds")?
+    expect_that(heap_bytes <= before, "the large block's regions are given back")?
+}
+
+test "blocks made in a loop and dropped are collected, so the heap stays small" {
+    for (0..100000) {
+        let block = allocate(1000, 0)
+
+        block.value = 1
+    }
+
+    expect_that(in_use() < 16777216, "what is in use after a hundred megabytes made")?
+    expect_that(heap_bytes < 33554432, "what the heap holds of the system")?
+}
+
+test "in_use counts the bytes of the blocks given out, their headers counted" {
+    without_collecting()
+
+    let before = in_use()
+    let block = allocate(24, 0)
+
+    expect(in_use() - before, 32, "a block of 24 bytes")?
+
+    block.value = 1
+}
+
+test "RUKA_GC is how far the heap grows, as a percentage, or off" {
+    expect(growth_of(raw.bytes("50\0")) or 0, 50, "a percentage")?
+    expect(growth_of(raw.bytes("0\0")) or 1, 0, "no growth")?
+    expect_that(growth_of(raw.bytes("off\0")) == none, "off")?
+    expect(growth_of(raw.bytes("lots\0")) or 0, 100, "a setting that is not a number")?
+    expect(growth_of(raw.bytes("\0")) or 0, 100, "an empty setting")?
 }
