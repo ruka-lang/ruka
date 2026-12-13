@@ -1,0 +1,1002 @@
+/*!
+ * Checks what is moved, once a program is checked: a value is moved by passing it
+ * to a `move` parameter or receiver, or by a `move` function capturing it, and is
+ * not used again until it is given a new value. A value moved on any path is moved
+ * where the paths join.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-13
+ */
+
+const std = $import("std")
+const check = $import("check.ruka")
+const error = $import("error.ruka")
+const parse = $import("parse.ruka")
+const tree = $import("tree.ruka")
+const types = $import("types.ruka")
+
+const declaration_id = check.declaration_id
+const file_id = check.file_id
+const node_id = tree.node_id
+
+/** What is known where the walk through a function has reached. */
+const flow = record {
+    /** The names moved on some path that reaches here, and not given a new value since. */
+    moved: []declaration_id,
+    /** Whether no path reaches here: each one returned, broke out of a loop or went on to its next pass. */
+    is_dead: bool
+}
+
+/** A loop being walked, with what is known where its passes end early. */
+const loop_frame = record {
+    label: ?strand,
+    breaks: []flow,
+    continues: []flow
+}
+
+/** Everything the walk keeps as it goes. */
+const mover = record {
+    units: [&]&check.unit,
+    program: &check.program_tables,
+    store: types.t,
+    file: file_id,
+    current: flow,
+    loops: []loop_frame,
+    /** The names a deferred call moves as its block ends, for each block open, innermost last. */
+    deferred: [][]declaration_id,
+    /** Whether the walk is in the body of a `defer`, whose moves happen as the block ends. */
+    is_deferring: bool,
+    /** Whether the function walked is a method written `(move self)`, and so owns `self`. */
+    owns_self: bool,
+    /** Whether the next function walked is the value of a declaration written `(move self)`. */
+    next_owns_self: bool,
+    /** What moved each name, as the message says it: "by consume", or "into a move function". */
+    moved_by: std.map(declaration_id, string),
+    /** Where each name was moved. */
+    moved_at: std.map(declaration_id, node_id),
+    /** The call that moves each name a deferred call moves, by its name. */
+    deferred_by: std.map(declaration_id, string),
+    /** The member each declaration with a receiver declares, as a place in the program's members. */
+    member_of: std.map(declaration_id, u32),
+    /** The names a function that is not written `move` captures, which cannot be moved. */
+    captured: std.set(declaration_id),
+    /** What each function written inside another captures, by the function. */
+    captures_of: std.map(check.node_place, []declaration_id),
+    /** The name `self` is followed by, as it is not a declaration. */
+    self_key: declaration_id
+}
+
+/** Checks the moves in the files of a program, and adds its errors to theirs. */
+const of = (units: [&]&check.unit, program: &check.program_tables, store: types.t) {
+    var member_of = std.map(declaration_id, u32).empty()
+
+    for (place in 0..program.members.len()) {
+        member_of.set(program.members[place].declaration, $cast(place))
+    }
+
+    var captured = std.set(declaration_id).empty()
+    var captures_of = std.map(check.node_place, []declaration_id).empty()
+
+    for (found in program.captures) {
+        let key = check.node_place {file = found.file, node = found.literal}
+        var listed = captures_of.get(key) or {}
+
+        listed.push(found.declared)
+        captures_of.set(key, listed)
+
+        let is_move = match (units[found.file].tree.nodes[found.literal]) {
+            function_literal(parts) => parts.is_move,
+            else => false
+        }
+
+        if (not is_move) captured.add(found.declared)
+    }
+
+    var state = mover {
+        units,
+        program,
+        store,
+        file = 0,
+        current = {moved = {}, is_dead = false},
+        loops = {},
+        deferred = {},
+        is_deferring = false,
+        owns_self = false,
+        next_owns_self = false,
+        moved_by = std.map(declaration_id, string).empty(),
+        moved_at = std.map(declaration_id, node_id).empty(),
+        deferred_by = std.map(declaration_id, string).empty(),
+        member_of,
+        captured,
+        captures_of,
+        self_key = $cast(program.declarations.len())
+    }
+
+    for (file in 0..units.len()) {
+        state.file = $cast(file)
+        state.visit(units[file].tree.root)
+    }
+}
+
+/** Walks a node in the order its code runs, noting what it moves and checking what it uses. */
+const visit (var self: mover) = (id: node_id) {
+    let found = self.units[self.file].tree
+
+    match (found.nodes[id]) {
+        file(items) or block(items) => self.visit_block(id, items),
+        string_literal(parts) => {
+            for (one in found.children(parts)) self.visit(one)
+        },
+        name(literal) => {
+            if (some(declared) = self.units[self.file].references[id]) self.use(id, declared)
+        },
+        tree.node.self_value => self.use(id, self.self_key),
+        unary(parts) => self.visit(parts.operand),
+        binary(parts) => {
+            self.visit(parts.left)
+
+            // The right side of `and` and `or` may not run.
+            let text = found.token_text(parts.operator)
+
+            if (text == "and" or text == "or") {
+                let before = self.current
+
+                self.visit(parts.right)
+                self.current = joined(before, self.current)
+            } else {
+                self.visit(parts.right)
+            }
+        },
+        range_expression(parts) => {
+            if (some(from) = parts.from) self.visit(from)
+            if (some(to) = parts.to) self.visit(to)
+        },
+        catch_expression(parts) => {
+            self.visit(parts.operand)
+
+            let before = self.current
+
+            self.visit(parts.body)
+            self.current = joined(before, self.current)
+        },
+        call(parts) => self.visit_call(id, parts.callee, parts.arguments, parts.trailing),
+        argument(parts) => self.visit(parts.value),
+        field(parts) => self.visit(parts.target),
+        index(parts) => {
+            self.visit(parts.target)
+            self.visit(parts.index)
+        },
+        propagate(operand) or unwrap(operand) => self.visit(operand),
+        data_literal(parts) => {
+            for (one in found.children(parts.items)) self.visit(one)
+        },
+        item(parts) => self.visit(parts.value),
+        function_literal(parts) => self.visit_function(id, parts.body, parts.is_move),
+        test_block(parts) => self.visit_function(id, parts.body, false),
+        declaration(parts) => self.visit_declaration(parts.pattern, parts.receiver, parts.value),
+        assignment(parts) => self.visit_assignment(parts.target, parts.value),
+        defer_statement(body) => self.visit_deferred(body),
+        errdefer_statement(parts) => self.visit_deferred(parts.body),
+        if_expression(parts) => {
+            self.visit(parts.condition)
+
+            let before = self.current
+
+            self.visit(parts.then)
+
+            let after_then = self.current
+
+            self.current = before
+
+            if (some(otherwise) = parts.otherwise) self.visit(otherwise)
+
+            self.current = joined(after_then, self.current)
+        },
+        condition(parts) => {
+            self.visit(parts.value)
+
+            if (some(pattern) = parts.pattern) self.give_new_values(pattern)
+        },
+        while_expression(parts) => self.visit_loop(id, parts.label, some(parts.condition), none, parts.body),
+        for_expression(parts) => {
+            self.visit(parts.iterable)
+            self.visit_loop(id, parts.label, none, parts.pattern, parts.body)
+        },
+        either_reading(parts) => self.visit(parts.as_value),
+        return_expression(value) => {
+            if (some(given) = value) self.visit(given)
+
+            self.current.is_dead = true
+        },
+        break_expression(parts) => {
+            if (some(given) = parts.value) self.visit(given)
+
+            self.leave_loop(parts.label, true)
+        },
+        continue_expression(label) => self.leave_loop(label, false),
+        match_expression(parts) => self.visit_match(parts.subject, parts.arms),
+        else => {}
+    }
+}
+
+/** Walks a block, whose deferred calls move what they take as it ends. */
+const visit_block (var self: mover) = (id: node_id, items: tree.node_range) {
+    let found = self.units[self.file].tree
+
+    self.deferred.push({})
+
+    for (one in found.children(items)) self.visit(one)
+
+    let ending = self.deferred.pop() or return
+
+    if (self.current.is_dead) return
+
+    for (declared in ending) {
+        self.current.moved = with(self.current.moved, declared)
+        self.moved_by.set(declared, "by the deferred " + (self.deferred_by.get(declared) or "call"))
+        self.moved_at.set(declared, id)
+    }
+}
+
+/**
+ * Walks a function written inside another, or at the top of a file, as a walk of its
+ * own: what it moves is moved when it runs, not where it is written. A `move` function
+ * takes what it captures where it is made, and a function cannot capture what is moved.
+ */
+const visit_function (var self: mover) = (id: node_id, body: node_id, is_move: bool) {
+    let outer = self.current
+    let outer_loops = self.loops
+    let outer_deferred = self.deferred
+    let outer_is_deferring = self.is_deferring
+    let outer_owns_self = self.owns_self
+
+    self.current = {moved = {}, is_dead = false}
+    self.loops = {}
+    self.deferred = {}
+    self.is_deferring = false
+    self.owns_self = self.next_owns_self
+    self.next_owns_self = false
+
+    self.visit(body)
+
+    self.current = outer
+    self.loops = outer_loops
+    self.deferred = outer_deferred
+    self.is_deferring = outer_is_deferring
+    self.owns_self = outer_owns_self
+
+    // What it captures is taken as it is made, after its body is walked: a move
+    // its body makes is its own, and is not where it is made.
+    let place = check.node_place {file = self.file, node = id}
+
+    for (declared in self.captures_of.get(place) or {}) {
+        if (is_move) {
+            self.move_declaration(id, declared, none)
+        } else {
+            self.use(id, declared)
+        }
+    }
+}
+
+/**
+ * Walks a call: a method that takes its value by `move` moves it, and an argument
+ * marked `move` is moved, in the order they are written.
+ */
+const visit_call (var self: mover) = (
+    id: node_id,
+    callee: node_id,
+    arguments: tree.node_range,
+    trailing: ?node_id
+) {
+    let found = self.units[self.file].tree
+    let by = self.callee_text(callee)
+
+    match (found.nodes[callee]) {
+        field(parts) => {
+            self.visit(parts.target)
+
+            if (self.takes_by_move(callee)) self.move_value(parts.target, by)
+        },
+        else => self.visit(callee)
+    }
+
+    for (one in found.children(arguments)) {
+        match (found.nodes[one]) {
+            argument(parts) => {
+                self.visit(parts.value)
+
+                let is_moved = match (parts.mode) {
+                    some(word) => found.token_text(word) == "move",
+                    none => false
+                }
+
+                if (is_moved) self.move_value(parts.value, by)
+            },
+            else => self.visit(one)
+        }
+    }
+
+    if (some(function) = trailing) self.visit(function)
+}
+
+/** Whether a call's callee is a method written `(move self)`. */
+const takes_by_move (self: mover) = (callee: node_id): bool {
+    let declared = self.units[self.file].references[callee] or return false
+    let place = self.member_of.get(declared) or return false
+    let found = self.program.members[place]
+
+    found.takes_self and found.takes_by_move
+}
+
+/** The name a call is made by, as a message says what moved a value. */
+const callee_text (self: mover) = (callee: node_id): string {
+    let found = self.units[self.file].tree
+
+    match (found.nodes[callee]) {
+        name(literal) => found.token_text(literal).to_string(),
+        field(parts) => found.token_text(parts.name).to_string(),
+        else => "this function"
+    }
+}
+
+/** Walks a declaration: its names start with a value of their own. */
+const visit_declaration (var self: mover) = (pattern: node_id, receiver: ?node_id, value: node_id) {
+    let found = self.units[self.file].tree
+
+    if (some(written) = receiver) {
+        match (found.nodes[written]) {
+            self_receiver(parts) => {
+                if (some(qualifier) = parts.qualifier) {
+                    self.next_owns_self = found.token_text(qualifier) == "move"
+                }
+            },
+            else => {}
+        }
+    }
+
+    self.visit(value)
+    self.next_owns_self = false
+    self.give_new_values(pattern)
+}
+
+/** Walks an assignment: a name given a new value can be used again. */
+const visit_assignment (var self: mover) = (target: node_id, value: node_id) {
+    let unit = self.units[self.file]
+
+    match (unit.tree.nodes[target]) {
+        name(literal) => {
+            self.visit(value)
+
+            if (some(declared) = unit.references[target]) {
+                self.current.moved = without(self.current.moved, declared)
+            }
+        },
+        else => {
+            self.visit(value)
+            self.visit(target)
+        }
+    }
+}
+
+/** Walks the body of a `defer`, whose moves happen as its block ends. */
+const visit_deferred (var self: mover) = (body: node_id) {
+    let outer = self.is_deferring
+
+    self.is_deferring = true
+    self.visit(body)
+    self.is_deferring = outer
+}
+
+/**
+ * Walks a loop. A name declared outside it that a pass moves, and does not give a new
+ * value, would be moved again by the next pass, so it is an error.
+ */
+const visit_loop (var self: mover) = (
+    id: node_id,
+    label: ?tree.token_id,
+    condition: ?node_id,
+    pattern: ?node_id,
+    body: node_id
+) {
+    let found = self.units[self.file].tree
+    let entry = self.current
+
+    let label_text: ?strand = match (label) {
+        some(token) => some(found.token_text(token)),
+        none => none
+    }
+
+    self.loops.push({label = label_text, breaks = {}, continues = {}})
+
+    if (some(checked) = condition) self.visit(checked)
+
+    let after_condition = self.current
+
+    if (some(bound) = pattern) self.give_new_values(bound)
+
+    self.visit(body)
+
+    let frame = self.loops.pop() or return
+    var ended = self.current
+
+    for (one in frame.continues) {
+        ended = joined(ended, one)
+    }
+
+    if (not ended.is_dead) {
+        for (declared in ended.moved) {
+            if (has(entry.moved, declared) or self.is_declared_in(declared, id)) continue
+
+            let name = self.name_of(declared)
+
+            self.report(
+                self.moved_at.get(declared) or id,
+                "{name} is moved in a loop, and is not given a new value before the next pass",
+                "give it a new value before the pass ends, or declare it inside the loop"
+            )
+
+            ended.moved = without(ended.moved, declared)
+        }
+    }
+
+    self.current = joined(after_condition, ended)
+
+    for (one in frame.breaks) {
+        self.current = joined(self.current, one)
+    }
+}
+
+/** Ends the path at a `break` or a `continue`, noting what is known for the loop it leaves. */
+const leave_loop (var self: mover) = (label: ?tree.token_id, is_break: bool) {
+    let found = self.units[self.file].tree
+
+    if (self.loops.len() == 0) {
+        self.current.is_dead = true
+
+        return
+    }
+
+    var place = self.loops.len() - 1
+
+    if (some(token) = label) {
+        let text = found.token_text(token)
+
+        while (place > 0) {
+            let is_named = match (self.loops[place].label) {
+                some(named) => named == text,
+                none => false
+            }
+
+            if (is_named) break
+
+            place = place - 1
+        }
+    }
+
+    var frame = self.loops[place]
+
+    if (is_break) {
+        frame.breaks.push(self.current)
+    } else {
+        frame.continues.push(self.current)
+    }
+
+    self.loops[place] = frame
+
+    self.current.is_dead = true
+}
+
+/** Walks a match: each arm starts where the subject was worked out, and they join after it. */
+const visit_match (var self: mover) = (subject: node_id, arms: tree.node_range) {
+    let found = self.units[self.file].tree
+
+    self.visit(subject)
+
+    let before = self.current
+    var after: flow = {moved = {}, is_dead = true}
+
+    for (one in found.children(arms)) {
+        self.current = before
+
+        match (found.nodes[one]) {
+            arm(parts) => {
+                if (some(pattern) = parts.pattern) self.give_new_values(pattern)
+                if (some(guard) = parts.guard) self.visit(guard)
+
+                self.visit(parts.body)
+            },
+            else => self.visit(one)
+        }
+
+        after = joined(after, self.current)
+    }
+
+    self.current = if (found.children(arms).len() == 0) before else after
+}
+
+/** Marks the names a pattern binds as holding values of their own. */
+const give_new_values (var self: mover) = (pattern: node_id) {
+    let unit = self.units[self.file]
+    let whole = unit.tree.spans[pattern]
+    var node = pattern
+
+    // A pattern's nodes are read before it, and are inside its text.
+    while (true) {
+        match (unit.tree.nodes[node]) {
+            bind_pattern(parts) => {
+                if (some(declared) = unit.references[node]) {
+                    self.current.moved = without(self.current.moved, declared)
+                }
+            },
+            else => {}
+        }
+
+        if (node == 0) break
+
+        let span = unit.tree.spans[node - 1]
+
+        if (span.start < whole.start or span.end > whole.end) break
+
+        node = node - 1
+    }
+}
+
+/** Checks a use of a name, which is an error once it is moved. */
+const use (var self: mover) = (id: node_id, declared: declaration_id) {
+    if (not has(self.current.moved, declared)) return
+
+    let by = self.moved_by.get(declared) or "by a call"
+
+    self.report(
+        id,
+        "{self.name_of(declared)} was moved {by}",
+        "give it a new value before this, or pass a copy where it is moved"
+    )
+
+    // One error for each move.
+    self.current.moved = without(self.current.moved, declared)
+}
+
+/** Moves the value an argument or a receiver gives, when it is one that is followed. */
+const move_value (var self: mover) = (value: node_id, by: string) {
+    let unit = self.units[self.file]
+
+    match (unit.tree.nodes[value]) {
+        name(literal) => {
+            if (some(declared) = unit.references[value]) self.move_declaration(value, declared, some(by))
+        },
+        tree.node.self_value => {
+            if (not self.owns_self) {
+                self.report(
+                    value,
+                    "self is its caller's, so it cannot be moved",
+                    "write the method (move self) to take it, or pass a copy"
+                )
+
+                return
+            }
+
+            self.move_declaration(value, self.self_key, some(by))
+        },
+        field(parts) => self.report_part(value),
+        index(parts) => self.report_part(value),
+        else => {}
+    }
+}
+
+/** Reports a move of a part of a value. */
+const report_part (var self: mover) = (value: node_id) {
+    self.report(
+        value,
+        "only a whole variable can be moved, not a part of one",
+        "move the whole value, or pass a copy of this part"
+    )
+}
+
+/**
+ * Moves a name, when it is one the function owns: a local, or a parameter it takes by
+ * `move`. It is moved by the call named, or into a `move` function when none is.
+ */
+const move_declaration (var self: mover) = (site: node_id, declared: declaration_id, callee: ?string) {
+    let name = self.name_of(declared)
+
+    if (self.captured.has(declared)) {
+        self.report(
+            site,
+            "{name} is captured by a function written here, so it cannot be moved",
+            "write that function move to give it the value, or pass a copy"
+        )
+
+        return
+    }
+
+    if (self.is_deferred(declared)) {
+        let deferred = self.deferred_by.get(declared) or "call"
+
+        self.report(
+            site,
+            "{name} is moved by the deferred {deferred} when the block ends, so it cannot be moved here",
+            "pass a copy of it"
+        )
+
+        return
+    }
+
+    if (declared != self.self_key) {
+        if (some(reason) = self.not_owned(declared)) {
+            self.report(site, reason, "pass a copy of it")
+
+            return
+        }
+    }
+
+    if (self.is_deferring) {
+        var ending = self.deferred.pop() or return
+
+        ending.push(declared)
+        self.deferred.push(ending)
+        self.deferred_by.set(declared, callee or "call")
+
+        return
+    }
+
+    let by = match (callee) {
+        some(text) => "by " + text,
+        none => "into a move function"
+    }
+
+    self.current.moved = with(self.current.moved, declared)
+    self.moved_by.set(declared, by)
+    self.moved_at.set(declared, site)
+}
+
+/** Whether a deferred call in a block that is open moves a name. */
+const is_deferred (self: mover) = (declared: declaration_id): bool {
+    for (ending in self.deferred) {
+        if (has(ending, declared)) return true
+    }
+
+    false
+}
+
+/**
+ * Why a name is not one the function owns, so that it cannot be moved: a parameter not
+ * taken by `move` is its caller's, a variable of a file is every function's, and a name
+ * bound with `var` to an item is a part of another value.
+ */
+const not_owned (self: mover) = (declared: declaration_id): ?string {
+    let found = self.program.declarations[declared]
+    let unit = self.units[found.file]
+    let name = self.name_of(declared)
+
+    if (found.is_file_level) return some("{name} is a variable of the file, so it cannot be moved")
+
+    match (unit.tree.nodes[found.node]) {
+        parameter(parts) => {
+            if (has_word(unit.tree, parts.name, parts.qualifiers, "move")) return none
+
+            some("{name} is its caller's, so it cannot be moved")
+        },
+        declaration(parts) => none,
+        else => match (unit.tree.nodes[found.name_node]) {
+            bind_pattern(parts) => {
+                if (has_word(unit.tree, parts.name, parts.qualifiers, "var")) {
+                    return some("only a whole variable can be moved, not a part of one")
+                }
+
+                none
+            },
+            else => none
+        }
+    }
+}
+
+/** Whether a word such as `var` or `move` is written before a name. */
+const has_word = (found: tree.t, name: tree.token_id, count: u32, word: string): bool {
+    for (back in 1..count + 1) {
+        if (found.token_text(name - back) == word) return true
+    }
+
+    false
+}
+
+/** Whether a name is declared inside a node of the file walked. */
+const is_declared_in (self: mover) = (declared: declaration_id, around: node_id): bool {
+    if (declared == self.self_key) return false
+
+    let found = self.program.declarations[declared]
+
+    if (found.file != self.file) return false
+
+    let spans = self.units[self.file].tree.spans
+    let inner = spans[found.node]
+    let outer = spans[around]
+
+    inner.start >= outer.start and inner.end <= outer.end
+}
+
+/** The name a declaration was written with. */
+const name_of (self: mover) = (declared: declaration_id): string {
+    if (declared == self.self_key) return "self"
+
+    self.store.tables.names.text(self.program.declarations[declared].name)
+}
+
+/** Adds an error about a node of the file walked to the file's errors. */
+const report (var self: mover) = (node: node_id, message: string, help: string) {
+    var unit = self.units[self.file]
+    let span = unit.tree.spans[node]
+    var made = error.t.new(message, $cast(span.start), $cast(span.end))
+
+    made.help = some(help)
+    unit.errors.push(made)
+}
+
+/** What is known where two paths join: what either moved, when either reaches it. */
+const joined = (left: flow, right: flow): flow {
+    if (left.is_dead) return right
+    if (right.is_dead) return left
+
+    var moved = left.moved
+
+    for (declared in right.moved) {
+        moved = with(moved, declared)
+    }
+
+    {moved, is_dead = false}
+}
+
+/** Whether a list of names holds one. */
+const has = (listed: []declaration_id, declared: declaration_id): bool {
+    for (one in listed) {
+        if (one == declared) return true
+    }
+
+    false
+}
+
+/** A new list of names that holds one more, once. */
+const with = (listed: []declaration_id, declared: declaration_id): []declaration_id {
+    var made: []declaration_id = {}
+
+    for (one in listed) made.push(one)
+
+    if (not has(listed, declared)) made.push(declared)
+
+    made
+}
+
+/** A new list of names without one. */
+const without = (listed: []declaration_id, declared: declaration_id): []declaration_id {
+    var made: []declaration_id = {}
+
+    for (one in listed) {
+        if (one != declared) made.push(one)
+    }
+
+    made
+}
+
+/** The messages of the errors found in a file, one to a line. */
+private messages = (source: string): string {
+    var listed = ""
+
+    for (found in check.file(parse.file(source)).unit.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    listed
+}
+
+/** A function that takes an array by `move`, which the tests below move values to. */
+private consume =
+    |"
+    | const consume = (move items: []int): int \{
+    |     items.len()
+    | \}
+    |
+    |"
+
+test "a moved value cannot be used until it is given a new value" {
+    let source =
+        |"
+        | const f = (): int \{
+        |     var data: []int = \{1\}
+        |     let first = consume(move data)
+        |     let size = data.len()
+        |
+        |     data = \{2\}
+        |     first + size + data.len()
+        | \}
+        |"
+
+    std.check.equal(messages(consume + source), "data was moved by consume\n")?
+}
+
+test "a value moved on any path is moved where the paths join" {
+    let source =
+        |"
+        | const one_branch = (flag: bool): int \{
+        |     var data: []int = \{1\}
+        |
+        |     if (flag) \{
+        |         let _ = consume(move data)
+        |     \}
+        |
+        |     data.len()
+        | \}
+        |
+        | const both_then_given = (flag: bool): int \{
+        |     var data: []int = \{1\}
+        |
+        |     if (flag) \{
+        |         let _ = consume(move data)
+        |     \} else \{
+        |         let _ = consume(move data)
+        |     \}
+        |
+        |     data = \{3\}
+        |     data.len()
+        | \}
+        |
+        | const returned = (flag: bool): int \{
+        |     var data: []int = \{1\}
+        |
+        |     if (flag) \{
+        |         return consume(move data)
+        |     \}
+        |
+        |     data.len()
+        | \}
+        |
+        | const in_order = (): int \{
+        |     var data: []int = \{1\}
+        |
+        |     consume(move data) + data.len()
+        | \}
+        |"
+
+    std.check.equal(messages(consume + source), "data was moved by consume\ndata was moved by consume\n")?
+}
+
+test "a value moved in a loop is given a new value before the next pass" {
+    let source =
+        |"
+        | const each_time = (): int \{
+        |     var data: []int = \{1\}
+        |     var total = 0
+        |
+        |     for (place in 0..3) \{
+        |         total = total + consume(move data)
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const refilled = (): int \{
+        |     var data: []int = \{1\}
+        |     var total = 0
+        |
+        |     for (place in 0..3) \{
+        |         total = total + consume(move data)
+        |         data = \{place\}
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const inside = (): int \{
+        |     var total = 0
+        |
+        |     for (place in 0..3) \{
+        |         var data: []int = \{place\}
+        |
+        |         total = total + consume(move data)
+        |     \}
+        |
+        |     total
+        | \}
+        |"
+
+    std.check.equal(
+        messages(consume + source),
+        "data is moved in a loop, and is not given a new value before the next pass\n"
+    )?
+}
+
+test "a method that takes its value by move moves it, and a deferred one moves it as the block ends" {
+    let source =
+        |"
+        | const file = record \{handle: int\}
+        |
+        | const close (move self: file) = () \{\}
+        |
+        | const read (self: file) = (): int \{
+        |     self.handle
+        | \}
+        |
+        | const deferred = (): int \{
+        |     let opened = file \{handle = 3\}
+        |
+        |     defer opened.close()
+        |
+        |     opened.read()
+        | \}
+        |
+        | const closed = (): int \{
+        |     let opened = file \{handle = 3\}
+        |
+        |     opened.close()
+        |     opened.read()
+        | \}
+        |
+        | const twice = () \{
+        |     let opened = file \{handle = 3\}
+        |
+        |     defer opened.close()
+        |
+        |     opened.close()
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "opened was moved by close\n" +
+            "opened is moved by the deferred close when the block ends, so it cannot be moved here\n"
+    )?
+}
+
+test "only a value the function owns can be moved" {
+    let source =
+        |"
+        | const holder = record \{items: []int\}
+        |
+        | var shared: []int = \{\}
+        |
+        | const f = (given: []int, var changed: []int, move owned: []int) \{
+        |     let held = holder \{items = \{1\}\}
+        |
+        |     let _ = consume(move given)
+        |     let _ = consume(move changed)
+        |     let _ = consume(move held.items)
+        |     let _ = consume(move shared)
+        |     let _ = consume(move owned)
+        |     let _ = consume(move \{1, 2\})
+        | \}
+        |"
+
+    std.check.equal(
+        messages(consume + source),
+        "given is its caller's, so it cannot be moved\n" +
+            "changed is its caller's, so it cannot be moved\n" +
+            "only a whole variable can be moved, not a part of one\n" +
+            "shared is a variable of the file, so it cannot be moved\n"
+    )?
+}
+
+test "a captured value cannot be moved, and a move function moves what it captures" {
+    let source =
+        |"
+        | const captured = (): int \{
+        |     var data: []int = \{1\}
+        |     let size = () \{ data.len() \}
+        |     let _ = consume(move data)
+        |
+        |     size()
+        | \}
+        |
+        | const taken = (): () -> int \{
+        |     var data: []int = \{1\}
+        |     let kept = move () \{ consume(move data) \}
+        |     let _ = data.len()
+        |
+        |     kept
+        | \}
+        |"
+
+    std.check.equal(
+        messages(consume + source),
+        "data is captured by a function written here, so it cannot be moved\n" +
+            "data was moved into a move function\n"
+    )?
+}

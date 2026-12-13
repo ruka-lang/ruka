@@ -27,6 +27,7 @@ const position = $import("position.ruka")
 const evaluate = $import("evaluate.ruka")
 const lower = $import("lower.ruka")
 const escape = $import("escape.ruka")
+const moves = $import("moves.ruka")
 const load = $import("load.ruka")
 const compile_time_files = $import("compile_time_files.ruka")
 const names = $import("names.ruka")
@@ -621,6 +622,7 @@ const finish (var self: checker) = (): []t {
         }
     }
 
+    moves.of(self.units, self.program, self.store)
     self.program.escapes = some(escape.of(self.units, self.program, self.store))
 
     var checked: []t = {}
@@ -2147,6 +2149,11 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
 
             if (settled_inner == inner) top else self.store.add(type_kind.var_parameter(settled_inner))
         },
+        move_parameter(inner) => {
+            let settled_inner = self.settled_as(inner, keeps_open)
+
+            if (settled_inner == inner) top else self.store.add(type_kind.move_parameter(settled_inner))
+        },
         range_of(element) => {
             let settled_element = self.settled_as(element, keeps_open)
 
@@ -2184,9 +2191,9 @@ const bind (var self: checker) = (number: u32, target: type_id): bool {
     let known = self.bindings[number]
     let target_kind = self.store.kind_of(target)
 
-    // No value is of this type: only a parameter written `var` is one.
+    // No value is of this type: only a parameter written `var` or `move` is one.
     match (target_kind) {
-        var_parameter(inner) => return false,
+        var_parameter(inner) or move_parameter(inner) => return false,
         else => {}
     }
 
@@ -2302,6 +2309,11 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         // What a function changes is the caller's, so the two are exactly the same.
         var_parameter(inner) => match (right_kind) {
             var_parameter(other) => self.unify(inner, other),
+            else => false
+        },
+        // What a function takes by `move` is passed so, and only to one that takes it so.
+        move_parameter(inner) => match (right_kind) {
+            move_parameter(other) => self.unify(inner, other),
             else => false
         },
         else => false
@@ -3075,7 +3087,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     if (some(own) = self.member_for(id)) {
         if (own.takes_self) {
             self.self_type = some(own.owner)
-            self.self_is_mutable = own.changes_self
+            self.self_is_mutable = own.changes_self or own.takes_by_move
         }
     }
 
@@ -4621,6 +4633,32 @@ const check_markers (var self: checker) = (
                 "remove var"
             )
         }
+
+        let is_moved = self.store.is_moved(parameters[place])
+
+        let is_marked_move = match (self.unit.tree.nodes[given[place]]) {
+            argument(shape) => match (shape.mode) {
+                some(word) => self.text_of(word) == "move",
+                none => false
+            },
+            else => false
+        }
+
+        if (is_moved and not is_marked_move) {
+            self.fail_with_help(
+                given[place],
+                "{name} takes this argument by move, so it is marked move",
+                "write move before it"
+            )
+        }
+
+        if (is_marked_move and not is_moved) {
+            self.fail_with_help(
+                given[place],
+                "{name} does not take this argument by move",
+                "remove move"
+            )
+        }
     }
 
     // A function written after the call is held by nothing, so it cannot be changed.
@@ -4737,16 +4775,11 @@ const check_argument (var self: checker) = (id: node_id, wanted: expectation) {
     }
 
     // An argument marked `var` is a place the function changes, so it must be one
-    // that can be changed. `move` is not handled yet.
+    // that can be changed. One marked `move` is checked as any value is, and what
+    // may be moved is checked once the whole function is.
     let is_changed = match (parts.mode) {
         some(word) => self.text_of(word) == "var",
         none => false
-    }
-
-    if (parts.mode != none and not is_changed) {
-        self.not_handled(id)
-
-        return
     }
 
     if (not is_changed) {
@@ -6239,6 +6272,10 @@ const solve (var self: checker) = (
             var_parameter(held) => self.solve(home, parameters, inner, held, is_defaulting, var solved),
             else => {}
         },
+        move_parameter_type(inner) => match (self.store.kind_of(top)) {
+            move_parameter(held) => self.solve(home, parameters, inner, held, is_defaulting, var solved),
+            else => {}
+        },
         function_type(written) => match (self.store.kind_of(top)) {
             function(shape) => {
                 let taken = self.store.parameters_of(shape.parameters)
@@ -6473,7 +6510,8 @@ const make_instance (var self: checker) = (
                 name = self.program.declarations[made].name,
                 declaration = made,
                 takes_self = true,
-                changes_self = own.changes_self
+                changes_self = own.changes_self,
+                takes_by_move = own.takes_by_move
             })
         }
     }
@@ -6721,6 +6759,7 @@ const declared_member = record {
     signature: type_id,
     takes_self: bool,
     changes_self: bool,
+    takes_by_move: bool = false,
     /**
      * Whether its body is not checked here: it has a `const` parameter, and is
      * checked as each instance, or it was refused when it was declared.
@@ -6769,7 +6808,7 @@ const check_local_member (var self: checker) = (
     let outer_self_is_mutable = self.self_is_mutable
 
     self.self_type = if (found.takes_self) some(found.owner) else none
-    self.self_is_mutable = found.changes_self
+    self.self_is_mutable = found.changes_self or found.takes_by_move
 
     self.check_body(value, found.signature)
     self.unit.node_types[value] = found.signature
@@ -6846,6 +6885,7 @@ const declare_local_member (var self: checker) = (
     var owner = types.unknown_type
     var takes_self = false
     var changes_self = false
+    var takes_by_move = false
 
     match (self.unit.tree.nodes[receiver]) {
         self_receiver(written) => {
@@ -6858,6 +6898,7 @@ const declare_local_member (var self: checker) = (
 
             if (some(qualifier) = written.qualifier) {
                 changes_self = self.text_of(qualifier) == "var"
+                takes_by_move = self.text_of(qualifier) == "move"
             }
         },
         type_receiver(on_type) => {
@@ -6919,9 +6960,18 @@ const declare_local_member (var self: checker) = (
         return none
     }
 
-    self.add_member({owner, name = member_name, declaration = made, takes_self, changes_self})
+    self.add_member({owner, name = member_name, declaration = made, takes_self, changes_self, takes_by_move})
 
-    some({node = id, declaration = made, owner, signature, takes_self, changes_self, skips_body = false})
+    some({
+        node = id,
+        declaration = made,
+        owner,
+        signature,
+        takes_self,
+        changes_self,
+        takes_by_move,
+        skips_body = false
+    })
 }
 
 /**
@@ -7125,6 +7175,7 @@ const signature (var self: checker) = (id: node_id): type_id {
 
         parameters.push(
             if (self.is_var_parameter(parameter)) self.store.add(type_kind.var_parameter(held_as))
+            else if (self.is_move_parameter(parameter)) self.store.add(type_kind.move_parameter(held_as))
             else held_as
         )
     }
@@ -7184,9 +7235,26 @@ const declare_parameter (var self: checker) = (id: node_id): type_id {
         none => self.fresh(binding.free, some(id))
     }
 
-    self.declare(id, id, parts.name, declared_type, self.is_var_parameter(id), false)
+    // What a function takes by `move` is its own, which it may change.
+    let is_mutable = self.is_var_parameter(id) or self.is_move_parameter(id)
+
+    self.declare(id, id, parts.name, declared_type, is_mutable, false)
 
     declared_type
+}
+
+/** Whether a parameter is written `move`, so that its function takes what it is given. */
+const is_move_parameter (self: checker) = (id: node_id): bool {
+    let parts = match (self.unit.tree.nodes[id]) {
+        parameter(found) => found,
+        else => return false
+    }
+
+    for (place in 0..parts.qualifiers) {
+        if (self.text_of(parts.name - parts.qualifiers + place) == "move") return true
+    }
+
+    false
 }
 
 /** Whether a parameter is written `var`, so that its function changes what it is given. */
@@ -7404,6 +7472,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
             self.store.function(parameters, self.type_from(parts.result))
         },
         var_parameter_type(inner) => self.store.add(type_kind.var_parameter(self.type_from(inner))),
+        move_parameter_type(inner) => self.store.add(type_kind.move_parameter(self.type_from(inner))),
         record_type(fields) => self.store.inline_record(self.build_fields(fields)),
         variant_type(parts) => {
             let backing = self.backing_type(parts.backing)
@@ -8995,7 +9064,9 @@ const member = record {
     /** Whether it is a method, which is called on a value of the type. */
     takes_self: bool,
     /** Whether it is declared with `(var self)`, and so changes what it is called on. */
-    changes_self: bool
+    changes_self: bool,
+    /** Whether it is declared with `(move self)`, and so takes what it is called on. */
+    takes_by_move: bool = false
 }
 
 /** What a member of a type is found by: the type and its name. */
@@ -9083,6 +9154,7 @@ const attach_members (var self: checker) = () {
         var owner = types.unknown_type
         var takes_self = false
         var changes_self = false
+        var takes_by_move = false
 
         match (self.unit.tree.nodes[receiver]) {
             self_receiver(written) => {
@@ -9095,6 +9167,7 @@ const attach_members (var self: checker) = () {
 
                 if (some(qualifier) = written.qualifier) {
                     changes_self = self.text_of(qualifier) == "var"
+                    takes_by_move = self.text_of(qualifier) == "move"
                 }
             },
             type_receiver(on_type) => {
@@ -9116,7 +9189,7 @@ const attach_members (var self: checker) = () {
             continue
         }
 
-        self.add_member({owner, name, declaration = id, takes_self, changes_self})
+        self.add_member({owner, name, declaration = id, takes_self, changes_self, takes_by_move})
     }
 }
 
@@ -9624,7 +9697,9 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
         }
 
         var parameters: []type_id = {
-            if (found.changes_self) self.store.add(type_kind.var_parameter(owner)) else owner
+            if (found.changes_self) self.store.add(type_kind.var_parameter(owner))
+            else if (found.takes_by_move) self.store.add(type_kind.move_parameter(owner))
+            else owner
         }
 
         for (one in self.store.parameters_of(shape.parameters)) {
@@ -10998,7 +11073,7 @@ test "a cast names its type or takes it from where it goes" {
 
 test "what is not handled yet is reported" {
     std.check.equal(
-        messages("const f = (g: (int) -> int, n: int) \{\n    g(move n)\n\}"),
+        messages("const f = () \{\n    while (true) \{\n        break 1\n    \}\n\}"),
         "the checker does not handle this yet\n"
     )?
 }
@@ -12447,6 +12522,70 @@ test "an argument is marked var when, and only when, the function changes it" {
     )?
 
     std.check.equal(messages(head + "    bump(var fixed, 1)\n\}"), "fixed cannot be changed\n")?
+}
+
+test "an argument is marked move when, and only when, its parameter takes it by move" {
+    let head =
+        "const consume = (move items: []int): int \{\n    items.push(1)\n    items.len()\n\}\n\n" +
+        "const show = (items: []int): int \{\n    items.len()\n\}\n\n" +
+        "const f = () \{\n    var data: []int = \{1\}\n"
+
+    std.check.equal(messages(head + "    let _ = consume(move data)\n\}"), "")?
+
+    std.check.equal(
+        messages(head + "    let _ = consume(data)\n\}"),
+        "consume takes this argument by move, so it is marked move\n"
+    )?
+
+    std.check.equal(
+        messages(head + "    let _ = show(move data)\n\}"),
+        "show does not take this argument by move\n"
+    )?
+}
+
+test "a function that takes a parameter by move has that in its type" {
+    let source =
+        |"
+        | const consume = (move items: []int): int \{
+        |     items.len()
+        | \}
+        |
+        | const run = (use: (move []int) -> int): int \{
+        |     var data: []int = \{1\}
+        |
+        |     use(move data)
+        | \}
+        |
+        | const wrong = (use: (move []int) -> int): int \{
+        |     var data: []int = \{1\}
+        |
+        |     use(data)
+        | \}
+        |
+        | const f = (): int \{
+        |     run(consume)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "use takes this argument by move, so it is marked move\n")?
+}
+
+test "what a function takes by move is its own, which it changes without var" {
+    let source =
+        |"
+        | const file = record \{handle: int\}
+        |
+        | const close (move self: file) = () \{
+        |     self.handle = 0
+        | \}
+        |
+        | const fill = (move items: []int) \{
+        |     items.push(1)
+        |     items = \{2\}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
 }
 
 private raw_source =

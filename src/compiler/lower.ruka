@@ -1048,17 +1048,23 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
 
         match (self.unit.tree.nodes[one]) {
             argument(written) => {
-                // An argument passed to be changed is passed as its address. `move`
-                // is not handled yet.
+                // An argument passed to be changed is passed as its address. One
+                // passed by `move` is passed as a plain one is, with no copy, as the
+                // caller never reads it again.
                 let is_changed = match (written.mode) {
                     some(word) => self.unit.tree.token_text(word) == "var",
                     none => false
                 }
 
+                let is_moved = match (written.mode) {
+                    some(word) => self.unit.tree.token_text(word) == "move",
+                    none => false
+                }
+
                 if (is_changed) {
                     given.push(self.changed_argument(written.value))
-                } else if (written.mode != none) {
-                    self.not_handled(one)
+                } else if (is_moved) {
+                    given.push(self.moved_value(written.value))
                 } else {
                     given.push(self.argument_value(written.value))
                 }
@@ -1739,13 +1745,18 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
         let held_type = self.program.declarations[found].declared_type
 
         // A `var` parameter takes the address of the caller's value, and changes it there.
+        // A `move` parameter is the function's own, so it is changed where it is too.
         var is_plain = false
         var is_changed = false
+        var is_owned = false
 
         match (self.unit.tree.nodes[parameter]) {
             parameter(shape) => {
-                is_changed = shape.qualifiers == 1 and self.unit.tree.token_text(shape.name - 1) == "var"
-                is_plain = shape.qualifiers == 0 or is_changed
+                let word = if (shape.qualifiers == 1) self.unit.tree.token_text(shape.name - 1) else ""
+
+                is_changed = word == "var"
+                is_owned = word == "move"
+                is_plain = shape.qualifiers == 0 or is_changed or is_owned
             },
             else => {}
         }
@@ -1764,7 +1775,7 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
         self.temporary_of[found] = some(holder)
         self.by_address[found] = is_address
 
-        if (is_address and not is_changed) self.read_only_holders.push(holder)
+        if (is_address and not is_changed and not is_owned) self.read_only_holders.push(holder)
     }
 
     is_handled
@@ -1913,6 +1924,26 @@ const argument_value (var self: lowerer) = (id: node_id): operand {
     self.lower(id)
 }
 
+/**
+ * A value passed by `move`. One the function holds by its address is its own, as
+ * only what it owns can be moved, so the address is passed on and the callee
+ * changes the value there, with no copy.
+ */
+const moved_value (var self: lowerer) = (id: node_id): operand {
+    let holder = match (self.unit.tree.nodes[id]) {
+        name(literal) => match (self.unit.references[id]) {
+            some(found) => if (self.by_address[found]) self.temporary_of[found] else none,
+            none => none
+        },
+        tree.node.self_value => if (self.self_is_address) self.self_holder else none,
+        else => none
+    }
+
+    if (some(found) = holder) return operand.held(found)
+
+    self.lower(id)
+}
+
 /** A value in a new temporary of its own. */
 const copy_of (var self: lowerer) = (value: operand, held_type: type_id): temporary {
     let target = self.new_temporary(held_type)
@@ -1951,7 +1982,14 @@ const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operan
  * copied to a cell of its own, which reads the same.
  */
 const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
-    if (not self.literal_escapes(id)) return self.frame_environment(id, carried)
+    // A `move` function owns what it captured, as it was when the function was made:
+    // each is copied to a cell of its own, which goes wherever the function goes.
+    let is_move = match (self.unit.tree.nodes[id]) {
+        function_literal(parts) => parts.is_move,
+        else => false
+    }
+
+    if (not is_move and not self.literal_escapes(id)) return self.frame_environment(id, carried)
 
     let slots = self.store.add(type_kind.pointer(types.uint_type))
 
@@ -1971,8 +2009,8 @@ const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration
 
         // What is not in a cell is copied to one, as it is now: a name that may
         // change and has no cell is one Escape reports.
-        if (not self.celled[declared]) {
-            if (self.program.declarations[declared].is_mutable) return self.not_handled(id)
+        if (is_move or not self.celled[declared]) {
+            if (not is_move and self.program.declarations[declared].is_mutable) return self.not_handled(id)
 
             let held_type = self.program.declarations[declared].declared_type
             let value = self.read_held(holder, held_type, self.by_address[declared])
@@ -2164,7 +2202,10 @@ const lower_inner_function (var self: lowerer) = (
                 self.self_holder = some(holder)
                 self.self_is_address = is_address
 
-                if (is_address and not shape.changes_self) self.read_only_holders.push(holder)
+                if (is_address and not shape.changes_self and not shape.takes_by_move) {
+                    self.read_only_holders.push(holder)
+                }
+
                 parameter_count = parameter_count + 1
             }
         }
@@ -2292,7 +2333,10 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
             self.self_holder = some(holder)
             self.self_is_address = is_address
 
-            if (is_address and not own.changes_self) self.read_only_holders.push(holder)
+            if (is_address and not own.changes_self and not own.takes_by_move) {
+                self.read_only_holders.push(holder)
+            }
+
             parameter_count = 1
         }
     }
@@ -6567,7 +6611,13 @@ const lower_call (var self: lowerer) = (
                 }
 
                 if (not is_through_type) {
-                    given.push(self.receiver_value(target, own.changes_self))
+                    let is_moved = own.takes_by_move and not self.is_reference(target)
+
+                    if (is_moved) {
+                        given.push(self.moved_value(target))
+                    } else {
+                        given.push(self.receiver_value(target, own.changes_self))
+                    }
                 }
             }
         }
@@ -10038,6 +10088,97 @@ test "a function that stays in its frame is given the frame addresses of what it
             "    t5 = add checked t4, t0\n" +
             "    store t3, t5\n" +
             "    return"
+    )?
+}
+
+test "a value passed by move is the callee's own: a large one is passed by its address, and changed there" {
+    let source =
+        |"
+        | const big = record \{a: int, b: int, c: int\}
+        |
+        | const reset (move self: big) = (): int \{
+        |     self.a = 0
+        |     self.c
+        | \}
+        |
+        | const take = (move value: big): int \{
+        |     value.a = value.c
+        |     value.reset()
+        | \}
+        |
+        | const f = (): int \{
+        |     let made = big \{a = 1, b = 2, c = 3\}
+        |
+        |     take(move made)
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function big.reset(t0: raw.ptr(big)): int\n" +
+            "block0:\n" +
+            "    t1 = field_address t0, a\n" +
+            "    store t1, 0\n" +
+            "    t3 = field_address t0, c\n" +
+            "    t2 = load t3\n" +
+            "    return t2\n" +
+            "\n" +
+            "function take(t0: raw.ptr(big)): int\n" +
+            "block0:\n" +
+            "    t2 = field_address t0, c\n" +
+            "    t1 = load t2\n" +
+            "    t3 = field_address t0, a\n" +
+            "    store t3, t1\n" +
+            "    t4 = call big.reset(t0)\n" +
+            "    return t4\n" +
+            "\n" +
+            "function f(): int\n" +
+            "block0:\n" +
+            "    set_field t0, a, 1\n" +
+            "    set_field t0, b, 2\n" +
+            "    set_field t0, c, 3\n" +
+            "    t1 = copy t0\n" +
+            "    t2 = address_of t1\n" +
+            "    t3 = call take(t2)\n" +
+            "    return t3"
+    )?
+}
+
+test "a move function holds a copy of what it captured, in a cell of its own" {
+    let source =
+        |"
+        | const later = (): () -> int \{
+        |     var count = 1
+        |     let kept = move () \{ count + 1 \}
+        |
+        |     count = 5
+        |     kept
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function later(): () -> int\n" +
+            "block0:\n" +
+            "    t0 = constant 1\n" +
+            "    t1 = call runtime.allocate(8, 262)\n" +
+            "    t2 = call runtime.allocate(8, 0)\n" +
+            "    store t2, t0\n" +
+            "    t3 = item_address t1, 0\n" +
+            "    store t3, t2\n" +
+            "    t4 = function function1, with t1\n" +
+            "    t5 = copy t4\n" +
+            "    t0 = constant 5\n" +
+            "    return t5\n" +
+            "\n" +
+            "function function1(): int\n" +
+            "block0:\n" +
+            "    t0 = environment\n" +
+            "    t1 = item_address t0, 0\n" +
+            "    t2 = load t1\n" +
+            "    t3 = load t2\n" +
+            "    t4 = add checked t3, 1\n" +
+            "    return t4"
     )?
 }
 

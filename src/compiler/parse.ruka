@@ -1058,7 +1058,19 @@ const parse_move_function (var self: parser) = (): node_id {
     self.index = self.index + 1
 
     if (self.at(kind.left_parenthesis)) {
-        if (some(function) = self.try_function()) return function
+        if (some(function) = self.try_function()) {
+            match (self.nodes[function]) {
+                function_literal(parts) => {
+                    var made = parts
+
+                    made.is_move = true
+                    self.nodes[function] = node.function_literal(made)
+                },
+                else => {}
+            }
+
+            return function
+        }
     }
 
     self.fail("expected a function after move")
@@ -1408,9 +1420,18 @@ const closing_parenthesis_is_followed_by_arrow (self: parser) = (): bool {
     false
 }
 
-/** Parses the type of a parameter in a function type, after `var` if the function changes it. */
+/**
+ * Parses the type of a parameter in a function type, after `var` if the function
+ * changes it, or `move` if it takes it.
+ */
 const parse_parameter_type (var self: parser) = (): node_id {
     let start = self.here()
+
+    if (self.accept(kind.keyword_move)) {
+        let inner = self.parse_type()
+
+        return self.add(node.move_parameter_type(inner), start, self.previous_end())
+    }
 
     if (not self.accept(kind.keyword_var)) return self.parse_type()
 
@@ -2626,7 +2647,8 @@ test "functions" {
         "(fn (a: int, var b: ?u8): !void a)"
     )?
     std.check.equal(printed("(local items) \{ items \}"), "(fn (local items) items)")?
-    std.check.equal(printed("move (x) \{ x \}"), "(fn (x) x)")?
+    std.check.equal(printed("move (x) \{ x \}"), "(move fn (x) x)")?
+    std.check.equal(printed("consume(move data)"), "(call consume (move data))")?
 }
 
 test "parentheses group" {
@@ -2850,6 +2872,10 @@ test "types as they are written" {
     std.check.equal(
         printed_file("const a: (var int, var []u8, string) -> void = b"),
         "(const a: (var int, var []u8, string) -> void b)"
+    )?
+    std.check.equal(
+        printed_file("const a: (move []u8, int) -> void = b"),
+        "(const a: (move []u8, int) -> void b)"
     )?
     std.check.equal(printed_file("const a: (int) = b"), "(const a: int b)")?
     std.check.equal(

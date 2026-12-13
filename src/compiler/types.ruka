@@ -119,6 +119,8 @@ const kind = variant {
      * is. It is only ever among the parameters of a function: a value is never of it.
      */
     var_parameter: type_id,
+    /** A parameter its function takes by `move`, and so owns. */
+    move_parameter: type_id,
     record_of: u32,
     variant_of: u32,
     /** A range of values of this type, as `0..10` is. */
@@ -301,6 +303,7 @@ const key_of (self: t) = (made: kind): string {
             key + ")->{parts.result}"
         },
         var_parameter(inner) => "var {inner}",
+        move_parameter(inner) => "move {inner}",
         record_of(place) => "record#{place}",
         variant_of(place) => "variant#{place}",
         range_of(element) => "[..]{element}",
@@ -384,8 +387,16 @@ const parameters_of (self: t) = (run: type_range): [&]type_id {
 /** The type of what a parameter takes, whether or not its function changes it. */
 const taken_by (self: t) = (parameter: type_id): type_id {
     match (self.tables.kinds[parameter]) {
-        var_parameter(inner) => inner,
+        var_parameter(inner) or move_parameter(inner) => inner,
         else => parameter
+    }
+}
+
+/** Whether a parameter is one its function takes by `move`. */
+const is_moved (self: t) = (parameter: type_id): bool {
+    match (self.tables.kinds[parameter]) {
+        move_parameter(inner) => true,
+        else => false
     }
 }
 
@@ -549,7 +560,7 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
             dynamic_array(element) or view(element) => waiting.push(element),
             fixed_array(parts) => waiting.push(parts.element),
             range_of(element) => waiting.push(element),
-            var_parameter(inner) => waiting.push(inner),
+            var_parameter(inner) or move_parameter(inner) => waiting.push(inner),
             function(parts) => {
                 for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
 
@@ -693,6 +704,7 @@ const print (self: t) = (id: type_id): string {
             printed + ") -> " + self.print(parts.result)
         },
         var_parameter(inner) => "var " + self.print(inner),
+        move_parameter(inner) => "move " + self.print(inner),
         record_of(place) => match (self.tables.records[place].name) {
             some(name) => self.tables.names.text(name),
             none => self.print_inline_record(self.tables.records[place].fields)

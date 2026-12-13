@@ -173,7 +173,11 @@ const of = (units: [&]&check.unit, program: &check.program_tables, store: types.
     var self_in_cell = std.set(check.node_place).empty()
     var captured_away = in_cell
 
+    // What a `move` function captures is moved into cells of its own, so the variable
+    // it was in needs none.
     for (captured in program.captures) {
+        if (state.is_move_literal(captured.file, captured.literal)) continue
+
         if (state.escaping.has(check.node_place {file = captured.file, node = captured.literal})) {
             captured_away[captured.declared] = true
         }
@@ -1191,6 +1195,9 @@ const check_captures (var self: analyser) = () {
         if (not self.escaping.has(place)) continue
         if (reported.has(captured.declared)) continue
 
+        // A `move` function holds a copy of its own, and Moves checks what it takes.
+        if (self.is_move_literal(captured.file, captured.literal)) continue
+
         let name = self.name_of(captured.declared)
 
         let message = if (self.is_local(captured.declared)) {
@@ -1211,6 +1218,14 @@ const check_captures (var self: analyser) = () {
 
         reported.add(captured.declared)
         self.report(captured.file, self.first_use(place, captured.declared), message, help)
+    }
+}
+
+/** Whether a function written inside another is written `move`. */
+const is_move_literal (self: analyser) = (file: file_id, literal: node_id): bool {
+    match (self.units[file].tree.nodes[literal]) {
+        function_literal(parts) => parts.is_move,
+        else => false
     }
 }
 
