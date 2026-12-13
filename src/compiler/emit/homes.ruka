@@ -1,0 +1,615 @@
+/*!
+ * Homes: where each temporary of a function is kept while its code runs, a
+ * register or a slot of its frame.
+ *
+ * The registers given out are those a call keeps, so a value in one lasts through
+ * any call, and a function saves those it uses when it starts. A pointer that is
+ * read after a call is kept in its slot all the same, since the collector finds
+ * what a call keeps only in the frame, by the call's map. A temporary that Emit
+ * reaches through its address, or that is more than a register holds, has its slot.
+ *
+ * Each value is live over one range of places: the instructions in the order of the
+ * blocks, from 1, with 0 where the function starts and takes its arguments. A range
+ * is from the first place to the last where the value may be needed, which covers
+ * every place it is, through a loop too. Ranges are given registers in the order
+ * they start: a register is free again at the place its value is last read, as an
+ * instruction reads all it reads before it writes. When none is free, the range that
+ * ends last keeps its slot, for the whole of its life.
+ *
+ * Two things are worked out with the ranges. A comparison that only the branch after
+ * it reads is not stored at all, but decides the branch. And a value that is only
+ * copied, by the instruction after the one that makes it, is made where it is copied
+ * to, which leaves the copy nothing to do.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const std = $import("std")
+const linear = $import("../linear.ruka")
+const roots = $import("roots.ruka")
+
+const instruction = linear.instruction
+const operand = linear.operand
+const temporary = linear.temporary
+
+/** Where a temporary is kept. */
+const home = variant {
+    /** In the slot of a temporary: its own, or that of the one it is copied to. */
+    slot: temporary,
+    /** In the register so many from the first that is given out. */
+    register: u8,
+    /** Nowhere, as nothing reads it. */
+    nowhere
+}
+
+/** What Emit knows of a function that this does not. */
+const facts = record {
+    /** Whether each temporary is held in one register, and Emit never needs its address. */
+    fits: []bool,
+    /** Whether each temporary may hold a pointer. */
+    may_point: []bool,
+    /** Whether each instruction, counted through the blocks from 0, compares two whole numbers. */
+    compares: []bool,
+    /** How many registers there are to give out. */
+    registers: u8
+}
+
+/** Where a function's temporaries are kept. */
+const t = record {
+    homes: []home,
+    /**
+     * Whether each instruction, counted through the blocks from 0, is a comparison
+     * that only the branch after it reads, or that branch.
+     */
+    fused: []bool,
+    /** How many registers are given out, from the first. */
+    used: u8
+}
+
+/** The places, both counted, between which a value may be needed. */
+const range = record {
+    start: u32,
+    end: u32
+}
+
+/** Where no range starts: a temporary that has none yet. */
+const no_place: u32 = 4294967295
+
+/** The range of each temporary, as it is found. */
+const spans = record {
+    starts: []u32,
+    ends: []u32
+}
+
+/** Makes a temporary's range reach a place. */
+const reach (var self: spans) = (held: temporary, place: u32) {
+    if (place < self.starts[held]) {
+        self.starts[held] = place
+    }
+
+    if (place > self.ends[held]) {
+        self.ends[held] = place
+    }
+}
+
+/** Makes the range of each temporary in a set reach a place. */
+const reach_each (var self: spans) = (found: roots.set, place: u32) {
+    for (word in 0..found.words.len()) {
+        var rest = found.words[word]
+
+        while (rest != 0) {
+            self.reach($cast(word * 64 + roots.lowest_bit(rest)), place)
+            rest = rest & (rest - 1)
+        }
+    }
+}
+
+/** Where each temporary of a function is kept. */
+const of = (routine: linear.function, known: facts): t {
+    let blocks = routine.blocks
+    let count = routine.temporaries.len()
+
+    var numbers: []int = {}
+
+    for (held in 0..count) {
+        numbers.push(held)
+    }
+
+    let flow = roots.flow_of(blocks, numbers, count)
+
+    // Where each block's instructions start among the places.
+    var firsts: []u32 = {}
+    var total: u32 = 0
+
+    for (found in blocks) {
+        firsts.push(total + 1)
+        total = total + $cast(u32, found.instructions.len())
+    }
+
+    let fused = fused_of(routine, known, flow, firsts)
+    var found_spans: spans = {starts = {}, ends = {}}
+    var is_read: []bool = {}
+
+    for (0..count) {
+        found_spans.starts.push(no_place)
+        found_spans.ends.push(0)
+        is_read.push(false)
+    }
+
+    // The arguments are taken where the function starts.
+    for (parameter in 0..routine.parameter_count) {
+        found_spans.reach(parameter, 0)
+    }
+
+    var held_read: []temporary = {}
+
+    for (place in 0..blocks.len()) {
+        let instructions = blocks[place].instructions
+
+        if (instructions.len() == 0) continue
+
+        let first = firsts[place]
+        let last = first + $cast(u32, instructions.len()) - 1
+
+        // What is live as the block starts or after it ends is live through those places.
+        var live_in = roots.new_set(count, false)
+
+        for (word in 0..live_in.words.len()) {
+            live_in.words[word] =
+                (flow.live_after[place].words[word] & not flow.writes[place].words[word]) |
+                    flow.read_first[place].words[word]
+        }
+
+        found_spans.reach_each(live_in, first)
+        found_spans.reach_each(flow.live_after[place], last)
+
+        for (index in 0..instructions.len()) {
+            let one = instructions[index]
+            let at = first + $cast(u32, index)
+            let is_fused = fused[at - 1]
+
+            // A fused branch reads what nothing stored.
+            let is_fused_branch = match (one) {
+                branch => is_fused,
+                else => false
+            }
+
+            if (not is_fused_branch) {
+                held_read = {}
+                roots.read_into(var held_read, one)
+
+                for (held in held_read) {
+                    found_spans.reach(held, at)
+                    is_read[held] = true
+                }
+            }
+
+            match (one) {
+                // What a closure captured is stored as the function starts.
+                environment(target) => found_spans.reach(target, 0),
+                else => {}
+            }
+
+            if (is_fused) continue
+
+            if (some(target) = roots.written(one)) {
+                found_spans.reach(target, at)
+            }
+        }
+    }
+
+    let crossing = crossing_of(routine, flow, numbers, count)
+
+    var addressed: []bool = {}
+
+    for (0..count) {
+        addressed.push(false)
+    }
+
+    for (found in blocks) {
+        for (one in found.instructions) {
+            match (one) {
+                address_of(parts) => {
+                    addressed[parts.source] = true
+                },
+                else => {}
+            }
+        }
+    }
+
+    let joined = joined_of(routine, known, found_spans, addressed, firsts)
+
+    homes_of(known, found_spans, is_read, addressed, crossing, joined, fused)
+}
+
+/**
+ * Which instructions are a comparison of whole numbers that only the branch after
+ * it reads, with that branch: the last two of a block, where what is compared is
+ * not read after the block.
+ */
+private fused_of = (
+    routine: linear.function,
+    known: facts,
+    flow: roots.flow,
+    firsts: [&]u32
+): []bool {
+    var fused: []bool = {}
+
+    for (0..known.compares.len()) {
+        fused.push(false)
+    }
+
+    for (place in 0..routine.blocks.len()) {
+        let instructions = routine.blocks[place].instructions
+        let size = instructions.len()
+
+        if (size < 2) continue
+
+        let index: int = $cast(firsts[place] - 1)
+        let comparison = index + size - 2
+
+        if (not known.compares[comparison]) continue
+
+        let compared = roots.written(instructions[size - 2]) or continue
+
+        let decided = match (instructions[size - 1]) {
+            branch(parts) => match (parts.condition) {
+                held(found) => found == compared,
+                else => false
+            },
+            else => false
+        }
+
+        if (not decided or flow.live_after[place].has(compared)) continue
+
+        fused[comparison] = true
+        fused[comparison + 1] = true
+    }
+
+    fused
+}
+
+/**
+ * Which temporaries are needed after a call, where the collector may run: what is
+ * read later, and what is left to the runtime reads after the call it makes.
+ */
+private crossing_of = (
+    routine: linear.function,
+    flow: roots.flow,
+    numbers: [&]int,
+    count: int
+): roots.set {
+    var crossing = roots.new_set(count, false)
+    var live = roots.new_set(count, false)
+
+    for (place in 0..routine.blocks.len()) {
+        let instructions = routine.blocks[place].instructions
+        var has_calls = false
+
+        for (one in instructions) {
+            if (roots.calls(one)) {
+                has_calls = true
+            }
+        }
+
+        if (not has_calls) continue
+
+        for (word in 0..live.words.len()) {
+            live.words[word] = flow.live_after[place].words[word]
+        }
+
+        for (index in 0..instructions.len()) {
+            let one = instructions[instructions.len() - 1 - index]
+
+            if (roots.calls(one)) {
+                crossing.join(live)
+
+                if (roots.keeps_arguments(one)) {
+                    roots.reads(var crossing, one, numbers)
+                }
+            }
+
+            if (some(target) = roots.written(one)) {
+                live.remove(target)
+            }
+
+            roots.reads(var live, one, numbers)
+        }
+    }
+
+    crossing
+}
+
+/**
+ * Which temporary each is made in: itself, or the one it is copied to when the
+ * instruction after the one that makes it copies it and nothing else reads it.
+ * The two are then one value, whose range is both of theirs.
+ */
+private joined_of = (
+    routine: linear.function,
+    known: facts,
+    found_spans: spans,
+    addressed: [&]bool,
+    firsts: [&]u32
+): []temporary {
+    var joined: []temporary = {}
+
+    for (held in 0..routine.temporaries.len()) {
+        joined.push($cast(held))
+    }
+
+    for (place in 0..routine.blocks.len()) {
+        let instructions = routine.blocks[place].instructions
+
+        if (instructions.len() < 2) continue
+
+        for (index in 1..instructions.len()) {
+            let parts = match (instructions[index]) {
+                copy(found) => found,
+                else => continue
+            }
+
+            let source = match (parts.source) {
+                held(found) => found,
+                else => continue
+            }
+
+            let at = firsts[place] + $cast(u32, index)
+            let made = roots.written(instructions[index - 1]) or continue
+
+            if (made != source or source == parts.target) continue
+            if (found_spans.starts[source] != at - 1 or found_spans.ends[source] != at) continue
+            if (routine.temporaries[source] != routine.temporaries[parts.target]) continue
+            if (not known.fits[source] or not known.fits[parts.target] or addressed[source]) continue
+
+            joined[source] = parts.target
+        }
+    }
+
+    joined
+}
+
+/** The temporary a value is made in at last, following each one it is copied to. */
+private joined_into = (joined: [&]temporary, held: temporary): temporary {
+    var found = held
+
+    while (joined[found] != found) {
+        found = joined[found]
+    }
+
+    found
+}
+
+/** Where each temporary is kept, from what is known of each of them. */
+private homes_of = (
+    known: facts,
+    found_spans: spans,
+    is_read: [&]bool,
+    addressed: [&]bool,
+    crossing: roots.set,
+    joined: [&]temporary,
+    fused: []bool
+): t {
+    let count = joined.len()
+
+    // What is known of each value made in a temporary, gathered there from those joined to it.
+    var reaches: spans = {starts = {}, ends = {}}
+    var fits_all: []bool = {}
+    var read_any: []bool = {}
+    var points_across: []bool = {}
+
+    for (0..count) {
+        reaches.starts.push(no_place)
+        reaches.ends.push(0)
+        fits_all.push(true)
+        read_any.push(false)
+        points_across.push(false)
+    }
+
+    for (held in 0..count) {
+        let into = joined_into(joined, $cast(held))
+
+        if (found_spans.starts[held] != no_place) {
+            reaches.reach(into, found_spans.starts[held])
+            reaches.reach(into, found_spans.ends[held])
+        }
+
+        if (not known.fits[held] or addressed[held]) {
+            fits_all[into] = false
+        }
+
+        if (is_read[held]) {
+            read_any[into] = true
+        }
+
+        if (known.may_point[held] and crossing.has($cast(held))) {
+            points_across[into] = true
+        }
+    }
+
+    // The values that may have a register, and their ranges.
+    var homes: []home = {}
+    var wanting: []temporary = {}
+    var ranges: []range = {}
+
+    for (held in 0..count) {
+        homes.push(home.slot($cast(held)))
+
+        if (joined[held] != held or not fits_all[held]) continue
+
+        if (not read_any[held]) {
+            homes[held] = home.nowhere
+
+            continue
+        }
+
+        if (points_across[held]) continue
+
+        wanting.push($cast(held))
+        ranges.push({start = reaches.starts[held], end = reaches.ends[held]})
+    }
+
+    let given = allocate(ranges, known.registers)
+    var used: u8 = 0
+
+    for (index in 0..wanting.len()) {
+        if (some(register) = given[index]) {
+            homes[wanting[index]] = home.register(register)
+
+            if (register + 1 > used) {
+                used = register + 1
+            }
+        }
+    }
+
+    // A temporary joined to another is kept where that one is.
+    for (held in 0..count) {
+        let into = joined_into(joined, $cast(held))
+
+        if (into != held) {
+            homes[held] = homes[into]
+        }
+    }
+
+    {homes, fused, used}
+}
+
+/**
+ * Gives registers to ranges, from the first register, or none to one that keeps its
+ * slot. Ranges are taken in the order they start, and a register is free again at
+ * the place its range ends. With none free, the range that ends last goes without.
+ */
+const allocate = (ranges: [&]range, registers: u8): []?u8 {
+    var given: []?u8 = {}
+    var is_free: []bool = {}
+
+    for (0..ranges.len()) {
+        given.push(none)
+    }
+
+    for (0..registers) {
+        is_free.push(true)
+    }
+
+    var active: []int = {}
+
+    for (index in by_start(ranges)) {
+        let current = ranges[index]
+
+        // A register whose range ends where this one starts, or before, is free again.
+        var still: []int = {}
+
+        for (other in active) {
+            if (ranges[other].end > current.start) {
+                still.push(other)
+
+                continue
+            }
+
+            if (some(register) = given[other]) {
+                is_free[register] = true
+            }
+        }
+
+        active = still
+
+        var free: ?u8 = none
+
+        for (register in 0..registers) {
+            if (is_free[register]) {
+                free = some($cast(register))
+
+                break
+            }
+        }
+
+        if (some(register) = free) {
+            given[index] = some(register)
+            is_free[register] = false
+            active.push(index)
+
+            continue
+        }
+
+        // With no register free, the range that ends last keeps its slot.
+        var latest = -1
+
+        for (place in 0..active.len()) {
+            if (latest < 0 or ranges[active[place]].end > ranges[active[latest]].end) {
+                latest = place
+            }
+        }
+
+        if (latest < 0 or ranges[active[latest]].end <= current.end) continue
+
+        given[index] = given[active[latest]]
+        given[active[latest]] = none
+        active[latest] = index
+    }
+
+    given
+}
+
+/**
+ * The places of ranges in the order they start, and those that start together in
+ * the order they are given. They are counted by where they start, as places are
+ * not many more than instructions.
+ */
+const by_start = (ranges: [&]range): []int {
+    var latest: u32 = 0
+
+    for (found in ranges) {
+        if (found.start > latest) {
+            latest = found.start
+        }
+    }
+
+    // How many start at each place, then where the first of those goes.
+    var places: []int = {}
+
+    for (0..latest + 2) {
+        places.push(0)
+    }
+
+    for (found in ranges) {
+        places[found.start + 1] = places[found.start + 1] + 1
+    }
+
+    for (place in 1..places.len()) {
+        places[place] = places[place] + places[place - 1]
+    }
+
+    var order: []int = {}
+
+    for (0..ranges.len()) {
+        order.push(0)
+    }
+
+    for (index in 0..ranges.len()) {
+        let start = ranges[index].start
+
+        order[places[start]] = index
+        places[start] = places[start] + 1
+    }
+
+    order
+}
+
+test "ranges are given the lowest free register, which is free again where its range ends" {
+    let given = allocate({{start = 0, end = 2}, {start = 2, end = 5}, {start = 1, end = 3}}, 2)
+
+    std.check.equal(given, {some(0), some(0), some(1)})?
+}
+
+test "with no register free, the range that ends last keeps its slot" {
+    let given = allocate({{start = 0, end = 10}, {start = 1, end = 3}, {start = 2, end = 4}}, 2)
+
+    std.check.equal(given, {none, some(1), some(0)})?
+
+    std.check.equal(allocate({{start = 0, end = 3}, {start = 1, end = 9}}, 1), {some(0), none})?
+}
+
+test "ranges are taken in the order they start" {
+    std.check.equal(by_start({{start = 3, end = 3}, {start = 0, end = 4}, {start = 3, end = 5}}), {1, 0, 2})?
+}

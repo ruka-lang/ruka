@@ -3,13 +3,18 @@
  * them, and finishes them once Write has placed everything.
  *
  * Arguments come in `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`, and a result goes
- * back in `rax` and `rdx`, as C's do on Linux. The registers steps work in are
- * `r10` to `r15` and `rbx`. There are not enough for each register a step names to
- * have its own, so the three a long copy counts in also carry a called function's
- * address, what it captured, and the address of a large result, which the steps
- * allow. `rax`, `rcx` and `rdx` are this part's own within a step: a division works
- * in `rax` and `rdx`, a shift counts in `cl`, and a few steps need a register more.
- * None of them holds an argument or a result while a step that works in it is done.
+ * back in `rax` and `rdx`, as C's do on Linux. `rbx` and `r12` to `r15`, which a
+ * call keeps, hold values between instructions, so the registers steps work in are
+ * those a call does not keep. There are not enough for each register a step names
+ * to have its own, so some are shared where the steps allow it: `r10` and `r11` are
+ * the first two, and also carry the address of a large result and what a called
+ * function captured, which are filled last before a call and taken first after it
+ * starts; a called function's address is in `rax`; and the other working registers
+ * and those a long copy counts in are argument registers, which no step works in
+ * while an argument is in them. `rax`, `rcx` and `rdx` are this part's own within a
+ * step: a division works in `rax` and `rdx`, a shift counts in `cl`, and a few steps
+ * need a register more. None of them holds an argument or a result while a step
+ * that works in it is done.
  *
  * Every instruction that reaches something outside its function ends with the 32
  * bits of how far on what it reaches is, from the end of the instruction. That is
@@ -38,7 +43,8 @@ const machine: steps.machine = {
     float_arguments = 8,
     varying_on_stack = false,
     counts_float_arguments = true,
-    largest_frame = 0x7FFF0000
+    largest_frame = 0x7FFF0000,
+    saved_registers = 5
 }
 
 /** How many bytes a slot for the address of an outside function is. */
@@ -86,19 +92,27 @@ const held_in = (found: register): x86.register {
     match (found) {
         register.first => 10,
         register.second => 11,
-        register.third => 3,
-        register.fourth => 12,
-        register.copy_from => 13,
-        register.copy_to => 14,
-        register.copy_end => 15,
-        register.callee => 13,
-        register.environment => 14,
-        register.result_address => 15,
+        register.third => 9,
+        register.fourth => rdx,
+        register.copy_from => 6,
+        register.copy_to => 7,
+        register.copy_end => 8,
+        register.callee => rax,
+        register.environment => 11,
+        register.result_address => 10,
         argument(place) => argument_register(place),
         given(place) => if (place == 0) rax else rdx,
         register.stack => x86.rsp,
-        register.frame => x86.rbp
+        register.frame => x86.rbp,
+        saved(place) => saved_register(place)
     }
+}
+
+/** The registers a call keeps that hold values, by their place among them: `rbx`, then `r12` to `r15`. */
+const saved_register = (place: u8): x86.register {
+    if (place == 0) return 3
+
+    11 + place
 }
 
 /** The register an argument is passed in, by its place. */
@@ -1105,8 +1119,8 @@ test "arithmetic writes over what it reads first, so that is put in place before
         })),
         "_f:\n" +
             "    add r10, r11\n" +
-            "    mov rbx, r10\n" +
-            "    sub rbx, r11\n" +
+            "    mov r9, r10\n" +
+            "    sub r9, r11\n" +
             "    imul r11, r10\n" +
             "    mov rax, r11\n" +
             "    mov r11, r10\n" +
@@ -1204,7 +1218,7 @@ test "a comparison sets a whole register, and a narrow value is cut to its width
     )?
 }
 
-test "arguments and results are in C's registers, and a large result's address in r15" {
+test "arguments and results are in C's registers, a large result's address in r10, and a callee in rax" {
     std.check.equal(
         print_routine(routine_of({
             steps.step.copy({target = register.argument(0), source = register.first}),
@@ -1217,8 +1231,8 @@ test "arguments and results are in C's registers, and a large result's address i
             "    mov rdi, r10\n" +
             "    mov rcx, r9\n" +
             "    mov r10, rdx\n" +
-            "    mov r15, rax\n" +
-            "    call r13"
+            "    mov r10, rax\n" +
+            "    call rax"
     )?
 }
 
