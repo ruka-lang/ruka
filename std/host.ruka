@@ -15,7 +15,6 @@ const raw = $import("raw")
 const provided = $import("host")
 const check = $import("check.ruka")
 
-const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
@@ -71,9 +70,12 @@ const array = record {
     capacity: int
 }
 
-/** A new block of memory of `size` bytes, which the program keeps until it ends. */
+/**
+ * A new block of `size` bytes of the heap, for bytes and not pointers, which the
+ * collector frees once nothing holds it.
+ */
 const allocate = (size: uint): raw.ptr(u8) {
-    system_allocate(size) or $panic("the program is out of memory")
+    provided.allocate(size)
 }
 
 /**
@@ -417,19 +419,21 @@ const in_use = (): int {
     provided.in_use()
 }
 
-/** Some texts as C takes a list of them: where each is, with a zero after the last. */
+/**
+ * Some texts as C takes a list of them: where each is, with a zero after the last.
+ * The list is the items of an array that grows, which the collector knows hold
+ * pointers, so the texts are kept while the list is.
+ */
 const c_list = (texts: [&]raw.ptr(u8)): raw.ptr(raw.ptr(u8)) {
-    let word: uint = $size_of(raw.ptr(u8))
-    let count: uint = $cast(texts.len())
-    let made = allocate((count + 1) * word).cast(raw.ptr(raw.ptr(u8)))
+    var made: []?raw.ptr(u8) = {}
 
-    for (place in 0..texts.len()) {
-        made.offset(place).value = texts[place]
+    for (text in texts) {
+        made.push(some(text))
     }
 
-    made.offset(texts.len()).cast(raw.ptr(uint)).value = 0
+    made.push(none)
 
-    made
+    raw.items(made).cast(raw.ptr(raw.ptr(u8)))
 }
 
 /** The environment the program was started with, as C takes one. */
@@ -561,7 +565,7 @@ const read_line = (handle: int): ?string {
  * exit code: 0 when `work` returns, or what the copy gave `exit`, or 128 and the
  * signal that ended it. The copy starts with everything the program holds, and
  * nothing it changes is seen here; what it used is given back to the system when
- * it ends, which is what makes it worth doing while programs free nothing.
+ * it ends.
  */
 const in_copy = (work: () -> void): int!string {
     let copy = system_fork()
@@ -634,6 +638,41 @@ const pipe_holding = (text: string): int {
     let closed = system_close_handle(ends[1])
 
     ends[0]
+}
+
+test "a text given to C and the bytes of a file are in the heap, which the collector gives back" {
+    // Each count is taken just after a collection, so that only what is made after it changes it.
+    collect()
+
+    let before = in_use()
+    let text = c_text("hello")
+
+    check.equal(in_use() - before >= 6, true)?
+    check.equal(text.offset(5).value, 0)?
+
+    let folder = "/tmp/ruka-host-test/room"
+    let made = make_folder(folder)
+    var written = ""
+
+    for (0..1000) {
+        written = written + "a line of the file\n"
+    }
+
+    let saved = write_text(folder + "/kept.txt", written)
+
+    collect()
+
+    let read_before = in_use()
+
+    let bytes = read_bytes(folder + "/kept.txt") catch (why) {
+        return err(why)
+    }
+
+    check.equal(bytes.len(), written.len())?
+    check.equal(in_use() - read_before >= bytes.len(), true)?
+
+    let removed = remove(folder + "/kept.txt")
+    let emptied = remove(folder)
 }
 
 test "lines are read one at a time, and bytes by count" {

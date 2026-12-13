@@ -11,8 +11,8 @@
 
 const raw = $import("raw")
 const check = $import("check.ruka")
+const host = $import("host.ruka")
 
-const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_number: (raw.ptr(u8), ?raw.ptr(u8)) -> f64 = raw.extern("strtod")
 
@@ -290,7 +290,7 @@ const read_number (var self: reader) = (): value!error {
     // The system reads a number from text that ends with a zero byte.
     let length = self.place - start
     let size: uint = $cast(length)
-    let block = system_allocate(size + 1) or $panic("the program is out of memory")
+    let block = host.allocate(size + 1)
     let _ = system_copy(block, raw.bytes(self.text[start..self.place]), size)
 
     block.offset(length).value = 0
@@ -393,8 +393,19 @@ const read_escaped_character (var self: reader) = (): u32!error {
 const read_text (var self: reader) = (): string!error {
     self.place = self.place + 1
 
-    let room: uint = $cast(self.text.len() - self.place + 1)
-    let out = system_allocate(room) or $panic("the program is out of memory")
+    // How long it is written: up to the first quote that no backslash escapes, or the end.
+    var end = self.place
+
+    while (end < self.text.len() and self.text[end] != '"') {
+        if (self.text[end] == '\\') {
+            end = end + 1
+        }
+
+        end = end + 1
+    }
+
+    let room: uint = $cast(end - self.place + 1)
+    let out = host.allocate(room)
     var length = 0
 
     while (true) {

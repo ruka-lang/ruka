@@ -89,6 +89,7 @@ The [memory model](./reference.md#memory-model) as the reference has it, with th
 - **Strings that grow,** with `append`, `push` and `clear`, and **`strand`,** a read-only view of a string's bytes, which a part of a string is.
 - **`var` in a loop or a pattern binds the item itself.**
 - **The collector,** which never moves a block, with the stack maps both emitters write for it.
+- **Values in registers** in the code Emit gives, in place of every temporary in a slot of its frame.
 - **`local`**, and the check that a local value does not escape.
 - **`move`**, and the checks on what has been moved.
 - **The language server keeps what it checked in memory,** and checks again only the declarations an edit changes, in place of handling each message in a copy of itself.

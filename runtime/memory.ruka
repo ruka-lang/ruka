@@ -442,6 +442,11 @@ private take_block = (class: uint): uint {
         if (known.value.given_back) {
             known.value.given_back = false
             heap_bytes = heap_bytes + region_size
+
+            // macOS is told the region is used again, so that it counts it as the program's once more.
+            const if ($target().os == macos) {
+                let _ = system_advise(known.value.start, region_size, macos_reuse)
+            }
         }
 
         if (some(header) = take_run(state, known)) return header
@@ -1135,12 +1140,22 @@ private free_large = (found: uint) {
 }
 
 /**
+ * How memory is given back to the system and taken again, keeping its addresses:
+ * Linux's `MADV_DONTNEED`, after which the memory reads as zeros, and macOS's
+ * `MADV_FREE_REUSABLE` and `MADV_FREE_REUSE`, which its `malloc` uses. macOS's plain
+ * `MADV_FREE` leaves the memory counted as the program's until the system wants it.
+ */
+const linux_dont_need: i32 = 4
+const macos_reusable: i32 = 7
+const macos_reuse: i32 = 8
+
+/**
  * Gives back to the system the memory of the empty regions beyond what the heap
  * may grow by before the next collection. Their addresses are kept, and the system
  * gives the memory again when a region is used.
  */
 private give_back = () {
-    let advice: i32 = const if ($target().os == linux) 4 else 5
+    let advice: i32 = const if ($target().os == linux) linux_dont_need else macos_reusable
     let wanted = growth_allowed()
     var kept: uint = 0
     var found = empty_regions

@@ -10314,9 +10314,9 @@ const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id
 
 /**
  * What the runtime provides to `std.host`: `write`, which takes a value of any type
- * and shows it from a description of the type, and `collect` and `in_use`, which
- * reach the heap's collector. Every other function of the layer under std is
- * written in `std/host.ruka`.
+ * and shows it from a description of the type, `allocate`, which gives a block of
+ * bytes of the heap, and `collect` and `in_use`, which reach the heap's collector.
+ * Every other function of the layer under std is written in `std/host.ruka`.
  */
 const host_member (var self: checker) = (id: node_id, text: strand): type_id {
     if (text == "write") {
@@ -10325,13 +10325,19 @@ const host_member (var self: checker) = (id: node_id, text: strand): type_id {
         return self.store.function({types.int_type, any_value}, types.void_type)
     }
 
+    if (text == "allocate") {
+        let bytes = self.store.add(type_kind.pointer(self.store.integer(8, false)))
+
+        return self.store.function({types.uint_type}, bytes)
+    }
+
     if (text == "collect") return self.store.function({}, types.void_type)
     if (text == "in_use") return self.store.function({}, types.int_type)
 
     self.fail_with_help(
         id,
         "the runtime provides nothing named {text}",
-        "it provides write, collect and in_use; the rest of the layer is in std/host.ruka"
+        "it provides write, allocate, collect and in_use; the rest of the layer is in std/host.ruka"
     )
 
     types.unknown_type
@@ -12291,10 +12297,15 @@ test "std's host.ruka reaches what the runtime provides, which the checker knows
     std.check.equal(messages_of(checked[0]), "")?
 }
 
-test "the runtime provides collect and in_use to std's host.ruka, for std.memory" {
+test "the runtime provides allocate, collect and in_use to std's host.ruka" {
     let library =
         |"
+        | const raw = $import("raw")
         | const provided = $import("host")
+        |
+        | const room = (size: uint): raw.ptr(u8) \{
+        |     provided.allocate(size)
+        | \}
         |
         | const collect = () \{
         |     provided.collect()
