@@ -26,6 +26,7 @@ const error = $import("error.ruka")
 const position = $import("position.ruka")
 const evaluate = $import("evaluate.ruka")
 const lower = $import("lower.ruka")
+const escape = $import("escape.ruka")
 const load = $import("load.ruka")
 const compile_time_files = $import("compile_time_files.ruka")
 const names = $import("names.ruka")
@@ -277,7 +278,13 @@ const program_tables = record {
     /** What the functions of every file captured. */
     captures: []capture,
     /** The functions of every file whose bodies use `$caller()`, by the node of each. */
-    caller_users: std.set(node_place)
+    caller_users: std.set(node_place),
+    /**
+     * What outlives the frame it is made in, found once every file is checked. Lower
+     * run for compile-time code before then keeps everything a function written
+     * inside another captures in a cell.
+     */
+    escapes: ?escape.t = none
 }
 
 /** What the checker keeps for each file. */
@@ -605,8 +612,6 @@ const finish (var self: checker) = (): []t {
         self.program.declarations[id].declared_type = self.settled(self.program.declarations[id].declared_type)
     }
 
-    var checked: []t = {}
-
     for (place in 0..self.units.len()) {
         var found = self.units[place]
 
@@ -614,6 +619,14 @@ const finish (var self: checker) = (): []t {
             found.node_types[id] = self.settled(found.node_types[id])
             found.found_types[id] = self.settled(found.found_types[id])
         }
+    }
+
+    self.program.escapes = some(escape.of(self.units, self.program, self.store))
+
+    var checked: []t = {}
+
+    for (place in 0..self.units.len()) {
+        let found = self.units[place]
 
         checked.push({
             file = $cast(place),

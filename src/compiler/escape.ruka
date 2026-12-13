@@ -1,0 +1,1563 @@
+/*!
+ * What outlives the frame of the function it is made in, found once a program is
+ * checked: a view of a fixed array that a function holds, and a function written
+ * inside another, with what it captured.
+ *
+ * Lower keeps a value whose view outlives its frame in a heap cell, and gives a
+ * function written inside another that never outlives the frame it is made in the
+ * frame addresses of what it captured, where one that outlives it has cells. A
+ * value declared `local` that would outlive its frame is an error, as is a function
+ * that outlives its frame and captures a `var` parameter.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const std = $import("std")
+const check = $import("check.ruka")
+const error = $import("error.ruka")
+const parse = $import("parse.ruka")
+const tree = $import("tree.ruka")
+const types = $import("types.ruka")
+
+/** What was found for a program. */
+const t = record {
+    /**
+     * Whether each declaration's value is kept in a heap cell from the start, as a
+     * view of it outlives its function, at the declaration's own place.
+     */
+    in_cell: []bool,
+    /**
+     * Whether a function that outlives its frame captures each declaration, which
+     * is then kept in a cell from the start if it changes, and copied to one if not.
+     */
+    captured_away: []bool,
+    /** The methods whose `self` is copied into a heap cell as they start, by their literal. */
+    self_in_cell: std.set(check.node_place),
+    /** The functions written inside others that outlive the frame they are made in. */
+    escaping: std.set(check.node_place)
+}
+
+const declaration_id = check.declaration_id
+const file_id = check.file_id
+const node_id = tree.node_id
+
+/** What a function keeps of what it is given, one bit for each parameter. */
+const summary = record {
+    /** What it gives back, or a part of it: its caller holds it then. */
+    given_back: u64,
+    /** What it puts where it outlives the call. */
+    stored: u64,
+    self_given_back: bool,
+    self_stored: bool
+}
+
+/** What a function that keeps nothing it is given keeps. */
+const nothing_kept = summary {
+    given_back = 0,
+    stored = 0,
+    self_given_back = false,
+    self_stored = false
+}
+
+/** What a call's callee is, which says what it keeps of its arguments. */
+const callee_kind = variant {
+    /** A function whose body is known, and the value a method is called on. */
+    known: record {
+        callee: declaration_id,
+        receiver: ?node_id
+    },
+    /** A function held in a value, whose body is not known: it may keep anything. */
+    through_value,
+    /** `$ref`, or a method of the prelude that adds what it is given to an array. */
+    keeping,
+    /** A tag, or a name or a method of the prelude, whose value holds what it is given. */
+    passing,
+    /** A number's method, `raw` or the host's, which keep no view or function. */
+    outside
+}
+
+/**
+ * One search through a function, for where a value it holds or makes is kept. A
+ * value is followed as a place, whose views lead to it, as the storage of a local
+ * is, or as a value, as a view or a function is.
+ */
+const search = record {
+    file: file_id,
+    function: node_id,
+    first: node_id,
+    /** The local or parameter whose storage is followed. */
+    place_root: ?declaration_id,
+    /** Whether the storage of `self` is followed. */
+    self_is_place: bool,
+    /** The function written inside another that is followed. */
+    literal: ?node_id,
+    /** The names whose value carries what is followed. */
+    carriers: std.set(declaration_id),
+    /** The names bound to a part of the storage that is followed. */
+    places: std.set(declaration_id),
+    /** Where what is followed is first put where it outlives the function. */
+    stored_at: ?node_id,
+    /** Where it is first given back by the function. */
+    given_back_at: ?node_id
+}
+
+/** Everything the analysis keeps as it goes. */
+const analyser = record {
+    units: [&]&check.unit,
+    program: &check.program_tables,
+    store: types.t,
+    /** For each file, the function or test each node is written in, at the node's place. */
+    owners: [][]?node_id,
+    /** For each file, the first node of each function or test, at the function's place. */
+    firsts: [][]node_id,
+    /** The function literal each declaration whose value is one has. */
+    literal_of: std.map(declaration_id, node_id),
+    /** The member each declaration with a receiver declares, as a place in `members`. */
+    member_of: []?u32,
+    /** The declarations each function written inside another captures. */
+    captured_by: std.map(check.node_place, []declaration_id),
+    /** The declaration at the top of each file with each name, to follow what a file imports. */
+    file_level: std.map(check.node_place, declaration_id),
+    summaries: std.map(declaration_id, summary),
+    escaping: std.set(check.node_place)
+}
+
+/** Finds what outlives its frame in the files of a program, and adds its errors to theirs. */
+const of = (units: [&]&check.unit, program: &check.program_tables, store: types.t): t {
+    var state = new_analyser(units, program, store)
+
+    // What a function keeps depends on what the functions it calls keep, and whether
+    // a function written inside another escapes on what captures it: both are found
+    // again until nothing more is kept, from nothing kept, so a function that passes
+    // what it is given on to itself does not keep it for that.
+    var changed = true
+
+    while (changed) {
+        changed = false
+
+        for (pair in state.literal_of.entries()) {
+            if (not state.is_analysed(pair.key)) continue
+
+            let found = state.summary_from(pair.key, pair.value)
+            let before = state.summaries.get(pair.key) or nothing_kept
+
+            let is_same =
+                found.given_back == before.given_back and
+                found.stored == before.stored and
+                found.self_given_back == before.self_given_back and
+                found.self_stored == before.self_stored
+
+            if (not is_same) {
+                state.summaries.set(pair.key, found)
+                changed = true
+            }
+        }
+
+        for (pair in state.captured_by.entries()) {
+            if (state.escaping.has(pair.key)) continue
+
+            if (state.literal_escapes(pair.key)) {
+                state.escaping.add(pair.key)
+                changed = true
+            }
+        }
+    }
+
+    var in_cell: []bool = {}
+
+    for (0..program.declarations.len()) {
+        in_cell.push(false)
+    }
+
+    var self_in_cell = std.set(check.node_place).empty()
+    var captured_away = in_cell
+
+    for (captured in program.captures) {
+        if (state.escaping.has(check.node_place {file = captured.file, node = captured.literal})) {
+            captured_away[captured.declared] = true
+        }
+    }
+
+    state.check_local_types()
+    state.find_cells(var in_cell, var self_in_cell)
+    state.check_captures()
+
+    {in_cell, captured_away, self_in_cell, escaping = state.escaping}
+}
+
+/** An analyser with every table it reads made. */
+const new_analyser = (units: [&]&check.unit, program: &check.program_tables, store: types.t): analyser {
+    var owners: [][]?node_id = {}
+    var firsts: [][]node_id = {}
+
+    for (unit in units) {
+        let found = owners_in(unit.tree)
+
+        owners.push(found.owners)
+        firsts.push(found.firsts)
+    }
+
+    var literal_of = std.map(declaration_id, node_id).empty()
+    var file_level = std.map(check.node_place, declaration_id).empty()
+    var member_of: []?u32 = {}
+
+    for (id in 0..program.declarations.len()) {
+        member_of.push(none)
+
+        let declared = program.declarations[id]
+        let home = units[declared.file]
+
+        if (declared.is_file_level) {
+            let key = check.node_place {file = declared.file, node = declared.name}
+
+            if (not file_level.has(key)) {
+                file_level.set(key, $cast(id))
+            }
+        }
+
+        match (home.tree.nodes[declared.node]) {
+            declaration(parts) => match (home.tree.nodes[parts.value]) {
+                function_literal(found) => {
+                    if (not declared.is_mutable) literal_of.set($cast(id), parts.value)
+                },
+                else => {}
+            },
+            else => {}
+        }
+    }
+
+    for (place in 0..program.members.len()) {
+        member_of[program.members[place].declaration] = some($cast(place))
+    }
+
+    var captured_by = std.map(check.node_place, []declaration_id).empty()
+
+    for (found in program.captures) {
+        let key = check.node_place {file = found.file, node = found.literal}
+        var listed = captured_by.get(key) or {}
+
+        listed.push(found.declared)
+        captured_by.set(key, listed)
+    }
+
+    {
+        units,
+        program,
+        store,
+        owners,
+        firsts,
+        literal_of,
+        member_of,
+        captured_by,
+        file_level,
+        summaries = std.map(declaration_id, summary).empty(),
+        escaping = std.set(check.node_place).empty()
+    }
+}
+
+/** The function each node of a file is written in, and the first node of each function. */
+const owners_and_firsts = record {
+    owners: []?node_id,
+    firsts: []node_id
+}
+
+/**
+ * Finds the function or test each node of a tree is written in. Nodes are numbered
+ * as they are read, so a function's nodes are those just before its own whose text
+ * is inside its text: going back from the end, a function is open from its own node
+ * until a node outside its text.
+ */
+const owners_in = (found: tree.t): owners_and_firsts {
+    var owners: []?node_id = {}
+    var firsts: []node_id = {}
+
+    for (node in 0..found.nodes.len()) {
+        owners.push(none)
+        firsts.push($cast(node))
+    }
+
+    var open: []node_id = {}
+    var back = found.nodes.len()
+
+    while (back > 0) {
+        back = back - 1
+
+        let node: node_id = $cast(back)
+        let span = found.spans[node]
+
+        while (open.len() > 0) {
+            let around = found.spans[open[open.len() - 1]]
+
+            if (span.start >= around.start and span.end <= around.end) break
+
+            let _ = open.pop()
+        }
+
+        if (open.len() > 0) {
+            owners[node] = some(open[open.len() - 1])
+        }
+
+        for (function in open) {
+            firsts[function] = node
+        }
+
+        let is_function = match (found.nodes[node]) {
+            function_literal(parts) => true,
+            test_block(parts) => true,
+            else => false
+        }
+
+        if (is_function) open.push(node)
+    }
+
+    {owners, firsts}
+}
+
+/**
+ * Whether what a function keeps is worked out from its body, which it is unless its
+ * body is checked once for each use.
+ */
+const is_analysed (self: analyser) = (callee: declaration_id): bool {
+    let declared = self.program.declarations[callee]
+
+    if (declared.is_generic or declared.generic_of != none or declared.is_built_member) return false
+
+    self.literal_of.has(callee)
+}
+
+/** What a function keeps, as found so far: everything, for one whose body is not looked through. */
+const summary_of (self: analyser) = (callee: declaration_id): summary {
+    if (not self.is_analysed(callee)) {
+        return {given_back = 0, stored = 0xffffffffffffffff, self_given_back = false, self_stored = true}
+    }
+
+    self.summaries.get(callee) or nothing_kept
+}
+
+/** What a function keeps of its parameters, looked for through its body. */
+const summary_from (var self: analyser) = (callee: declaration_id, literal: node_id): summary {
+    let file = self.program.declarations[callee].file
+    let unit = self.units[file]
+    var found = nothing_kept
+
+    let parameters = match (unit.tree.nodes[literal]) {
+        function_literal(parts) => unit.tree.children(parts.parameters),
+        else => return found
+    }
+
+    for (place in 0..parameters.len()) {
+        let parameter = unit.references[parameters[place]] or continue
+        let held = self.program.declarations[parameter].declared_type
+        var looked = self.new_search(file, literal)
+
+        if (self.is_var_parameter(parameter)) {
+            if (not self.holds_array(held)) continue
+
+            looked.place_root = some(parameter)
+        } else {
+            if (not self.may_carry(held)) continue
+
+            looked.carriers.add(parameter)
+        }
+
+        self.follow(var looked)
+
+        if (place >= 64) {
+            if (looked.stored_at != none or looked.given_back_at != none) {
+                found.stored = 0xffffffffffffffff
+            }
+
+            continue
+        }
+
+        let bit: u64 = 1 << $cast(u64, place)
+
+        if (looked.stored_at != none) {
+            found.stored = found.stored | bit
+        }
+        if (looked.given_back_at != none) {
+            found.given_back = found.given_back | bit
+        }
+    }
+
+    // A method that changes what it is called on is given its caller's value, whose
+    // views are its caller's to keep or not. Another has a copy of its own.
+    if (some(place) = self.member_of[callee]) {
+        let member = self.program.members[place]
+
+        if (member.takes_self and member.changes_self and self.holds_array(member.owner)) {
+            var looked = self.new_search(file, literal)
+
+            looked.self_is_place = true
+            self.follow(var looked)
+
+            found.self_stored = looked.stored_at != none
+            found.self_given_back = looked.given_back_at != none
+        }
+    }
+
+    found
+}
+
+/** Whether a function written inside another outlives the function it is made in. */
+const literal_escapes (var self: analyser) = (place: check.node_place): bool {
+    let function = self.owners[place.file][place.node] or return false
+    var looked = self.new_search(place.file, function)
+
+    looked.literal = some(place.node)
+    self.follow(var looked)
+
+    looked.stored_at != none or looked.given_back_at != none
+}
+
+/** A search through a function that follows nothing yet. */
+const new_search (self: analyser) = (file: file_id, function: node_id): search {
+    {
+        file,
+        function,
+        first = self.firsts[file][function],
+        place_root = none,
+        self_is_place = false,
+        literal = none,
+        carriers = std.set(declaration_id).empty(),
+        places = std.set(declaration_id).empty(),
+        stored_at = none,
+        given_back_at = none
+    }
+}
+
+/**
+ * Looks through a function for where what is followed is kept. The names that carry
+ * it are found first, again until no more are found, as a loop may bind one after a
+ * use that reaches it.
+ */
+const follow (var self: analyser) = (var looked: search) {
+    var grown = true
+
+    while (grown) {
+        grown = false
+
+        for (node in looked.first..looked.function + 1) {
+            if (self.binds(var looked, node)) {
+                grown = true
+            }
+        }
+    }
+
+    for (node in looked.first..looked.function + 1) {
+        self.keeps_at(var looked, node)
+    }
+
+    let unit = self.units[looked.file]
+
+    match (unit.tree.nodes[looked.function]) {
+        function_literal(parts) => {
+            if (self.derives(looked, parts.body)) mark_given_back(var looked, looked.function)
+        },
+        else => {}
+    }
+}
+
+/** Notes where what is followed is put where it outlives its function, if it is the first such place. */
+const mark_stored = (var looked: search, node: node_id) {
+    if (looked.stored_at == none) {
+        looked.stored_at = some(node)
+    }
+}
+
+/** Notes where what is followed is given back, if it is the first such place. */
+const mark_given_back = (var looked: search, node: node_id) {
+    if (looked.given_back_at == none) {
+        looked.given_back_at = some(node)
+    }
+}
+
+/** Binds the names a node gives what is followed to, and gives whether any was new. */
+const binds (var self: analyser) = (var looked: search, node: node_id): bool {
+    let unit = self.units[looked.file]
+
+    match (unit.tree.nodes[node]) {
+        declaration(parts) => {
+            if (self.derives(looked, parts.value)) return self.carry_pattern(var looked, parts.pattern)
+        },
+        assignment(parts) => {
+            if (not self.derives(looked, parts.value)) return false
+
+            let root = self.plain_root(looked, parts.target) or return false
+
+            if (not self.may_carry(self.program.declarations[root].declared_type)) return false
+            if (looked.carriers.has(root)) return false
+
+            looked.carriers.add(root)
+
+            return true
+        },
+        condition(parts) => {
+            if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.value, pattern)
+        },
+        for_expression(parts) => {
+            if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
+        },
+        match_expression(parts) => {
+            var grown = false
+
+            for (arm in unit.tree.children(parts.arms)) {
+                match (unit.tree.nodes[arm]) {
+                    arm(found) => {
+                        if (some(pattern) = found.pattern) {
+                            if (self.bind_matched(var looked, parts.subject, pattern)) {
+                                grown = true
+                            }
+                        }
+                    },
+                    else => {}
+                }
+            }
+
+            return grown
+        },
+        else => {}
+    }
+
+    false
+}
+
+/** Binds the names of a pattern that a value is matched against, as what it is a part of says. */
+const bind_matched (var self: analyser) = (var looked: search, value: node_id, pattern: node_id): bool {
+    var grown = false
+
+    if (self.derives(looked, value)) {
+        grown = self.carry_pattern(var looked, pattern)
+    }
+
+    if (self.holds(looked, value)) {
+        for (bound in self.bound_by(looked.file, pattern)) {
+            if (not self.holds_array(self.program.declarations[bound].declared_type)) continue
+            if (looked.places.has(bound)) continue
+
+            looked.places.add(bound)
+            grown = true
+        }
+    }
+
+    grown
+}
+
+/** Makes every name a pattern binds that may hold a view or a function carry what is followed. */
+const carry_pattern (var self: analyser) = (var looked: search, pattern: node_id): bool {
+    var grown = false
+
+    for (bound in self.bound_by(looked.file, pattern)) {
+        if (not self.may_carry(self.program.declarations[bound].declared_type)) continue
+        if (looked.carriers.has(bound)) continue
+
+        looked.carriers.add(bound)
+        grown = true
+    }
+
+    grown
+}
+
+/** The declarations a pattern binds: its nodes are those just before it inside its text. */
+const bound_by (self: analyser) = (file: file_id, pattern: node_id): []declaration_id {
+    let unit = self.units[file]
+    let whole = unit.tree.spans[pattern]
+    var found: []declaration_id = {}
+    var node = pattern
+
+    while (true) {
+        match (unit.tree.nodes[node]) {
+            bind_pattern(parts) => {
+                if (some(declared) = unit.references[node]) found.push(declared)
+            },
+            else => {}
+        }
+
+        if (node == 0) break
+
+        let span = unit.tree.spans[node - 1]
+
+        if (span.start < whole.start or span.end > whole.end) break
+
+        node = node - 1
+    }
+
+    found
+}
+
+/** Notes where a node puts what is followed where it outlives its function, or gives it back. */
+const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
+    let unit = self.units[looked.file]
+
+    match (unit.tree.nodes[node]) {
+        return_expression(value) => {
+            let given = value or return
+
+            if (not self.derives(looked, given)) return
+
+            if (self.owners[looked.file][node] == some(looked.function)) {
+                mark_given_back(var looked, node)
+            } else {
+                mark_stored(var looked, node)
+            }
+        },
+        propagate(operand) => {
+            if (self.derives(looked, operand)) mark_given_back(var looked, node)
+        },
+        function_literal(parts) => {
+            if (node == looked.function) return
+
+            // What a function written here gives back is held by whatever calls it.
+            if (self.derives(looked, parts.body)) return mark_stored(var looked, node)
+
+            let place = check.node_place {file = looked.file, node}
+
+            if (not self.escaping.has(place)) return
+
+            for (captured in self.captured_by.get(place) or {}) {
+                let is_carried = looked.carriers.has(captured) or looked.places.has(captured)
+
+                if (is_carried) return mark_stored(var looked, node)
+            }
+        },
+        assignment(parts) => {
+            if (not self.derives(looked, parts.value)) return
+            if (self.plain_root(looked, parts.target) == none) mark_stored(var looked, node)
+        },
+        break_expression(parts) => {
+            if (some(given) = parts.value) {
+                if (self.derives(looked, given)) mark_stored(var looked, node)
+            }
+        },
+        data_literal(parts) => {
+            if (not self.is_heap(unit.node_types[node])) return
+
+            for (item in unit.tree.children(parts.items)) {
+                if (self.derives(looked, item)) return mark_stored(var looked, node)
+            }
+        },
+        call(parts) => self.call_keeps(var looked, node),
+        else => {}
+    }
+}
+
+/** Notes a call that puts what is followed where it outlives the function. */
+const call_keeps (var self: analyser) = (var looked: search, call: node_id) {
+    let unit = self.units[looked.file]
+    let given = self.arguments_of(looked.file, call)
+
+    match (self.callee_of(looked.file, call)) {
+        known(parts) => {
+            let kept = self.summary_of(parts.callee)
+
+            for (place in 0..given.len()) {
+                if (not self.passes(looked, given[place])) continue
+
+                let is_stored = place >= 64 or (kept.stored >> $cast(u64, place)) & 1 != 0
+
+                if (is_stored) return mark_stored(var looked, call)
+            }
+
+            if (some(receiver) = parts.receiver) {
+                if (kept.self_stored and self.passes(looked, receiver)) mark_stored(var looked, call)
+            }
+        },
+        through_value => {
+            for (one in given) {
+                if (self.passes(looked, one)) return mark_stored(var looked, call)
+            }
+        },
+        keeping => {
+            for (one in given) {
+                if (self.derives(looked, one)) return mark_stored(var looked, call)
+            }
+        },
+        else => {}
+    }
+}
+
+/**
+ * Whether an argument passes what is followed: a value that carries it, or a place
+ * in it given to be changed.
+ */
+const passes (self: analyser) = (looked: search, given: node_id): bool {
+    if (self.derives(looked, given)) return true
+
+    let unit = self.units[looked.file]
+
+    match (unit.tree.nodes[given]) {
+        argument(parts) => parts.mode != none and self.holds(looked, parts.value),
+        else => false
+    }
+}
+
+/** The arguments of a call, with a function written after it last. */
+const arguments_of (self: analyser) = (file: file_id, call: node_id): []node_id {
+    let unit = self.units[file]
+
+    let parts = match (unit.tree.nodes[call]) {
+        call(found) => found,
+        else => return {}
+    }
+
+    var given: []node_id = {}
+
+    for (one in unit.tree.children(parts.arguments)) {
+        given.push(one)
+    }
+
+    if (some(trailing) = parts.trailing) {
+        given.push(trailing)
+    }
+
+    given
+}
+
+/** What a call calls, as Lower tells the kinds of callee apart. */
+const callee_of (self: analyser) = (file: file_id, call: node_id): callee_kind {
+    let unit = self.units[file]
+
+    let callee = match (unit.tree.nodes[call]) {
+        call(parts) => parts.callee,
+        else => return callee_kind.through_value
+    }
+
+    match (unit.tree.nodes[callee]) {
+        prelude_name(literal) => {
+            if (unit.tree.prelude_text(literal) == "$ref") return callee_kind.keeping
+
+            callee_kind.passing
+        },
+        name(literal) => match (unit.references[callee]) {
+            some(found) => self.known_or_value(found, none),
+            none => callee_kind.passing
+        },
+        named_type(path) => match (unit.references[callee]) {
+            some(found) => self.known_or_value(found, none),
+            none => callee_kind.through_value
+        },
+        field(parts) => {
+            if (some(found) = unit.references[callee]) {
+                let takes_self = match (self.member_of[self.aliased(found)]) {
+                    some(place) => self.program.members[place].takes_self,
+                    none => false
+                }
+
+                let receiver = if (takes_self) some(parts.target) else none
+
+                return self.known_or_value(found, receiver)
+            }
+
+            let text = unit.tree.token_text(parts.name)
+
+            match (self.store.kind_of(unit.node_types[parts.target])) {
+                type_kind.host_module or type_kind.raw_module => callee_kind.outside,
+                pointer(held) => callee_kind.outside,
+                integer(shape) => callee_kind.outside,
+                record_of(place) => callee_kind.through_value,
+                dynamic_array(element) => {
+                    if (text == "push" or text == "insert") return callee_kind.keeping
+
+                    callee_kind.passing
+                },
+                else => callee_kind.passing
+            }
+        },
+        else => callee_kind.through_value
+    }
+}
+
+/** A call of a declaration: of a function whose body is known, or through a value. */
+const known_or_value (self: analyser) = (found: declaration_id, receiver: ?node_id): callee_kind {
+    let callee = self.aliased(found)
+    let declared = self.program.declarations[callee]
+
+    let is_function = self.literal_of.has(callee) or (declared.is_file_level and not declared.is_mutable)
+
+    if (not is_function) return callee_kind.through_value
+
+    callee_kind.known({callee, receiver})
+}
+
+/** The declaration a name taken out of an imported file stands for, or the name's own. */
+const aliased (self: analyser) = (id: declaration_id): declaration_id {
+    let declared = self.program.declarations[id]
+    let whole = declared.whole or return id
+
+    let home = match (self.store.kind_of(self.program.declarations[whole].declared_type)) {
+        module(place) => place,
+        else => return id
+    }
+
+    let found = self.file_level.get(check.node_place {file = home, node = declared.part}) or return id
+
+    if (self.member_of[found] != none) return id
+
+    found
+}
+
+/**
+ * Whether a value carries what is followed: a view cut from its storage or of a name
+ * bound to a part of it, a name that carries it, the function followed or one that
+ * captures a name that carries it, or something made of one of those.
+ */
+const derives (self: analyser) = (looked: search, value: node_id): bool {
+    let unit = self.units[looked.file]
+    let wanted = unit.node_types[value]
+
+    if (not self.may_carry(wanted)) return false
+
+    let is_made_view = self.is_view(wanted) and not self.is_view(unit.found_types[value])
+
+    match (unit.tree.nodes[value]) {
+        name(literal) => {
+            if (some(found) = unit.references[value]) {
+                if (looked.carriers.has(found)) return true
+            }
+
+            is_made_view and self.holds(looked, value)
+        },
+        tree.node.self_value => is_made_view and self.holds(looked, value),
+        field(parts) => (is_made_view and self.holds(looked, value)) or self.derives(looked, parts.target),
+        index(parts) => match (unit.tree.nodes[parts.index]) {
+            range_expression(found) => self.holds(looked, parts.target) or self.derives(looked, parts.target),
+            else => (is_made_view and self.holds(looked, value)) or self.derives(looked, parts.target)
+        },
+        function_literal(parts) => {
+            if (looked.literal == some(value)) return true
+
+            let place = check.node_place {file = looked.file, node = value}
+
+            for (captured in self.captured_by.get(place) or {}) {
+                if (looked.carriers.has(captured)) return true
+            }
+
+            false
+        },
+        argument(parts) => self.derives(looked, parts.value),
+        item(parts) => self.derives(looked, parts.value),
+        block(run) => {
+            let all = unit.tree.children(run)
+
+            all.len() > 0 and self.derives(looked, all[all.len() - 1])
+        },
+        if_expression(parts) => {
+            if (self.derives(looked, parts.then)) return true
+
+            match (parts.otherwise) {
+                some(other) => self.derives(looked, other),
+                none => false
+            }
+        },
+        match_expression(parts) => {
+            for (arm in unit.tree.children(parts.arms)) {
+                if (self.derives(looked, arm)) return true
+            }
+
+            false
+        },
+        arm(parts) => self.derives(looked, parts.body),
+        catch_expression(parts) => self.derives(looked, parts.operand) or self.derives(looked, parts.body),
+        propagate(operand) => self.derives(looked, operand),
+        unwrap(operand) => self.derives(looked, operand),
+        binary(parts) => self.derives(looked, parts.left) or self.derives(looked, parts.right),
+        data_literal(parts) => {
+            if (self.is_heap(wanted)) return false
+
+            for (item in unit.tree.children(parts.items)) {
+                if (self.derives(looked, item)) return true
+            }
+
+            false
+        },
+        call(parts) => self.call_gives(looked, value),
+        else => false
+    }
+}
+
+/** Whether what a call gives may carry what is followed, given in one of its arguments. */
+const call_gives (self: analyser) = (looked: search, call: node_id): bool {
+    let given = self.arguments_of(looked.file, call)
+
+    match (self.callee_of(looked.file, call)) {
+        known(parts) => {
+            let kept = self.summary_of(parts.callee)
+
+            for (place in 0..given.len()) {
+                if (not self.passes(looked, given[place])) continue
+
+                if (place >= 64 or (kept.given_back >> $cast(u64, place)) & 1 != 0) return true
+            }
+
+            match (parts.receiver) {
+                some(receiver) => kept.self_given_back and self.passes(looked, receiver),
+                none => false
+            }
+        },
+        callee_kind.outside => false,
+        else => {
+            for (one in given) {
+                if (self.passes(looked, one)) return true
+            }
+
+            let unit = self.units[looked.file]
+
+            match (unit.tree.nodes[call]) {
+                call(parts) => self.derives(looked, parts.callee),
+                else => false
+            }
+        }
+    }
+}
+
+/**
+ * Whether a place is in the storage that is followed: its local or parameter, a
+ * name bound to a part of it, or a field of it or an item of it as a fixed array.
+ */
+const holds (self: analyser) = (looked: search, value: node_id): bool {
+    let unit = self.units[looked.file]
+
+    match (unit.tree.nodes[value]) {
+        name(literal) => match (unit.references[value]) {
+            some(found) => looked.place_root == some(found) or looked.places.has(found),
+            none => false
+        },
+        tree.node.self_value => looked.self_is_place,
+        field(parts) => {
+            match (self.store.kind_of(unit.node_types[parts.target])) {
+                pointer(held) or reference(held) => false,
+                else => self.holds(looked, parts.target)
+            }
+        },
+        index(parts) => {
+            match (unit.tree.nodes[parts.index]) {
+                range_expression(found) => false,
+                else => match (self.store.kind_of(unit.node_types[parts.target])) {
+                    fixed_array(shape) => self.holds(looked, parts.target),
+                    else => false
+                }
+            }
+        },
+        argument(parts) => self.holds(looked, parts.value),
+        else => false
+    }
+}
+
+/**
+ * The local of the searched function that an assignment changes, when it is one of
+ * its own values or a field or an item of one: what is assigned stays in its frame.
+ */
+const plain_root (self: analyser) = (looked: search, target: node_id): ?declaration_id {
+    let unit = self.units[looked.file]
+
+    match (unit.tree.nodes[target]) {
+        name(literal) => {
+            let found = unit.references[target] or return none
+            let declared = self.program.declarations[found]
+
+            if (declared.is_file_level or declared.file != looked.file) return none
+            if (declared.node < looked.first or declared.node > looked.function) return none
+
+            // Only a name declared with `let` or `var` holds its own value: a `var`
+            // parameter or a name bound to an item holds the caller's.
+            match (unit.tree.nodes[declared.node]) {
+                declaration(parts) => some(found),
+                else => none
+            }
+        },
+        field(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
+            record_of(place) => self.plain_root(looked, parts.target),
+            else => none
+        },
+        index(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
+            fixed_array(shape) => self.plain_root(looked, parts.target),
+            else => none
+        },
+        else => none
+    }
+}
+
+/**
+ * Whether a value of a type may hold a view or a function, which may lead into a
+ * frame. A string's bytes, a strand of them and a pointer of `raw` never do.
+ */
+const may_carry (self: analyser) = (held: type_id): bool {
+    self.store.has_part(held, (found: types.kind): types.search_step {
+        match (found) {
+            view(element) => types.search_step.matches,
+            function(parts) => types.search_step.matches,
+            variable(place) => types.search_step.matches,
+            type_kind.anything => types.search_step.pass_over,
+            else => types.search_step.look_inside
+        }
+    })
+}
+
+/** Whether a value of a type holds a fixed array among its own bytes, which a view may be cut from. */
+const holds_array (self: analyser) = (held: type_id): bool {
+    self.store.has_part(held, (found: types.kind): types.search_step {
+        match (found) {
+            fixed_array(parts) => types.search_step.matches,
+            dynamic_array(element) or view(element) => types.search_step.pass_over,
+            function(parts) => types.search_step.pass_over,
+            else => types.search_step.look_inside
+        }
+    })
+}
+
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** Whether a type is a view. */
+const is_view (self: analyser) = (held: type_id): bool {
+    match (self.store.kind_of(held)) {
+        view(element) => true,
+        else => false
+    }
+}
+
+/** Whether a literal of a type is made in a heap block: an array that grows. */
+const is_heap (self: analyser) = (held: type_id): bool {
+    match (self.store.kind_of(held)) {
+        dynamic_array(element) => true,
+        else => false
+    }
+}
+
+/** Whether a declaration is a `var` parameter, which is its caller's variable. */
+const is_var_parameter (self: analyser) = (declared: declaration_id): bool {
+    self.has_qualifier(declared, "var") and self.is_parameter(declared)
+}
+
+/** Whether a declaration is a parameter. */
+const is_parameter (self: analyser) = (declared: declaration_id): bool {
+    let found = self.program.declarations[declared]
+    let unit = self.units[found.file]
+
+    match (unit.tree.nodes[found.node]) {
+        parameter(parts) => true,
+        else => false
+    }
+}
+
+/**
+ * Whether a name is bound with a `var` to a part of a value matched against a
+ * pattern, outside a declaration: it is the item itself, which another holds.
+ */
+const is_bound_item (self: analyser) = (declared: declaration_id): bool {
+    let found = self.program.declarations[declared]
+    let unit = self.units[found.file]
+
+    match (unit.tree.nodes[found.node]) {
+        declaration(parts) => false,
+        parameter(parts) => false,
+        else => self.has_qualifier(declared, "var")
+    }
+}
+
+/** Whether a declaration is `local`. */
+const is_local (self: analyser) = (declared: declaration_id): bool {
+    let found = self.program.declarations[declared]
+    let unit = self.units[found.file]
+
+    match (unit.tree.nodes[found.node]) {
+        declaration(parts) => parts.is_local or self.has_qualifier(declared, "local"),
+        else => self.has_qualifier(declared, "local")
+    }
+}
+
+/** Whether a word such as `var` or `local` is written before a parameter's or a pattern's name. */
+const has_qualifier (self: analyser) = (declared: declaration_id, word: string): bool {
+    let found = self.program.declarations[declared]
+    let unit = self.units[found.file]
+
+    let written: qualified_name = match (unit.tree.nodes[found.node]) {
+        parameter(parts) => {name = parts.name, count = parts.qualifiers},
+        else => match (unit.tree.nodes[found.name_node]) {
+            bind_pattern(parts) => {name = parts.name, count = parts.qualifiers},
+            else => return false
+        }
+    }
+
+    for (back in 1..written.count + 1) {
+        if (unit.tree.token_text(written.name - back) == word) return true
+    }
+
+    false
+}
+
+/** A name and how many words such as `var` are written before it. */
+const qualified_name = record {
+    name: tree.token_id,
+    count: u32
+}
+
+/** Reports a local of a type that holds its items elsewhere, which no frame can hold. */
+const check_local_types (var self: analyser) = () {
+    for (id in 0..self.program.declarations.len()) {
+        let declared: declaration_id = $cast(id)
+
+        if (not self.is_local(declared)) continue
+
+        let held = self.program.declarations[id].declared_type
+
+        let is_handle = match (self.store.kind_of(held)) {
+            dynamic_array(element) or view(element) => true,
+            type_kind.text or type_kind.text_view => true,
+            reference(inner) => true,
+            else => false
+        }
+
+        if (not is_handle) continue
+
+        let name = self.name_of(declared)
+        let printed = self.store.print(held)
+
+        self.report(
+            self.program.declarations[id].file,
+            self.program.declarations[id].name_node,
+            "{name} cannot be local: a {printed} holds its items elsewhere",
+            "use a fixed array, which holds its items itself"
+        )
+    }
+}
+
+/**
+ * Finds the locals and parameters whose storage a view outlives, which Lower keeps in
+ * a cell, and reports those declared `local`. A `var` parameter's storage is its
+ * caller's, which the caller's own search finds.
+ */
+const find_cells (var self: analyser) = (var in_cell: []bool, var self_in_cell: std.set(check.node_place)) {
+    for (id in 0..self.program.declarations.len()) {
+        let declared: declaration_id = $cast(id)
+        let found = self.program.declarations[id]
+
+        if (found.is_file_level) continue
+        if (not self.holds_array(found.declared_type)) continue
+        if (self.is_var_parameter(declared) or self.is_bound_item(declared)) continue
+
+        let function = self.owners[found.file][found.node] or continue
+        var looked = self.new_search(found.file, function)
+
+        looked.place_root = some(declared)
+        self.follow(var looked)
+
+        let kept_at = match (looked.stored_at) {
+            some(found) => found,
+            none => looked.given_back_at or continue
+        }
+
+        if (self.is_local(declared)) {
+            let name = self.name_of(declared)
+
+            self.report(
+                found.file,
+                kept_at,
+                "{name} is local, so a view of it cannot outlive this function",
+                "without local, it is kept on the heap for as long as the view needs it"
+            )
+        } else {
+            in_cell[id] = true
+        }
+    }
+
+    for (pair in self.literal_of.entries()) {
+        let place = self.member_of[pair.key] or continue
+        let member = self.program.members[place]
+
+        if (not member.takes_self or member.changes_self) continue
+        if (not self.holds_array(member.owner)) continue
+
+        let file = self.program.declarations[pair.key].file
+        var looked = self.new_search(file, pair.value)
+
+        looked.self_is_place = true
+        self.follow(var looked)
+
+        if (looked.stored_at != none or looked.given_back_at != none) {
+            self_in_cell.add(check.node_place {file, node = pair.value})
+        }
+    }
+}
+
+/** Reports what a function that outlives its frame captures and may not: a local, or a caller's variable. */
+const check_captures (var self: analyser) = () {
+    var reported = std.set(declaration_id).empty()
+
+    for (captured in self.program.captures) {
+        let place = check.node_place {file = captured.file, node = captured.literal}
+
+        if (not self.escaping.has(place)) continue
+        if (reported.has(captured.declared)) continue
+
+        let name = self.name_of(captured.declared)
+
+        let message = if (self.is_local(captured.declared)) {
+            "{name} is local, so a function that outlives this one cannot capture it"
+        } else if (self.is_var_parameter(captured.declared)) {
+            "{name} is a var parameter, so a function that outlives this one cannot capture it"
+        } else if (self.is_bound_item(captured.declared)) {
+            "{name} is the item itself, so a function that outlives this one cannot capture it"
+        } else {
+            continue
+        }
+
+        let help = if (self.is_local(captured.declared)) {
+            "without local, it is kept on the heap for as long as the function needs it"
+        } else {
+            "capture a copy of it: let kept = {name}"
+        }
+
+        reported.add(captured.declared)
+        self.report(captured.file, self.first_use(place, captured.declared), message, help)
+    }
+}
+
+/** The first name inside a function written inside another that refers to a declaration, or the function. */
+const first_use (self: analyser) = (place: check.node_place, declared: declaration_id): node_id {
+    let unit = self.units[place.file]
+
+    for (node in self.firsts[place.file][place.node]..place.node) {
+        match (unit.tree.nodes[node]) {
+            name(literal) => {
+                if (unit.references[node] == some(declared)) return node
+            },
+            else => {}
+        }
+    }
+
+    place.node
+}
+
+/** The name a declaration was written with. */
+const name_of (self: analyser) = (declared: declaration_id): string {
+    self.store.tables.names.text(self.program.declarations[declared].name)
+}
+
+/** Adds an error about a node of a file to the file's errors. */
+const report (var self: analyser) = (file: file_id, node: node_id, message: string, help: string) {
+    var unit = self.units[file]
+    let span = unit.tree.spans[node]
+    var made = error.t.new(message, $cast(span.start), $cast(span.end))
+
+    made.help = some(help)
+    unit.errors.push(made)
+}
+
+/**
+ * What was found in one file: each value kept in a cell, by its name, then each
+ * function written inside another that captures something, by the line it starts
+ * on, and whether it outlives its frame.
+ */
+private found_in = (source: string): string {
+    let checked = check.file(parse.file(source))
+
+    let found = match (checked.program.escapes) {
+        some(known) => known,
+        none => return "nothing was looked for\n"
+    }
+
+    var listed = ""
+
+    for (id in 0..found.in_cell.len()) {
+        if (found.in_cell[id]) {
+            let name = checked.types.tables.names.text(checked.program.declarations[id].name)
+
+            listed = listed + name + ": in a cell\n"
+        }
+    }
+
+    var seen = std.set(node_id).empty()
+
+    for (captured in checked.program.captures) {
+        if (seen.has(captured.literal)) continue
+
+        seen.add(captured.literal)
+    }
+
+    for (node in 0..checked.unit.tree.nodes.len()) {
+        if (not seen.has($cast(node))) continue
+
+        let line = checked.unit.lines.line_of($cast(checked.unit.tree.spans[node].start)) + 1
+        let place = check.node_place {file = checked.file, node = $cast(node)}
+        let fate = if (found.escaping.has(place)) "escapes" else "stays"
+
+        listed = listed + "line {line}: {fate}\n"
+    }
+
+    listed
+}
+
+/** The messages of the errors found in a file, one to a line. */
+private messages = (source: string): string {
+    var listed = ""
+
+    for (found in check.file(parse.file(source)).unit.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    listed
+}
+
+test "a view of a fixed array that is given back or kept puts the array in a cell, and one only read does not" {
+    let source =
+        |"
+        | const sum = (values: [&]int): int \{
+        |     var total = 0
+        |
+        |     for (value in values) \{
+        |         total = total + value
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const given_back = (): [&]int \{
+        |     var given: [4]int = $fill(1)
+        |
+        |     given[0..2]
+        | \}
+        |
+        | const kept = (var into: [][&]int) \{
+        |     let held: [4]int = $fill(2)
+        |     let part = held[1..3]
+        |
+        |     into.push(part)
+        | \}
+        |
+        | const read = (): int \{
+        |     let looked: [4]int = $fill(3)
+        |     let part = looked[0..2]
+        |
+        |     sum(part) + sum(looked)
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "given: in a cell\nheld: in a cell\n")?
+}
+
+test "a view that a function gives back is kept, or not, by its caller" {
+    let source =
+        |"
+        | const front = (values: [&]int): [&]int \{
+        |     values[0..1]
+        | \}
+        |
+        | const used_here = (): int \{
+        |     let read: [4]int = $fill(1)
+        |     let part = front(read)
+        |
+        |     part[0]
+        | \}
+        |
+        | const passed_on = (): [&]int \{
+        |     let given: [4]int = $fill(1)
+        |
+        |     front(given)
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "given: in a cell\n")?
+}
+
+test "a parameter whose view is given back is copied into a cell, and a var parameter's is its caller's to keep" {
+    let source =
+        |"
+        | const own = (copied: [4]int): [&]int \{
+        |     copied[0..2]
+        | \}
+        |
+        | const theirs = (var changed: [4]int): [&]int \{
+        |     changed[0..2]
+        | \}
+        |
+        | const used_here = (): int \{
+        |     var read: [4]int = $fill(1)
+        |     let part = theirs(var read)
+        |
+        |     part[0]
+        | \}
+        |
+        | const passed_on = (): [&]int \{
+        |     var given: [4]int = $fill(1)
+        |
+        |     theirs(var given)
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "copied: in a cell\ngiven: in a cell\n")?
+}
+
+test "a function written inside another stays in its frame when it is only called, or passed to be called" {
+    let source =
+        |"
+        | const each = (values: [&]int, visit: (int) -> void) \{
+        |     for (value in values) \{
+        |         visit(value)
+        |     \}
+        | \}
+        |
+        | const keep = (var into: [](() -> int), made: () -> int) \{
+        |     into.push(made)
+        | \}
+        |
+        | const total = (values: [&]int): int \{
+        |     var sum = 0
+        |
+        |     each(values, (value: int) \{ sum = sum + value \})
+        |
+        |     let add = (value: int) \{ sum = sum + value \}
+        |
+        |     add(1)
+        |     sum
+        | \}
+        |
+        | const counter = (): () -> int \{
+        |     var count = 0
+        |
+        |     () \{
+        |         count = count + 1
+        |         count
+        |     \}
+        | \}
+        |
+        | const stored = (var into: [](() -> int)) \{
+        |     let base = 2
+        |
+        |     keep(var into, () \{ base \})
+        | \}
+        |"
+
+    std.check.equal(
+        found_in(source),
+        "line 14: stays\nline 16: stays\nline 25: escapes\nline 34: escapes\n"
+    )?
+}
+
+test "a function that captures a view of an array takes the view where it goes" {
+    let source =
+        |"
+        | const later = (): () -> int \{
+        |     let held: [4]int = $fill(1)
+        |     let part = held[0..2]
+        |
+        |     () \{ part[0] \}
+        | \}
+        |
+        | const now = (): int \{
+        |     let held: [4]int = $fill(1)
+        |     let part = held[0..2]
+        |     let first = () \{ part[0] \}
+        |
+        |     first()
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "held: in a cell\nline 5: escapes\nline 11: stays\n")?
+}
+
+test "a function that passes what it is given on to itself does not keep it for that" {
+    let source =
+        |"
+        | const walk = (depth: int, visit: (int) -> void) \{
+        |     if (depth > 0) \{
+        |         visit(depth)
+        |         walk(depth - 1, visit)
+        |     \}
+        | \}
+        |
+        | const total = (): int \{
+        |     var sum = 0
+        |
+        |     walk(3, (depth: int) \{ sum = sum + depth \})
+        |     sum
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "line 11: stays\n")?
+}
+
+test "only a value that holds its own parts can be local" {
+    let source =
+        |"
+        | const point = record \{x: int, y: int\}
+        |
+        | const f = () \{
+        |     local let items: []int = \{1, 2\}
+        |     local let name = "ruka"
+        |     local let spot = point \{x = 1, y = 2\}
+        |     local let grid: [4]int = $fill(0)
+        |     local let count = 3
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "items cannot be local: a []int holds its items elsewhere\n" +
+            "name cannot be local: a string holds its items elsewhere\n"
+    )?
+}
+
+test "a local value whose view outlives its function is an error where the view goes" {
+    let source =
+        |"
+        | const given_back = (): [&]int \{
+        |     local var held: [4]int = $fill(1)
+        |
+        |     held[0..2]
+        | \}
+        |
+        | const read = (): int \{
+        |     local var held: [4]int = $fill(1)
+        |     let part = held[0..2]
+        |
+        |     part[0]
+        | \}
+        |
+        | const parameter = (local given: [4]int): [&]int \{
+        |     given[1..2]
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "held is local, so a view of it cannot outlive this function\n" +
+            "given is local, so a view of it cannot outlive this function\n"
+    )?
+}
+
+test "a function that outlives the one it is written in cannot capture a local or a var parameter" {
+    let source =
+        |"
+        | const counter = (): () -> int \{
+        |     local var count = 0
+        |
+        |     () \{
+        |         count = count + 1
+        |         count
+        |     \}
+        | \}
+        |
+        | const adder = (var total: int): (int) -> void \{
+        |     (value: int) \{ total = total + value \}
+        | \}
+        |
+        | const staying = (var total: int) \{
+        |     local var count = 0
+        |
+        |     let bump = () \{
+        |         count = count + 1
+        |         total = total + 1
+        |     \}
+        |
+        |     bump()
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "count is local, so a function that outlives this one cannot capture it\n" +
+            "total is a var parameter, so a function that outlives this one cannot capture it\n"
+    )?
+}

@@ -113,6 +113,8 @@ const lowerer = record {
     owners_box: std.map(type_id, bool),
     /** Whether a function written inside the declaration's own names it. */
     is_captured: []bool,
+    /** Whether the temporary of a declaration holds the address of a heap cell its value is in. */
+    celled: []bool,
     /** The variable of the program each declaration is, when it is a variable of a file. */
     variable_of: []?u32,
     variables: []linear.variable,
@@ -345,6 +347,7 @@ const catch_up (var self: lowerer) = (checked: [&]check.t) {
         self.member_of.push(none)
         self.by_address.push(false)
         self.is_captured.push(false)
+        self.celled.push(false)
     }
 
     for (place in self.members_seen..self.program.members.len()) {
@@ -739,6 +742,7 @@ const new_lowerer = (checked: [&]check.t): lowerer {
     var member_of: []?u32 = {}
     var by_address: []bool = {}
     var is_captured: []bool = {}
+    var celled: []bool = {}
     var variable_of: []?u32 = {}
 
     for (0..first.program.declarations.len()) {
@@ -748,6 +752,7 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         member_of.push(none)
         by_address.push(false)
         is_captured.push(false)
+        celled.push(false)
     }
 
     for (found in first.program.captures) {
@@ -765,6 +770,7 @@ const new_lowerer = (checked: [&]check.t): lowerer {
         by_address,
         owners_box = std.map(type_id, bool).empty(),
         is_captured,
+        celled,
         variable_of,
         variables = {},
         variable_owners = {},
@@ -1945,6 +1951,8 @@ const cell_of (var self: lowerer) = (value: operand, held_type: type_id): operan
  * copied to a cell of its own, which reads the same.
  */
 const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
+    if (not self.literal_escapes(id)) return self.frame_environment(id, carried)
+
     let slots = self.store.add(type_kind.pointer(types.uint_type))
 
     // Each slot is the address of a cell.
@@ -1961,11 +1969,15 @@ const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration
 
         var address = operand.held(holder)
 
-        if (not self.by_address[declared]) {
-            // A name that may change and has no cell would be copied as it is now.
+        // What is not in a cell is copied to one, as it is now: a name that may
+        // change and has no cell is one Escape reports.
+        if (not self.celled[declared]) {
             if (self.program.declarations[declared].is_mutable) return self.not_handled(id)
 
-            address = self.cell_of(address, self.program.declarations[declared].declared_type)
+            let held_type = self.program.declarations[declared].declared_type
+            let value = self.read_held(holder, held_type, self.by_address[declared])
+
+            address = self.cell_of(self.typed(value, held_type), held_type)
         }
 
         let index = operand.whole({magnitude = $cast(place), is_negative = false})
@@ -1975,6 +1987,49 @@ const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration
     }
 
     block
+}
+
+/**
+ * What a function written here that never outlives this one carries: a block of
+ * the addresses of the locals it names, in the frame, each where it is.
+ */
+const frame_environment (var self: lowerer) = (id: node_id, carried: [&]declaration_id): operand {
+    var addresses: []operand = {}
+
+    for (declared in carried) {
+        let holder = match (self.holder_of(declared)) {
+            some(found) => found,
+            none => return self.not_handled(id)
+        }
+
+        if (self.by_address[declared]) {
+            addresses.push(operand.held(holder))
+
+            continue
+        }
+
+        let pointer_type = self.store.add(type_kind.pointer(self.temporaries[holder]))
+        let address = self.new_temporary(pointer_type)
+
+        self.add(instruction.address_of({target = address, source = holder}))
+        addresses.push(operand.held(address))
+    }
+
+    let slots = self.store.add(type_kind.pointer(types.uint_type))
+    let held_type = self.store.add(type_kind.fixed_array({length = $cast(carried.len()), element = slots}))
+    let whole = self.new_temporary(held_type)
+    let block = self.new_temporary(slots)
+
+    self.add(instruction.address_of({target = block, source = whole}))
+
+    for (place in 0..addresses.len()) {
+        let index = operand.whole({magnitude = $cast(place), is_negative = false})
+        let slot = self.item_address(operand.held(block), index, types.uint_type)
+
+        self.add(instruction.store({address = slot, value = addresses[place]}))
+    }
+
+    operand.held(block)
 }
 
 /**
@@ -2148,6 +2203,7 @@ const lower_inner_function (var self: lowerer) = (
     }
 
     if (is_handled) {
+        self.cell_parameters(parameters, id)
         self.body = some(body)
 
         let value = self.lower(body)
@@ -2258,6 +2314,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     parameter_count = parameter_count + self.take_caller(written.value)
 
     if (is_handled) {
+        self.cell_parameters(parts.parameters, written.value)
         self.body = some(parts.body)
 
         var value = self.lower(parts.body)
@@ -2300,6 +2357,22 @@ const lower (var self: lowerer) = (id: node_id): operand {
     }
 
     if (not self.is_simple(wanted)) return self.not_handled(id)
+
+    // A fixed array reached through an address is seen where it is, and not in a copy.
+    match (self.store.kind_of(wanted)) {
+        view(element) => match (self.store.kind_of(self.unit.found_types[id])) {
+            fixed_array(shape) => {
+                if (self.is_at_address(id)) {
+                    let address = self.place_address(id, false)
+                    let length = operand.whole({magnitude = shape.length, is_negative = false})
+
+                    return self.call_runtime("pair", {address, length}, wanted)
+                }
+            },
+            else => {}
+        },
+        else => {}
+    }
 
     let value = self.lower_node(id)
 
@@ -2480,6 +2553,15 @@ const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: no
         none => return self.not_handled(id)
     }
 
+    match (self.store.kind_of(self.unit.node_types[target])) {
+        fixed_array(shape) => {
+            if (self.is_at_address(target)) {
+                return self.lower_index_at(id, target, index, shape.length, element)
+            }
+        },
+        else => {}
+    }
+
     let source = self.lower(target)
     let length = self.length_of(source)
 
@@ -2524,6 +2606,64 @@ const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: no
     let made = self.new_temporary(element)
 
     self.add(instruction.load({target = made, source = address}))
+
+    operand.held(made)
+}
+
+/**
+ * Lowers `target[index]` of a fixed array reached through an address: an item read
+ * there, or a part that is a view of the items there.
+ */
+const lower_index_at (var self: lowerer) = (
+    id: node_id,
+    target: node_id,
+    index: node_id,
+    count: u64,
+    element: type_id
+): operand {
+    let address = self.place_address(target, false)
+    let length = operand.whole({magnitude = count, is_negative = false})
+
+    match (self.unit.tree.nodes[index]) {
+        range_expression(parts) => {
+            let from = match (parts.from) {
+                some(written) => self.lower(written),
+                none => operand.whole({magnitude = 0, is_negative = false})
+            }
+
+            var to = match (parts.to) {
+                some(written) => self.lower(written),
+                none => length
+            }
+
+            if (parts.is_inclusive) {
+                let past = self.new_temporary(types.int_type)
+
+                self.add(instruction.binary({
+                    target = past,
+                    operation = binary_operation.add,
+                    mode = overflow.checked,
+                    left = to,
+                    right = operand.whole({magnitude = 1, is_negative = false})
+                }))
+
+                to = operand.held(past)
+            }
+
+            self.add(instruction.check_range({from, to, length}))
+
+            return self.call_runtime("slice", {address, from, to}, self.unit.found_types[id])
+        },
+        else => {}
+    }
+
+    let place = self.lower(index)
+
+    self.add(instruction.check_index({index = place, length}))
+
+    let made = self.new_temporary(element)
+
+    self.add(instruction.load({target = made, source = self.item_address(address, place, element)}))
 
     operand.held(made)
 }
@@ -3300,9 +3440,130 @@ const lower_named (var self: lowerer) = (id: node_id, found: declaration_id): op
         none => return self.lower_constant(id, self.aliased(found))
     }
 
+    // A name bound by a pattern is not put in a cell, so a view of it that outlives
+    // the function is not lowered rather than left to read a frame that is gone.
+    if (self.is_in_cell(found) and not self.celled[found]) return self.not_handled(id)
+
     if (not self.by_address[found]) return operand.held(holder)
 
     let target = self.new_temporary(self.program.declarations[found].declared_type)
+
+    self.add(instruction.load({target, source = operand.held(holder)}))
+
+    operand.held(target)
+}
+
+/**
+ * Whether a function that outlives its frame captures a declaration. Before the
+ * program is checked whole, as while compile-time code runs, any function may.
+ */
+const is_captured_away (self: lowerer) = (declared: declaration_id): bool {
+    match (self.program.escapes) {
+        some(found) => declared < found.captured_away.len() and found.captured_away[declared],
+        none => self.is_captured[declared]
+    }
+}
+
+/** Whether a declaration's value is kept in a heap cell, as a view of it outlives its function. */
+const is_in_cell (self: lowerer) = (declared: declaration_id): bool {
+    match (self.program.escapes) {
+        some(found) => declared < found.in_cell.len() and found.in_cell[declared],
+        none => false
+    }
+}
+
+/**
+ * Whether a function written here outlives the frame it is made in, as every one
+ * may before the program is checked whole.
+ */
+const literal_escapes (self: lowerer) = (literal: node_id): bool {
+    match (self.program.escapes) {
+        some(found) => found.escaping.has(check.node_place {file = self.file, node = literal}),
+        none => true
+    }
+}
+
+/**
+ * Whether a fixed array is reached through an address the function holds: a name
+ * held by its address, `self` in a method given it, or a field or an item of one.
+ * A view of it, or an item, is taken there, and not from a copy of it.
+ */
+const is_at_address (self: lowerer) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        name(literal) => self.is_held_by_address(id),
+        node.self_value => self.self_is_address,
+        field(parts) => {
+            let is_held = not self.is_pointer(parts.target) and not self.is_reference(parts.target)
+
+            is_held and self.is_at_address(parts.target)
+        },
+        index(parts) => {
+            let is_item = match (self.unit.tree.nodes[parts.index]) {
+                range_expression(found) => false,
+                else => true
+            }
+
+            let is_fixed = match (self.store.kind_of(self.unit.node_types[parts.target])) {
+                fixed_array(shape) => true,
+                else => false
+            }
+
+            is_item and is_fixed and self.is_at_address(parts.target)
+        },
+        else => false
+    }
+}
+
+/**
+ * Copies each parameter whose view outlives the function into a heap cell, and
+ * `self` when it is such a value, as the function starts.
+ */
+const cell_parameters (var self: lowerer) = (parameters: node_range, literal: node_id) {
+    for (parameter in self.unit.tree.children(parameters)) {
+        let found = self.unit.references[parameter] or continue
+
+        if (not self.is_in_cell(found)) continue
+
+        let holder = self.temporary_of[found] or continue
+        let held_type = self.program.declarations[found].declared_type
+        let value = self.read_held(holder, held_type, self.by_address[found])
+
+        match (self.cell_of(self.typed(value, held_type), held_type)) {
+            held(cell) => {
+                self.temporary_of[found] = some(cell)
+                self.by_address[found] = true
+                self.celled[found] = true
+            },
+            else => {}
+        }
+    }
+
+    let is_self_kept = match (self.program.escapes) {
+        some(known) => known.self_in_cell.has(check.node_place {file = self.file, node = literal}),
+        none => false
+    }
+
+    if (not is_self_kept) return
+
+    let holder = self.self_holder or return
+    let own = self.temporaries[holder]
+    let held_type = if (self.self_is_address) self.behind(own) else own
+    let value = self.read_held(holder, held_type, self.self_is_address)
+
+    match (self.cell_of(self.typed(value, held_type), held_type)) {
+        held(cell) => {
+            self.self_holder = some(cell)
+            self.self_is_address = true
+        },
+        else => {}
+    }
+}
+
+/** The value a temporary holds, or holds the address of. */
+const read_held (var self: lowerer) = (holder: temporary, held_type: type_id, is_address: bool): operand {
+    if (not is_address) return operand.held(holder)
+
+    let target = self.new_temporary(held_type)
 
     self.add(instruction.load({target, source = operand.held(holder)}))
 
@@ -6937,13 +7198,17 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
 
     let given = self.lower_kept(value)
 
-    // A variable that a function written here names is in a cell from the start,
-    // so that the two share it, and it is still there when this function has ended.
-    if (self.is_captured[declared] and self.program.declarations[declared].is_mutable) {
+    // A variable that a function outliving this one names is in a cell from the
+    // start, so that the two share it, and it is still there when this function has
+    // ended. So is a value a view of which outlives it.
+    let is_kept_away = self.is_captured_away(declared) and self.program.declarations[declared].is_mutable
+
+    if (is_kept_away or self.is_in_cell(declared)) {
         match (self.cell_of(self.typed(given, held_type), held_type)) {
             held(cell) => {
                 self.temporary_of[declared] = some(cell)
                 self.by_address[declared] = true
+                self.celled[declared] = true
             },
             else => {}
         }
@@ -8939,15 +9204,14 @@ test "a function written in place is a function of its own" {
             "\n" +
             "function g(t0: int): int\n" +
             "block0:\n" +
-            "    t1 = call runtime.allocate(8, 262)\n" +
-            "    t2 = call runtime.allocate(8, 0)\n" +
-            "    store t2, t0\n" +
-            "    t3 = item_address t1, 0\n" +
-            "    store t3, t2\n" +
-            "    t4 = function function4, with t1\n" +
-            "    t5 = copy t4\n" +
-            "    t6 = call_value t5(1)\n" +
-            "    return t6\n" +
+            "    t1 = address_of t0\n" +
+            "    t3 = address_of t2\n" +
+            "    t4 = item_address t3, 0\n" +
+            "    store t4, t1\n" +
+            "    t5 = function function4, with t3\n" +
+            "    t6 = copy t5\n" +
+            "    t7 = call_value t6(1)\n" +
+            "    return t7\n" +
             "\n" +
             "function function3(t0: int): int\n" +
             "block0:\n" +
@@ -9730,6 +9994,95 @@ test "a closure is given the addresses of what it captured, and a captured var h
             "    t8 = load t2\n" +
             "    return t8"
     )?
+}
+
+test "a function that stays in its frame is given the frame addresses of what it captured" {
+    let source =
+        |"
+        | const apply = (step: (int) -> void) \{
+        |     step(1)
+        | \}
+        |
+        | const f = (): int \{
+        |     var count = 0
+        |
+        |     apply((n: int) \{ count = count + n \})
+        |     count
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function apply(t0: (int) -> void): void\n" +
+            "block0:\n" +
+            "    call_value t0(1)\n" +
+            "    return\n" +
+            "\n" +
+            "function f(): int\n" +
+            "block0:\n" +
+            "    t0 = constant 0\n" +
+            "    t1 = address_of t0\n" +
+            "    t3 = address_of t2\n" +
+            "    t4 = item_address t3, 0\n" +
+            "    store t4, t1\n" +
+            "    t5 = function function2, with t3\n" +
+            "    call apply(t5)\n" +
+            "    return t0\n" +
+            "\n" +
+            "function function2(t0: int): void\n" +
+            "block0:\n" +
+            "    t1 = environment\n" +
+            "    t2 = item_address t1, 0\n" +
+            "    t3 = load t2\n" +
+            "    t4 = load t3\n" +
+            "    t5 = add checked t4, t0\n" +
+            "    store t3, t5\n" +
+            "    return"
+    )?
+}
+
+test "a fixed array whose view outlives its function is in a cell from the start" {
+    let source =
+        |"
+        | const first = (): [&]int \{
+        |     let held: [2]int = \{1, 2\}
+        |
+        |     held[0..1]
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function first(): [&]int\n" +
+            "block0:\n" +
+            "    t1 = item_address t0, 0\n" +
+            "    store t1, 1\n" +
+            "    t2 = item_address t0, 1\n" +
+            "    store t2, 2\n" +
+            "    t3 = call runtime.allocate(16, 0)\n" +
+            "    store t3, t0\n" +
+            "    check_range 0, 1, 2\n" +
+            "    t4 = call runtime.slice(t3, 0, 1)\n" +
+            "    return t4"
+    )?
+}
+
+test "a name bound by a pattern that a view outlives is not lowered, as it has no cell" {
+    let source =
+        |"
+        | const given_back = (rows: [2][2]int): [&]int \{
+        |     for (row in rows) \{
+        |         return row[0..1]
+        |     \}
+        |
+        |     rows[0][0..1]
+        | \}
+        |"
+
+    let found = lowered(source)
+    let ending = "\nerror: lowering does not handle this yet"
+
+    std.check.equal(found[found.len() - ending.len()..found.len()], ending)?
 }
 
 test "a function written after a call is passed last" {
