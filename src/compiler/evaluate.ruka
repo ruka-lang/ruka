@@ -20,6 +20,7 @@ const layout = $import("layout.ruka")
 const linear = $import("linear.ruka")
 const lower = $import("lower.ruka")
 const compile_time_files = $import("compile_time_files.ruka")
+const load = $import("load.ruka")
 const parse = $import("parse.ruka")
 const types = $import("types.ruka")
 
@@ -118,8 +119,13 @@ const machine = record {
     stopped: ?stop,
     /** The names of the runtime's functions, as `runtime.concatenate`, and the place of each. */
     runtime_functions: std.map(string, function_id),
-    /** The runtime's `panic`, which a run does itself, since it prints. */
-    panic_function: ?function_id
+    /** The runtime's `panic_text`, which a run does itself, since it prints. */
+    panic_function: ?function_id,
+    /**
+     * The runtime's `allocate`, which a run does itself, since it keeps what it
+     * knows of the heap in variables of its file, which a run cannot read.
+     */
+    allocate_function: ?function_id
 }
 
 /**
@@ -1141,7 +1147,8 @@ const new_machine = (
     limit: u64,
     runtime_functions: std.map(string, function_id)
 ): machine {
-    let panic_function = runtime_functions.get("runtime.panic")
+    let panic_function = runtime_functions.get("runtime.panic_text")
+    let allocate_function = runtime_functions.get("runtime.allocate")
 
     var memory: []u8 = {}
 
@@ -1159,7 +1166,8 @@ const new_machine = (
         calls = {},
         stopped = none,
         runtime_functions,
-        panic_function
+        panic_function,
+        allocate_function
     }
 }
 
@@ -1504,6 +1512,17 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
                 }
             }
 
+            if (some(callee) = self.allocate_function) {
+                if (parts.callee == callee and parts.arguments.len() == 2) {
+                    let size = self.word_of(running, parts.arguments[0])
+                    let block = self.allocate_block(size, self.word_of(running, parts.arguments[1]))
+
+                    self.give_word(running, parts.target, block)
+
+                    return exit.carry_on
+                }
+            }
+
             self.call(running, parts.callee, parts.arguments, place_of(running, parts.target))
         },
         jump(block) => return exit.go_to(block),
@@ -1840,6 +1859,15 @@ const runs_in_place (var self: machine) = (
         }
 
         self.write_word(place, 8, made)
+
+        return true
+    }
+
+    // A block of the run's own memory, as the runtime's `allocate` gives one.
+    if (name == "allocate" and arguments.len() == 2) {
+        let size = self.word_of(running, arguments[0])
+
+        self.write_word(place, 8, self.allocate_block(size, self.word_of(running, arguments[1])))
 
         return true
     }
@@ -2648,6 +2676,76 @@ private worked_out = (source: string): string {
     }
 
     printed
+}
+
+/** What `worked_out` gives for a file checked with a runtime of its own. */
+private worked_out_with = (source: string, runtime: string): string {
+    let files: []load.source_file = {
+        {path = "main.ruka", tree = parse.file(source)},
+        {path = "runtime:root.ruka", tree = parse.file(runtime)}
+    }
+
+    let checked = check.program(files)[0]
+    var printed = ""
+
+    for (found in checked.program.declarations) {
+        if (found.file != 0) continue
+
+        if (some(known) = found.value) {
+            let name = checked.types.tables.names.text(found.name)
+
+            printed = printed + "{name} = {print_value(checked.types, known)}\n"
+        }
+    }
+
+    for (problem in checked.unit.errors) {
+        printed = printed + "error: {problem.message}\n"
+    }
+
+    printed
+}
+
+test "the runtime's allocate and panic_text are done by the run itself" {
+    // A run cannot read `used`, which changes as the program runs, so the run must
+    // allocate without calling `allocate`, and must stop with the message given to
+    // `panic_text` without running it.
+    let runtime =
+        |"
+        | const raw = $import("raw")
+        |
+        | var used: uint = 0
+        |
+        | const allocate = (size: uint, shape: uint): raw.ptr(u8) \{
+        |     used = used + size
+        |
+        |     raw.from_address(used)
+        | \}
+        |
+        | const panic_text = (message: strand): never \{
+        |     $panic("the runtime's panic_text was run")
+        | \}
+        |
+        | const rune_count = (text: strand): int \{
+        |     if (text.len() == 0) panic_text("nothing to count")
+        |
+        |     let block = allocate(16, 0)
+        |
+        |     block.offset(3).value = 7
+        |
+        |     text.len() + $cast(int, block.offset(3).value)
+        | \}
+        |"
+
+    let source =
+        |"
+        | const word: strand = "abc"
+        | const nothing: strand = ""
+        |
+        | const counted = word.rune_count()
+        | const stopped = nothing.rune_count()
+        |"
+
+    std.check.equal(worked_out_with(source, runtime), "counted = 10\nerror: nothing to count\n")?
 }
 
 /** The help of each error of a file, one to a line. */

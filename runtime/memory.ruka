@@ -1,0 +1,512 @@
+/*!
+ * The heap: the blocks a program's values are kept in, and where they come from.
+ *
+ * The heap is regions of 256 KB taken from the system, each at an address that is
+ * a multiple of its size. A block of up to 32 KB, its header counted, is of one of
+ * the size classes, and a region holds blocks of one class, one after another, so
+ * the block an address inside it belongs to is found by a subtraction and a
+ * division: views, strands and `var` bindings point inside blocks. A larger block
+ * has a run of whole regions to itself. A table by region number says whether an
+ * address is in the heap and what its region holds. Each region has a bitmap of
+ * the blocks in use beside it, not in it, since the header has no bit left.
+ *
+ * Each class hands out blocks from a run of free blocks, by moving a cursor along
+ * it, so that a block is given out with an addition and a comparison. The blocks of
+ * a run are marked in use when the run is taken, and those after the cursor are
+ * left out when an address is looked up.
+ *
+ * Every block starts with a header word, just before the address a value holds,
+ * which holds the block's shape, as `shape_of` in the compiler's `layout.ruka`
+ * says it, and the mark that says it is shared.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const raw = $import("raw")
+
+const system_map: (?raw.ptr(u8), uint, i32, i32, i32, int) -> uint = raw.extern("mmap")
+const system_unmap: (uint, uint) -> i32 = raw.extern("munmap")
+const system_write_error: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+const system_end: (i32) -> never = raw.extern("exit")
+
+/** How many bytes a block's header takes. */
+const header_size: uint = 8
+
+/** How many bytes a region is, and how many bits an address is moved by to give its region's number. */
+const region_size: uint = 262144
+const region_shift: uint = 18
+
+/** The largest block, its header counted, that is of a size class and not a run of regions of its own. */
+const largest_small: uint = 32768
+
+/** How many size classes there are: seven to 64 bytes, then eight for each doubling up to 32 KB. */
+const class_count: uint = 79
+
+/** How many regions are taken from the system at once, as one run that later regions are cut from. */
+const regions_at_once: uint = 64
+
+/**
+ * How the table of regions is laid out: an address of up to 48 bits has a region
+ * number of 30 bits, whose upper 15 choose a part of the table and whose lower 15
+ * choose an entry in that part. A part is made when a region in it first is.
+ */
+const table_bits: uint = 15
+const table_entries: uint = 32768
+const number_bits: uint = 30
+
+/** The class of a region that holds one large block. */
+const large_class: uint = 255
+
+/** What the heap knows of a region, kept beside the heap and not in it. */
+const region = record {
+    /** The address of the region's first byte, and so of its first block's header. */
+    start: uint,
+    /** How many bytes a block is, its header counted; for a large block, the whole run. */
+    block_size: uint,
+    /** How many blocks the region holds; a large block is one. */
+    count: uint,
+    class: uint,
+    /** One bit for each block, set where the block is in use. */
+    in_use: raw.ptr(uint)
+}
+
+/** What a class hands blocks out from: a run of free blocks, of one region. */
+const class_state = record {
+    /** Where the next block of the run starts. */
+    cursor: uint,
+    /** Where the run ends. */
+    limit: uint,
+    /** How many bytes a block of the class is, its header counted. */
+    block_size: uint,
+    /** What is known of the run's region, as an address, or zero before the class has one. */
+    current: uint
+}
+
+/** How many bytes each part of the heap's tables takes. */
+const sizes_size: uint = 32768 + 8
+const states_size: uint = 79 * 32
+const parts_size: uint = 32768 * 8
+
+/**
+ * Where the heap's tables are, or zero before the first block is given out.
+ *
+ * First, for each size of block up to 32 KB, its header counted, the address of
+ * what its class hands blocks out from, at the place in the table that is the size:
+ * a block of `bytes` has the word at `tables + bytes`, found with one addition, as
+ * `allocate` is quicker for each step it does not take. Then what each class hands
+ * blocks out from. Then, for each upper half of a region number, the part of the
+ * table of regions, as an address, or zero.
+ *
+ * They are kept in memory taken from the system, and not in arrays that are
+ * variables of this file, since the compiler copies such an array whole to read
+ * one item of it.
+ */
+private var tables: uint = 0
+
+/** The run of regions that new regions are cut from: where the next one starts, and where it ends. */
+private var spare_start: uint = 0
+private var spare_end: uint = 0
+
+/** The room that what is known of the regions is kept in: where the next record goes, and where it ends. */
+private var side_start: uint = 0
+private var side_end: uint = 0
+
+/**
+ * Says the program is out of memory, and ends it. It cannot use the runtime's
+ * `panic_text`, which may allocate, and this file is not given it.
+ */
+private out_of_memory = (): never {
+    let message = "panic: the program is out of memory\n"
+    let _ = system_write_error(2, raw.bytes(message), $cast(message.len()))
+
+    system_end(101)
+}
+
+/**
+ * Takes `size` bytes from the system, at an address that is a multiple of
+ * `alignment`, a power of two: more is asked for, and what is before and after
+ * the aligned part is given back.
+ */
+private map_aligned = (size: uint, alignment: uint): uint {
+    let anonymous: i32 = const if ($target().os == linux) 32 else 4096
+    let read_and_write: i32 = 3
+    let private_to_this: i32 = 2
+    let asked = size + alignment
+    let found = system_map(none, asked, read_and_write, private_to_this | anonymous, -1, 0)
+
+    if (found == 18446744073709551615) out_of_memory()
+
+    let start = (found + alignment - 1) & (0 -% alignment)
+    let before = start - found
+    let after = asked - before - size
+
+    if (before > 0) {
+        let _ = system_unmap(found, before)
+    }
+
+    if (after > 0) {
+        let _ = system_unmap(start + size, after)
+    }
+
+    start
+}
+
+/** Room beside the heap for what is known of the regions, which is never given back. */
+private side_allocate = (size: uint): uint {
+    let rounded = (size + 7) & (0 -% 8)
+
+    if (side_end - side_start < rounded) {
+        let room = if (rounded > 1048576) rounded else 1048576
+
+        side_start = map_aligned(room, 4096)
+        side_end = side_start + room
+    }
+
+    let found = side_start
+
+    side_start = side_start + rounded
+
+    found
+}
+
+/** How many bytes a block of a class is, its header counted. */
+const class_size = (class: uint): uint {
+    if (class < 7) return 16 + class * 8
+
+    let band = (class - 7) / 8
+    let step = (class - 7) % 8
+    let base: uint = 64 << band
+
+    base + (base / 8) * (step + 1)
+}
+
+/**
+ * The smallest class whose blocks hold `bytes`, which is a multiple of eight,
+ * header counted, worked out; `allocate` looks it up in the table this fills.
+ */
+const class_of = (bytes: uint): uint {
+    if (bytes <= 64) return if (bytes <= 16) 0 else (bytes - 9) / 8
+
+    // The doubling the bytes are in, past 64, and the step of an eighth of it they are in.
+    var band: uint = 0
+
+    while ((128 << band) < bytes) {
+        band = band + 1
+    }
+
+    let base: uint = 64 << band
+    let step = base / 8
+
+    7 + band * 8 + (bytes - base + step - 1) / step - 1
+}
+
+/** The words that start at an address. */
+private words_at = (address: uint): raw.ptr(uint) {
+    raw.from_address(address)
+}
+
+/** The heap's tables, as `tables` says, which are made and filled when first wanted. */
+private tables_start = (): uint {
+    if (tables != 0) return tables
+
+    tables = map_aligned(sizes_size + states_size + parts_size, 4096)
+
+    let states: raw.ptr(class_state) = raw.from_address(tables + sizes_size)
+
+    for (class in 0..$cast(int, class_count)) {
+        states.offset(class).value.block_size = class_size($cast(class))
+    }
+
+    let sizes = words_at(tables)
+
+    for (multiple in 1..$cast(int, sizes_size / 8)) {
+        sizes.offset(multiple).value = states.offset($cast(class_of($cast(multiple * 8)))).address()
+    }
+
+    tables
+}
+
+/** What a class hands blocks out from. */
+private state_of = (class: uint): raw.ptr(class_state) {
+    raw.from_address(tables_start() + sizes_size + class * 32)
+}
+
+/** The parts of the table of regions. */
+private table_parts = (): raw.ptr(uint) {
+    words_at(tables_start() + sizes_size + states_size)
+}
+
+/** What is known of the region a region number names, as an address, or zero. */
+private region_at = (number: uint): uint {
+    if (number >> number_bits != 0 or tables == 0) return 0
+
+    let part = table_parts().offset($cast(int, number >> table_bits)).value
+
+    if (part == 0) return 0
+
+    words_at(part).offset($cast(int, number & (table_entries - 1))).value
+}
+
+/** Puts what is known of a region in the table, at the region number of each of its regions. */
+private enter = (known: uint, start: uint, size: uint) {
+    let parts = table_parts()
+    var number = start >> region_shift
+    let last = (start + size - 1) >> region_shift
+
+    while (number <= last) {
+        let part = parts.offset($cast(int, number >> table_bits))
+
+        if (part.value == 0) {
+            part.value = map_aligned(table_entries * 8, 4096)
+        }
+
+        words_at(part.value).offset($cast(int, number & (table_entries - 1))).value = known
+        number = number + 1
+    }
+}
+
+/**
+ * A record of what is known of a new region of `count` blocks, entered in the
+ * table, with every block marked in use.
+ */
+private new_region = (start: uint, size: uint, block_size: uint, count: uint, class: uint): raw.ptr(region) {
+    let words = (count + 63) / 64
+    let known = side_allocate(8 * 5 + words * 8)
+    let in_use = words_at(known + 8 * 5)
+    let made: raw.ptr(region) = raw.from_address(known)
+
+    made.value = {start, block_size, count, class, in_use}
+
+    for (word in 0..$cast(int, count / 64)) {
+        in_use.offset(word).value = 18446744073709551615
+    }
+
+    if (count % 64 != 0) {
+        in_use.offset($cast(int, count / 64)).value = (1 << (count % 64)) - 1
+    }
+
+    enter(known, start, size)
+
+    made
+}
+
+/**
+ * A block of a class whose run is used up, as the address of its header: a new
+ * region, cut from the spare run, which is taken from the system when it is used
+ * up, becomes the class's run. Its blocks hold the zeros the system gave.
+ */
+private take_block = (class: uint): uint {
+    if (spare_start == spare_end) {
+        spare_start = map_aligned(region_size * regions_at_once, region_size)
+        spare_end = spare_start + region_size * regions_at_once
+    }
+
+    let start = spare_start
+
+    spare_start = spare_start + region_size
+
+    let state = state_of(class)
+    let block_size = state.value.block_size
+    let count = region_size / block_size
+    let made = new_region(start, region_size, block_size, count, class)
+
+    state.value = {
+        cursor = start + block_size,
+        limit = start + count * block_size,
+        block_size,
+        current = made.address()
+    }
+
+    start
+}
+
+/** A large block, with a run of whole regions to itself, as the address of its header. */
+private take_large = (bytes: uint): uint {
+    let size = (bytes + region_size - 1) & (0 -% region_size)
+    let start = map_aligned(size, region_size)
+    let _ = new_region(start, size, size, 1, large_class)
+
+    start
+}
+
+/**
+ * A new block of `size` bytes, which the program keeps until it ends. Its header,
+ * just before the address given, holds `shape`, and what it holds starts as zeros.
+ *
+ * Most blocks are given out here, from their class's run, with nothing called;
+ * the rest are given out by `allocate_slowly`.
+ */
+const allocate = (size: uint, shape: uint): raw.ptr(u8) {
+    // The header's eight bytes, and seven more to round up to a whole word.
+    let bytes = (size + 15) & (0 -% 8)
+
+    if (bytes <= largest_small and tables != 0) {
+        let entry: raw.ptr(raw.ptr(class_state)) = raw.from_address(tables + bytes)
+        let state = entry.value
+        let header = state.value.cursor
+        let next = header + state.value.block_size
+
+        if (next <= state.value.limit) {
+            let words: raw.ptr(uint) = raw.from_address(header)
+
+            state.value.cursor = next
+            words.value = shape
+
+            return raw.from_address(header + header_size)
+        }
+    }
+
+    allocate_slowly(bytes, shape)
+}
+
+/**
+ * A new block of `bytes`, its header counted, for a class whose run is used up, a
+ * large block, or the first block of all, before the heap's tables are made.
+ */
+private allocate_slowly = (bytes: uint, shape: uint): raw.ptr(u8) {
+    let header = if (bytes > largest_small) take_large(bytes) else take_block(class_for(bytes))
+
+    words_at(header).value = shape
+
+    raw.from_address(header + header_size)
+}
+
+/** The class of a block of `bytes`, its header counted, from the table of sizes. */
+private class_for = (bytes: uint): uint {
+    let state = words_at(tables_start() + bytes).value
+
+    (state - tables - sizes_size) / 32
+}
+
+/**
+ * The block in use that an address points into, as the address of its header, or
+ * `none` when the address is not in a block in use: outside the heap, in a block
+ * that is free, or in the part of a class's run not given out yet.
+ */
+const block_of = (address: uint): ?uint {
+    let found = region_at(address >> region_shift)
+
+    if (found == 0) return none
+
+    let known: raw.ptr(region) = raw.from_address(found)
+    let start = known.value.start
+    let block_size = known.value.block_size
+    let index = (address - start) / block_size
+
+    if (index >= known.value.count) return none
+    if (known.value.in_use.offset($cast(int, index / 64)).value & (1 << (index % 64)) == 0) return none
+
+    let header = start + index * block_size
+
+    if (known.value.class != large_class) {
+        let state = state_of(known.value.class)
+
+        if (state.value.current == found and header >= state.value.cursor) return none
+    }
+
+    some(header)
+}
+
+/** Gives an error that says what was found where something else was wanted. */
+private expect = (found: uint, wanted: uint, what: strand): void!string {
+    if (found != wanted) return err("{what}: {found} where {wanted} was wanted")
+
+    ok(void)
+}
+
+/** Gives an error that says what is not so. */
+private expect_that = (holds: bool, what: strand): void!string {
+    if (not holds) return err(what.to_string())
+
+    ok(void)
+}
+
+test "every size has a class that holds it, which wastes at most an eighth of a block" {
+    expect(class_count, 79, "the classes")?
+    expect(class_size(0), 16, "the smallest class")?
+    expect(class_size(class_count - 1), largest_small, "the largest class")?
+
+    var bytes: uint = 16
+
+    while (bytes <= largest_small) {
+        let class = class_of(bytes)
+        let size = class_size(class)
+
+        expect_that(size >= bytes, "a class holds the bytes it is chosen for")?
+        expect_that((size - bytes) * 8 <= size, "a class wastes at most an eighth")?
+        expect_that(class == 0 or class_size(class - 1) < bytes, "the class is the smallest that holds them")?
+
+        bytes = bytes + 8
+    }
+}
+
+test "a block's header holds its shape, and what it holds starts as zeros" {
+    let block = allocate(40, 6)
+
+    expect(block.cast(raw.ptr(uint)).offset(-1).value, 6, "the header")?
+
+    for (place in 0..40) {
+        expect(block.offset(place).value, 0, "a byte of a new block")?
+    }
+}
+
+test "blocks of one class are one after another in a region" {
+    let first = allocate(24, 0)
+    let second = allocate(24, 0)
+
+    expect(second.address() - first.address(), 32, "the distance between blocks")?
+}
+
+test "a block is found from any address inside it, and nothing outside the heap is" {
+    let block = allocate(24, 0)
+    let header = block.address() - header_size
+
+    expect(block_of(block.address()) or 0, header, "the block from where its value starts")?
+    expect(block_of(block.address() + 23) or 0, header, "the block from its last byte")?
+    expect(block_of(header) or 0, header, "the block from its header")?
+
+    var on_stack: uint = 0
+
+    expect_that(block_of(raw.address_of(var on_stack).address()) == none, "the stack is not the heap")?
+    expect_that(block_of(0) == none, "zero is not in the heap")?
+}
+
+test "a block that is not in use is not found" {
+    let block = allocate(1000, 0)
+
+    // The blocks of a class after the last one given out are not in use yet.
+    let after = block.address() + class_size(class_of(1000 + header_size))
+
+    expect_that(block_of(after) == none, "a block not given out")?
+}
+
+test "a large block has whole regions, and is found from anywhere in it" {
+    let block = allocate(600000, 0)
+    let header = block.address() - header_size
+
+    expect(header % region_size, 0, "where a large block starts")?
+    expect(block_of(block.address() + 599999) or 0, header, "the block from its last byte")?
+    expect(block_of(block.address() + 300000) or 0, header, "the block from its second region")?
+    expect(block.offset(599999).value, 0, "the last byte of a new block")?
+}
+
+test "a class that fills a region goes on in another" {
+    var blocks: [20]uint = $fill(0)
+
+    for (place in 0..20) {
+        blocks[place] = allocate(30000, 0).address()
+    }
+
+    for (place in 0..20) {
+        expect(block_of(blocks[place] + 29999) or 0, blocks[place] - header_size, "a block of many")?
+    }
+}
+
+test "a block of the largest class is one of a region's blocks, not a large block" {
+    let size = largest_small - header_size
+    let first = allocate(size, 0)
+    let second = allocate(size, 0)
+
+    expect(second.address() - first.address(), largest_small, "the distance between blocks")?
+}

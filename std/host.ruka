@@ -46,6 +46,7 @@ const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
 const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
 const system_write_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 const system_close_handle: (i32) -> i32 = raw.extern("close")
+const system_real_path: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("realpath")
 /**
  * Starts a program: where to put its number, its path, two settings that are not
  * used, its arguments, and its environment. It gives 0, or the number of a failure.
@@ -593,6 +594,21 @@ const link = (target: string, path: string): void!string {
     ok(void)
 }
 
+/**
+ * The full path of the file or folder at `path`, with every link followed and
+ * every `.` and `..` taken out, so the same file has the same real path however
+ * it is reached.
+ */
+const real_path = (path: strand): string!string {
+    // The room is given, of Linux's `PATH_MAX`, since on x86-64 the `realpath` a
+    // program without symbol versions is given is glibc's first, which makes no room
+    // of its own.
+    var room: [4096]u8 = $fill(0)
+    let found = system_real_path(c_text(path), raw.items(room)) or return err(reason())
+
+    ok(text_from_c(found))
+}
+
 /** What a variable of the program's environment holds, or `none` when it is not set. */
 const variable = (name: string): ?string {
     let found = system_variable(c_text(name))?
@@ -658,6 +674,27 @@ test "a link stands for a file, and both are removed" {
     check.equal(remove(folder + "/kept.txt"), ok(void))?
     check.equal(remove(folder), ok(void))?
     check.equal(remove(folder), err("not_found"))?
+}
+
+test "a file's real path is the same however it is reached" {
+    let folder = "/tmp/ruka-host-test/real"
+    let made = make_folder(folder)
+    let cleared = remove(folder + "/link")
+    let written = write_text(folder + "/kept.txt", "kept")
+    let linked = link("kept.txt", folder + "/link")
+
+    let direct = real_path(folder + "/kept.txt") catch (why) {
+        return err(why)
+    }
+
+    check.equal(direct.len() > 0 and direct[0] == '/', true)?
+    check.equal(real_path(folder + "/link"), ok(direct))?
+    check.equal(real_path(folder + "/../real/./kept.txt"), ok(direct))?
+    check.equal(real_path(folder + "/missing.txt"), err("not_found"))?
+
+    let removed = remove(folder + "/link")
+    let gone = remove(folder + "/kept.txt")
+    let emptied = remove(folder)
 }
 
 test "a variable of the environment is read, and one that is not set is none" {

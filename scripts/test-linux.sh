@@ -4,12 +4,12 @@
 # builds and runs the tests in Docker: once with the oldest glibc a program must run
 # with, and once with a current one. Docker must be running.
 #
-# With no section every test is run, the compiler's own among them, and then the
-# tool builds itself in Docker, to the same bytes as the macOS tool built it.
-# Otherwise only the section is tested, one that `ruka test` takes, as in
-# `language/strings`.
+# With no path every test is run, as `scripts/test.sh` runs them, and then the tool
+# builds itself in Docker, to the same bytes as the macOS tool built it. Otherwise
+# only the tests under the folder or in the file the path names are run, as
+# `ruka test` takes one, as in `tests/language/strings.ruka`.
 #
-# Usage: scripts/test-linux.sh <target> [section[/file]]
+# Usage: scripts/test-linux.sh <target> [path]
 #
 # Author: Devon James Webb <clake.dw@gmail.com>
 # Created: 2026-12-11
@@ -17,7 +17,7 @@
 set -eu
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    echo "usage: scripts/test-linux.sh <target> [section[/file]]" >&2
+    echo "usage: scripts/test-linux.sh <target> [path]" >&2
     exit 2
 fi
 
@@ -45,7 +45,7 @@ for glibc in --oldest --current; do
     if [ $# -eq 2 ]; then
         scripts/linux.sh "$glibc" "$target" "$toolchain/bin/ruka" test "$2" || failed=1
     else
-        scripts/linux.sh "$glibc" "$target" "$toolchain/bin/ruka" test || failed=1
+        scripts/linux.sh "$glibc" "$target" scripts/test.sh "$toolchain/bin/ruka" || failed=1
     fi
 done
 
