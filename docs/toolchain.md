@@ -249,7 +249,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-3` as the seed, nothing the compiler has is held back, but one part of `std` is: `std.files.real_path`, which `ruka test` and the loader need, is not in `seed-3`'s `std`, so `src/main.ruka` declares `realpath` itself until a seed has it.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-3` as the seed, nothing the compiler has is held back, but one part of `std` is: `std.files.real_path`, which `ruka test` and the loader need, is not in `seed-3`'s `std`, so `src/main.ruka` declares `realpath` itself until a seed has it. And `seed-3`'s `std.map` stops the program on a key of an unsigned type at or above 2^63, which this `std` takes, so the tool's own maps keep their keys below it.
 
 **Not used until the compiler has them:**
 
@@ -706,7 +706,19 @@ mixed: 32 bytes, aligned to 8
 
 The block is so many items, one after another: an array's items are, and a cell or a record's block is one item. A word is noted where it may be a pointer: one that is a pointer under one tag of a variant and not under another is noted, as is a function's captures. The code of a function and the bytes of a string literal are in the program, not the heap, and the collector ignores what does not point into the heap. An item of more than 63 words, or with a pointer past its 56th, has a size of zero, which says any word may be a pointer. The collector never moves a block, so such a word that is not a pointer can only keep a block alive.
 
-A shape is a number known when the program is built, so making a block reads nothing to find it. The blocks of a value worked out while the program is built are in the program's data, and their headers have the mark set, since nothing writes there. A block is a whole word after the header, not 16 bytes: nothing the emitters handle needs more, and `i128` and `u128` are not emitted yet. How the collector finds pointers on the stack is decided when the collector is built.
+A shape is a number known when the program is built, so making a block reads nothing to find it. The blocks of a value worked out while the program is built are in the program's data, and their headers have the mark set, since nothing writes there. A block is a whole word after the header, not 16 bytes: nothing the emitters handle needs more, and `i128` and `u128` are not emitted yet. The collector finds pointers on the stack by the stack maps Emit writes, below.
+
+**Each call has a stack map,** when the program's runtime has `allocate`: which words of the frame may hold a pointer while the call is under way. A value is in it when it is written before the call and read after it, or when its address is taken and it has been written; for a call to the runtime and for a panic the call's own operands are in it too, since Emit may read them after a call it makes inside. Only the words of a value's type that may be pointers are, as `layout.note_pointers` says. `roots.ruka` works this out once for each function, over the temporaries whose type may point. A call to a function of the system's C library has no map. A map's words are said as how many words below where the frame starts each is, nearest first, since the frame pointer points there on both processors.
+
+The maps are a table after the code, `_runtime:stack_maps`, on a multiple of 8 and made up to one, with every place said from the table so that nothing is moved when the program is loaded. A call is found by the place it returns to. Every number below the header is a LEB128 varint unless said otherwise:
+
+| part | what it holds |
+|---|---|
+| header | four `u32`: how many calls, how many words of the variables, how many groups, and where the maps start, from the table |
+| groups | two `u32` for each 32 calls, in the order of their places: how far before the table the group's first place is, and where its entries start |
+| variables | a `u32` for each word of the program's variables that may be a pointer, counted from the first |
+| entries | for each call, how far its place is past the one before it, 0 for a group's first, and where its map starts, from where the maps start |
+| maps | each map once: a head of twice how many words it has, followed by each word as how far past the one before it it is; or a head of twice the bytes plus one, the nearest word, and a bit for each word from it. Whichever is shorter is written |
 
 ### Calls
 

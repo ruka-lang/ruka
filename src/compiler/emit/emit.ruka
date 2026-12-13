@@ -39,6 +39,7 @@ const linear = $import("../linear.ruka")
 const names = $import("../names.ruka")
 const lower = $import("../lower.ruka")
 const parse = $import("../parse.ruka")
+const roots = $import("roots.ruka")
 const steps = $import("steps.ruka")
 const targets = $import("../target.ruka")
 const types = $import("../types.ruka")
@@ -71,7 +72,20 @@ const t = record {
     errors: []failure,
     /** The values worked out while the program was built, one after another, as `constant` in an image. */
     constant: []u8 = {},
-    constant_pointers: []u64 = {}
+    constant_pointers: []u64 = {},
+    /**
+     * Whether the program has a collector, which it has when its runtime has
+     * `allocate`. Only then do its calls have maps.
+     */
+    has_collector: bool = false,
+    /**
+     * The maps of the program's calls, each once, at the number a `returned` line
+     * names: the words of a frame the collector scans while the call has not come
+     * back, each as how many words below where the frame starts it is.
+     */
+    maps: [][]u32 = {},
+    /** The words of the program's variables that may be pointers, counted from the first. */
+    variable_map: []u32 = {}
 }
 
 /**
@@ -138,7 +152,27 @@ const emitter = record {
     /** The values worked out while the program was built, one after another, with where each starts. */
     constant: []u8,
     constant_pointers: []u64,
-    constant_starts: []u64
+    constant_starts: []u64,
+    /** Whether the program has a collector, and so whether its calls have maps. */
+    has_collector: bool,
+    /** The maps of the calls emitted so far, each once, and the number each has by its words. */
+    maps: [][]u32,
+    /** The first map with each hash of its words, by the hash. */
+    map_numbers: std.map(u64, u32),
+    /** For each instruction of the function being emitted, what is kept at the calls it makes. */
+    roots: roots.kept,
+    /**
+     * Which words of a value of each type may be pointers, at the type's number, once
+     * worked out: a map is made at every call, of values of a few types.
+     */
+    pointer_words_known: []?[]u64,
+    /** The same, as `pointer_mask` gives it, at the type's number, once worked out. */
+    pointer_masks: []?u64,
+    /**
+     * The instruction being emitted, counted through the function's blocks, whose
+     * roots are kept at its calls, or `none` where nothing the function holds is kept.
+     */
+    kept_at: ?int
 }
 
 /**
@@ -228,7 +262,14 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
         data_size = 0,
         constant = {},
         constant_pointers = {},
-        constant_starts = {}
+        constant_starts = {},
+        has_collector = false,
+        maps = {},
+        map_numbers = std.map(u64, u32).empty(),
+        roots = {temporaries = {}, starts = {}},
+        pointer_words_known = {},
+        pointer_masks = {},
+        kept_at = none
     }
 
     // The values worked out while the program was built are one after another, each
@@ -280,7 +321,181 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
         state.is_reached.push(false)
     }
 
+    state.has_collector = state.runtime_function("allocate") != none
+
     state
+}
+
+/** The words of the program's variables that may be pointers, counted from the first. */
+const variable_map (var self: emitter) = (): []u32 {
+    var words: []u32 = {}
+
+    for (place in 0..self.program.variables.len()) {
+        let start = self.variable_places[place] / layout.word
+
+        for (word in self.pointer_words(self.program.variables[place].held_as)) {
+            words.push($cast(start + word))
+        }
+    }
+
+    words
+}
+
+/** Which words of a value of a type may be pointers, from its first word. */
+const pointer_words (var self: emitter) = (held_as: type_id): []u64 {
+    while (self.pointer_words_known.len() <= held_as) {
+        self.pointer_words_known.push(none)
+    }
+
+    if (some(known) = self.pointer_words_known[held_as]) return known
+
+    let size = self.layouts.of(held_as).size
+    var pointers: []bool = {}
+
+    for (0..(size + layout.word - 1) / layout.word) {
+        pointers.push(false)
+    }
+
+    self.layouts.note_pointers(held_as, 0, var pointers)
+
+    var words: []u64 = {}
+
+    for (place in 0..pointers.len()) {
+        if (pointers[place]) words.push($cast(place))
+    }
+
+    self.pointer_words_known[held_as] = some(words)
+
+    words
+}
+
+/** The bit `pointer_mask` sets for a type of more words than a mask has bits for. */
+const many_words: u64 = 9223372036854775808
+
+/**
+ * Which words of a value of a type may be pointers, as a bit for each, the first
+ * word lowest, for a type of at most 63 words: a map is made at every call, and
+ * this is read for each value it keeps. A larger type gives `many_words`, and its
+ * words are those `pointer_words` gives.
+ */
+const pointer_mask (var self: emitter) = (held_as: type_id): u64 {
+    while (self.pointer_masks.len() <= held_as) {
+        self.pointer_masks.push(none)
+    }
+
+    if (some(known) = self.pointer_masks[held_as]) return known
+
+    var mask: u64 = 0
+
+    if (self.layouts.of(held_as).size > 63 * layout.word) {
+        mask = many_words
+    } else {
+        for (word in self.pointer_words(held_as)) {
+            mask = mask | (1 << word)
+        }
+    }
+
+    self.pointer_masks[held_as] = some(mask)
+
+    mask
+}
+
+/** Whether a value of a type may hold a pointer, which is all the collector keeps. */
+const may_point (var self: emitter) = (held_as: type_id): bool {
+    // Most values are numbers, which are known at once.
+    match (self.program.types.kind_of(held_as)) {
+        integer or boolean or character or floating => return false,
+        else => {}
+    }
+
+    self.pointer_mask(held_as) != 0
+}
+
+/**
+ * The number of the map of what is kept at the calls of the instruction being
+ * emitted: each word of a frame that may be a pointer, as how many words below
+ * where the frame starts it is, from the nearest.
+ */
+const map_of_kept (var self: emitter) = (): u32 {
+    var places: []u64 = {}
+    let at = self.kept_at or return self.map_numbered({})
+
+    for (index in self.roots.starts[at]..self.roots.starts[at + 1]) {
+        let held = self.roots.temporaries[index]
+        let start = self.slots[held]
+        let held_as = self.current.temporaries[held]
+        let mask = self.pointer_mask(held_as)
+
+        if (mask == many_words) {
+            for (word in self.pointer_words(held_as)) {
+                add_in_order(var places, start + word * layout.word)
+            }
+
+            continue
+        }
+
+        var rest = mask
+
+        while (rest != 0) {
+            add_in_order(var places, start + $cast(u64, roots.lowest_bit(rest)) * layout.word)
+            rest = rest & (rest - 1)
+        }
+    }
+
+    // The highest place in the frame is the nearest to where it starts.
+    var words: []u32 = {}
+
+    for (index in 0..places.len()) {
+        words.push($cast((self.frame - places[places.len() - 1 - index]) / layout.word))
+    }
+
+    self.map_numbered(words)
+}
+
+/**
+ * Adds a place to places kept from the lowest, where it goes among them, so that a
+ * map's words are the same whatever order its values came in. A map has few.
+ */
+const add_in_order = (var places: []u64, place: u64) {
+    var index = places.len()
+
+    places.push(place)
+
+    while (index > 0 and places[index - 1] > places[index]) {
+        let lower = places[index - 1]
+
+        places[index - 1] = places[index]
+        places[index] = lower
+        index = index - 1
+    }
+}
+
+/**
+ * The number of a map with these words, which is added if no map has them yet. Maps
+ * are found by a hash of their words; the rare map whose hash another has is added
+ * again, which costs a few bytes of the table and nothing else.
+ */
+const map_numbered (var self: emitter) = (words: []u32): u32 {
+    var hash: u64 = 14695981039346656037
+
+    for (word in words) {
+        hash = (hash ^ word) *% 1099511628211
+    }
+
+    // The seed's `std.map` cannot take a `u64` key past the largest `i64`.
+    hash = hash >> 1
+
+    if (some(known) = self.map_numbers.get(hash)) {
+        if (self.maps[known] == words) return known
+    }
+
+    let number: u32 = $cast(self.maps.len())
+
+    self.maps.push(words)
+
+    if (not self.map_numbers.has(hash)) self.map_numbers.set(hash, number)
+
+    number
 }
 
 /** Emits every function of a program, for aarch64 macOS. */
@@ -315,7 +530,10 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
         data_size = state.data_size,
         errors,
         constant = state.constant,
-        constant_pointers = state.constant_pointers
+        constant_pointers = state.constant_pointers,
+        has_collector = state.has_collector,
+        maps = state.maps,
+        variable_map = state.variable_map()
     }
 }
 
@@ -365,7 +583,10 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
         data_size = state.data_size,
         errors,
         constant = state.constant,
-        constant_pointers = state.constant_pointers
+        constant_pointers = state.constant_pointers,
+        has_collector = state.has_collector,
+        maps = state.maps,
+        variable_map = state.variable_map()
     }
 }
 
@@ -434,6 +655,14 @@ const fail (var self: emitter) = (message: string) {
 /** Adds a step to the function. */
 const add (var self: emitter) = (made: step) {
     self.lines.push(steps.line.step(made))
+
+    if (not self.has_collector) return
+
+    // A call of the program's own may run the collector, which finds the frame's map where the call returns.
+    match (made) {
+        call or call_value => self.lines.push(steps.line.returned(self.map_of_kept())),
+        else => {}
+    }
 }
 
 /** A label nothing else in the function has. */
@@ -1082,9 +1311,25 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
     if (self.problem != none) return
 
+    self.roots = {temporaries = {}, starts = {}}
+
+    if (self.has_collector) {
+        var tracked: []bool = {}
+
+        for (held_as in found.temporaries) {
+            tracked.push(self.may_point(held_as))
+        }
+
+        self.roots = roots.of(found, tracked)
+    }
+
+    self.kept_at = none
+
     self.add(step.enter(self.frame))
     self.take_environment()
     self.take_arguments()
+
+    var counted = 0
 
     for (place in 0..found.blocks.len()) {
         let instructions = found.blocks[place].instructions
@@ -1093,11 +1338,17 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
         self.lines.push(steps.line.label($cast(place)))
 
-        for (one in instructions) {
-            self.emit_instruction(one)
+        for (index in 0..instructions.len()) {
+            self.kept_at = some(counted + index)
+
+            self.emit_instruction(instructions[index])
         }
+
+        counted = counted + instructions.len()
     }
 
+    // A failed check goes on to panic, so nothing the function holds is needed again.
+    self.kept_at = none
     self.emit_stops()
 }
 
@@ -2658,14 +2909,20 @@ const assemble (self: t) = (): assembled.t {
         return x86_64_part.assemble(self.routines, self.texts, {
             data_size = self.data_size,
             constant = self.constant,
-            constant_pointers = self.constant_pointers
+            constant_pointers = self.constant_pointers,
+            has_collector = self.has_collector,
+            maps = self.maps,
+            variable_map = self.variable_map
         })
     }
 
     aarch64_part.assemble(self.routines, self.texts, {
         data_size = self.data_size,
         constant = self.constant,
-        constant_pointers = self.constant_pointers
+        constant_pointers = self.constant_pointers,
+        has_collector = self.has_collector,
+        maps = self.maps,
+        variable_map = self.variable_map
     })
 }
 
@@ -5095,3 +5352,372 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
     )?
 }
 
+
+/** A runtime that has `allocate`, so that a program built with it has a collector and maps. */
+private allocating_runtime =
+    |"
+    | const raw = $import("raw")
+    |
+    | const allocate = (size: uint, shape: uint): raw.ptr(u8) \{
+    |     raw.from_address(size)
+    | \}
+    |"
+
+/** A file built with a runtime that allocates, for aarch64 macOS. */
+private built_with_runtime = (source: string, runtime: string): t {
+    let made = lower.program(check.program({
+        {path = "main.ruka", tree = parse.file(source)},
+        {path = "runtime:root.ruka", tree = parse.file(runtime)}
+    }))
+
+    program(made.program)
+}
+
+/**
+ * What the map of each call of a file's own functions keeps for the collector: the
+ * slots it names, by where they are above the stack pointer, as the assembly
+ * names them.
+ */
+private kept_at_calls = (source: string): string {
+    kept_at_calls_of(built_with_runtime(source, allocating_runtime))
+}
+
+/** What the map of each call of a built program's own functions keeps, as `kept_at_calls` says. */
+private kept_at_calls_of = (built: t): string {
+    var printed = ""
+
+    for (problem in built.errors) {
+        printed = printed + "error: {problem.function}: {problem.message}\n"
+    }
+
+    for (routine in built.routines) {
+        if (routine.symbol.len() > 9 and routine.symbol[0..9] == "_runtime.") continue
+
+        var frame: u64 = 0
+        var callee = ""
+
+        for (one in routine.lines) {
+            match (one) {
+                step(made) => match (made) {
+                    enter(size) => {
+                        frame = size
+                    },
+                    call(symbol) => {
+                        callee = symbol
+                    },
+                    call_value => {
+                        callee = "a function value"
+                    },
+                    else => {}
+                },
+                returned(map) => {
+                    var places = ""
+
+                    let words = built.maps[map]
+
+                    for (index in 0..words.len()) {
+                        let place = frame - $cast(u64, words[words.len() - 1 - index]) * 8
+
+                        places = if (places.is_empty()) "[sp, #{place}]" else places + ", [sp, #{place}]"
+                    }
+
+                    let kept = if (places.is_empty()) "nothing" else places
+
+                    printed = printed + "{routine.symbol} calls {callee}: {kept}\n"
+                },
+                label(target) => {}
+            }
+        }
+    }
+
+    printed
+}
+
+test "a call's map keeps the values written before it and read after it, and no others" {
+    let source =
+        |"
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const both = (first: string, second: string): int \{
+        |     let made = make()
+        |
+        |     second.len() + made.len()
+        | \}
+        |"
+
+    std.check.equal(kept_at_calls(source), "_both calls _make: [sp, #8]\n")?
+}
+
+test "a value is kept from the first call after it is written" {
+    let source =
+        |"
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const two = (): int \{
+        |     let first = make()
+        |     let second = make()
+        |
+        |     first.len() + second.len()
+        | \}
+        |"
+
+    std.check.equal(kept_at_calls(source), "_two calls _make: nothing\n_two calls _make: [sp, #8]\n")?
+}
+
+test "a value read in a later turn of a loop is kept through a call in it" {
+    let source =
+        |"
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const again = (count: int): int \{
+        |     let held = make()
+        |     var place = 0
+        |
+        |     while (place < count) \{
+        |         let fresh = make()
+        |
+        |         place = place + held.len() + fresh.len()
+        |     \}
+        |
+        |     place
+        | \}
+        |"
+
+    std.check.equal(kept_at_calls(source), "_again calls _make: nothing\n_again calls _make: [sp, #16]\n")?
+}
+
+test "only the words of a value that may be pointers are kept" {
+    let source =
+        |"
+        | const entry = record \{
+        |     count: int,
+        |     name: string
+        | \}
+        |
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const named = (found: entry): int \{
+        |     let other = make()
+        |
+        |     found.name.len() + found.count + other.len()
+        | \}
+        |"
+
+    std.check.equal(kept_at_calls(source), "_named calls _make: [sp, #8]\n")?
+}
+
+test "a value whose address is taken is kept at every call once it is written" {
+    let source =
+        |"
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const change = (var text: string) \{\}
+        |
+        | const by_address = (): int \{
+        |     var text = make()
+        |
+        |     change(var text)
+        |
+        |     make().len()
+        | \}
+        |"
+
+    std.check.equal(
+        kept_at_calls(source),
+        "_by_address calls _make: nothing\n" +
+            "_by_address calls _change: [sp, #8]\n" +
+            "_by_address calls _make: [sp, #8]\n"
+    )?
+}
+
+test "the variables of the program's files have a map of the words that may be pointers" {
+    let source =
+        |"
+        | var count = 0
+        | var names: []string = \{\}
+        | var pair: ?string = none
+        |
+        | const add = (name: string) \{
+        |     count = count + 1
+        |     names.push(name)
+        |     pair = some(name)
+        | \}
+        |"
+
+    let built = built_with_runtime(source, allocating_runtime)
+
+    std.check.equal(built.variable_map, {1, 2})?
+}
+
+test "a program without a runtime that allocates has no collector, and so no maps" {
+    let source =
+        |"
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const two = (): int \{
+        |     make().len()
+        | \}
+        |"
+
+    let built = built_with_runtime(source, "const raw = $import(\"raw\")\n")
+
+    std.check.equal(built.maps.len(), 0)?
+    std.check.equal(kept_at_calls_of(built), "")?
+}
+
+/** The four bytes at a place of an image's code, as a number, lowest byte first. */
+private word_in = (code: [&]u8, place: int): u32 {
+    assembled.word_at(code, place)
+}
+
+/** A number written in as few bytes as it needs, as `assembled.push_number` writes one, and the place after it. */
+private number_in = (code: [&]u8, place: int): [2]int {
+    var number = 0
+    var shift = 0
+    var next = place
+
+    while (true) {
+        let byte: int = code[next]
+
+        number = number | ((byte & 127) << shift)
+        shift = shift + 7
+        next = next + 1
+
+        if (byte < 128) break
+    }
+
+    {number, next}
+}
+
+/** The words a map at a place names, from the nearest to where the frame starts. */
+private map_in = (code: [&]u8, place: int): []int {
+    let head = number_in(code, place)
+    var words: []int = {}
+
+    if (head[0] % 2 == 0) {
+        var next = head[1]
+        var word = 0
+
+        for (0..head[0] / 2) {
+            let found = number_in(code, next)
+
+            word = word + found[0]
+            words.push(word)
+            next = found[1]
+        }
+
+        return words
+    }
+
+    let nearest = number_in(code, head[1])
+
+    for (byte in 0..head[0] / 2) {
+        for (bit in 0..8) {
+            if ((code[nearest[1] + byte] >> bit) & 1 != 0) words.push(nearest[0] + byte * 8 + bit)
+        }
+    }
+
+    words
+}
+
+/**
+ * What the table of maps after a program's code says, checked against the code: for
+ * each place a call returns to, the instruction before it is a call, and the map
+ * it leads to, as its words.
+ */
+private table_of = (built: t): string {
+    let image = built.assemble()
+    let at = image.starts().get(assembled.stack_maps_symbol) or return "no table"
+    let code = image.code
+    let count: int = $cast(word_in(code, at))
+    let variables: int = $cast(word_in(code, at + 4))
+    let groups: int = $cast(word_in(code, at + 8))
+    let maps = at + $cast(int, word_in(code, at + 12))
+    var printed = "variables:"
+
+    for (index in 0..variables) {
+        printed = printed + " {word_in(code, at + 16 + groups * 8 + index * 4)}"
+    }
+
+    var place = 0
+    var next = 0
+
+    for (index in 0..count) {
+        if (index % assembled.group_size == 0) {
+            let group = at + 16 + (index / assembled.group_size) * 8
+
+            place = at - $cast(int, word_in(code, group))
+            next = at + $cast(int, word_in(code, group + 4))
+        }
+
+        let after = number_in(code, next)
+        let map = number_in(code, after[1])
+
+        place = place + after[0]
+        next = map[1]
+
+        // `bl` or `blr` on aarch64, and `call` with a distance or through a register on x86-64.
+        let is_call =
+            if (built.processor == x86_64) code[place - 5] == 0xE8 or code[place - 2] == 0xFF
+            else word_in(code, place - 4) >> 26 == 0x25 or word_in(code, place - 4) & 0xFFFFFC1F == 0xD63F0000
+
+        printed = printed + "\n" + (if (is_call) "after a call:" else "not after a call:")
+
+        for (word in map_in(code, maps + map[0])) {
+            printed = printed + " {word}"
+        }
+    }
+
+    printed
+}
+
+test "the maps are in a table after the code, each found from the place its call returns to" {
+    let source =
+        |"
+        | var names: []string = \{\}
+        |
+        | const make = (): string \{
+        |     "made"
+        | \}
+        |
+        | const two = (): int \{
+        |     let first = make()
+        |     let second = make()
+        |     let given = (): string \{ make() \}
+        |
+        |     first.len() + second.len() + given().len()
+        | \}
+        |"
+
+    let made = lower.program(check.program({
+        {path = "main.ruka", tree = parse.file(source)},
+        {path = "runtime:root.ruka", tree = parse.file(allocating_runtime)}
+    }))
+
+    let expected =
+        "variables: 0\n" +
+            "after a call:\n" +
+            "after a call: 13\n" +
+            "after a call:\n" +
+            "after a call:"
+
+    std.check.equal(table_of(program_for(made.program, {arch = aarch64, os = macos})), expected)?
+    std.check.equal(table_of(program_for(made.program, {arch = x86_64, os = linux})), expected)?
+
+    // What Write puts after the code is code too, and starts on a whole word.
+    std.check.equal(program_for(made.program, {arch = aarch64, os = macos}).assemble().code.len() % 8, 0)?
+    std.check.equal(program_for(made.program, {arch = x86_64, os = linux}).assemble().code.len() % 8, 0)?
+    std.check.equal(table_of(built_with_runtime(source, "const raw = $import(\"raw\")\n")), "no table")?
+}

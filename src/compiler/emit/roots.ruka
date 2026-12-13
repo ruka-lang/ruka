@@ -1,0 +1,506 @@
+/*!
+ * Roots: which temporaries of a function the collector keeps while a call of it
+ * has not come back, for each instruction that calls.
+ *
+ * A temporary is kept at a call when it is written before the call on every way
+ * the function can come to it, and read after the call on some way the function
+ * can go on. One that is not written yet holds whatever the stack held, and one
+ * that is not read again keeps nothing alive that the program still needs. A
+ * temporary whose address is taken may be read or written through the address,
+ * anywhere, so it is kept at every call once it is written.
+ *
+ * A call of a function, or of a function value, reads its arguments before it
+ * calls, and the callee keeps its own copies of them. What Emit writes for the
+ * runtime may read an argument after a call it makes on the way, as a `push` reads
+ * the item after it has made room, so there the arguments are kept too.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const std = $import("std")
+const linear = $import("../linear.ruka")
+
+const instruction = linear.instruction
+const operand = linear.operand
+const temporary = linear.temporary
+
+/** A set of temporaries, a bit for each, in words of 64. */
+const set = record {
+    words: []u64
+}
+
+/** A set of `count` temporaries, with none in it or every one. */
+const new_set = (count: int, is_full: bool): set {
+    var words: []u64 = {}
+    let word: u64 = if (is_full) 18446744073709551615 else 0
+
+    for (0..(count + 63) / 64) {
+        words.push(word)
+    }
+
+    {words}
+}
+
+const has (self: set) = (found: temporary): bool {
+    (self.words[found / 64] >> (found % 64)) & 1 != 0
+}
+
+const add (var self: set) = (found: temporary) {
+    self.words[found / 64] = self.words[found / 64] | ($cast(u64, 1) << (found % 64))
+}
+
+const remove (var self: set) = (found: temporary) {
+    self.words[found / 64] = self.words[found / 64] & not ($cast(u64, 1) << (found % 64))
+}
+
+/** Adds every temporary of another set, and says whether any was new. */
+const join (var self: set) = (other: set): bool {
+    var changed = false
+
+    for (place in 0..self.words.len()) {
+        let joined = self.words[place] | other.words[place]
+
+        if (joined != self.words[place]) {
+            self.words[place] = joined
+            changed = true
+        }
+    }
+
+    changed
+}
+
+/** Keeps only the temporaries another set has too, and says whether any went. */
+const meet (var self: set) = (other: set): bool {
+    var changed = false
+
+    for (place in 0..self.words.len()) {
+        let met = self.words[place] & other.words[place]
+
+        if (met != self.words[place]) {
+            self.words[place] = met
+            changed = true
+        }
+    }
+
+    changed
+}
+
+/**
+ * Adds the temporary an operand reads, if it reads one that is tracked: `numbers`
+ * gives each temporary's place in the sets, or -1 for one that is not.
+ */
+private add_read = (var found: set, value: operand, numbers: [&]int) {
+    match (value) {
+        held(number) => add_tracked(var found, number, numbers),
+        else => {}
+    }
+}
+
+/** Adds a temporary, if it is tracked. */
+private add_tracked = (var found: set, held: temporary, numbers: [&]int) {
+    if (numbers[held] >= 0) found.add($cast(numbers[held]))
+}
+
+/** The place in the sets of the temporary an instruction writes, if it writes one that is tracked. */
+const tracked_written = (one: instruction, numbers: [&]int): ?temporary {
+    let target = written(one)?
+
+    if (numbers[target] < 0) return none
+
+    some($cast(numbers[target]))
+}
+
+/** Adds every tracked temporary that an instruction reads. */
+const reads = (var found: set, one: instruction, numbers: [&]int) {
+    match (one) {
+        constant(parts) => add_read(var found, parts.value, numbers),
+        copy(parts) => add_read(var found, parts.source, numbers),
+        binary(parts) => {
+            add_read(var found, parts.left, numbers)
+            add_read(var found, parts.right, numbers)
+        },
+        unary(parts) => add_read(var found, parts.source, numbers),
+        convert(parts) => add_read(var found, parts.source, numbers),
+        field(parts) => add_read(var found, parts.source, numbers),
+        // A field is changed in the record the temporary holds, which keeps the rest.
+        set_field(parts) => {
+            add_tracked(var found, parts.target, numbers)
+            add_read(var found, parts.value, numbers)
+        },
+        length(parts) => add_read(var found, parts.source, numbers),
+        shared(parts) => add_read(var found, parts.source, numbers),
+        check_index(parts) => {
+            add_read(var found, parts.index, numbers)
+            add_read(var found, parts.length, numbers)
+        },
+        check_range(parts) => {
+            add_read(var found, parts.from, numbers)
+            add_read(var found, parts.to, numbers)
+            add_read(var found, parts.length, numbers)
+        },
+        item_address(parts) => {
+            add_read(var found, parts.source, numbers)
+            add_read(var found, parts.index, numbers)
+        },
+        call_runtime(parts) => {
+            for (argument in parts.arguments) {
+                add_read(var found, argument, numbers)
+            }
+        },
+        call_outside(parts) => {
+            for (argument in parts.arguments) {
+                add_read(var found, argument, numbers)
+            }
+        },
+        make_variant(parts) => add_read(var found, parts.payload, numbers),
+        tag(parts) => add_read(var found, parts.source, numbers),
+        payload(parts) => add_read(var found, parts.source, numbers),
+        field_address(parts) => add_read(var found, parts.source, numbers),
+        payload_address(parts) => add_read(var found, parts.source, numbers),
+        load(parts) => add_read(var found, parts.source, numbers),
+        store(parts) => {
+            add_read(var found, parts.address, numbers)
+            add_read(var found, parts.value, numbers)
+        },
+        call(parts) => {
+            for (argument in parts.arguments) {
+                add_read(var found, argument, numbers)
+            }
+        },
+        function_value(parts) => add_read(var found, parts.captured, numbers),
+        call_value(parts) => {
+            add_read(var found, parts.callee, numbers)
+
+            for (argument in parts.arguments) {
+                add_read(var found, argument, numbers)
+            }
+        },
+        branch(parts) => add_read(var found, parts.condition, numbers),
+        give(value) => add_read(var found, value, numbers),
+        panic(message) => add_read(var found, message, numbers),
+        else => {}
+    }
+}
+
+/** The temporary an instruction writes, if it writes one. */
+const written = (one: instruction): ?temporary {
+    match (one) {
+        constant(parts) => some(parts.target),
+        copy(parts) => some(parts.target),
+        binary(parts) => some(parts.target),
+        unary(parts) => some(parts.target),
+        convert(parts) => some(parts.target),
+        field(parts) => some(parts.target),
+        set_field(parts) => some(parts.target),
+        text(parts) => some(parts.target),
+        constant_data(parts) => some(parts.target),
+        length(parts) => some(parts.target),
+        shared(parts) => some(parts.target),
+        item_address(parts) => some(parts.target),
+        call_runtime(parts) => parts.target,
+        call_outside(parts) => parts.target,
+        make_variant(parts) => some(parts.target),
+        tag(parts) => some(parts.target),
+        payload(parts) => some(parts.target),
+        address_of(parts) => some(parts.target),
+        variable_address(parts) => some(parts.target),
+        field_address(parts) => some(parts.target),
+        payload_address(parts) => some(parts.target),
+        load(parts) => some(parts.target),
+        call(parts) => parts.target,
+        function_value(parts) => some(parts.target),
+        environment(target) => some(target),
+        call_value(parts) => parts.target,
+        else => none
+    }
+}
+
+/** The blocks a block may go on to, from the instruction that ends it. */
+const next_blocks = (found: linear.block): []linear.block_id {
+    var targets: []linear.block_id = {}
+
+    if (found.instructions.len() == 0) return targets
+
+    match (found.instructions[found.instructions.len() - 1]) {
+        jump(target) => targets.push(target),
+        branch(parts) => {
+            targets.push(parts.then)
+            targets.push(parts.otherwise)
+        },
+        else => {}
+    }
+
+    targets
+}
+
+/**
+ * Whether the collector may run while an instruction is done, and whether what it
+ * reads is kept then. A call of a function or a function value is done once it
+ * calls; what is left to the runtime may read its arguments after a call.
+ */
+const calls = (one: instruction): bool {
+    match (one) {
+        call or call_value or call_runtime or panic => true,
+        else => false
+    }
+}
+
+const keeps_arguments = (one: instruction): bool {
+    match (one) {
+        call_runtime or panic => true,
+        else => false
+    }
+}
+
+/**
+ * What is kept at the calls of a function's instructions, one list after another:
+ * for the instruction that is `n` in the function, counting through its blocks in
+ * order, `temporaries` from `starts[n]` up to `starts[n + 1]`, from the first
+ * temporary up. An instruction that makes no call keeps none.
+ */
+const kept = record {
+    temporaries: []temporary,
+    starts: []u32
+}
+
+/**
+ * What is kept at the calls of each instruction of a function. Only the
+ * temporaries `tracked` says may hold a pointer are worked on, since nothing else
+ * is ever kept.
+ *
+ * Nothing here is given back until the collector exists, so the sets are worked on
+ * in place, a word at a time, and one is kept only where an instruction calls.
+ */
+const of = (routine: linear.function, tracked: [&]bool): kept {
+    let blocks = routine.blocks
+
+    // Each tracked temporary's place in the sets, and the temporary at each place.
+    var numbers: []int = {}
+    var temporaries: []temporary = {}
+
+    for (held in 0..tracked.len()) {
+        numbers.push(if (tracked[held]) temporaries.len() else -1)
+
+        if (tracked[held]) temporaries.push($cast(held))
+    }
+
+    let count = temporaries.len()
+    var has_calls = false
+    var instruction_count = 0
+
+    for (found in blocks) {
+        instruction_count = instruction_count + found.instructions.len()
+
+        for (one in found.instructions) {
+            if (calls(one)) {
+                has_calls = true
+            }
+        }
+    }
+
+    // With no call, or nothing that may point, nothing is kept: every list is empty.
+    if (not has_calls or count == 0) {
+        var none_kept: kept = {temporaries = {}, starts = {}}
+
+        for (0..instruction_count + 1) {
+            none_kept.starts.push(0)
+        }
+
+        return none_kept
+    }
+
+    // Whose address is taken: such a temporary is kept wherever it is written.
+    var addressed = new_set(count, false)
+
+    for (found in blocks) {
+        for (one in found.instructions) {
+            match (one) {
+                address_of(parts) => add_tracked(var addressed, parts.source, numbers),
+                else => {}
+            }
+        }
+    }
+
+    // What each block may read before it writes, what it writes, and the blocks it goes on to.
+    var read_first: []set = {}
+    var writes: []set = {}
+    var next: [][]linear.block_id = {}
+
+    for (found in blocks) {
+        var reading = new_set(count, false)
+        var writing = new_set(count, false)
+
+        for (index in 0..found.instructions.len()) {
+            let one = found.instructions[found.instructions.len() - 1 - index]
+
+            if (some(target) = tracked_written(one, numbers)) {
+                reading.remove(target)
+                writing.add(target)
+            }
+
+            reads(var reading, one, numbers)
+        }
+
+        read_first.push(reading)
+        writes.push(writing)
+        next.push(next_blocks(found))
+    }
+
+    let words = (count + 63) / 64
+
+    // What is read later after each block, worked out back from the blocks that end
+    // the function until nothing changes: what the next block reads before it writes,
+    // and what is read after it that it does not write.
+    var live_after: []set = {}
+
+    for (0..blocks.len()) {
+        live_after.push(new_set(count, false))
+    }
+
+    var changed = true
+
+    while (changed) {
+        changed = false
+
+        for (index in 0..blocks.len()) {
+            let place = blocks.len() - 1 - index
+
+            for (target in next[place]) {
+                for (word in 0..words) {
+                    let coming =
+                        (live_after[target].words[word] & not writes[target].words[word]) |
+                            read_first[target].words[word]
+
+                    let joined = live_after[place].words[word] | coming
+
+                    if (joined != live_after[place].words[word]) {
+                        live_after[place].words[word] = joined
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // What is written on every way to the start of each block, worked out forward
+    // from the parameters until nothing changes. Every block but the first starts
+    // with all, which only goes down.
+    var written_before: []set = {}
+
+    for (place in 0..blocks.len()) {
+        written_before.push(new_set(count, place != 0))
+    }
+
+    for (parameter in 0..routine.parameter_count) {
+        add_tracked(var written_before[0], parameter, numbers)
+    }
+
+    changed = true
+
+    while (changed) {
+        changed = false
+
+        for (place in 0..blocks.len()) {
+            for (target in next[place]) {
+                if (target == 0) continue
+
+                for (word in 0..words) {
+                    let leaving = written_before[place].words[word] | writes[place].words[word]
+                    let met = written_before[target].words[word] & leaving
+
+                    if (met != written_before[target].words[word]) {
+                        written_before[target].words[word] = met
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Each instruction that calls keeps what is written before it and read after it:
+    // what is read after each call is found going back through its block, and what
+    // is written before it going forward.
+    var found: kept = {temporaries = {}, starts = {}}
+    var live = new_set(count, false)
+    var known = new_set(count, false)
+
+    for (place in 0..blocks.len()) {
+        let instructions = blocks[place].instructions
+        var wanted_at: []set = {}
+
+        for (word in 0..words) {
+            live.words[word] = live_after[place].words[word]
+        }
+
+        for (index in 0..instructions.len()) {
+            let one = instructions[instructions.len() - 1 - index]
+
+            if (calls(one)) {
+                var wanted = new_set(count, false)
+
+                for (word in 0..words) {
+                    wanted.words[word] = live.words[word] | addressed.words[word]
+                }
+
+                if (keeps_arguments(one)) {
+                    reads(var wanted, one, numbers)
+                }
+
+                wanted_at.push(wanted)
+            }
+
+            if (some(target) = tracked_written(one, numbers)) {
+                live.remove(target)
+            }
+
+            reads(var live, one, numbers)
+        }
+
+        for (word in 0..words) {
+            known.words[word] = written_before[place].words[word]
+        }
+
+        var call = wanted_at.len()
+
+        for (one in instructions) {
+            found.starts.push($cast(found.temporaries.len()))
+
+            if (calls(one)) {
+                call = call - 1
+
+                for (word in 0..words) {
+                    var both = wanted_at[call].words[word] & known.words[word]
+
+                    while (both != 0) {
+                        let bit = lowest_bit(both)
+
+                        found.temporaries.push(temporaries[word * 64 + bit])
+                        both = both & (both - 1)
+                    }
+                }
+            }
+
+            if (some(target) = tracked_written(one, numbers)) {
+                known.add(target)
+            }
+        }
+    }
+
+    found.starts.push($cast(found.temporaries.len()))
+
+    found
+}
+
+/** Which bit is the lowest that is set in a word that is not zero. */
+const lowest_bit = (word: u64): int {
+    var bit = 0
+    var rest = word
+
+    while (rest & 1 == 0) {
+        rest = rest >> 1
+        bit = bit + 1
+    }
+
+    bit
+}
