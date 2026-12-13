@@ -107,6 +107,7 @@ The reference's [Interfaces](./reference.md#interfaces) section, and what is bui
 - **Iteration:** `for` over any type that can be iterated.
 - **Comprehensions.**
 - **Extending types:** the copies a file makes of a type, `override`, and casts between a type and its copies.
+- **Emit adds or subtracts a small number in one instruction,** as iteration's loops count.
 
 ### 0.6.0: packages, and the rest of the language server
 
@@ -116,6 +117,7 @@ The [packages](./toolchain.md#packages) of the toolchain, and the server working
 - **`ruka run`, `ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in.
 - **The lock file** and the shared folder of fetched packages.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
+- **Emit saves and restores the registers a function keeps values in two at a time.**
 
 ### 0.7.0: asynchronous code
 
@@ -125,6 +127,7 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 - **The scheduler** in the runtime, with `main` as the first task.
 - **Lifetime and cancellation,** and awaiting several tasks.
 - **Waiting without blocking:** file and other waiting operations hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux).
+- **Emit does not load a value again just after it stored it** in its slot.
 
 ### 0.8.0: the remaining gaps
 
@@ -135,10 +138,13 @@ What is left between the reference and the compiler once the large parts are in.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 - **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
+- **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.
 
 ### 0.9.0: checking that everything is there
 
 No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.9 patch releases.
+
+One choice is made here: whether a pointer may stay in a register through a call, with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
 
 ### 1.0.0
 
