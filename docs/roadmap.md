@@ -153,3 +153,5 @@ The release after 0.9.0 has nothing left to fix. From then on the language follo
 ## After 1.0.0
 
 Not planned yet, in no order: a register allocator and the other optimisations the toolchain puts off, running tasks on several threads, more targets, a registry of packages, and the Bloom and Root extensions.
+
+- **Incremental compilation, possibly.** The checker the language server keeps since 0.4.0 already knows what an edit changes: what each declaration, instance and test owns, what each used, and whether what was found for one changed, so that what used it needs nothing done again. A build could use the same knowledge, by a process that keeps the checked program in memory between builds, as the server does, or by keeping it on disk between runs of `ruka build`. Either needs Lower, Emit and the writers to work per function: lowered and emitted code kept for each function by what it depends on, and a binary changed in place or linked again. Reading, parsing and checking are about a sixth of the tool's own build, so the gain is in the back end.

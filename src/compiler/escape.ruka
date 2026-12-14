@@ -120,49 +120,145 @@ const analyser = record {
     /** The declaration at the top of each file with each name, to follow what a file imports. */
     file_level: std.map(check.node_place, declaration_id),
     summaries: std.map(declaration_id, summary),
-    escaping: std.set(check.node_place)
+    escaping: std.set(check.node_place),
+    /** What is being worked out, whose reads are noted, if anything is. */
+    reading: ?work = none,
+    /** What read each result, which is worked out again when the result changes. */
+    readers: std.map(work, []work) = std.map(work, []work).empty(),
+    noted_reads: std.set(read) = std.set(read).empty()
+}
+
+/**
+ * A result the analysis works out: what a function keeps, by its declaration, or
+ * whether a function written inside another outlives its frame, by its node.
+ */
+const work = record {
+    is_summary: bool,
+    declaration: declaration_id = 0,
+    place: check.node_place = check.node_place {file = 0, node = 0}
+}
+
+/** That `reader` read `result` as it was worked out. */
+const read = record {
+    result: work,
+    reader: work
+}
+
+/**
+ * What the analysis found that holds from one run to the next, kept for a program
+ * that is checked again: what each function keeps, which functions written inside
+ * others outlive their frames, and what read each of those.
+ */
+const kept = record {
+    summaries: std.map(declaration_id, summary),
+    escaping: std.set(check.node_place),
+    readers: std.map(work, []work),
+    noted_reads: std.set(read)
+}
+
+/** Nothing found yet. */
+const nothing_found = (): kept {
+    {
+        summaries = std.map(declaration_id, summary).empty(),
+        escaping = std.set(check.node_place).empty(),
+        readers = std.map(work, []work).empty(),
+        noted_reads = std.set(read).empty()
+    }
+}
+
+/** What was found, with each function written inside another known by where it is now, or left out. */
+const moved (self: kept) = (key_of: (check.node_place) -> ?check.node_place): kept {
+    let moved_work = (one: work): ?work {
+        if (one.is_summary) return some(one)
+
+        let place = key_of(one.place) or return none
+
+        some({is_summary = false, place})
+    }
+
+    var found = nothing_found()
+
+    found.summaries = self.summaries
+
+    for (place in self.escaping.items()) {
+        if (some(now) = key_of(place)) found.escaping.add(now)
+    }
+
+    for (one in self.noted_reads.items()) {
+        let result = moved_work(one.result) or continue
+        let reader = moved_work(one.reader) or continue
+        let made = read {result, reader}
+
+        if (found.noted_reads.has(made)) continue
+
+        found.noted_reads.add(made)
+
+        var listed = found.readers.get(result) or {}
+
+        listed.push(reader)
+        found.readers.set(result, listed)
+    }
+
+    found
 }
 
 /** Finds what outlives its frame in the files of a program, and adds its errors to theirs. */
 const of = (units: [&]&check.unit, program: &check.program_tables, store: types.t): t {
+    var found = nothing_found()
+
+    let no_functions = std.set(declaration_id).empty()
+    let no_places = std.set(check.node_place).empty()
+
+    again(units, program, store, var found, true, no_functions, no_places)
+}
+
+/**
+ * Finds what outlives its frame, as `of` does, starting from what `found` holds and
+ * keeping in it what is found. Unless `resets_all`, only what is said to have
+ * changed is found again: what the functions of `changed_functions` keep, whether
+ * the functions written inside others at `changed_places` outlive their frames, and
+ * everything that read one of those, which is found again from nothing, since what
+ * a function keeps may become less.
+ */
+const again = (
+    units: [&]&check.unit,
+    program: &check.program_tables,
+    store: types.t,
+    var found: kept,
+    resets_all: bool,
+    changed_functions: std.set(declaration_id),
+    changed_places: std.set(check.node_place)
+): t {
     var state = new_analyser(units, program, store)
 
     // What a function keeps depends on what the functions it calls keep, and whether
-    // a function written inside another escapes on what captures it: both are found
-    // again until nothing more is kept, from nothing kept, so a function that passes
-    // what it is given on to itself does not keep it for that.
-    var changed = true
+    // a function written inside another escapes on what captures it. Each is found
+    // from nothing kept, so a function that passes what it is given on to itself does
+    // not keep it for that, and found again when what it read changes, until nothing
+    // more is kept.
+    var queue: []work = {}
 
-    while (changed) {
-        changed = false
-
-        for (pair in state.literal_of.entries()) {
-            if (not state.is_analysed(pair.key)) continue
-
-            let found = state.summary_from(pair.key, pair.value)
-            let before = state.summaries.get(pair.key) or nothing_kept
-
-            let is_same =
-                found.given_back == before.given_back and
-                found.stored == before.stored and
-                found.self_given_back == before.self_given_back and
-                found.self_stored == before.self_stored
-
-            if (not is_same) {
-                state.summaries.set(pair.key, found)
-                changed = true
-            }
+    if (resets_all) {
+        for (key in state.literal_of.keys()) {
+            if (state.is_analysed(key)) queue.push({is_summary = true, declaration = key})
         }
 
-        for (pair in state.captured_by.entries()) {
-            if (state.escaping.has(pair.key)) continue
+        for (key in state.captured_by.keys()) queue.push({is_summary = false, place = key})
+    } else {
+        state.summaries = found.summaries
+        state.escaping = found.escaping
+        state.readers = found.readers
+        state.noted_reads = found.noted_reads
 
-            if (state.literal_escapes(pair.key)) {
-                state.escaping.add(pair.key)
-                changed = true
-            }
-        }
+        queue = state.take_back(changed_functions, changed_places)
     }
+
+    state.work_through(queue)
+
+    found.summaries = state.summaries
+    found.escaping = state.escaping
+    found.readers = state.readers
+    found.noted_reads = state.noted_reads
 
     var in_cell: []bool = {}
 
@@ -188,6 +284,182 @@ const of = (units: [&]&check.unit, program: &check.program_tables, store: types.
     state.check_captures()
 
     {in_cell, captured_away, self_in_cell, escaping = state.escaping}
+}
+
+/**
+ * Works out each result in a queue, and again each that read one that changed, until
+ * none changes.
+ */
+const work_through (var self: analyser) = (first: [&]work) {
+    var queue: []work = {}
+    var queued = std.set(work).empty()
+
+    for (one in first) {
+        if (queued.has(one)) continue
+
+        queue.push(one)
+        queued.add(one)
+    }
+
+    var next = 0
+
+    while (next < queue.len()) {
+        let one = queue[next]
+
+        next = next + 1
+        queued.remove(one)
+
+        if (self.works_out(one)) {
+            for (reader in self.readers.get(one) or {}) {
+                if (queued.has(reader)) continue
+
+                queue.push(reader)
+                queued.add(reader)
+            }
+        }
+    }
+}
+
+/** Works out one result again, noting what it reads, and gives whether it changed. */
+const works_out (var self: analyser) = (one: work): bool {
+    self.reading = some(one)
+
+    let is_changed = if (one.is_summary) {
+        let literal = match (self.literal_of.get(one.declaration)) {
+            some(found) => found,
+            none => {
+                self.reading = none
+
+                return false
+            }
+        }
+
+        let found = self.summary_from(one.declaration, literal)
+        let before = self.summaries.get(one.declaration) or nothing_kept
+
+        let is_same =
+            found.given_back == before.given_back and
+            found.stored == before.stored and
+            found.self_given_back == before.self_given_back and
+            found.self_stored == before.self_stored
+
+        if (not is_same) self.summaries.set(one.declaration, found)
+
+        not is_same
+    } else {
+        let escapes = not self.escaping.has(one.place) and self.literal_escapes(one.place)
+
+        if (escapes) self.escaping.add(one.place)
+
+        escapes
+    }
+
+    self.reading = none
+
+    is_changed
+}
+
+/**
+ * Takes back what was found for the results that changed, and for every result that
+ * read one, and so on, and gives those that are still there, to be found again. A
+ * function written inside another that no longer captures anything changed too.
+ */
+const take_back (var self: analyser) = (
+    changed_functions: std.set(declaration_id),
+    changed_places: std.set(check.node_place)
+): []work {
+    var gone = std.set(work).empty()
+    var order: []work = {}
+
+    for (id in changed_functions.items()) {
+        let one = work {is_summary = true, declaration = id}
+
+        gone.add(one)
+        order.push(one)
+    }
+
+    for (place in changed_places.items()) {
+        let one = work {is_summary = false, place}
+
+        gone.add(one)
+        order.push(one)
+    }
+
+    for (place in self.escaping.items()) {
+        let one = work {is_summary = false, place}
+
+        if (not self.captured_by.has(place) and not gone.has(one)) {
+            gone.add(one)
+            order.push(one)
+        }
+    }
+
+    var next = 0
+
+    while (next < order.len()) {
+        let one = order[next]
+
+        next = next + 1
+
+        for (reader in self.readers.get(one) or {}) {
+            if (gone.has(reader)) continue
+
+            gone.add(reader)
+            order.push(reader)
+        }
+    }
+
+    // What a result that is found again reads is noted again as it is found.
+    var readers = std.map(work, []work).empty()
+    var noted_reads = std.set(read).empty()
+
+    for (one in self.noted_reads.items()) {
+        if (gone.has(one.reader)) continue
+
+        noted_reads.add(one)
+
+        var listed = readers.get(one.result) or {}
+
+        listed.push(one.reader)
+        readers.set(one.result, listed)
+    }
+
+    self.readers = readers
+    self.noted_reads = noted_reads
+
+    var queue: []work = {}
+
+    for (one in order) {
+        if (one.is_summary) {
+            let _ = self.summaries.remove(one.declaration)
+
+            if (self.is_analysed(one.declaration)) queue.push(one)
+        } else {
+            let _ = self.escaping.remove(one.place)
+
+            if (self.captured_by.has(one.place)) queue.push(one)
+        }
+    }
+
+    queue
+}
+
+/** Notes that what is being worked out read a result. */
+const note_read (var self: analyser) = (result: work) {
+    let reader = self.reading or return
+
+    if (reader == result) return
+
+    let made = read {result, reader}
+
+    if (self.noted_reads.has(made)) return
+
+    self.noted_reads.add(made)
+
+    var listed = self.readers.get(result) or {}
+
+    listed.push(reader)
+    self.readers.set(result, listed)
 }
 
 /** An analyser with every table it reads made. */
@@ -333,7 +605,9 @@ const is_analysed (self: analyser) = (callee: declaration_id): bool {
 }
 
 /** What a function keeps, as found so far: everything, for one whose body is not looked through. */
-const summary_of (self: analyser) = (callee: declaration_id): summary {
+const summary_of (var self: analyser) = (callee: declaration_id): summary {
+    self.note_read({is_summary = true, declaration = callee})
+
     if (not self.is_analysed(callee)) {
         return {given_back = 0, stored = 0xffffffffffffffff, self_given_back = false, self_stored = true}
     }
@@ -619,6 +893,8 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
 
             let place = check.node_place {file = looked.file, node}
 
+            self.note_read({is_summary = false, place})
+
             if (not self.escaping.has(place)) return
 
             for (captured in self.captured_by.get(place) or {}) {
@@ -687,7 +963,7 @@ const call_keeps (var self: analyser) = (var looked: search, call: node_id) {
  * Whether an argument passes what is followed: a value that carries it, or a place
  * in it given to be changed.
  */
-const passes (self: analyser) = (looked: search, given: node_id): bool {
+const passes (var self: analyser) = (looked: search, given: node_id): bool {
     if (self.derives(looked, given)) return true
 
     let unit = self.units[looked.file]
@@ -808,7 +1084,7 @@ const aliased (self: analyser) = (id: declaration_id): declaration_id {
  * bound to a part of it, a name that carries it, the function followed or one that
  * captures a name that carries it, or something made of one of those.
  */
-const derives (self: analyser) = (looked: search, value: node_id): bool {
+const derives (var self: analyser) = (looked: search, value: node_id): bool {
     let unit = self.units[looked.file]
     let wanted = unit.node_types[value]
 
@@ -883,7 +1159,7 @@ const derives (self: analyser) = (looked: search, value: node_id): bool {
 }
 
 /** Whether what a call gives may carry what is followed, given in one of its arguments. */
-const call_gives (self: analyser) = (looked: search, call: node_id): bool {
+const call_gives (var self: analyser) = (looked: search, call: node_id): bool {
     let given = self.arguments_of(looked.file, call)
 
     match (self.callee_of(looked.file, call)) {

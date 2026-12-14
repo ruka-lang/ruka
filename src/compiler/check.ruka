@@ -490,6 +490,12 @@ const checker = record {
     is_kept: bool = false,
     /** How many type variables the program was checked with whole, before anything was checked again. */
     whole_variables: int = 0,
+    /** What Escape found, kept so that finishing again finds again only what changed. */
+    escape_found: escape.kept = escape.nothing_found(),
+    is_escape_found: bool = false,
+    /** The owners checked again, and the declarations removed, since the program was last finished. */
+    rechecked: std.set(node_place) = std.set(node_place).empty(),
+    removed_since: []declaration_id = {},
     /** How many declarations, instances and tests the last `check_again` checked again. */
     checked_again: int = 0
 }
@@ -683,6 +689,8 @@ const run_rounds (var self: checker) = (first: std.set(node_place)) {
         self.checked_again = self.checked_again + batch.len()
         self.take_back(batch)
         self.check_batch(batch)
+
+        for (owner in batch.items()) self.rechecked.add(owner)
 
         batch = self.users_of_changed(batch, before)
     }
@@ -953,8 +961,97 @@ const value_text = (found: evaluate.value): string {
     shown
 }
 
+/**
+ * Settles the types of what the owners checked again since the program was last
+ * finished made: their declarations, the nodes of their items, and the copies made
+ * for them.
+ */
+const settle_rechecked (var self: checker) = () {
+    for (id in 0..self.program.declarations.len()) {
+        if (not self.rechecked.has(self.owner_of($cast(id)))) continue
+
+        let held = self.program.declarations[id].declared_type
+
+        self.program.declarations[id].declared_type = self.settled(held)
+    }
+
+    for (place in 0..self.units.len()) {
+        var found = self.units[place]
+        let file: file_id = $cast(place)
+
+        for (index in 0..found.items.len()) {
+            let item = found.items[index]
+
+            if (not self.rechecked.has({file, node = item})) continue
+
+            for (node in first_of(found.items, index)..=item) {
+                found.node_types[node] = self.settled(found.node_types[node])
+                found.found_types[node] = self.settled(found.found_types[node])
+            }
+        }
+    }
+
+    for (one in self.copies) {
+        if (not self.is_gone(one.owner, self.rechecked)) continue
+
+        var found = self.units[one.file]
+
+        for (node in one.first..=one.root) {
+            found.node_types[node] = self.settled(found.node_types[node])
+            found.found_types[node] = self.settled(found.found_types[node])
+        }
+    }
+}
+
+/**
+ * What outlives its frame in the program. A kept program that was finished before
+ * finds again only what the owners checked again since then changed.
+ */
+const escapes (var self: checker) = (): escape.t {
+    if (not self.is_kept) return escape.of(self.units, self.program, self.store)
+
+    var functions = std.set(declaration_id).empty()
+    var places = std.set(node_place).empty()
+
+    if (self.is_escape_found) {
+        for (id in self.removed_since) functions.add(id)
+
+        for (id in 0..self.program.declarations.len()) {
+            if (self.rechecked.has(self.owner_of($cast(id)))) functions.add($cast(id))
+        }
+
+        for (index in 0..self.program.captures.len()) {
+            if (self.is_gone(self.capture_owners[index], self.rechecked)) {
+                let captured = self.program.captures[index]
+
+                places.add({file = captured.file, node = captured.literal})
+            }
+        }
+    }
+
+    let found = escape.again(
+        self.units,
+        self.program,
+        self.store,
+        var self.escape_found,
+        not self.is_escape_found,
+        functions,
+        places
+    )
+
+    self.is_escape_found = true
+    self.rechecked = std.set(node_place).empty()
+    self.removed_since = {}
+
+    found
+}
+
 /** Takes back the errors Moves and Escape added when the program was last finished, which they find again. */
 const drop_finished (var self: checker) = () {
+    // Compile-time code run while checking again sees what it would in a whole
+    // check, which has not found what outlives its frame yet.
+    self.program.escapes = none
+
     for (place in 0..self.units.len()) {
         var found = self.units[place]
 
@@ -1069,6 +1166,9 @@ const check_edited (var self: checker) = (file: file_id, parsed: tree.t): []t {
     }
 
     self.check_batch(first)
+
+    for (owner in first.items()) self.rechecked.add(owner)
+
     self.run_rounds(self.users_of_changed(first, moved_before))
     self.finish()
 }
@@ -1697,6 +1797,15 @@ const move_file (var self: checker) = (
     }
 
     self.parameter_arguments = parameter_arguments
+    self.escape_found = self.escape_found.moved((place: node_place): ?node_place { moved.key_of(place) })
+
+    var rechecked = std.set(node_place).empty()
+
+    for (owner in self.rechecked.items()) {
+        if (some(now) = moved.key_of(owner)) rechecked.add(now)
+    }
+
+    self.rechecked = rechecked
 
     {file, node_map, added}
 }
@@ -1958,6 +2067,8 @@ const keep_declaration (var self: checker) = (id: declaration_id) {
 
 /** Marks a declaration removed, so that nothing reads it. */
 const remove_declaration (var self: checker) = (id: declaration_id) {
+    self.removed_since.push(id)
+
     while (self.program.removed.len() <= id) self.program.removed.push(false)
 
     self.program.removed[id] = true
@@ -2065,16 +2176,23 @@ const new_checker = (files: [&]load.source_file): checker {
 
 /** The tables the checker has filled, with every type that was decided in place. */
 const finish (var self: checker) = (): []t {
-    for (id in 0..self.program.declarations.len()) {
-        self.program.declarations[id].declared_type = self.settled(self.program.declarations[id].declared_type)
-    }
+    // A kept program finished before has settled what was not checked again since.
+    if (self.is_kept and self.is_escape_found) {
+        self.settle_rechecked()
+    } else {
+        for (id in 0..self.program.declarations.len()) {
+            let held = self.program.declarations[id].declared_type
 
-    for (place in 0..self.units.len()) {
-        var found = self.units[place]
+            self.program.declarations[id].declared_type = self.settled(held)
+        }
 
-        for (id in 0..found.node_types.len()) {
-            found.node_types[id] = self.settled(found.node_types[id])
-            found.found_types[id] = self.settled(found.found_types[id])
+        for (place in 0..self.units.len()) {
+            var found = self.units[place]
+
+            for (id in 0..found.node_types.len()) {
+                found.node_types[id] = self.settled(found.node_types[id])
+                found.found_types[id] = self.settled(found.found_types[id])
+            }
         }
     }
 
@@ -2085,7 +2203,7 @@ const finish (var self: checker) = (): []t {
     }
 
     moves.of(self.units, self.program, self.store)
-    self.program.escapes = some(escape.of(self.units, self.program, self.store))
+    self.program.escapes = some(self.escapes())
 
     var checked: []t = {}
 
@@ -17209,6 +17327,40 @@ const summary = (checked: [&]t): []string {
                     "{one.types.print(one.unit.found_types[node])} {declared}"
             )
         }
+
+        // What Escape found, for what is written in the file and not in a copy.
+        if (some(found) = one.program.escapes) {
+            var lines: []string = {}
+
+            for (place in found.escaping.items()) {
+                if (place.file != one.file or place.node > one.unit.tree.root) continue
+
+                lines.push("escapes {place.node}")
+            }
+
+            for (place in found.self_in_cell.items()) {
+                if (place.file != one.file or place.node > one.unit.tree.root) continue
+
+                lines.push("self in a cell {place.node}")
+            }
+
+            for (id in 0..one.program.declarations.len()) {
+                let declared = one.program.declarations[id]
+
+                if (declared.file != one.file or declared.name_node > one.unit.tree.root) continue
+                if (one.program.is_removed($cast(id))) continue
+
+                if (id < found.in_cell.len() and found.in_cell[id]) {
+                    lines.push("in a cell {declared.name_node}")
+                }
+
+                if (id < found.captured_away.len() and found.captured_away[id]) {
+                    lines.push("captured away {declared.name_node}")
+                }
+            }
+
+            for (line in sorted_text(lines)) shown.push(line)
+        }
     }
 
     shown
@@ -17534,4 +17686,142 @@ test "an edit of another file, of a function with a const parameter, and of a te
     std.check.equal(edit_once(1, "x * same(int, 2)", "x * same(int, 3)").differences, "")?
     std.check.equal(edit_once(0, "    value\n", "    let kept = value\n\n    kept\n").differences, "")?
     std.check.equal(edit_once(0, "let found = area()", "let found = area() + 1").differences, "")?
+}
+
+test "an edit of what a generic of another file calls checks again the instances made of it" {
+    let main =
+        "const shapes = $import(\"shapes.ruka\")\n\n" +
+        "const found = (): int \{\n    shapes.hashed(int, 1) + shapes.hashed(bool, true)\n\}\n"
+
+    let shapes =
+        "const scale: u64 = 3\n\n" +
+        "private twice = (x: u64): u64 \{\n    x *% scale\n\}\n\n" +
+        "const hashed = (const t: type, value: t): int \{\n    $cast(twice(2))\n\}\n"
+
+    for (edit in 0..2) {
+        var texts: []string = {main, shapes}
+
+        var files: []load.source_file = {}
+
+        files.push({path = "main.ruka", tree = parse.file(texts[0])})
+        files.push({path = "shapes.ruka", tree = parse.file(texts[1])})
+
+        var kept = kept_program(files)
+        let old = if (edit == 0) "const scale" else "private twice"
+
+        let found = edit_kept(var kept, var texts, 1, old, "// edited\n" + old)
+
+        std.check.equal(found.differences, "")?
+    }
+}
+
+test "an edit of what a field's default runs checks again the record and its methods" {
+    let main =
+        "const shapes = $import(\"shapes.ruka\")\n\n" +
+        "const counter = record \{\n    count: int = shapes.doubled(3),\n    step: int = 1\n\}\n\n" +
+        "const bump (var self: counter) = () \{\n    self.count = self.count + self.step\n\}\n\n" +
+        "const made = (): int \{\n    var one = counter \{\}\n\n    one.bump()\n\n    one.count\n\}\n"
+
+    let shapes = "const doubled = (x: int): int \{\n    x * 2\n\}\n"
+
+    var texts: []string = {main, shapes}
+    var files: []load.source_file = {}
+
+    files.push({path = "main.ruka", tree = parse.file(texts[0])})
+    files.push({path = "shapes.ruka", tree = parse.file(texts[1])})
+
+    var kept = kept_program(files)
+
+    std.check.equal(edit_kept(var kept, var texts, 1, "    x * 2", "    x * 3").differences, "")?
+    let moved = edit_kept(var kept, var texts, 1, "const doubled", "// edited\nconst doubled")
+
+    std.check.equal(moved.differences, "")?
+}
+
+test "an edit of what a generic that walks a record's fields calls checks again its instances" {
+    let main =
+        "const shapes = $import(\"shapes.ruka\")\n\n" +
+        "const pair = record \{\n    a: int,\n    b: bool\n\}\n\n" +
+        "const found = (): u64 \{\n    shapes.key_hash(pair, 1, \{a = 1, b = true\})\n\}\n"
+
+    let shapes =
+        "const scale: u64 = 3\n\n" +
+        "private mix = (hash: u64, word: u64): u64 \{\n    (hash ^ word) *% scale\n\}\n\n" +
+        "private declares = (const t: type, name: string): bool \{\n" +
+        "    var found = false\n\n" +
+        "    const if (record_info(info) = $type_info(t)) \{\n" +
+        "        const for (one in info.declarations) \{\n" +
+        "            if (one.name == name) \{\n                found = true\n            \}\n" +
+        "        \}\n    \}\n\n    found\n\}\n\n" +
+        "const key_hash = (const t: type, hash: u64, key: t): u64 \{\n" +
+        "    var mixed = hash\n\n" +
+        "    const if (t == bool) \{\n        mixed = mix(mixed, if (key) 1 else 0)\n" +
+        "    \} else if (declares(t, \"is_signed\")) \{\n        mixed = mix(mixed, $cast(u64, key))\n" +
+        "    \} else if (record_info(info) = $type_info(t)) \{\n" +
+        "        const for (field in info.fields) \{\n" +
+        "            mixed = key_hash(field.value, mixed, $field(key, field.name))\n" +
+        "        \}\n    \}\n\n    mixed\n\}\n"
+
+    for (edit in 0..3) {
+        var texts: []string = {main, shapes}
+        var files: []load.source_file = {}
+
+        files.push({path = "main.ruka", tree = parse.file(texts[0])})
+        files.push({path = "shapes.ruka", tree = parse.file(texts[1])})
+
+        var kept = kept_program(files)
+        let old = if (edit == 0) "const scale" else if (edit == 1) "private mix" else "private declares"
+
+        std.check.equal(edit_kept(var kept, var texts, 1, old, "// edited\n" + old).differences, "")?
+    }
+}
+
+test "an edit that changes what a function keeps finds again what outlives its frame where it is called" {
+    let main =
+        "const shapes = $import(\"shapes.ruka\")\n\n" +
+        "const made = (): () -> int \{\n    var count = 1\n\n    shapes.passes((): int \{ count \})\n\}\n"
+
+    let shapes = "const passes = (given: () -> int): () -> int \{\n    given\n\}\n"
+
+    var texts: []string = {main, shapes}
+    var files: []load.source_file = {}
+
+    files.push({path = "main.ruka", tree = parse.file(texts[0])})
+    files.push({path = "shapes.ruka", tree = parse.file(texts[1])})
+
+    var kept = kept_program(files)
+
+    let before = summary(results_of(var kept))
+
+    std.check.equal(lines_with(before, "escapes"), 1)?
+
+    // `passes` no longer gives back what it is given, so the function `made` writes no
+    // longer outlives its frame, and then does again.
+    let first = edit_kept(var kept, var texts, 1, "    given\n", "    (): int \{ 0 \}\n")
+
+    std.check.equal(first.differences, "")?
+    std.check.equal(lines_with(summary(results_of(var kept)), "escapes"), 0)?
+
+    let second = edit_kept(var kept, var texts, 1, "    (): int \{ 0 \}\n", "    given\n")
+
+    std.check.equal(second.differences, "")?
+    std.check.equal(lines_with(summary(results_of(var kept)), "escapes"), 1)?
+}
+
+/** What a kept program found when it was last finished. */
+private results_of = (var kept: checker): []t {
+    kept.results()
+}
+
+/** How many lines of a summary start with a text. */
+private lines_with = (lines: [&]string, start: string): int {
+    var count = 0
+
+    for (line in lines) {
+        if (line.len() >= start.len() and line[0..start.len()] == start) {
+            count = count + 1
+        }
+    }
+
+    count
 }
