@@ -249,7 +249,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-3` as the seed, nothing the compiler has is held back, but one part of `std` is: `std.files.real_path`, which `ruka test` and the loader need, is not in `seed-3`'s `std`, so `src/main.ruka` declares `realpath` itself until a seed has it. And `seed-3`'s `std.map` stops the program on a key of an unsigned type at or above 2^63, which this `std` takes, so the tool's own maps keep their keys below it. `local` and `move`, which the compiler has from 0.4.0, are not in `seed-3`, so the tool's source does not use them.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With 0.4.0 as the seed, nothing the compiler or `std` has is held back.
 
 **Not used until the compiler has them:**
 

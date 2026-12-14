@@ -14,7 +14,6 @@
  */
 
 const std = $import("std")
-const raw = $import("raw")
 const check = $import("compiler/check.ruka")
 const emit = $import("compiler/emit/emit.ruka")
 const error = $import("compiler/error.ruka")
@@ -127,33 +126,9 @@ const read_source = (path: string): ?load.found_source {
         return none
     }
 
-    let place = real_path(real) or return none
+    let place = std.files.real_path(real) catch return none
 
     some({source, place, name = toolchain_name(toolchain, place) or path})
-}
-
-/**
- * What C's library gives the real path of a file with, which the tool declares
- * itself, as `std.files.real_path` does, until a seed's `std` has that: the seed
- * builds the first stage with its own `std`.
- */
-const system_real_path: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("realpath")
-const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
-
-/**
- * The full path of a file or folder, with every link followed and every `.` and
- * `..` taken out, or `none` when there is nothing at the path.
- */
-const real_path = (path: string): ?string {
-    // C reads a path up to its first zero byte. The room is given, of Linux's
-    // `PATH_MAX`, since on x86-64 the `realpath` a program without symbol versions
-    // is given is glibc's first, which makes no room of its own.
-    let given = path + "\u{0}"
-    var room: [4096]u8 = $fill(0)
-    let found = system_real_path(raw.bytes(given), raw.items(room)) or return none
-    let text: strand = raw.text(found, $cast(system_length(found)))
-
-    some(text.to_string())
 }
 
 /**
@@ -164,7 +139,7 @@ const toolchain_name = (toolchain: string, place: string): ?string {
     let folders: []string = {"std", "runtime"}
 
     for (folder in folders) {
-        let found = real_path(toolchain + folder) or continue
+        let found = std.files.real_path(toolchain + folder) catch continue
 
         let start = found + "/"
 
@@ -449,7 +424,3 @@ test "what ruka build does not take is said" {
     )?
 }
 
-test "a file's real path is the same however it is reached, and a missing file has none" {
-    std.check.equal(real_path("/tmp/../tmp/.") or "", real_path("/tmp") or "missing")?
-    std.check.equal(real_path("/no/such/folder/here") or "missing", "missing")?
-}
