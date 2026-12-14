@@ -204,7 +204,7 @@ Its other parts, each a file of `src/lsp/`:
 
 The server is tested by giving `handle` whole messages as text. No test starts a process.
 
-**Built so far:** all of the basic server: errors, go to definition and hover, over `ruka lsp`, and inlay hints. On the tool's own largest file, `check.ruka`, it answers a hover in about 0.7 seconds, nearly all of it checking the program again, and its own memory stays at a few megabytes. The editor plugins start it: `ruka.nvim` through Neovim's own client when `ruka` is on the `PATH`, and `zed-ruka` through a small Rust crate that Zed compiles to WebAssembly, which gives Zed the command `ruka lsp`. Not built: answering only the last of several changes that arrive together, so fast typing in a large program is answered one change at a time.
+**Built so far:** all of the basic server: errors, go to definition and hover, over `ruka lsp`, and inlay hints. On the tool's own source, an edit of one declaration is checked again in about 80 ms, where a check of the whole took about 0.4 seconds, and the server holds about 170 MB, which does not grow from one change to the next. The editor plugins start it: `ruka.nvim` through Neovim's own client when `ruka` is on the `PATH`, and `zed-ruka` through a small Rust crate that Zed compiles to WebAssembly, which gives Zed the command `ruka lsp`. Not built: answering only the last of several changes that arrive together, so fast typing in a large program is answered one change at a time.
 
 ## Repository layout
 
