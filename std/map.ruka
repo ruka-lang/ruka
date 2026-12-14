@@ -32,7 +32,7 @@ private mix_word = (hash: u64, word: u64): u64 {
  * A hash with the bytes of a text mixed into it, and then its length. Each map
  * hashes every key it is given, so the loop is written out, without a call per byte.
  */
-private mix_text = (hash: u64, text: string): u64 {
+private mix_text = (hash: u64, text: strand): u64 {
     var mixed = hash
 
     for (place in 0..text.len()) {
@@ -77,7 +77,16 @@ private has_field = (const t: type, name: string): bool {
     found
 }
 
-/** The hash of a key, of the type `t`. */
+/**
+ * The type a key of the type `t` is looked up by. Looking a key up only hashes and
+ * compares it, so a string key is looked up by a strand, which a string also is
+ * when given, and a part of a string is looked up without being copied.
+ */
+const looked_up_by = (const t: type): type {
+    if (t == string) strand else t
+}
+
+/** The hash of a key, of the type `t`. A string and a strand of the same bytes hash alike. */
 const hash_of = (const t: type, key: t): u64 {
     mix_key(t, hash_start, key)
 }
@@ -89,14 +98,19 @@ const hash_of = (const t: type, key: t): u64 {
 private mix_key = (const t: type, hash: u64, key: t): u64 {
     var mixed = hash
 
-    const if (t == string) {
+    const if (t == string or t == strand) {
         mixed = mix_text(mixed, key)
     } else if (t == rune) {
         mixed = mix_word(mixed, $cast(u64, $cast(u32, key)))
     } else if (t == bool) {
         mixed = mix_byte(mixed, if (key) 1 else 0)
     } else if (declares(t, "is_signed")) {
-        mixed = mix_word(mixed, $cast(i64, key).truncate(u64))
+        // A key is mixed in as its 64 bits, the sign's made up to 64 for a signed one.
+        const if (t.is_signed) {
+            mixed = mix_word(mixed, $cast(i64, key).truncate(u64))
+        } else {
+            mixed = mix_word(mixed, $cast(u64, key))
+        }
     } else if (declares(t, "length")) {
         for (item in key) {
             mixed = mix_key(t.item, mixed, item)
@@ -126,9 +140,9 @@ private mix_key = (const t: type, hash: u64, key: t): u64 {
 }
 
 /**
- * A map from keys of the type `key` to values of the type `value`. It is a handle:
- * every copy of a map is the same map, and what is set through one is seen through
- * every other.
+ * A map from keys of the type `key` to values of the type `value`. It is a value,
+ * as a record that holds an array is: a copy of a map is a map of its own, and what
+ * is set in one is not seen in the other.
  */
 const map = (const key: type, const value: type): type {
     /** A key and the value it is set to. */
@@ -154,7 +168,7 @@ const map = (const key: type, const value: type): type {
         used: kept
     }
 
-    /** The table, behind the handle every copy of the map shares. */
+    /** The table: a copy of the map is a copy of it, as a record that holds an array is. */
     const table = record {
         places: []place,
         count: int,
@@ -162,12 +176,12 @@ const map = (const key: type, const value: type): type {
     }
 
     const t = record {
-        private held: &table
+        private held: table
     }
 
     /** A map with nothing in it. */
     const empty (t) = (): t {
-        {held = $ref(table {places = {}, count = 0, removed = 0})}
+        {held = table {places = {}, count = 0, removed = 0}}
     }
 
     /**
@@ -212,7 +226,7 @@ const map = (const key: type, const value: type): type {
     }
 
     /** Where a key is in the table, if it is set. */
-    const place_of (self: t) = (wanted: key, hash: u64): ?int {
+    const place_of (self: t) = (wanted: looked_up_by(key), hash: u64): ?int {
         let size = self.held.places.len()
 
         if (size == 0) return none
@@ -236,8 +250,8 @@ const map = (const key: type, const value: type): type {
     }
 
     /** The value a key is set to, if it is set. */
-    const get (self: t) = (wanted: key): ?value {
-        let at = self.place_of(wanted, hash_of(key, wanted))?
+    const get (self: t) = (wanted: looked_up_by(key)): ?value {
+        let at = self.place_of(wanted, hash_of(looked_up_by(key), wanted))?
 
         match (self.held.places[at]) {
             used(found) => some(found.value),
@@ -246,8 +260,8 @@ const map = (const key: type, const value: type): type {
     }
 
     /** Whether a key is set. */
-    const has (self: t) = (wanted: key): bool {
-        self.place_of(wanted, hash_of(key, wanted)) != none
+    const has (self: t) = (wanted: looked_up_by(key)): bool {
+        self.place_of(wanted, hash_of(looked_up_by(key), wanted)) != none
     }
 
     /** Sets a key to a value, in place of any value it was set to. */
@@ -314,8 +328,8 @@ const map = (const key: type, const value: type): type {
     }
 
     /** Removes a key, and gives the value it was set to, if it was set. */
-    const remove (var self: t) = (wanted: key): ?value {
-        let at = self.place_of(wanted, hash_of(key, wanted))?
+    const remove (var self: t) = (wanted: looked_up_by(key)): ?value {
+        let at = self.place_of(wanted, hash_of(looked_up_by(key), wanted))?
 
         let found = match (self.held.places[at]) {
             used(found) => found.value,

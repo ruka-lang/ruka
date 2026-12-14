@@ -2,12 +2,10 @@
  * `ruka test`: finds the tests of a project, builds them into one program, and
  * runs it.
  *
- * A test belongs to the folders its file is in: `src/compiler/scan.ruka` is
- * reported as `compiler`, then `scan`. The files are those under `src`, `tests`
- * and `std` in the folder the command is run in, and `std` is set apart under a
- * heading of its own. A filter keeps the files whose headings start with it, so
- * `compiler` is a section and `compiler/scan` one file. A filter that ends in
- * `.ruka` names one file, wherever it is.
+ * The files are those under `src` and `tests` in the folder the command is run
+ * in, or those under the folder a path names, or the one file it names. A test is
+ * reported under the folders its file is in, below the folder searched:
+ * `src/compiler/scan.ruka` is reported as `compiler`, then `scan`.
  *
  * The report itself is printed by the program that is built, as its tests run:
  * `runner.ruka` writes the function that program starts in.
@@ -38,14 +36,14 @@ const listed = record {
 }
 
 /** The parts of a text that `/` sets apart. */
-const parts_of = (text: string): []string {
+const parts_of = (text: strand): []string {
     var parts: []string = {}
     var start = 0
 
     for (place in 0..=text.len()) {
         if (place < text.len() and text[place] != '/') continue
 
-        parts.push(text[start..place])
+        parts.push(text[start..place].to_string())
         start = place + 1
     }
 
@@ -97,49 +95,31 @@ const find = (
     }
 }
 
-/** The files a run of tests is over, in the order they are reported. */
-const files_of = (filter: ?string): []listed {
+/**
+ * The files a run of tests is over, in the order they are reported: those under
+ * `src` and `tests` when no path is given, and otherwise those under the folder
+ * the path names, or the one file it names.
+ */
+const files_of = (path: ?string): []listed {
     var found: []listed = {}
 
-    // A file that is named is the run, with no headings.
-    if (some(wanted) = filter) {
-        if (is_source(wanted)) {
-            found.push({path = load.normalize(wanted), shown = wanted, sections = {}})
+    let given = match (path) {
+        some(written) => load.normalize(written),
+        none => {
+            find(var found, "src", "", "src/", {})
+            find(var found, "tests", "", "tests/", {})
 
             return found
         }
     }
 
-    find(var found, "src", "", "src/", {})
-    find(var found, "tests", "", "tests/", {})
-
-    // The toolchain manager is a program of its own, under its own heading.
-    find(var found, "rukaup", "", "rukaup/", {"rukaup"})
-
-    // The tests of `std` are set apart from those of the tool, under their own
-    // heading, and its files are loaded as files of `std`, which they are.
-    find(var found, "std", "", "std:", {"std"})
-
-    let wanted = match (filter) {
-        some(written) => parts_of(written),
-        none => return found
+    if (is_source(given)) {
+        found.push({path = given, shown = given, sections = {}})
+    } else {
+        find(var found, given, "", given + "/", {})
     }
 
-    var kept: []listed = {}
-
-    for (one in found) {
-        var is_wanted = one.sections.len() >= wanted.len()
-
-        for (depth in 0..wanted.len()) {
-            if (not is_wanted) break
-
-            is_wanted = one.sections[depth] == wanted[depth]
-        }
-
-        if (is_wanted) kept.push(one)
-    }
-
-    kept
+    found
 }
 
 /**
@@ -155,8 +135,8 @@ const find_faults = (
     lowered: lower.t,
     var faults: []?string
 ): ?runner.file_problem {
-    if (checked.tree.errors.len() > 0) {
-        let first = checked.tree.errors[0]
+    if (checked.unit.tree.errors.len() > 0) {
+        let first = checked.unit.tree.errors[0]
 
         return lay_to_file(
             {stage = "parse", message = first.message, start = first.start},
@@ -166,14 +146,14 @@ const find_faults = (
         )
     }
 
-    let top = match (checked.tree.nodes[checked.tree.root]) {
-        file(found) => checked.tree.children(found),
+    let top = match (checked.unit.tree.nodes[checked.unit.tree.root]) {
+        file(found) => checked.unit.tree.children(found),
         else => return none
     }
 
     var whole: ?runner.file_problem = none
 
-    for (found in checked.errors) {
+    for (found in checked.unit.errors) {
         let reason = "it does not check: {found.message}"
 
         if (lay_to_functions(checked, top, found.start, reason, file, lowered, var faults)) continue
@@ -220,7 +200,7 @@ const lay_to_functions = (
     var is_placed = false
 
     for (declared in top) {
-        let span = checked.tree.spans[declared]
+        let span = checked.unit.tree.spans[declared]
 
         if (start < span.start or start >= span.end) continue
 
@@ -258,22 +238,22 @@ const lay_to_file = (
 }
 
 /** Says that a run has no tests, and ends the tool with the code for failure. */
-const no_tests = (filter: ?string): never {
-    let place = filter or "this folder"
+const no_tests = (path: ?string): never {
+    let place = path or "this folder"
 
     std.console.out.println("there are no tests under {place}")
     std.process.exit(1)
 }
 
 /**
- * Runs the tests of the folder the tool is run in, or of the part of them that
- * `filter` names, and ends the tool with the code the test program gave. `read`
- * gives the source of a file of the program.
+ * Runs the tests of the folder the tool is run in, or those under the folder or in
+ * the file `path` names, and ends the tool with the code the test program gave.
+ * `read` gives the source of a file of the program, and where it really is.
  */
-const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
-    let wanted = files_of(filter)
+const run = (path: ?string, read: (string) -> ?load.found_source): void!std.files.error {
+    let wanted = files_of(path)
 
-    if (wanted.len() == 0) no_tests(filter)
+    if (wanted.len() == 0) no_tests(path)
 
     // Every file is part of one program, which carries the runtime as any does.
     var also: []string = {}
@@ -287,10 +267,10 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
 
     progress.show("reading the files")
 
-    let files = load.program(wanted[0].path, also, read)
+    let loaded = load.program(wanted[0].path, also, read)
 
     // The tests are under the folder the tool runs in, which is what they may read below.
-    let every = check.program_reporting(files, "", machine, (done: int, total: int) {
+    let every = check.program_reporting(loaded, "", machine, (done: int, total: int) {
         progress.show("checking {done} of {total} files")
     })
 
@@ -306,13 +286,22 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
         let problem = find_faults(every[place], $cast(place), lowered, var faults)
 
         for (one in wanted) {
-            if (every[place].path != one.path) continue
+            // A file of the toolchain is known by the toolchain's name, not the path given.
+            var is_it = false
+
+            for (name in loaded[place].names) {
+                if (name == one.path) {
+                    is_it = true
+                }
+            }
+
+            if (not is_it) continue
 
             files.push({
                 file = $cast(place),
                 shown = one.shown,
                 sections = one.sections,
-                source = every[place].tree.source,
+                source = every[place].unit.tree.source,
                 problem
             })
         }
@@ -334,7 +323,7 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
 
     if (made.count == 0) {
         progress.clear()
-        no_tests(filter)
+        no_tests(path)
     }
 
     progress.show("emitting")
@@ -369,4 +358,62 @@ const run = (filter: ?string, read: (string) -> ?string): void!std.files.error {
     let ended = std.process.run(program_path, {})?
 
     std.process.exit($cast(ended))
+}
+
+test "with no path, the tests are those under src and tests" {
+    var own: []string = {}
+    var elsewhere = 0
+
+    for (one in files_of(none)) {
+        if (one.path == "src/test/run.ruka") {
+            own = one.sections
+        }
+
+        let is_listed = one.path.len() > 4 and (one.path[0..4] == "src/" or one.path[0..6] == "tests/")
+
+        if (not is_listed) {
+            elsewhere = elsewhere + 1
+        }
+    }
+
+    let sections: []string = {"test", "run"}
+
+    std.check.equal(own, sections)?
+    std.check.equal(elsewhere, 0)?
+}
+
+test "a path names the folder or the file whose tests are run" {
+    let folder = "/tmp/ruka-run-test"
+    let made = std.files.make_folder(folder + "/lib/inner")
+    let first = std.files.write(folder + "/lib/b.ruka", "")
+    let second = std.files.write(folder + "/lib/inner/a.ruka", "")
+    let third = std.files.write(folder + "/lib/notes.txt", "")
+
+    var paths: []string = {}
+    var headings: []string = {}
+
+    for (one in files_of(some(folder + "/lib/"))) {
+        paths.push(one.path)
+
+        for (heading in one.sections) headings.push(heading)
+    }
+
+    let expected_paths: []string = {folder + "/lib/b.ruka", folder + "/lib/inner/a.ruka"}
+    let expected_headings: []string = {"b", "inner", "a"}
+
+    std.check.equal(paths, expected_paths)?
+    std.check.equal(headings, expected_headings)?
+
+    let one_file = files_of(some(folder + "/lib/b.ruka"))
+
+    std.check.equal(one_file.len(), 1)?
+    std.check.equal(one_file[0].sections.len(), 0)?
+    std.check.equal(files_of(some(folder + "/missing")).len(), 0)?
+
+    let removed = std.files.remove(folder + "/lib/inner/a.ruka")
+    let inner = std.files.remove(folder + "/lib/inner")
+    let notes = std.files.remove(folder + "/lib/notes.txt")
+    let file = std.files.remove(folder + "/lib/b.ruka")
+    let lib = std.files.remove(folder + "/lib")
+    let top = std.files.remove(folder)
 }

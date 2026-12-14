@@ -20,18 +20,35 @@ const node_range = tree.node_range
 /** One file of a program: its path and the tree its source was parsed into. */
 const source_file = record {
     path: string,
-    tree: tree.t
+    tree: tree.t,
+    /**
+     * Every name the file was reached by, in the order they were met, `path` among
+     * them. It is empty for a file that was given, not read, which has only `path`.
+     */
+    names: []string = {}
+}
+
+/**
+ * What `read` gives for a file: its source; its real path, where it is with every
+ * link followed, which says whether two names are the same file; and the name the
+ * program knows it by, which is the toolchain's own name for a file of the
+ * toolchain, however it was reached, and otherwise the path it was read by.
+ */
+const found_source = record {
+    source: string,
+    place: string,
+    name: string
 }
 
 /** The path the standard library's first file is known by. */
 const standard_root = "std:root.ruka"
 
 /** The part of a path that names the folder a file is in, with its last `/`. */
-const folder_of = (path: string): string {
+const folder_of = (path: strand): string {
     var end = path.len()
 
     while (end > 0) {
-        if (path[end - 1] == '/' or path[end - 1] == ':') return path[0..end]
+        if (path[end - 1] == '/' or path[end - 1] == ':') return path[0..end].to_string()
 
         end = end - 1
     }
@@ -62,7 +79,7 @@ const normalize = (path: string): string {
         if (closes_a_folder) {
             parts.pop()
         } else {
-            parts.push(part)
+            parts.push(part.to_string())
         }
     }
 
@@ -197,11 +214,38 @@ const runtime_root = "runtime:root.ruka"
 /**
  * The files of the program that starts in the file at `entry`, that file first.
  * `also` names files that are part of the program though nothing imports them, as
- * the runtime is. `read` gives the source at a path, or `none` if there is no file
- * there; a file that cannot be read is left out, and the checker reports the import
- * that names it.
+ * the runtime is. `read` gives the source at a path and where the file really is,
+ * or `none` if there is no file there; a file that cannot be read is left out, and
+ * the checker reports the import that names it.
+ *
+ * A file reached by two names, as by a link, is read once, and is known by the
+ * name `read` gives it the first time.
  */
-const program = (entry: string, also: [&]string, read: (string) -> ?string): []source_file {
+const program = (entry: string, also: [&]string, read: (string) -> ?found_source): []source_file {
+    var kept = kept_trees.empty()
+
+    program_keeping(entry, also, read, var kept)
+}
+
+/** A file as it was read and parsed, kept so that it is parsed again only when its text changes. */
+const kept_tree = record {
+    source: string,
+    tree: tree.t
+}
+
+/** The files read and parsed so far, by where each really is. */
+const kept_trees = std.map(string, kept_tree)
+
+/**
+ * The files of a program, as `program` gives them, where a file whose text is what
+ * `kept` holds for it is not parsed again. `kept` is given each file read.
+ */
+const program_keeping = (
+    entry: string,
+    also: [&]string,
+    read: (string) -> ?found_source,
+    var kept: kept_trees
+): []source_file {
     var files: []source_file = {}
     var paths: []string = {entry}
 
@@ -212,23 +256,44 @@ const program = (entry: string, also: [&]string, read: (string) -> ?string): []s
 
     for (path in paths) known.add(path)
 
+    // The file read from each real path, by its place in `files`.
+    var by_place = std.map(string, int).empty()
     var next = 0
 
     while (next < paths.len()) {
         let path = paths[next]
         next = next + 1
 
-        let source = match (read(path)) {
-            some(found) => found,
+        let found = match (read(path)) {
+            some(read_file) => read_file,
             none => continue
         }
 
-        let parsed = parse.file(source)
+        if (some(place) = by_place.get(found.place)) {
+            files[place].names.push(path)
 
-        files.push({path, tree = parsed})
+            continue
+        }
+
+        let parsed = match (kept.get(found.place)) {
+            some(earlier) => if (earlier.source == found.source) earlier.tree else parse.file(found.source),
+            none => parse.file(found.source)
+        }
+
+        kept.set(found.place, {source = found.source, tree = parsed})
+
+        var names: []string = {path}
+
+        if (found.name != path) {
+            names.push(found.name)
+            known.add(found.name)
+        }
+
+        by_place.set(found.place, files.len())
+        files.push({path = found.name, tree = parsed, names})
 
         for (written in imports_of(parsed)) {
-            let target = resolve(path, written)
+            let target = resolve(found.name, written)
 
             if (not known.has(target)) {
                 known.add(target)
@@ -238,6 +303,18 @@ const program = (entry: string, also: [&]string, read: (string) -> ?string): []s
     }
 
     files
+}
+
+/**
+ * A `read` for `program` from one that gives only a file's source, for files that
+ * are where their names say, as the files an editor has open are.
+ */
+const read_by_name = (read: (string) -> ?string): (string) -> ?found_source {
+    (path: string): ?found_source {
+        let source = read(path)?
+
+        some({source, place = path, name = path})
+    }
 }
 
 test "an import names a file from the folder of the file it is written in" {
@@ -267,16 +344,21 @@ test "the imports of a file are the plain strings given to $import" {
 }
 
 test "a program is every file its imports reach, each once" {
-    let read = (path: string): ?string {
+    // Each file is where its path says.
+    let read = (path: string): ?found_source {
         if (path == "src/main.ruka") {
-            return some("const a = $import(\"lib/a.ruka\")\nconst m = $import(\"missing.ruka\")")
+            let source = "const a = $import(\"lib/a.ruka\")\nconst m = $import(\"missing.ruka\")"
+
+            return some({source, place = path, name = path})
         }
 
         if (path == "src/lib/a.ruka") {
-            return some("const main = $import(\"../main.ruka\")\nconst std = $import(\"std\")")
+            let source = "const main = $import(\"../main.ruka\")\nconst std = $import(\"std\")"
+
+            return some({source, place = path, name = path})
         }
 
-        if (path == "std:root.ruka") return some("const one = 1")
+        if (path == "std:root.ruka") return some({source = "const one = 1", place = path, name = path})
 
         none
     }
@@ -299,4 +381,82 @@ test "a program is every file its imports reach, each once" {
     let reordered: []string = {"src/main.ruka", "std:root.ruka", "src/lib/a.ruka"}
 
     std.check.equal(with_more, reordered)?
+}
+
+test "a kept file is parsed again only when its text has changed" {
+    var main_source = "const a = $import(\"a.ruka\")\nconst b = 1"
+
+    let reads = (texts: [&]string): (string) -> ?found_source {
+        let main_text = texts[0]
+
+        (path: string): ?found_source {
+            if (path == "main.ruka") return some({source = main_text, place = path, name = path})
+            if (path == "a.ruka") return some({source = "const two = 2", place = path, name = path})
+
+            none
+        }
+    }
+
+    var kept = kept_trees.empty()
+    let first = program_keeping("main.ruka", {}, reads({main_source}), var kept)
+
+    std.check.equal(kept.len(), 2)?
+    std.check.equal(first[0].tree.source, main_source)?
+
+    // The changed file is read anew, and the other is the tree kept for it.
+    main_source = "const a = $import(\"a.ruka\")\nconst b = 3"
+
+    let second = program_keeping("main.ruka", {}, reads({main_source}), var kept)
+
+    std.check.equal(second[0].tree.source, main_source)?
+    std.check.equal(second[0].tree.print(), "(const a (call $import \"a.ruka\"))\n(const b 3)")?
+    std.check.equal(second[1].tree.print(), first[1].tree.print())?
+    std.check.equal(kept.len(), 2)?
+}
+
+test "a file reached by two names is one file, known by the first name it was read by" {
+    let read = (path: string): ?found_source {
+        if (path == "main.ruka") {
+            return some({source = "const other = $import(\"link.ruka\")", place = "/work/main.ruka", name = path})
+        }
+
+        if (path == "link.ruka") {
+            return some({source = "const main = $import(\"main.ruka\")", place = "/work/main.ruka", name = path})
+        }
+
+        none
+    }
+
+    let files = program("main.ruka", {}, read)
+    let names: []string = {"main.ruka", "link.ruka"}
+
+    std.check.equal(files.len(), 1)?
+    std.check.equal(files[0].path, "main.ruka")?
+    std.check.equal(files[0].names, names)?
+}
+
+test "a file is known by the name read gives it, as the toolchain names its own files" {
+    // A test of the standard library names one of its files by its path, which the
+    // toolchain knows by its own name, and the library reaches the same file by it.
+    let read = (path: string): ?found_source {
+        let text = "const std = $import(\"std\")"
+
+        if (path == "lib/text.ruka" or path == "std:text.ruka") {
+            return some({source = text, place = "/lib/text.ruka", name = "std:text.ruka"})
+        }
+
+        if (path == "std:root.ruka") {
+            return some({source = "const text = $import(\"text.ruka\")", place = "/lib/root.ruka", name = path})
+        }
+
+        none
+    }
+
+    var paths: []string = {}
+
+    for (found in program("lib/text.ruka", {}, read)) paths.push(found.path)
+
+    let expected: []string = {"std:text.ruka", "std:root.ruka"}
+
+    std.check.equal(paths, expected)?
 }

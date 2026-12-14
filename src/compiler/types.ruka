@@ -36,7 +36,7 @@ const raw_member = variant {
     items,
     bytes,
     address_of,
-    /** `raw.text(bytes, length)`: a string over bytes that are already there. */
+    /** `raw.text(bytes, length)`: a strand over bytes that are already there, which are not copied. */
     text,
     /** `raw.view(items, count)`: a view over items that are already there. */
     view
@@ -77,6 +77,7 @@ const raw_name = (found: raw_member): string {
  *   nothing more is reported about a value of this type.
  * - `nothing` and `no_return`: `void` and `never`.
  * - `boolean`, `character` and `text`: `bool`, `rune` and `string`.
+ * - `text_view`: `strand`, a read-only view of a string's bytes, which a part of a string is.
  * - `record_of` and `variant_of`: a record or a variant, known by the place of its
  *   definition in the table's `records` or `variants`.
  * - `meta`: the type of a type written as a value. It holds the type that was written,
@@ -90,6 +91,7 @@ const kind = variant {
     boolean,
     character,
     text,
+    text_view,
     integer: record {
         bits: u16,
         is_signed: bool,
@@ -110,13 +112,17 @@ const kind = variant {
     view: type_id,
     function: record {
         parameters: type_range,
-        result: type_id
+        result: type_id,
+        /** Whether it may be called once, as a `move` function that moves out what it captured may. */
+        is_once: bool = false
     },
     /**
      * A parameter that its function changes, as the first of `(var int, int) -> void`
      * is. It is only ever among the parameters of a function: a value is never of it.
      */
     var_parameter: type_id,
+    /** A parameter its function takes by `move`, and so owns. */
+    move_parameter: type_id,
     record_of: u32,
     variant_of: u32,
     /** A range of values of this type, as `0..10` is. */
@@ -195,10 +201,11 @@ const range_names = record {
 }
 
 /**
- * The types seen so far. A type is found again through `keys`, by a short text that
- * no other type has.
+ * The types seen so far, which every stage adds to: the checker, and Lower as it
+ * runs code while the program is built. A type is found again through `keys`, by a
+ * short text that no other type has.
  */
-const t = record {
+const tables = record {
     kinds: []kind,
     /** The types of the kinds that hold a run of them. */
     lists: []type_id,
@@ -209,6 +216,11 @@ const t = record {
     range_parts: range_names,
     records: []record_definition,
     variants: []variant_definition
+}
+
+/** A table of types, which every copy of it shares, so a type one adds is the others' too. */
+const t = record {
+    tables: &tables
 }
 
 /** The types every table starts with, at these places. */
@@ -222,6 +234,7 @@ const int_type: type_id = 6
 const uint_type: type_id = 7
 const float_type: type_id = 8
 const type_type: type_id = 9
+const strand_type: type_id = 10
 
 /** A table that holds the types every table starts with. */
 const new (t) = (): t {
@@ -234,13 +247,15 @@ const new (t) = (): t {
     }
 
     var table: t = {
-        kinds = {},
-        lists = {},
-        keys = std.map(string, type_id).empty(),
-        names = known,
-        range_parts,
-        records = {},
-        variants = {}
+        tables = $ref(tables {
+            kinds = {},
+            lists = {},
+            keys = std.map(string, type_id).empty(),
+            names = known,
+            range_parts,
+            records = {},
+            variants = {}
+        })
     }
 
     // In the order of the ids above.
@@ -254,6 +269,7 @@ const new (t) = (): t {
     table.add(kind.integer({bits = 64, is_signed = false, is_pointer_sized = true}))
     table.add(kind.floating(64))
     table.add(kind.type_value)
+    table.add(kind.text_view)
 
     table
 }
@@ -267,6 +283,7 @@ const key_of (self: t) = (made: kind): string {
         kind.boolean => "bool",
         kind.character => "rune",
         kind.text => "string",
+        kind.text_view => "strand",
         integer(parts) => {
             let letter = if (parts.is_signed) "i" else "u"
 
@@ -279,15 +296,16 @@ const key_of (self: t) = (made: kind): string {
         fixed_array(parts) => "[{parts.length}]{parts.element}",
         view(element) => "[&]{element}",
         function(parts) => {
-            var key = "("
+            var key = if (parts.is_once) "move(" else "("
 
             for (place in 0..parts.parameters.length) {
-                key = key + "{self.lists[parts.parameters.start + place]},"
+                key = key + "{self.tables.lists[parts.parameters.start + place]},"
             }
 
             key + ")->{parts.result}"
         },
         var_parameter(inner) => "var {inner}",
+        move_parameter(inner) => "move {inner}",
         record_of(place) => "record#{place}",
         variant_of(place) => "variant#{place}",
         range_of(element) => "[..]{element}",
@@ -313,19 +331,27 @@ const add (var self: t) = (made: kind): type_id {
 
 /** The id of the type with this key, which is added as `made` if it is new. */
 const add_with_key (var self: t) = (text: string, made: kind): type_id {
-    if (some(known) = self.keys.get(text)) return known
+    if (some(known) = self.tables.keys.get(text)) return known
 
-    self.kinds.push(made)
+    self.tables.kinds.push(made)
 
-    let id: type_id = $cast(self.kinds.len() - 1)
-    self.keys.set(text, id)
+    let id: type_id = $cast(self.tables.kinds.len() - 1)
+    self.tables.keys.set(text, id)
 
     id
 }
 
 /** What the type `id` is. */
+/**
+ * Whether a type is text: a string, or a strand of one. The two are laid out alike,
+ * a pointer to the bytes and their length, until strings can grow.
+ */
+const is_text (self: t) = (id: type_id): bool {
+    id == string_type or id == strand_type
+}
+
 const kind_of (self: t) = (id: type_id): kind {
-    self.kinds[id]
+    self.tables.kinds[id]
 }
 
 /** The integer type of this width. */
@@ -335,21 +361,27 @@ const integer (var self: t) = (bits: u16, is_signed: bool): type_id {
 
 /** The type of a function with these parameters and this result. */
 const function (var self: t) = (parameters: []type_id, result: type_id): type_id {
-    let start = self.lists.len()
+    self.function_called(parameters, result, false)
+}
 
-    for (parameter in parameters) self.lists.push(parameter)
+/** The type of a function with these parameters and this result, which may be called once or not. */
+const function_called (var self: t) = (parameters: []type_id, result: type_id, is_once: bool): type_id {
+    let start = self.tables.lists.len()
+
+    for (parameter in parameters) self.tables.lists.push(parameter)
 
     let made = kind.function({
         parameters = {start = $cast(start), length = $cast(parameters.len())},
-        result
+        result,
+        is_once
     })
 
-    let count_before = self.kinds.len()
+    let count_before = self.tables.kinds.len()
     let id = self.add(made)
 
     // The type was there already, so the run that was just added is not needed.
-    if (self.kinds.len() == count_before) {
-        while (self.lists.len() > start) self.lists.pop()
+    if (self.tables.kinds.len() == count_before) {
+        while (self.tables.lists.len() > start) self.tables.lists.pop()
     }
 
     id
@@ -357,20 +389,50 @@ const function (var self: t) = (parameters: []type_id, result: type_id): type_id
 
 /** The types of a function's parameters, where one it changes is a `var_parameter`. */
 const parameters_of (self: t) = (run: type_range): [&]type_id {
-    self.lists[run.start..run.start + run.length]
+    self.tables.lists[run.start..run.start + run.length]
 }
 
 /** The type of what a parameter takes, whether or not its function changes it. */
 const taken_by (self: t) = (parameter: type_id): type_id {
-    match (self.kinds[parameter]) {
-        var_parameter(inner) => inner,
+    match (self.tables.kinds[parameter]) {
+        var_parameter(inner) or move_parameter(inner) => inner,
         else => parameter
+    }
+}
+
+/** The same type of function, as one that may be called only once. */
+const called_once (var self: t) = (function_type: type_id): type_id {
+    match (self.tables.kinds[function_type]) {
+        function(parts) => {
+            var parameters: []type_id = {}
+
+            for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
+
+            self.function_called(parameters, parts.result, true)
+        },
+        else => function_type
+    }
+}
+
+/** Whether a type is that of a function that may be called once. */
+const is_called_once (self: t) = (found: type_id): bool {
+    match (self.tables.kinds[found]) {
+        function(parts) => parts.is_once,
+        else => false
+    }
+}
+
+/** Whether a parameter is one its function takes by `move`. */
+const is_moved (self: t) = (parameter: type_id): bool {
+    match (self.tables.kinds[parameter]) {
+        move_parameter(inner) => true,
+        else => false
     }
 }
 
 /** Whether a parameter is one its function changes. */
 const is_changed (self: t) = (parameter: type_id): bool {
-    match (self.kinds[parameter]) {
+    match (self.tables.kinds[parameter]) {
         var_parameter(inner) => true,
         else => false
     }
@@ -378,16 +440,16 @@ const is_changed (self: t) = (parameter: type_id): bool {
 
 /** A new record with this name and no fields yet. Each named record is its own type. */
 const new_record (var self: t) = (name: name_id): type_id {
-    self.records.push({name = some(name), fields = {}})
+    self.tables.records.push({name = some(name), fields = {}})
 
-    self.add(kind.record_of($cast(self.records.len() - 1)))
+    self.add(kind.record_of($cast(self.tables.records.len() - 1)))
 }
 
 /** Gives a record its fields. */
 const set_fields (var self: t) = (id: type_id, fields: []field) {
-    match (self.kinds[id]) {
+    match (self.tables.kinds[id]) {
         record_of(place) => {
-            self.records[place].fields = fields.clone()
+            self.tables.records[place].fields = fields
         },
         else => {}
     }
@@ -407,7 +469,7 @@ const inline_record (var self: t) = (fields: []field): type_id {
  */
 const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
     var key = match (name) {
-        some(found) => "record {self.names.text(found)} \{",
+        some(found) => "record {self.tables.names.text(found)} \{",
         none => "record \{"
     }
 
@@ -415,26 +477,26 @@ const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
         key = key + "{found.name}:{found.field_type},"
     }
 
-    if (some(known) = self.keys.get(key)) return known
+    if (some(known) = self.tables.keys.get(key)) return known
 
-    self.records.push({name, fields})
+    self.tables.records.push({name, fields})
 
-    self.add_with_key(key, kind.record_of($cast(self.records.len() - 1)))
+    self.add_with_key(key, kind.record_of($cast(self.tables.records.len() - 1)))
 }
 
 /** A new variant with this name and no tags yet. Each named variant is its own type. */
 const new_variant (var self: t) = (name: name_id): type_id {
-    self.variants.push({name = some(name), tags = {}, backing = none})
+    self.tables.variants.push({name = some(name), tags = {}, backing = none})
 
-    self.add(kind.variant_of($cast(self.variants.len() - 1)))
+    self.add(kind.variant_of($cast(self.tables.variants.len() - 1)))
 }
 
 /** Gives a variant its tags and its backing type. */
 const set_tags (var self: t) = (id: type_id, tags: []tag, backing: ?type_id) {
-    match (self.kinds[id]) {
+    match (self.tables.kinds[id]) {
         variant_of(place) => {
-            self.variants[place].tags = tags.clone()
-            self.variants[place].backing = backing
+            self.tables.variants[place].tags = tags
+            self.tables.variants[place].backing = backing
         },
         else => {}
     }
@@ -451,7 +513,7 @@ const inline_variant (var self: t) = (tags: []tag, backing: ?type_id): type_id {
  */
 const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type_id): type_id {
     var key = match (name) {
-        some(found) => "variant {self.names.text(found)} \{",
+        some(found) => "variant {self.tables.names.text(found)} \{",
         none => "variant \{"
     }
 
@@ -463,11 +525,11 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
         key = key + "as {stored}"
     }
 
-    if (some(known) = self.keys.get(key)) return known
+    if (some(known) = self.tables.keys.get(key)) return known
 
-    self.variants.push({name, tags, backing})
+    self.tables.variants.push({name, tags, backing})
 
-    self.add_with_key(key, kind.variant_of($cast(self.variants.len() - 1)))
+    self.add_with_key(key, kind.variant_of($cast(self.tables.variants.len() - 1)))
 }
 
 /**
@@ -477,10 +539,10 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
 const fields_of (self: t) = (id: type_id): []field {
     let nothing: []field = {}
 
-    match (self.kinds[id]) {
-        record_of(place) => self.records[place].fields,
+    match (self.tables.kinds[id]) {
+        record_of(place) => self.tables.records[place].fields,
         range_of(element) => {
-            let names = self.range_parts
+            let names = self.tables.range_parts
 
             {
                 {name = names.first, field_type = element, is_private = true, initial = none, home = 0},
@@ -528,7 +590,7 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
             dynamic_array(element) or view(element) => waiting.push(element),
             fixed_array(parts) => waiting.push(parts.element),
             range_of(element) => waiting.push(element),
-            var_parameter(inner) => waiting.push(inner),
+            var_parameter(inner) or move_parameter(inner) => waiting.push(inner),
             function(parts) => {
                 for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
 
@@ -549,7 +611,7 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
 
 /** The field of a record with this name. The parts of a range are not fields. */
 const find_field (self: t) = (id: type_id, name: name_id): ?field {
-    match (self.kinds[id]) {
+    match (self.tables.kinds[id]) {
         range_of(element) => return none,
         else => {}
     }
@@ -565,8 +627,8 @@ const find_field (self: t) = (id: type_id, name: name_id): ?field {
 const tags_of (self: t) = (id: type_id): []tag {
     let nothing: []tag = {}
 
-    match (self.kinds[id]) {
-        variant_of(place) => self.variants[place].tags,
+    match (self.tables.kinds[id]) {
+        variant_of(place) => self.tables.variants[place].tags,
         else => nothing
     }
 }
@@ -584,7 +646,7 @@ const find_tag (self: t) = (id: type_id, name: name_id): ?tag {
  * The prelude type with this name, if it is one: `int`, `bool`, `u8`, and an integer
  * of any width from 1 bit, such as `i17`.
  */
-const prelude (var self: t) = (name: string): ?type_id {
+const prelude (var self: t) = (name: strand): ?type_id {
     match (name) {
         "int" => return some(int_type),
         "uint" => return some(uint_type),
@@ -594,6 +656,7 @@ const prelude (var self: t) = (name: string): ?type_id {
         "bool" => return some(bool_type),
         "rune" => return some(rune_type),
         "string" => return some(string_type),
+        "strand" => return some(strand_type),
         "void" => return some(void_type),
         "never" => return some(never_type),
         "type" => return some(type_type),
@@ -618,7 +681,7 @@ const prelude (var self: t) = (name: string): ?type_id {
 }
 
 /** Whether a name is reserved by the prelude, and so cannot be declared again. */
-const is_reserved (var self: t) = (name: string): bool {
+const is_reserved (var self: t) = (name: strand): bool {
     match (name) {
         "some" or "none" or "ok" or "err" or "type" => return true,
         else => {}
@@ -632,13 +695,27 @@ const is_reserved (var self: t) = (name: string): bool {
 
 /** A type as it is written in source. */
 const print (self: t) = (id: type_id): string {
-    match (self.kinds[id]) {
+    self.print_with(id, false)
+}
+
+/**
+ * A type as it is written in source, but for a record without a name, which is
+ * `record {...}` wherever it is, where its fields would make it long.
+ */
+const print_brief (self: t) = (id: type_id): string {
+    self.print_with(id, true)
+}
+
+/** A type as it is written in source, briefly or not, as `print` and `print_brief` give it. */
+const print_with (self: t) = (id: type_id, is_brief: bool): string {
+    match (self.tables.kinds[id]) {
         kind.unknown => "unknown",
         kind.nothing => "void",
         kind.no_return => "never",
         kind.boolean => "bool",
         kind.character => "rune",
         kind.text => "string",
+        kind.text_view => "strand",
         integer(parts) => {
             let letter = if (parts.is_signed) "i" else "u"
 
@@ -647,41 +724,48 @@ const print (self: t) = (id: type_id): string {
             else "uint"
         },
         floating(bits) => "f{bits}",
-        option(inner) => "?" + self.print(inner),
-        result(parts) => match (self.kinds[parts.error]) {
-            kind.unknown => "!" + self.print(parts.value),
-            variable(number) => "!" + self.print(parts.value),
-            else => self.print(parts.value) + "!" + self.print(parts.error)
+        option(inner) => "?" + self.print_with(inner, is_brief),
+        result(parts) => match (self.tables.kinds[parts.error]) {
+            kind.unknown => "!" + self.print_with(parts.value, is_brief),
+            variable(number) => "!" + self.print_with(parts.value, is_brief),
+            else => self.print_with(parts.value, is_brief) + "!" + self.print_with(parts.error, is_brief)
         },
-        dynamic_array(element) => "[]" + self.print(element),
-        fixed_array(parts) => "[{parts.length}]" + self.print(parts.element),
-        view(element) => "[&]" + self.print(element),
+        dynamic_array(element) => "[]" + self.print_with(element, is_brief),
+        fixed_array(parts) => "[{parts.length}]" + self.print_with(parts.element, is_brief),
+        view(element) => "[&]" + self.print_with(element, is_brief),
         function(parts) => {
-            var printed = "("
+            var printed = if (parts.is_once) "move (" else "("
 
             for (place in 0..parts.parameters.length) {
                 if (place > 0) {
                     printed = printed + ", "
                 }
 
-                printed = printed + self.print(self.lists[parts.parameters.start + place])
+                let parameter = self.tables.lists[parts.parameters.start + place]
+
+                printed = printed + self.print_with(parameter, is_brief)
             }
 
-            printed + ") -> " + self.print(parts.result)
+            printed + ") -> " + self.print_with(parts.result, is_brief)
         },
-        var_parameter(inner) => "var " + self.print(inner),
-        record_of(place) => match (self.records[place].name) {
-            some(name) => self.names.text(name),
-            none => self.print_inline_record(self.records[place].fields)
+        var_parameter(inner) => "var " + self.print_with(inner, is_brief),
+        move_parameter(inner) => "move " + self.print_with(inner, is_brief),
+        record_of(place) => match (self.tables.records[place].name) {
+            some(name) => self.tables.names.text(name),
+            none => {
+                if (is_brief) return "record \{...\}"
+
+                self.print_inline_record(self.tables.records[place].fields)
+            }
         },
-        variant_of(place) => match (self.variants[place].name) {
-            some(name) => self.names.text(name),
-            none => self.print_inline_variant(self.variants[place].tags)
+        variant_of(place) => match (self.tables.variants[place].name) {
+            some(name) => self.tables.names.text(name),
+            none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
-        range_of(element) => "[..]" + self.print(element),
+        range_of(element) => "[..]" + self.print_with(element, is_brief),
         module(place) => "file",
-        pointer(target) => "raw.ptr(" + self.print(target) + ")",
-        reference(target) => "&" + self.print(target),
+        pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
+        reference(target) => "&" + self.print_with(target, is_brief),
         kind.raw_module => "raw",
         raw_member(found) => "raw.{raw_name(found)}",
         pointer_cast(from) => "(type) -> pointer",
@@ -703,7 +787,7 @@ const print_inline_record (self: t) = (fields: []field): string {
             printed = printed + ", "
         }
 
-        printed = printed + self.names.text(fields[place].name) + ": " +
+        printed = printed + self.tables.names.text(fields[place].name) + ": " +
             self.print(fields[place].field_type)
     }
 
@@ -711,7 +795,7 @@ const print_inline_record (self: t) = (fields: []field): string {
 }
 
 /** A variant type that was written inline. */
-const print_inline_variant (self: t) = (tags: []tag): string {
+const print_inline_variant (self: t) = (tags: []tag, is_brief: bool): string {
     var printed = "variant \{"
 
     for (place in 0..tags.len()) {
@@ -719,10 +803,10 @@ const print_inline_variant (self: t) = (tags: []tag): string {
             printed = printed + ", "
         }
 
-        printed = printed + self.names.text(tags[place].name)
+        printed = printed + self.tables.names.text(tags[place].name)
 
         if (tags[place].payload != void_type) {
-            printed = printed + ": " + self.print(tags[place].payload)
+            printed = printed + ": " + self.print_with(tags[place].payload, is_brief)
         }
     }
 
@@ -748,11 +832,11 @@ const with_article = (word: string): string {
 const describe (self: t) = (id: type_id): string {
     let printed = self.print(id)
 
-    match (self.kinds[id]) {
+    match (self.tables.kinds[id]) {
         kind.unknown => "a value of unknown type",
         variable(number) => "a value of unknown type",
         integer(parts) => if (parts.is_signed) "an " + printed else "a " + printed,
-        kind.nothing or kind.boolean or kind.character or kind.text => "a " + printed,
+        kind.nothing or kind.boolean or kind.character or kind.text or kind.text_view => "a " + printed,
         floating(bits) => "an " + printed,
         meta(inner) => "a type",
         module(place) => "a file",
@@ -766,9 +850,9 @@ const describe (self: t) = (id: type_id): string {
         kind.anything => "any value",
         function(parts) => "a function " + printed,
         record_of(place) =>
-            if (self.records[place].name == none) printed else with_article(printed),
+            if (self.tables.records[place].name == none) printed else with_article(printed),
         variant_of(place) =>
-            if (self.variants[place].name == none) printed else with_article(printed),
+            if (self.tables.variants[place].name == none) printed else with_article(printed),
         else => printed
     }
 }
@@ -788,10 +872,10 @@ test "a function type is found again by its parameters and result" {
     var table = t.new()
 
     let first = table.function({int_type, string_type}, bool_type)
-    let lists_after = table.lists.len()
+    let lists_after = table.tables.lists.len()
 
     std.check.equal(table.function({int_type, string_type}, bool_type), first)?
-    std.check.equal(table.lists.len(), lists_after)?
+    std.check.equal(table.tables.lists.len(), lists_after)?
     std.check.equal(table.function({int_type}, bool_type) == first, false)?
     std.check.equal(table.print(first), "(int, string) -> bool")?
 
@@ -805,13 +889,13 @@ test "a type is searched through the parts it is made of, and no further than as
     var table = t.new()
 
     let views = table.add(kind.view(int_type))
-    let holder = table.new_record(table.names.intern("holder"))
+    let holder = table.new_record(table.tables.names.intern("holder"))
     let takes_views = table.function({views}, void_type)
 
     // The record holds itself, so a search that went round it would never end.
     table.set_fields(holder, {
-        plain_field(table.names.intern("next"), table.add(kind.option(holder))),
-        plain_field(table.names.intern("call"), takes_views)
+        plain_field(table.tables.names.intern("next"), table.add(kind.option(holder))),
+        plain_field(table.tables.names.intern("call"), takes_views)
     })
 
     let is_view = (found: kind): search_step {
@@ -863,6 +947,24 @@ test "types print as they are written" {
     std.check.equal(table.print(float_type), "f64")?
 }
 
+test "a type printed briefly shows an unnamed record as record \{...\}, wherever it is" {
+    var table = t.new()
+
+    let fields: []field = {{
+        name = table.tables.names.intern("x"),
+        field_type = int_type,
+        is_private = false,
+        initial = none,
+        home = 0
+    }}
+    let unnamed = table.inline_record(fields)
+    let many = table.add(kind.dynamic_array(unnamed))
+
+    std.check.equal(table.print(many), "[]record \{x: int\}")?
+    std.check.equal(table.print_brief(many), "[]record \{...\}")?
+    std.check.equal(table.print_brief(table.add(kind.option(int_type))), "?int")?
+}
+
 test "a message names a value by its type" {
     var table = t.new()
 
@@ -876,9 +978,9 @@ test "a message names a value by its type" {
 test "a named record is its own type and an inline one is its fields" {
     var table = t.new()
 
-    let x = table.names.intern("x")
-    let point = table.new_record(table.names.intern("point"))
-    let other = table.new_record(table.names.intern("point"))
+    let x = table.tables.names.intern("x")
+    let point = table.new_record(table.tables.names.intern("point"))
+    let other = table.new_record(table.tables.names.intern("point"))
 
     let fields: []field = {{
         name = x,
@@ -906,9 +1008,9 @@ test "a named record is its own type and an inline one is its fields" {
 test "a variant has its tags" {
     var table = t.new()
 
-    let circle = table.names.intern("circle")
-    let empty = table.names.intern("empty")
-    let shape = table.new_variant(table.names.intern("shape"))
+    let circle = table.tables.names.intern("circle")
+    let empty = table.tables.names.intern("empty")
+    let shape = table.new_variant(table.tables.names.intern("shape"))
 
     let tags: []tag = {
         {name = circle, payload = float_type},
@@ -932,5 +1034,5 @@ private plain_field = (name: name_id, field_type: type_id): field {
 
 /** A name that is no tag of the variants in these tests. */
 private x_of = (table: t): name_id {
-    table.names.find("circle")! + 100
+    table.tables.names.find("circle")! + 100
 }

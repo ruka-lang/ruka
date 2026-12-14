@@ -14,6 +14,7 @@
  */
 
 const std = $import("std")
+const raw = $import("raw")
 const check = $import("compiler/check.ruka")
 const emit = $import("compiler/emit/emit.ruka")
 const error = $import("compiler/error.ruka")
@@ -36,11 +37,11 @@ const build_folder = ".ruka/build/"
 const main = (): !void {
     let arguments = std.process.arguments()
 
-    // `ruka test` may be given a section or a file, and need not be.
+    // `ruka test` may be given a folder or a file, and need not be.
     if (arguments.len() >= 1 and arguments.len() <= 2 and arguments[0] == "test") {
-        let filter: ?string = if (arguments.len() == 2) some(arguments[1]) else none
+        let path: ?string = if (arguments.len() == 2) some(arguments[1]) else none
 
-        testing.run(filter, read_source)?
+        testing.run(path, read_source)?
 
         return
     }
@@ -104,11 +105,12 @@ const main = (): !void {
 }
 
 /**
- * The source of a file of a program, or `none` if it cannot be read. The standard
- * library and the runtime are read from the `std` and `runtime` folders beside the
- * `bin` folder this tool is in.
+ * The source of a file of a program, where it really is and the name it is known
+ * by, or `none` if it cannot be read. The standard library and the runtime are read
+ * from the `std` and `runtime` folders beside the `bin` folder this tool is in, and
+ * a file in one of them is known by its name there, however it was reached.
  */
-const read_source = (path: string): ?string {
+const read_source = (path: string): ?load.found_source {
     var real = path
     let bin = load.folder_of(std.process.path())
     let toolchain = load.folder_of(bin[0..bin.len() - 1])
@@ -121,10 +123,57 @@ const read_source = (path: string): ?string {
         real = toolchain + "runtime/" + path[8..path.len()]
     }
 
-    match (std.files.read(real)) {
-        ok(source) => some(source),
-        err(problem) => none
+    let source = std.files.read(real) catch (problem) {
+        return none
     }
+
+    let place = real_path(real) or return none
+
+    some({source, place, name = toolchain_name(toolchain, place) or path})
+}
+
+/**
+ * What C's library gives the real path of a file with, which the tool declares
+ * itself, as `std.files.real_path` does, until a seed's `std` has that: the seed
+ * builds the first stage with its own `std`.
+ */
+const system_real_path: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("realpath")
+const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
+
+/**
+ * The full path of a file or folder, with every link followed and every `.` and
+ * `..` taken out, or `none` when there is nothing at the path.
+ */
+const real_path = (path: string): ?string {
+    // C reads a path up to its first zero byte. The room is given, of Linux's
+    // `PATH_MAX`, since on x86-64 the `realpath` a program without symbol versions
+    // is given is glibc's first, which makes no room of its own.
+    let given = path + "\u{0}"
+    var room: [4096]u8 = $fill(0)
+    let found = system_real_path(raw.bytes(given), raw.items(room)) or return none
+    let text: strand = raw.text(found, $cast(system_length(found)))
+
+    some(text.to_string())
+}
+
+/**
+ * The name a file of the toolchain's `std` or `runtime` folder is known by, as
+ * `std:files.ruka`, from where the file really is, or `none` for any other file.
+ */
+const toolchain_name = (toolchain: string, place: string): ?string {
+    let folders: []string = {"std", "runtime"}
+
+    for (folder in folders) {
+        let found = real_path(toolchain + folder) or continue
+
+        let start = found + "/"
+
+        if (place.len() > start.len() and place[0..start.len()] == start) {
+            return some(folder + ":" + place[start.len()..place.len()])
+        }
+    }
+
+    none
 }
 
 /** What `ruka build` is asked for. */
@@ -217,7 +266,7 @@ const check_program = (path: string, also: [&]string, built_for: targets.t): []c
     }
 
     for (checked in every) {
-        count = count + print_errors(checked.path, checked.tree.source, checked.errors)
+        count = count + print_errors(checked.path, checked.unit.tree.source, checked.unit.errors)
     }
 
     if (count > 0) {
@@ -240,7 +289,7 @@ const program_name = (path: string): string {
     let name = path[start..path.len()]
     let has_ending = name.len() > 5 and name[name.len() - 5..name.len()] == ".ruka"
 
-    if (has_ending) name[0..name.len() - 5] else name
+    if (has_ending) name[0..name.len() - 5].to_string() else name.to_string()
 }
 
 /**
@@ -264,7 +313,7 @@ const build_program = (wanted: build_order): void!std.files.error {
     for (problem in lowered.errors) {
         let home = checked[problem.file]
 
-        count = count + print_errors(home.path, home.tree.source, {problem.found})
+        count = count + print_errors(home.path, home.unit.tree.source, {problem.found})
     }
 
     // A program whose `main` can fail starts in the function Lower added to run it.
@@ -335,7 +384,7 @@ const print_usage = () {
     std.console.error.println("       ruka tree <file>")
     std.console.error.println("       ruka check <file>")
     std.console.error.println("       ruka build [--target name] <file>")
-    std.console.error.println("       ruka test [section[/file]]")
+    std.console.error.println("       ruka test [path]")
     std.console.error.println("       ruka lsp")
     std.console.error.println("       ruka version")
     std.process.exit(2)
@@ -398,4 +447,9 @@ test "what ruka build does not take is said" {
         ordered({"--target", "windows", "a.ruka"}),
         "there is no target named windows: there are aarch64-macos, aarch64-linux and x86_64-linux"
     )?
+}
+
+test "a file's real path is the same however it is reached, and a missing file has none" {
+    std.check.equal(real_path("/tmp/../tmp/.") or "", real_path("/tmp") or "missing")?
+    std.check.equal(real_path("/no/such/folder/here") or "missing", "missing")?
 }

@@ -15,12 +15,12 @@ const raw = $import("raw")
 const provided = $import("host")
 const check = $import("check.ruka")
 
-const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
 const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
 const macos_error: () -> raw.ptr(i32) = raw.extern("__error")
 const linux_error: () -> raw.ptr(i32) = raw.extern("__errno_location")
+const system_clock: (i32, raw.ptr(i64)) -> i32 = raw.extern("clock_gettime")
 const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
 const system_open: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("fopen")
 const system_read: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fread")
@@ -46,6 +46,7 @@ const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
 const system_read_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
 const system_write_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 const system_close_handle: (i32) -> i32 = raw.extern("close")
+const system_real_path: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("realpath")
 /**
  * Starts a program: where to put its number, its path, two settings that are not
  * used, its arguments, and its environment. It gives 0, or the number of a failure.
@@ -70,9 +71,12 @@ const array = record {
     capacity: int
 }
 
-/** A new block of memory of `size` bytes, which the program keeps until it ends. */
+/**
+ * A new block of `size` bytes of the heap, for bytes and not pointers, which the
+ * collector frees once nothing holds it.
+ */
 const allocate = (size: uint): raw.ptr(u8) {
-    system_allocate(size) or $panic("the program is out of memory")
+    provided.allocate(size)
 }
 
 /**
@@ -85,7 +89,7 @@ const write = (const t: type, handle: int, value: t) {
 }
 
 /** A text as C takes one: its bytes in a new block, with a zero byte after them. */
-const c_text = (text: string): raw.ptr(u8) {
+const c_text = (text: strand): raw.ptr(u8) {
     let size: uint = $cast(text.len())
     let block = allocate(size + 1)
     let _ = system_copy(block, raw.bytes(text), size)
@@ -97,7 +101,26 @@ const c_text = (text: string): raw.ptr(u8) {
 
 /** A text that C gave, which ends at its first zero byte. */
 const text_from_c = (bytes: raw.ptr(u8)): string {
-    raw.text(bytes, $cast(system_length(bytes)))
+    let text: strand = raw.text(bytes, $cast(system_length(bytes)))
+
+    text.to_string()
+}
+
+/** The number of the clock that only goes forward, which the two systems number apart. */
+const monotonic_clock: i32 = const if ($target().os == linux) 1 else 6
+
+/**
+ * The reading of the clock that only goes forward, in nanoseconds from a point the
+ * system chose. C gives it as whole seconds and the nanoseconds after them.
+ */
+const clock_now = (): int {
+    var reading: [2]i64 = {0, 0}
+    let _ = system_clock(monotonic_clock, raw.address_of(var reading).cast(raw.ptr(i64)))
+
+    let seconds: int = $cast(reading[0])
+    let nanoseconds: int = $cast(reading[1])
+
+    seconds * 1000000000 + nanoseconds
 }
 
 /** The numbers the system gives for the failures that `std.files` names. */
@@ -196,7 +219,11 @@ const write_file = (path: string, bytes: raw.ptr(u8), count: uint): void!string 
 /** The text of a file. */
 const read_text = (path: string): string!string {
     match (read_file(path)) {
-        ok(found) => ok(raw.text(found.bytes, found.length)),
+        ok(found) => {
+            let text: strand = raw.text(found.bytes, found.length)
+
+            ok(text.to_string())
+        },
         err(why) => err(why)
     }
 }
@@ -256,7 +283,7 @@ const write_program = (path: string, bytes: [&]u8): void!string {
 const folder_mode: u16 = 511
 
 /** Makes one folder. That it is there already is not a failure. */
-const make_one_folder = (path: string): void!string {
+const make_one_folder = (path: strand): void!string {
     if (system_make_folder(c_text(path), folder_mode) == 0) return ok(void)
     if (failure_code() == is_there_already) return ok(void)
 
@@ -264,7 +291,7 @@ const make_one_folder = (path: string): void!string {
 }
 
 /** Makes a folder, and each folder above it that is not there. */
-const make_folder = (path: string): void!string {
+const make_folder = (path: strand): void!string {
     for (place in 1..path.len()) {
         if (path[place] != '/') continue
 
@@ -328,12 +355,12 @@ const longest_path: u32 = 4096
 const deleted_mark = " (deleted)"
 
 /** The path of a program as Linux gives it, without what it adds when the file is gone. */
-const unmarked = (found: string): string {
+const unmarked = (found: strand): string {
     let length = found.len() - deleted_mark.len()
 
-    if (length <= 0 or found[length..] != deleted_mark) return found
+    if (length <= 0 or found[length..] != deleted_mark) return found.to_string()
 
-    found[..length]
+    found[..length].to_string()
 }
 
 /** Where the program that is running is kept, or nothing when the system does not say. */
@@ -400,19 +427,31 @@ const list_folder = (path: string): []string!string {
 /** The exit code the shell gives a program that a signal ended: this, and the signal. */
 const ended_by_signal = 128
 
-/** Some texts as C takes a list of them: where each is, with a zero after the last. */
-const c_list = (texts: [&]raw.ptr(u8)): raw.ptr(raw.ptr(u8)) {
-    let word: uint = $size_of(raw.ptr(u8))
-    let count: uint = $cast(texts.len())
-    let made = allocate((count + 1) * word).cast(raw.ptr(raw.ptr(u8)))
+/** Frees every block the program can no longer reach, which the runtime's collector does. */
+const collect = () {
+    provided.collect()
+}
 
-    for (place in 0..texts.len()) {
-        made.offset(place).value = texts[place]
+/** How many bytes the program's blocks take, as the runtime's heap counts them. */
+const in_use = (): int {
+    provided.in_use()
+}
+
+/**
+ * Some texts as C takes a list of them: where each is, with a zero after the last.
+ * The list is the items of an array that grows, which the collector knows hold
+ * pointers, so the texts are kept while the list is.
+ */
+const c_list = (texts: [&]raw.ptr(u8)): raw.ptr(raw.ptr(u8)) {
+    var made: []?raw.ptr(u8) = {}
+
+    for (text in texts) {
+        made.push(some(text))
     }
 
-    made.offset(texts.len()).cast(raw.ptr(uint)).value = 0
+    made.push(none)
 
-    made
+    raw.items(made).cast(raw.ptr(raw.ptr(u8)))
 }
 
 /** The environment the program was started with, as C takes one. */
@@ -534,7 +573,9 @@ const read_line = (handle: int): ?string {
         count = count - 1
     }
 
-    some(raw.text(block, count))
+    let text: strand = raw.text(block, count)
+
+    some(text.to_string())
 }
 
 /**
@@ -542,7 +583,7 @@ const read_line = (handle: int): ?string {
  * exit code: 0 when `work` returns, or what the copy gave `exit`, or 128 and the
  * signal that ended it. The copy starts with everything the program holds, and
  * nothing it changes is seen here; what it used is given back to the system when
- * it ends, which is what makes it worth doing while programs free nothing.
+ * it ends.
  */
 const in_copy = (work: () -> void): int!string {
     let copy = system_fork()
@@ -585,6 +626,21 @@ const link = (target: string, path: string): void!string {
     ok(void)
 }
 
+/**
+ * The full path of the file or folder at `path`, with every link followed and
+ * every `.` and `..` taken out, so the same file has the same real path however
+ * it is reached.
+ */
+const real_path = (path: strand): string!string {
+    // The room is given, of Linux's `PATH_MAX`, since on x86-64 the `realpath` a
+    // program without symbol versions is given is glibc's first, which makes no room
+    // of its own.
+    var room: [4096]u8 = $fill(0)
+    let found = system_real_path(c_text(path), raw.items(room)) or return err(reason())
+
+    ok(text_from_c(found))
+}
+
 /** What a variable of the program's environment holds, or `none` when it is not set. */
 const variable = (name: string): ?string {
     let found = system_variable(c_text(name))?
@@ -600,6 +656,41 @@ const pipe_holding = (text: string): int {
     let closed = system_close_handle(ends[1])
 
     ends[0]
+}
+
+test "a text given to C and the bytes of a file are in the heap, which the collector gives back" {
+    // Each count is taken just after a collection, so that only what is made after it changes it.
+    collect()
+
+    let before = in_use()
+    let text = c_text("hello")
+
+    check.equal(in_use() - before >= 6, true)?
+    check.equal(text.offset(5).value, 0)?
+
+    let folder = "/tmp/ruka-host-test/room"
+    let made = make_folder(folder)
+    var written = ""
+
+    for (0..1000) {
+        written = written + "a line of the file\n"
+    }
+
+    let saved = write_text(folder + "/kept.txt", written)
+
+    collect()
+
+    let read_before = in_use()
+
+    let bytes = read_bytes(folder + "/kept.txt") catch (why) {
+        return err(why)
+    }
+
+    check.equal(bytes.len(), written.len())?
+    check.equal(in_use() - read_before >= bytes.len(), true)?
+
+    let removed = remove(folder + "/kept.txt")
+    let emptied = remove(folder)
 }
 
 test "lines are read one at a time, and bytes by count" {
@@ -650,6 +741,27 @@ test "a link stands for a file, and both are removed" {
     check.equal(remove(folder + "/kept.txt"), ok(void))?
     check.equal(remove(folder), ok(void))?
     check.equal(remove(folder), err("not_found"))?
+}
+
+test "a file's real path is the same however it is reached" {
+    let folder = "/tmp/ruka-host-test/real"
+    let made = make_folder(folder)
+    let cleared = remove(folder + "/link")
+    let written = write_text(folder + "/kept.txt", "kept")
+    let linked = link("kept.txt", folder + "/link")
+
+    let direct = real_path(folder + "/kept.txt") catch (why) {
+        return err(why)
+    }
+
+    check.equal(direct.len() > 0 and direct[0] == '/', true)?
+    check.equal(real_path(folder + "/link"), ok(direct))?
+    check.equal(real_path(folder + "/../real/./kept.txt"), ok(direct))?
+    check.equal(real_path(folder + "/missing.txt"), err("not_found"))?
+
+    let removed = remove(folder + "/link")
+    let gone = remove(folder + "/kept.txt")
+    let emptied = remove(folder)
 }
 
 test "a variable of the environment is read, and one that is not set is none" {

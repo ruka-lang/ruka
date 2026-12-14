@@ -1,0 +1,160 @@
+/*!
+ * Language tests for values that outlive the function they are made in: a view of
+ * a fixed array that is given back, and functions written inside others, which
+ * reach what they captured where it is while their function runs, and keep it
+ * once they outlive it.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-12
+ */
+
+const std = $import("std")
+
+/** Writes over the stack a call before it left, so a view into that frame would read this. */
+const write_over = (value: int): int {
+    var written: [8]int = $fill(value)
+
+    written[0] + written[7]
+}
+
+const first_two = (): [&]int {
+    var held: [4]int = $fill(7)
+
+    held[1] = 8
+    held[0..2]
+}
+
+const first_two_of = (given: [4]int): [&]int {
+    given[0..2]
+}
+
+const pair = record {
+    items: [2]int
+}
+
+/** A view of the value a method is called on, which outlives the call. */
+const front (self: pair) = (): [&]int {
+    self.items[0..1]
+}
+
+/** A view of the caller's own array, given back to it. */
+const first_of = (var given: [4]int): [&]int {
+    given[0..1]
+}
+
+/** A view of an array the caller holds, which is given back through two calls. */
+const passed_on = (): [&]int {
+    var held: [4]int = $fill(3)
+
+    held[0] = 4
+
+    first_of(var held)
+}
+
+const each = (values: [&]int, visit: (int) -> void) {
+    for (value in values) {
+        visit(value)
+    }
+}
+
+const counter = (): () -> int {
+    var count = 0
+
+    () {
+        count = count + 1
+        count
+    }
+}
+
+const adders = (): [](() -> int) {
+    var made: [](() -> int) = {}
+    let base = 10
+
+    each({1, 2, 3}, (value: int) {
+        made.push(() { base + value })
+    })
+
+    made
+}
+
+test "a view of a fixed array that is given back still reads its items" {
+    let part = first_two()
+    let _ = write_over(99)
+
+    std.check.equal(part[0], 7)?
+    std.check.equal(part[1], 8)?
+}
+
+test "a view of a parameter that is given back still reads its items" {
+    let part = first_two_of({5, 6, 7, 8})
+    let _ = write_over(42)
+
+    std.check.equal(part[0], 5)?
+    std.check.equal(part[1], 6)?
+}
+
+test "a view of what a method is called on that is given back still reads its items" {
+    let made = pair {items = {6, 7}}
+    let part = made.front()
+    let _ = write_over(99)
+
+    std.check.equal(part[0], 6)?
+}
+
+test "a view of a caller's array that a var parameter gives back reads the caller's items" {
+    var held: [4]int = $fill(1)
+    let part = first_of(var held)
+
+    held[0] = 9
+
+    std.check.equal(part[0], 9)?
+
+    let kept = passed_on()
+    let _ = write_over(99)
+
+    std.check.equal(kept[0], 4)?
+}
+
+test "a function that stays in its frame changes what it captured there" {
+    var total = 0
+    var calls = 0
+
+    each({1, 2, 3, 4}, (value: int) {
+        total = total + value
+        calls = calls + 1
+    })
+
+    std.check.equal(total, 10)?
+    std.check.equal(calls, 4)?
+}
+
+test "a function that outlives its frame keeps what it captured" {
+    let next = counter()
+    let _ = write_over(99)
+
+    std.check.equal(next(), 1)?
+    std.check.equal(next(), 2)?
+}
+
+test "a function that outlives one that stays keeps what both captured" {
+    let made = adders()
+    let _ = write_over(99)
+
+    let first = made[0]
+    let last = made[2]
+
+    std.check.equal(first(), 11)?
+    std.check.equal(last(), 13)?
+}
+
+test "what a function that stays captured is kept through a collection" {
+    var items: []int = {}
+
+    each({1, 2, 3}, (value: int) {
+        items.push(value * 10)
+        std.memory.collect()
+    })
+
+    std.check.equal(items.len(), 3)?
+    std.check.equal(items[2], 30)?
+}

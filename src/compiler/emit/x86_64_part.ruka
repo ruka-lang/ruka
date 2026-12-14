@@ -3,13 +3,18 @@
  * them, and finishes them once Write has placed everything.
  *
  * Arguments come in `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`, and a result goes
- * back in `rax` and `rdx`, as C's do on Linux. The registers steps work in are
- * `r10` to `r15` and `rbx`. There are not enough for each register a step names to
- * have its own, so the three a long copy counts in also carry a called function's
- * address, what it captured, and the address of a large result, which the steps
- * allow. `rax`, `rcx` and `rdx` are this part's own within a step: a division works
- * in `rax` and `rdx`, a shift counts in `cl`, and a few steps need a register more.
- * None of them holds an argument or a result while a step that works in it is done.
+ * back in `rax` and `rdx`, as C's do on Linux. `rbx` and `r12` to `r15`, which a
+ * call keeps, hold values between instructions, so the registers steps work in are
+ * those a call does not keep. There are not enough for each register a step names
+ * to have its own, so some are shared where the steps allow it: `r10` and `r11` are
+ * the first two, and also carry the address of a large result and what a called
+ * function captured, which are filled last before a call and taken first after it
+ * starts; a called function's address is in `rax`; and the other working registers
+ * and those a long copy counts in are argument registers, which no step works in
+ * while an argument is in them. `rax`, `rcx` and `rdx` are this part's own within a
+ * step: a division works in `rax` and `rdx`, a shift counts in `cl`, and a few steps
+ * need a register more. None of them holds an argument or a result while a step
+ * that works in it is done.
  *
  * Every instruction that reaches something outside its function ends with the 32
  * bits of how far on what it reaches is, from the end of the instruction. That is
@@ -38,23 +43,32 @@ const machine: steps.machine = {
     float_arguments = 8,
     varying_on_stack = false,
     counts_float_arguments = true,
-    largest_frame = 0x7FFF0000
+    largest_frame = 0x7FFF0000,
+    saved_registers = 5
 }
 
 /** How many bytes a slot for the address of an outside function is. */
 const slot_size = 8
 
-/** One line of a function: a place a jump goes to, or an instruction. */
+/**
+ * One line of a function: a place a jump goes to, an instruction, or the place the
+ * call before it returns to, with its map's number.
+ */
 const line = variant {
     label: x86.label,
-    code: code
+    code: code,
+    returned: u32
 }
 
 /** What a program holds besides its code and its texts, which is passed on to Write as it is. */
 const data = record {
     data_size: u64,
     constant: []u8,
-    constant_pointers: []u64
+    constant_pointers: []u64,
+    /** Whether the program has a collector, and so a table of maps after its code. */
+    has_collector: bool = false,
+    maps: [][]u32 = {},
+    variable_map: []u32 = {}
 }
 
 /** The instructions of the function being turned into them, so far. */
@@ -78,19 +92,27 @@ const held_in = (found: register): x86.register {
     match (found) {
         register.first => 10,
         register.second => 11,
-        register.third => 3,
-        register.fourth => 12,
-        register.copy_from => 13,
-        register.copy_to => 14,
-        register.copy_end => 15,
-        register.callee => 13,
-        register.environment => 14,
-        register.result_address => 15,
+        register.third => 9,
+        register.fourth => rdx,
+        register.copy_from => 6,
+        register.copy_to => 7,
+        register.copy_end => 8,
+        register.callee => rax,
+        register.environment => 11,
+        register.result_address => 10,
         argument(place) => argument_register(place),
         given(place) => if (place == 0) rax else rdx,
         register.stack => x86.rsp,
-        register.frame => x86.rbp
+        register.frame => x86.rbp,
+        saved(place) => saved_register(place)
     }
+}
+
+/** The registers a call keeps that hold values, by their place among them: `rbx`, then `r12` to `r15`. */
+const saved_register = (place: u8): x86.register {
+    if (place == 0) return 3
+
+    11 + place
 }
 
 /** The register an argument is passed in, by its place. */
@@ -176,7 +198,8 @@ const first_free_label = (found: steps.routine): x86.label {
     for (one in found.lines) {
         let used = match (one) {
             label(target) => target,
-            step(wanted) => jumped_to(wanted) or continue
+            step(wanted) => jumped_to(wanted) or continue,
+            returned(map) => continue
         }
 
         if (used >= next) {
@@ -194,7 +217,8 @@ const instructions_of = (found: steps.routine): []line {
     for (one in found.lines) {
         match (one) {
             label(target) => made.lines.push(line.label(target)),
-            step(wanted) => made.write(wanted)
+            step(wanted) => made.write(wanted),
+            returned(map) => made.lines.push(line.returned(map))
         }
     }
 
@@ -770,6 +794,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
     var outside_fixups: []assembled.outside_fixup = {}
     var data_fixups: []assembled.reach = {}
     var constant_fixups: []assembled.reach = {}
+    var returns: []assembled.return_place = {}
 
     for (found in texts) {
         text_starts.push($cast(text.len()))
@@ -801,7 +826,8 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 },
                 code(made) => {
                     length = length + x86.encode(made, 0).len()
-                }
+                },
+                returned(map) => {}
             }
         }
 
@@ -810,7 +836,12 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
         for (one in lines) {
             let made = match (one) {
                 code(written) => written,
-                label(target) => continue
+                label(target) => continue,
+                returned(map) => {
+                    returns.push({place = $cast(start + at), map})
+
+                    continue
+                }
             }
 
             let size = x86.encode(made, 0).len()
@@ -855,6 +886,10 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
         }
     }
 
+    if (held.has_collector) {
+        add_stack_maps(var bytes, var symbols, returns, held)
+    }
+
     {
         code = bytes,
         symbols,
@@ -872,13 +907,39 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 }
 
 /**
+ * Puts the table of the program's maps after its code, on a whole word, under the
+ * symbol the collector finds it by, and ends it on a whole word.
+ */
+const add_stack_maps = (
+    var bytes: []u8,
+    var symbols: []assembled.symbol,
+    returns: []assembled.return_place,
+    held: data
+) {
+    while (bytes.len() % 8 != 0) {
+        bytes.push(0)
+    }
+
+    symbols.push({name = assembled.stack_maps_symbol, start = $cast(bytes.len())})
+
+    for (byte in assembled.stack_maps(returns, held.maps, held.variable_map, bytes.len())) {
+        bytes.push(byte)
+    }
+
+    // The code Write puts after the table starts on a whole word, as an instruction must.
+    while (bytes.len() % 8 != 0) {
+        bytes.push(0)
+    }
+}
+
+/**
  * The code of an image, each instruction that waited for a place finished now that
  * everything has one: its last four bytes are how far on from its end what it
  * reaches is.
  */
 const finished = (image: assembled.t, places: assembled.places): []u8!string {
     let starts = image.starts()
-    var made = image.code.clone()
+    var made = image.code
 
     for (found in image.fixups) {
         let target = match (starts.get(found.symbol)) {
@@ -1014,7 +1075,8 @@ const print_routine = (found: steps.routine): string {
     for (one in instructions_of(found)) {
         printed = printed + match (one) {
             label(target) => "\n" + x86.print_label(target) + ":",
-            code(made) => "\n    " + x86.print(made)
+            code(made) => "\n    " + x86.print(made),
+            returned(map) => ""
         }
     }
 
@@ -1057,8 +1119,8 @@ test "arithmetic writes over what it reads first, so that is put in place before
         })),
         "_f:\n" +
             "    add r10, r11\n" +
-            "    mov rbx, r10\n" +
-            "    sub rbx, r11\n" +
+            "    mov r9, r10\n" +
+            "    sub r9, r11\n" +
             "    imul r11, r10\n" +
             "    mov rax, r11\n" +
             "    mov r11, r10\n" +
@@ -1156,7 +1218,7 @@ test "a comparison sets a whole register, and a narrow value is cut to its width
     )?
 }
 
-test "arguments and results are in C's registers, and a large result's address in r15" {
+test "arguments and results are in C's registers, a large result's address in r10, and a callee in rax" {
     std.check.equal(
         print_routine(routine_of({
             steps.step.copy({target = register.argument(0), source = register.first}),
@@ -1169,8 +1231,8 @@ test "arguments and results are in C's registers, and a large result's address i
             "    mov rdi, r10\n" +
             "    mov rcx, r9\n" +
             "    mov r10, rdx\n" +
-            "    mov r15, rax\n" +
-            "    call r13"
+            "    mov r10, rax\n" +
+            "    call rax"
     )?
 }
 

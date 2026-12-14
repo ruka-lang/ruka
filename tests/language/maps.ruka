@@ -1,6 +1,7 @@
 /*!
- * Tests of `std.map` and `std.set`: their methods, keys of each kind a key may be,
- * and that a map is a handle.
+ * Tests of `std.map` and `std.set`: their methods, and keys of each kind a key may
+ * be. That a copy of a map is its own is tested with the other copies, in
+ * copying.ruka.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-10
@@ -124,15 +125,6 @@ test "a key may be a rune, a bool, a record, a variant or a fixed array" {
     std.check.equal(pairs.get({2, 1}), none)?
 }
 
-test "a map is a handle, which every copy of it shares" {
-    var first = std.map(string, int).empty()
-    var second = first
-
-    second.set("shared", 1)
-
-    std.check.equal(first.get("shared"), some(1))?
-}
-
 test "a set holds each item once" {
     var seen = std.set(string).empty()
 
@@ -150,4 +142,37 @@ test "a set holds each item once" {
     std.check.equal(numbers.len(), 3)?
     std.check.equal(numbers.items().len(), 3)?
     std.check.equal(std.set(bool).empty().is_empty(), true)?
+}
+
+test "a map or a set of strings is looked up by a strand, which is not copied" {
+    let line = "name=ruka; kind=language"
+    var settings = std.map(string, string).empty()
+
+    settings.set("name", "ruka")
+    settings.set("kind", "language")
+
+    let name_key: strand = line[0..4]
+    let kind_key: strand = line[11..15]
+
+    std.check.equal(settings.get(name_key), some("ruka"))?
+    std.check.equal(settings.has(kind_key), true)?
+    std.check.equal(settings.has(line[5..9]), false)?
+    std.check.equal(settings.remove(kind_key), some("language"))?
+    std.check.equal(settings.has("kind"), false)?
+
+    var words = std.set(string).from({"ruka", "language"})
+
+    std.check.equal(words.has(line[5..9]), true)?
+    std.check.equal(words.remove(line[16..]), true)?
+    std.check.equal(words.has("language"), false)?
+}
+
+test "a key may be any number its type holds, the largest included" {
+    var found = std.map(u64, int).empty()
+
+    found.set(18446744073709551615, 1)
+    found.set(9223372036854775808, 2)
+
+    std.check.equal(found.get(18446744073709551615), some(1))?
+    std.check.equal(found.get(9223372036854775808), some(2))?
 }

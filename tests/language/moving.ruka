@@ -1,0 +1,120 @@
+/*!
+ * Language tests for `move`: a value passed by `move` is the callee's own, which
+ * it changes without `var`, and a `move` function holds a copy of what it captured,
+ * as it was when the function was made.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-13
+ */
+
+const std = $import("std")
+
+/** Adds to an array it owns, and gives back how many items it then holds. */
+const grown = (move items: []int): int {
+    items.push(4)
+    items.len()
+}
+
+const big = record {
+    a: int,
+    b: int,
+    c: int,
+    d: int
+}
+
+/** Changes a value too large for registers, which it owns, where it was passed from. */
+const summed = (move value: big): int {
+    value.a = value.a + value.d
+    value.a + value.b + value.c
+}
+
+/** Takes the value it is called on, changes it and gives back a part of it. */
+const closed (move self: big) = (): int {
+    self.b = 0
+    self.a + self.b
+}
+
+/** Gives a big value on to a method that takes it, with no copy. */
+const passed_on = (move value: big): int {
+    value.a = 10
+    value.closed()
+}
+
+const applied = (use: (move []int) -> int): int {
+    var made: []int = {1}
+
+    use(move made)
+}
+
+/** Calls a function once, where it is: the function stays in the frame of its caller. */
+const called = (step: () -> int): int {
+    step()
+}
+
+/** Calls a function that may be called once. */
+const run_once = (move action: move () -> int): int {
+    action()
+}
+
+test "a moved array is the callee's own, which it changes" {
+    var items: []int = {1, 2, 3}
+
+    std.check.equal(grown(move items), 4)?
+
+    items = {7}
+    std.check.equal(items.len(), 1)?
+    std.check.equal(items[0], 7)?
+}
+
+test "a moved array that another holds too is copied when it is changed" {
+    var items: []int = {1, 2, 3}
+    let kept = items
+
+    std.check.equal(grown(move items), 4)?
+    std.check.equal(kept.len(), 3)?
+}
+
+test "a moved value too large for registers is changed by the callee" {
+    let value = big {a = 1, b = 2, c = 3, d = 4}
+
+    std.check.equal(summed(move value), 10)?
+}
+
+test "a method that takes its value by move changes it" {
+    let value = big {a = 1, b = 2, c = 3, d = 4}
+
+    std.check.equal(value.closed(), 1)?
+    std.check.equal(passed_on(move big {a = 1, b = 2, c = 3, d = 4}), 10)?
+}
+
+test "a function that takes its parameter by move is called through a value" {
+    std.check.equal(applied(grown), 2)?
+}
+
+test "a move function holds what it captured as it was when it was made" {
+    var count = 1
+    let kept = move () { count + 1 }
+
+    count = 5
+    std.check.equal(kept(), 2)?
+    std.check.equal(count, 5)?
+}
+
+test "a move function that stays in its frame changes its own copy" {
+    var count = 1
+
+    std.check.equal(called(move () {
+        count = count + 1
+        count
+    }), 2)?
+
+    count = 10
+    std.check.equal(count, 10)?
+}
+
+test "a move function that moves out what it captured is passed on and called once" {
+    var items: []int = {1, 2}
+    let once = move () { grown(move items) }
+
+    std.check.equal(run_once(move once), 3)?
+}

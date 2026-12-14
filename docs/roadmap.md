@@ -12,7 +12,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 - **A milestone is planned on its own branch before work starts.** The plan says what the milestone changes in the reference and the toolchain, and the order of its steps. The branch is merged, and the work is done on a branch of its own.
 - **Tests come first.** A feature starts as language tests in `tests/language/` that fail, and is done when they pass.
 - **A milestone is done when its tests pass and its documents say so:** the "built so far" notes in the toolchain, and the site's reference and tools page.
-- **The seed is raised after each release.** A feature the compiler has just learned cannot be used in the tool's own source until a release that has it is the seed (see [Building the tool](./toolchain.md#building-the-tool)). So the first work after a release is to raise the seed in `scripts/build.sh`, and then to use what the release added in the tool's own source.
+- **The seed is raised after each release.** A feature the compiler has just learned cannot be used in the tool's own source until a release that has it is the seed (see [Building the tool](./toolchain.md#building-the-tool)). So the first work after a release is to raise the seed in `scripts/build.sh`, and then to use what the release added in the tool's own source. A change that breaks the tool's own source does not wait for a release: the compiler first accepts the old form and the new, that build is published as a seed between releases, `seed-N`, and once the seed is raised to it, the source moves to the new form and the old one goes.
 - **The order can change.** A milestone may be moved when the work shows a better order; this document is changed when it is.
 
 ## The releases
@@ -83,14 +83,18 @@ What the tool shows while it works, and what the editors show of a program, befo
 
 ### 0.4.0: the garbage collector, `local` and `move`
 
-The [memory model](./reference.md#memory-model) as the reference has it, with one change.
+The [memory model](./reference.md#memory-model) as the reference has it, with the changes decided on 2026-12-11. The [plan](./plans/0.4.0.md) has the details.
 
-- **Assignment always copies,** for every type, and sharing is always written: a `var` parameter or a `&T`. It was decided on 2026-12-11. Numbers, records and fixed arrays are assigned so already; dynamic arrays, maps and sets change, and put the copying off until one of the two is written to, so that an assignment stays cheap. A plain parameter copied into a `var` is then a copy of its own for every type, with no `.clone()`. Strings may be changed in place on the same rule. It is planned before the collector is built, since the layout of an array's block depends on it, and what it changes in the source of the tool and `std`, which share arrays and maps in places, is part of that plan.
-- **The collector,** with the stack maps both emitters write for it. Every heap block already starts with a header that names its type.
+- **Assignment always copies,** for every type, and sharing is always written: a `var` parameter, a `&T`, or a closure's use of a `var`. Dynamic arrays, maps and sets change, and a mark on the block puts the copy off until one of the two is written to. `.clone()` goes; `.to_array()` and `.to_string()` copy a view and a strand.
+- **Strings that grow,** with `append`, `push` and `clear`, and **`strand`,** a read-only view of a string's bytes, which a part of a string is.
+- **`var` in a loop or a pattern binds the item itself.**
+- **The collector,** which never moves a block, with the stack maps both emitters write for it.
+- **Values in registers** in the code Emit gives, in place of every temporary in a slot of its frame.
 - **`local`**, and the check that a local value does not escape.
 - **`move`**, and the checks on what has been moved.
-- **The language server keeps what it checked in memory,** and checks again only what an edit changes, in place of handling each message in a copy of itself.
-- **Inlay hints,** which show the type the checker inferred for a name that is not annotated. An editor asks for them whenever the part of a file in view changes, so they wait for the server to keep what it checked.
+- **The language server keeps what it checked in memory,** and checks again only the declarations an edit changes, in place of handling each message in a copy of itself.
+- **Inlay hints** for the types of names, of a closure's parameters and of what a pattern binds, and the names of parameters at a call, each switched on or off in the editor.
+- **Seeds between releases,** so that a change that breaks the tool's own source lands within the release.
 
 ### 0.5.0: interfaces, iteration and comprehensions
 
@@ -103,6 +107,7 @@ The reference's [Interfaces](./reference.md#interfaces) section, and what is bui
 - **Iteration:** `for` over any type that can be iterated.
 - **Comprehensions.**
 - **Extending types:** the copies a file makes of a type, `override`, and casts between a type and its copies.
+- **Emit adds or subtracts a small number in one instruction,** as iteration's loops count.
 
 ### 0.6.0: packages, and the rest of the language server
 
@@ -112,6 +117,7 @@ The [packages](./toolchain.md#packages) of the toolchain, and the server working
 - **`ruka run`, `ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in.
 - **The lock file** and the shared folder of fetched packages.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
+- **Emit saves and restores the registers a function keeps values in two at a time.**
 
 ### 0.7.0: asynchronous code
 
@@ -121,6 +127,7 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 - **The scheduler** in the runtime, with `main` as the first task.
 - **Lifetime and cancellation,** and awaiting several tasks.
 - **Waiting without blocking:** file and other waiting operations hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux).
+- **Emit does not load a value again just after it stored it** in its slot.
 
 ### 0.8.0: the remaining gaps
 
@@ -131,10 +138,13 @@ What is left between the reference and the compiler once the large parts are in.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 - **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
+- **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.
 
 ### 0.9.0: checking that everything is there
 
 No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.9 patch releases.
+
+One choice is made here: whether a pointer may stay in a register through a call, with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
 
 ### 1.0.0
 
@@ -143,3 +153,5 @@ The release after 0.9.0 has nothing left to fix. From then on the language follo
 ## After 1.0.0
 
 Not planned yet, in no order: a register allocator and the other optimisations the toolchain puts off, running tasks on several threads, more targets, a registry of packages, and the Bloom and Root extensions.
+
+- **Incremental compilation, possibly.** The checker the language server keeps since 0.4.0 already knows what an edit changes: what each declaration, instance and test owns, what each used, and whether what was found for one changed, so that what used it needs nothing done again. A build could use the same knowledge, by a process that keeps the checked program in memory between builds, as the server does, or by keeping it on disk between runs of `ruka build`. Either needs Lower, Emit and the writers to work per function: lowered and emitted code kept for each function by what it depends on, and a binary changed in place or linked again. Reading, parsing and checking are about a sixth of the tool's own build, so the gain is in the back end.

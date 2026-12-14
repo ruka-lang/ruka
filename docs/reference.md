@@ -253,7 +253,7 @@ Braces also delimit [blocks](#blocks). Which one a `{` starts is decided by wher
 | Signed integers | `i8 i16 i32 i64 i128`, any width `iN`, `int` (pointer-sized) |
 | Unsigned integers | `u8 u16 u32 u64 u128`, any width `uN`, `uint` (pointer-sized) |
 | Floats | `f32 f64`, `float` (always `f64`) |
-| Other primitives | `bool`, `rune`, `string`, `void`, `never`, `type` |
+| Other primitives | `bool`, `rune`, `string`, `strand`, `void`, `never`, `type` |
 | Arrays | `[]T` (dynamic), `[N]T` (fixed), `[&]T` (view) |
 | Options and results | `?T` (option), `!T` / `T!E` (result) |
 | Shared references | `&T` |
@@ -274,9 +274,9 @@ There are three array types.
 
 | Type | Kind | Semantics |
 | --- | --- | --- |
-| `[]T` | dynamic | Growable (`push`, `pop`). A handle to GC memory; assignment shares it. |
-| `[N]T` | fixed | Exactly `N` elements. A value; assignment copies it. `N` is any compile-time expression. |
-| `[&]T` | view | A window into another array's memory. Fixed length, no `push`. |
+| `[]T` | dynamic | Growable (`push`, `pop`). Its items are kept on the heap; assignment copies them. |
+| `[N]T` | fixed | Exactly `N` elements, held in the value itself; assignment copies it. `N` is any compile-time expression. |
+| `[&]T` | view | A read-only window onto another array's items. Fixed length, no `push`. |
 
 An array literal with no result location is dynamic. A prefix pins the type, and parts of the prefix may be left out to be inferred:
 
@@ -308,7 +308,11 @@ let grid: [4][4]f32 = ...
 
 `{1}` is a one-element array; `(1)` is just the number `1` in parentheses.
 
-Views come only from slicing. `xs[a..b]` produces a `[&]T` sharing the original memory; writes through a `var` view are visible in the original. Fixed and dynamic arrays convert to a view automatically when passed, so functions that only read or write elements take `[&]T`:
+Views come only from slicing. `xs[a..b]` gives a `[&]T` of the original's items without copying them. A view only reads: a write through a view held in a name is an error. It sees the items as they were when it was taken, so a later change to the array is not seen through it (see [Memory model](#memory-model)). A view of a fixed array is the one exception: a fixed array's items stay where they are, so a view of one sees what is written to it after. `view.to_array()` copies a view's items into a dynamic array of its own.
+
+Writing through a view is done only through a `var [&]T` parameter, marked `var` where it is called: `sort(var xs[0..5])` changes the items of `xs` from 0 to 5.
+
+Fixed and dynamic arrays convert to a view automatically when passed, so functions that only read elements take `[&]T`:
 
 ```ruka
 const sum = (values: [&]int): int {
@@ -362,7 +366,20 @@ var grid: [4][4]f32 = $fill($fill(0.0))
 
 ### Strings
 
-Strings are immutable UTF-8 values indexed by byte. `s.len()` counts bytes and is an `int`, `s[i]` is a `u8`, and `s[a..b]` is a substring that panics if it would split a character. `s.runes()` iterates over runes and `s.rune_count()` counts them. `+` concatenates strings; `std` provides a string builder for loops. `s.trim()` gives the string without the blank runes at its two ends, where a blank rune is one Unicode gives the `White_Space` property: the ASCII space, tab and line ends, and others such as the no-break space (U+00A0) and the ideographic space (U+3000). The byte-order mark (U+FEFF) and the zero-width space (U+200B) are not blank.
+Strings are UTF-8 text indexed by byte, and are values: assignment copies a string, and each copy changes on its own. `s.len()` counts bytes and is an `int`, `s.is_empty()` says whether it has none, `s[i]` is a `u8`, `s.runes()` iterates over runes and `s.rune_count()` counts them.
+
+A `var` string grows: `s.append(text)` adds text to its end, `s.push(r)` adds a rune as the bytes UTF-8 writes it with, and `s.clear()` empties it.
+
+```ruka
+var line = "total: "
+
+line.append("12")
+line.push('!')
+```
+
+A part of a string is a `strand`: a read-only view of a string's bytes, which copies nothing, as a `[&]T` is a view of an array's items. `s[a..b]` gives a strand, and panics if it would split a character, and `s.trim()` gives one too. A string passes where a strand is wanted, without a copy, so a function that only reads text takes a `strand`. A strand does not become a string by itself: `part.to_string()` copies it into a string of its own. A strand has a string's reading methods, `len`, `is_empty`, `rune_count`, `runes` and `trim`. A strand that is kept sees the bytes as they were when it was taken, as a view does. `+` takes strings and strands, and gives a new string.
+
+`s.trim()` gives the string without the blank runes at its two ends, where a blank rune is one Unicode gives the `White_Space` property: the ASCII space, tab and line ends, and others such as the no-break space (U+00A0) and the ideographic space (U+3000). The byte-order mark (U+FEFF) and the zero-width space (U+200B) are not blank.
 
 ### Option and result
 
@@ -406,7 +423,7 @@ let r: [..]int = 1..=5
 
 ### Maps and sets
 
-Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not special syntax. A map can be built from an array of records with the fields `key` and `value`, or, when its keys are strings, from a record whose field names are the keys. Like a dynamic array, a map or a set is a handle: every copy of it is the same map.
+Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not special syntax. A map can be built from an array of records with the fields `key` and `value`, or, when its keys are strings, from a record whose field names are the keys. Like a dynamic array, a map or a set is a value: assignment copies it, and a change to one copy is not seen in the other.
 
 ```ruka
 var ages = std.map(string, int).from({
@@ -438,9 +455,9 @@ A key is a string, a rune, a bool, an integer, or a record, a variant or a fixed
 
 ## Memory model
 
-### Values and handles
+### Assignment copies
 
-Records, variants, fixed arrays, and numbers are **values**: assignment copies them. Strings are immutable values. Dynamic arrays, views, `&T`, and standard-library collections are **handles** to garbage-collected memory: assignment shares the underlying data, and `.clone()` makes an independent copy.
+Assignment always copies, for every type: numbers, records, variants, fixed arrays, dynamic arrays, strings, maps and sets. After `var ys = xs`, a change to either is not seen in the other. Sharing is always written: a `var` parameter, a [shared reference](#shared-references) `&T`, or a closure's use of a `var`.
 
 ```ruka
 var a = point {x = 1.0, y = 2.0}
@@ -452,15 +469,19 @@ b.x = 9.0
 var xs = {1, 2}
 var ys = xs
 
-// xs also sees 3
+// xs is still {1, 2}
 ys.push(3)
 ```
 
-The compiler keeps values inline or on the stack unless they escape; values that escape are managed by the garbage collector. Recursive types are stored behind a GC pointer automatically while keeping value semantics.
+Copying an array or a string costs nothing when it is assigned: the copy is put off until one of the two is written to, and the one written to copies the items first. A value that nothing else holds, as one just made, is never copied.
+
+A view and a strand are the exception, as they only read: `xs[a..b]` copies no items, and sees them as they were when it was taken. `view.to_array()` and `part.to_string()` copy what they see into an array or a string of their own.
+
+The compiler keeps values inline, in their variables and in what holds them, or on the stack, and keeps on the heap what must outlive its frame and the items of what grows. The garbage collector frees what the program can no longer reach, and never moves a block, so a view or a pointer from the C library stays where it is. Recursive types are stored behind a heap pointer automatically while keeping value semantics.
 
 ### Mutability is deep
 
-Mutability flows through the binding. Through a `let` or a plain parameter, nothing can be changed, including the contents of a dynamic array or a `&T`. That is a rule about the name and not a promise about the value, which may still change through a `var` that shares it. A dynamic array held by a name that cannot change it is copied into a `var` with `.clone()`: without it the `var` would change the same array.
+Mutability flows through the binding. Through a `let` or a plain parameter, nothing can be changed, including the items of a dynamic array or the value behind a `&T`. A value held by a `let` is copied into a `var` by assigning it, and the `var` then changes its own copy.
 
 ```ruka
 let xs = {1, 2, 3}
@@ -468,11 +489,10 @@ let xs = {1, 2, 3}
 // error: xs is immutable
 xs.push(4)
 
-// error: use xs.clone()
+// fine: a copy of its own
 var ys = xs
 
-// fine: an independent copy
-var zs = xs.clone()
+ys.push(4)
 ```
 
 ### `var` parameters
@@ -490,7 +510,7 @@ var q = point {x = 0.0, y = 0.0}
 bump(var q)
 ```
 
-For a mutable local copy, shadow the parameter: `var p = p`, or `var xs = xs.clone()` for a dynamic array.
+For a mutable local copy, shadow the parameter: `var p = p`, for any type.
 
 ### Shared references
 
@@ -506,18 +526,18 @@ alias.x = 5.0
 
 ### Stack storage with `local`
 
-`local` guarantees that a value lives in its stack frame. Code that would make it escape, such as capture by an escaping closure, is a compile error. `local` applies only to fixed-size values: records, variants, and fixed arrays. It is an error on a dynamic array, view, string, or `ref`, with a hint to use a fixed array. Without `local`, the compiler may still place values on the stack; `local` makes it a guarantee.
+`local` guarantees that a value's own bytes live in its stack frame. What a value holds elsewhere, as the text of a string in a record, or the part of a recursive type the compiler boxes, is on the heap as anywhere, so a record holding a string may be `local`. A type whose value is only a pointer to items held elsewhere cannot be: `local` on a dynamic array, a view, a string, a strand or a `&T` is an error, with a hint to use a fixed array. Without `local`, the compiler may still place values on the stack; `local` makes it a guarantee.
 
 ```ruka
-local var scratch: [256]u8 = ...
+local var scratch: [256]u8 = $fill(0)
 const checksum = (local data: [64]u8): u32 { ... }
 ```
 
-A view of a `local` fixed array cannot escape either.
+Code that would make a `local` value outlive its frame is an error where it would: a view of it given back, stored where it outlives the function, or passed to a function that keeps it, and a capture of it by a closure that outlives the function.
 
 ### Moving ownership
 
-A `move` parameter or receiver consumes its argument: the caller's variable cannot be used afterwards. The call site marks it with `move`; method calls do not need the marker. A `move` parameter is owned, so the function may change it without `var`.
+A `move` parameter or receiver consumes its argument: the caller's variable cannot be used afterwards. The call site marks it with `move`; method calls do not need the marker. A `move` parameter is owned, so the function may change it without `var`, and it is passed as the callee's own, with no copy.
 
 ```ruka
 const close (move self) = () { ... }
@@ -532,12 +552,18 @@ f.read()
 consume(move data)
 ```
 
+Only a value the function owns may be moved: a local `let` or `var`, a `move` parameter, `self` in a `move self` method, or a value just made. Moving a field or an item, a plain or `var` parameter, or a variable of a file is an error.
+
 Moves are checked conservatively:
 
 - A variable moved on any path cannot be used after the paths join.
 - Moving an outer variable inside a loop is an error unless it is reassigned before the next iteration.
 - Reassigning a moved `var` makes it usable again.
 - A deferred consuming call (`defer f.close()`) moves at block exit, so `f` stays usable until then, but cannot be moved elsewhere after the `defer`.
+- A variable a closure captures cannot be moved, since the closure reaches it by reference; a `move` closure takes it instead (see [Closures](#closures)).
+- In a function with a `const` parameter, moves are checked in each instance's body, and an error found in several is reported once for its place.
+
+A function type says that a parameter is taken by `move`, as `(move []u8) -> void`, and a call through such a value marks the argument `move`.
 
 Ruka has no destructors and does not require resources to be consumed; `defer f.close()` is the convention for cleanup.
 
@@ -736,7 +762,7 @@ for (name in names) {
 for (0..3) $println("tick")
 ```
 
-`for` iterates anything [iterable](#iteration). The loop pattern is immutable unless written `var` (`for (var x in xs)`).
+`for` iterates anything [iterable](#iteration). The loop pattern is immutable unless written `var`. `for (var p in points)` binds each item itself, as a `var` parameter does, so a change to `p` changes the item of `points`. What is looped over must be something that can be changed: `var` over a range, or over a value just made, is an error, since nothing would hold the change.
 
 ### Pattern conditions
 
@@ -867,7 +893,7 @@ let {quot, rem} = divmod(7, 2)
 
 ### Mutability in patterns
 
-Names bound by a pattern are immutable unless written `var`. `var {a, b} = pair` makes every name mutable; `let {var a, b} = pair` makes only `a` mutable. `local` may also appear per name.
+Names bound by a pattern are immutable unless written `var`. `var {a, b} = pair` makes every name mutable; `let {var a, b} = pair` makes only `a` mutable. A declaration assigns, so it copies the parts it binds. In a `match` arm, and in the pattern of an `if` or a `while`, `var` binds the part matched itself: `some(var x)` changes the option that was matched. What is matched must then be something that can be changed, and not a value just made. `local` may also appear per name.
 
 ## Match
 
@@ -973,7 +999,9 @@ The call's own `()` is always required. Trailing functions work anywhere a call 
 
 ### Function types
 
-A function type lists parameter types and the return type. A parameter the function changes is written `var` in its type too, and is marked `var` where the function is called. A function that takes a `var` parameter does not fit where one with a plain parameter is wanted, nor the other way round.
+A function type lists parameter types and the return type. A parameter the function changes is written `var` in its type too, and is marked `var` where the function is called; one it takes by `move` is written `move`, and marked `move`. A function that takes a `var` parameter does not fit where one with a plain parameter is wanted, nor the other way round.
+
+A function that may be called only once has a call-once type, written `move` before the function type: `move () -> void`. Only a `move` closure that moves out what it captured has one, inferred from its body (see [Closures](#closures)). Calling it moves the value that holds it, so a second call is an error, as any use after a move is, and it is passed only where a call-once type is wanted, to a parameter that takes it by `move`. An ordinary function fits where a call-once one is wanted; a call-once function does not fit where an ordinary one is.
 
 ```ruka
 const apply = (f: (int) -> int, x: int) {
@@ -988,11 +1016,19 @@ const twice = (change: (var int) -> void, var count: int) {
 }
 ```
 
+```ruka
+const run_once = (move action: move () -> int): int {
+    action()
+}
+```
+
 Ruka has no overloading (one name, one function) and no variadic parameters (pass an array).
 
 ## Closures
 
-A closure is a function value that refers to variables from an enclosing scope. Captures are by reference: the closure sees and may change the variable, which moves to the GC heap if the closure escapes. An escaping closure may not capture `local` variables or `var` (in-out) parameters. Prefixing a closure with `move` transfers ownership of what it captures.
+A closure is a function value that refers to variables from an enclosing scope. Captures are by reference: the closure sees and may change the variable. A closure that stays in the frame it is made in reaches what it captures there, and nothing is allocated; a variable captured by a closure that escapes is kept on the heap. An escaping closure may not capture `local` variables or `var` (in-out) parameters, or a name a `var` pattern binds to an item.
+
+Prefixing a closure with `move` transfers ownership of what it captures: each captured variable is moved into the closure where it is made, and checked as any move, so the variable cannot be used after, and a new value given to it does not reach the closure. A `move` closure that keeps its copies, as a counter does, is an ordinary function; one that moves out what it captured may be called only once, and has a [call-once type](#function-types).
 
 ```ruka
 const make_counter = (): () -> int {
@@ -1395,7 +1431,7 @@ const fetch_both = (a: string, b: string): !record { first: page, second: page }
 
 ### Concurrency
 
-Tasks are concurrent on one thread: one task runs at a time, and another can run only while it waits, at an `.await` or inside a waiting operation such as file or network I/O. Shared handles therefore have no data races. A program's `main` runs as its first task. Running work on several threads in parallel is a separate feature, not yet designed.
+Tasks are concurrent on one thread: one task runs at a time, and another can run only while it waits, at an `.await` or inside a waiting operation such as file or network I/O. Shared references and the variables closures share therefore have no data races. A program's `main` runs as its first task. Running work on several threads in parallel is a separate feature, not yet designed.
 
 ### Lifetime and cancellation
 
@@ -1866,7 +1902,7 @@ The **standard library** is the package `std`. It is imported like any other pac
 const std = $import("std")
 ```
 
-It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.json`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
+It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.json`, `std.time`, `std.memory`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
 
 ### Files, streams, and the process
 
@@ -1880,6 +1916,7 @@ The parts of `std` that reach outside the program:
 | `std.files.write_bytes(path, bytes)` | `void!std.files.error` | the same, from a `[&]u8` |
 | `std.files.write_program(path, bytes)` | `void!std.files.error` | makes the file hold `bytes`, as a file that may be run as a program |
 | `std.files.make_folder(path)` | `void!std.files.error` | makes a folder, and the folders above it that are missing; one that is already there is left |
+| `std.files.real_path(path)` | `string!std.files.error` | the full path of a file or folder, with every link followed and every `.` and `..` taken out |
 | `std.files.list(path)` | `[]std.files.entry!std.files.error` | what a folder holds, in the order of the names; an `entry` is a `name` and whether it `is_folder`. What its folders hold is not listed |
 | `std.files.remove(path)` | `void!std.files.error` | removes a file or a link, or a folder that holds nothing |
 | `std.files.link(target, path)` | `void!std.files.error` | makes a link at `path` that stands for what is at `target`; a `target` that is not a full path is found from the link's folder |
@@ -1923,6 +1960,32 @@ const main = (): !void {
 ```
 
 A program that ends by reaching the end of `main` exits with code 0. Files that are read or written in pieces, through a handle that is opened and closed, are a later addition.
+
+### Time and memory
+
+`std.time` reads a clock that only goes forward, for measuring how long something takes. A clock of the date and time is a later addition.
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.time.now()` | `std.time.instant` | the clock's reading now; only the span between two readings means anything |
+| `later.since(earlier)` | `std.time.duration` | how long it is from `earlier` to `later` |
+| `started.elapsed()` | `std.time.duration` | how long it is from `started` to now |
+| `taken.nanoseconds()`, `microseconds()`, `milliseconds()`, `seconds()` | `int` | the duration in whole units, any part of one left out |
+
+`std.memory` shows the garbage collector's work, for programs and tests:
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.memory.collect()` | `void` | frees every block the program can no longer reach |
+| `std.memory.in_use()` | `int` | how many bytes the program's blocks take, counting those it can no longer reach that no collection has freed yet |
+
+```ruka
+let started = std.time.now()
+
+work()
+
+$println("took {started.elapsed().milliseconds()} ms")
+```
 
 ### JSON
 

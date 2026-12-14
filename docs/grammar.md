@@ -288,10 +288,11 @@ type-primary  ::=  identifier ( "." identifier )*
                |   interface-type
                |   "(" type ")"
 
-function-type ::=  "(" fn-type-params? ")" "->" type
+function-type ::=  "move"? "(" fn-type-params? ")" "->" type
+                   -- move: a function that may be called once
 fn-type-params
               ::=  fn-type-param ( "," fn-type-param )*
-fn-type-param ::=  "var"? type
+fn-type-param ::=  ( "var" | "move" )? type
 ```
 
 ### Type definitions
