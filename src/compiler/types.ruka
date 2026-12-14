@@ -570,32 +570,77 @@ const clear_members (var self: t) = (id: type_id) {
  * for the type that satisfies the interface.
  */
 const substituted (var self: t) = (id: type_id, given: type_id): type_id {
+    let interface_self = self.add(kind.interface_self)
+
+    self.replaced(id, {interface_self}, {given})
+}
+
+/**
+ * The type with each type of `from` in it made the type at the same place in `to`.
+ * Each is replaced at once, not in turn, so that what one is made is not made
+ * another after it, as when two are swapped.
+ */
+const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): type_id {
+    for (place in 0..from.len()) {
+        if (from[place] == id) return to[place]
+    }
+
     match (self.tables.kinds[id]) {
-        kind.interface_self => given,
-        option(inner) => self.add(kind.option(self.substituted(inner, given))),
+        option(inner) => self.add(kind.option(self.replaced(inner, from, to))),
         result(parts) => {
-            let value = self.substituted(parts.value, given)
-            let error = self.substituted(parts.error, given)
+            let value = self.replaced(parts.value, from, to)
+            let error = self.replaced(parts.error, from, to)
 
             self.add(kind.result({value, error}))
         },
-        dynamic_array(element) => self.add(kind.dynamic_array(self.substituted(element, given))),
-        fixed_array(parts) => self.add(kind.fixed_array({length = parts.length, element = self.substituted(parts.element, given)})),
-        view(element) => self.add(kind.view(self.substituted(element, given))),
-        range_of(element) => self.add(kind.range_of(self.substituted(element, given))),
-        reference(held) => self.add(kind.reference(self.substituted(held, given))),
-        var_parameter(inner) => self.add(kind.var_parameter(self.substituted(inner, given))),
-        move_parameter(inner) => self.add(kind.move_parameter(self.substituted(inner, given))),
+        dynamic_array(element) => self.add(kind.dynamic_array(self.replaced(element, from, to))),
+        fixed_array(parts) => {
+            let element = self.replaced(parts.element, from, to)
+
+            self.add(kind.fixed_array({length = parts.length, element}))
+        },
+        view(element) => self.add(kind.view(self.replaced(element, from, to))),
+        range_of(element) => self.add(kind.range_of(self.replaced(element, from, to))),
+        reference(held) => self.add(kind.reference(self.replaced(held, from, to))),
+        meta(inner) => self.add(kind.meta(self.replaced(inner, from, to))),
+        var_parameter(inner) => self.add(kind.var_parameter(self.replaced(inner, from, to))),
+        move_parameter(inner) => self.add(kind.move_parameter(self.replaced(inner, from, to))),
         function(parts) => {
             var parameters: []type_id = {}
 
             for (place in 0..parts.parameters.length) {
-                parameters.push(self.substituted(self.tables.lists[parts.parameters.start + place], given))
+                parameters.push(self.replaced(self.tables.lists[parts.parameters.start + place], from, to))
             }
 
-            self.function_called(parameters, self.substituted(parts.result, given), parts.is_once)
+            self.function_called(parameters, self.replaced(parts.result, from, to), parts.is_once)
         },
         else => id
+    }
+}
+
+/** Whether a type is, or holds, `unknown`. */
+const holds_unknown (self: t) = (id: type_id): bool {
+    if (id == unknown_type) return true
+
+    match (self.tables.kinds[id]) {
+        option(inner) => self.holds_unknown(inner),
+        result(parts) => self.holds_unknown(parts.value) or self.holds_unknown(parts.error),
+        dynamic_array(element) => self.holds_unknown(element),
+        fixed_array(parts) => self.holds_unknown(parts.element),
+        view(element) => self.holds_unknown(element),
+        range_of(element) => self.holds_unknown(element),
+        reference(held) => self.holds_unknown(held),
+        meta(inner) => self.holds_unknown(inner),
+        var_parameter(inner) => self.holds_unknown(inner),
+        move_parameter(inner) => self.holds_unknown(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_unknown(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_unknown(parts.result)
+        },
+        else => false
     }
 }
 

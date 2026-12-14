@@ -159,6 +159,27 @@ const instance = record {
 }
 
 /**
+ * The type of a function with `const` parameters with each that is a type standing
+ * for what it is given: `placeholders` holds, for each `const` parameter in turn, the
+ * type standing for it, or `none` for one that is a value. A call given a constrained
+ * type makes no instance, and has this type with the types it gives put in their places.
+ */
+const generic_signature = record {
+    signature: type_id,
+    placeholders: []?type_id
+}
+
+/**
+ * That an owner made an instance, by a call it checked. An instance that no owner
+ * makes any more is taken back, as a full check would not make it. One made while no
+ * owner was checked has no maker, and is kept.
+ */
+const instance_maker = record {
+    made: declaration_id,
+    maker: ?node_place
+}
+
+/**
  * A call that made an instance, kept while the instance is checked: the instance's
  * name, the file and node of the call, and where the copy the instance is checked
  * as starts in its own file.
@@ -456,10 +477,15 @@ const checker = record {
     built_for: targets.t = targets.this_machine(),
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: []instance = {},
+    /** Which owner made each instance, in a kept program. */
+    instance_makers: []instance_maker = {},
+    noted_makers: std.set(instance_maker),
     /** The calls that made the instances being checked, the latest last. */
     making: []instance_call = {},
     /** What each `const` parameter of an instance stands for, by the node of the copy it is at. */
     parameter_arguments: std.map(node_place, compile_time_argument),
+    /** The type of each function with `const` parameters with what they are given put in, if it has one. */
+    generic_signatures: std.map(declaration_id, generic_signature),
     /**
      * What is being checked for: the node of the declaration at the top of a file, the
      * instance or the test that what checking makes now belongs to. It is `none` while
@@ -704,6 +730,7 @@ const run_rounds (var self: checker) = (first: std.set(node_place)) {
         self.checked_again = self.checked_again + batch.len()
         self.take_back(batch)
         self.check_batch(batch)
+        self.drop_unmade()
 
         for (owner in batch.items()) self.rechecked.add(owner)
 
@@ -932,6 +959,14 @@ const found_for_declaration (var self: checker) = (id: declaration_id): string {
     }
 
     shown = shown + " {declared.is_fraction} {declared.is_generic} {declared.runs_when_built} {declared.is_mutable}"
+
+    if (some(found) = self.generic_signatures.get(id)) {
+        shown = shown + " generic {found.signature}"
+
+        for (placeholder in found.placeholders) {
+            shown = shown + " {placeholder or types.unknown_type}"
+        }
+    }
 
     // A record or a variant it declares keeps its type, whose fields or tags may change.
     if (some(made) = self.made_types.get(id)) {
@@ -1186,6 +1221,7 @@ const check_edited (var self: checker) = (file: file_id, parsed: tree.t): []t {
     }
 
     self.check_batch(first)
+    self.drop_unmade()
 
     for (owner in first.items()) self.rechecked.add(owner)
 
@@ -1788,6 +1824,26 @@ const move_file (var self: checker) = (
     self.type_owners = type_owners
     self.runs_code = moved_owners(moved, self.runs_code)
 
+    var makers: []instance_maker = {}
+
+    self.noted_makers = std.set(instance_maker).empty()
+
+    for (one in self.instance_makers) {
+        let maker = match (one.maker) {
+            some(owner) => some(moved.key_of(owner) or continue),
+            none => none
+        }
+
+        let noted = instance_maker {made = one.made, maker}
+
+        if (self.noted_makers.has(noted)) continue
+
+        makers.push(noted)
+        self.noted_makers.add(noted)
+    }
+
+    self.instance_makers = makers
+
     var members_ahead = std.map(node_place, declared_member).empty()
 
     for (key in self.members_ahead.keys()) {
@@ -2021,6 +2077,26 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
 
     self.instances = instances
 
+    // A function checked again keeps its type with placeholders again, if it still has one.
+    for (generic in self.generic_signatures.keys()) {
+        if (gone.has(self.owner_of(generic))) {
+            let _ = self.generic_signatures.remove(generic)
+        }
+    }
+
+    var makers: []instance_maker = {}
+
+    self.noted_makers = std.set(instance_maker).empty()
+
+    for (one in self.instance_makers) {
+        if (self.is_gone(one.maker, gone) or self.program.is_removed(one.made)) continue
+
+        makers.push(one)
+        self.noted_makers.add(one)
+    }
+
+    self.instance_makers = makers
+
     for (key in self.local_generics.keys()) {
         if (self.program.is_removed(key)) {
             let _ = self.local_generics.remove(key)
@@ -2165,6 +2241,7 @@ const new_checker = (files: [&]load.source_file): checker {
         local_generics = std.map(declaration_id, local_generic).empty(),
         members_ahead = std.map(node_place, declared_member).empty(),
         parameter_arguments = std.map(node_place, compile_time_argument).empty(),
+        generic_signatures = std.map(declaration_id, generic_signature).empty(),
         store = types.t.new(),
         program = $ref(program_tables {
             declarations = {},
@@ -2173,6 +2250,7 @@ const new_checker = (files: [&]load.source_file): checker {
             caller_users = std.set(node_place).empty()
         }),
         noted_captures = std.set(capture).empty(),
+        noted_makers = std.set(instance_maker).empty(),
         enclosures = {},
         visible = {},
         bindings = {},
@@ -4777,7 +4855,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
         self.checking = some(id)
         self.kept_depth = 0
-        self.check_constrained_body(literal)
+        self.check_constrained_body(id, literal)
         self.checking = outer_checking
         self.kept_depth = outer_kept
 
@@ -7563,16 +7641,26 @@ const check_generic_call (var self: checker) = (
         }
     }
 
-    if (not is_known or has_unknown_type(arguments) or self.holds_constrained_argument(arguments)) {
+    if (not is_known or has_unknown_type(arguments)) {
         for (argument in passed) self.check_unplaced_argument(argument)
 
         return types.unknown_type
     }
 
-    let made = self.instance_of(generic, arguments, id)
-    let signature = self.resolve(self.program.declarations[made].declared_type)
+    let made = self.instance_or_none(callee, generic, arguments, id)
 
-    self.unit.references[callee] = some(made)
+    let signature = match (made) {
+        some(instance) => self.resolve(self.program.declarations[instance].declared_type),
+        none => match (self.abstract_signature(generic, arguments)) {
+            some(found) => found,
+            none => {
+                for (argument in passed) self.check_unplaced_argument(argument)
+
+                return types.unknown_type
+            }
+        }
+    }
+
     self.unit.node_types[callee] = signature
 
     let parts = match (self.store.kind_of(signature)) {
@@ -7604,7 +7692,62 @@ const check_generic_call (var self: checker) = (
 
     self.check_markers(callee, signature, passed, trailing)
 
-    self.call_result(made, parts.result)
+    match (made) {
+        some(instance) => self.call_result(instance, parts.result),
+        none => parts.result
+    }
+}
+
+/**
+ * The instance a call of a function with `const` parameters makes, noted as what
+ * its callee names, or `none` when it is given a constrained type, which only a
+ * body checked once against an interface gives: such a call makes no instance.
+ */
+const instance_or_none (var self: checker) = (
+    callee: node_id,
+    generic: declaration_id,
+    arguments: []compile_time_argument,
+    call: node_id
+): ?declaration_id {
+    if (self.holds_constrained_argument(arguments)) return none
+
+    let made = self.instance_of(generic, arguments, call)
+
+    self.unit.references[callee] = some(made)
+
+    some(made)
+}
+
+/**
+ * The type of a call of a function with `const` parameters given a constrained
+ * type: the function's type kept with placeholders, with what the call gives put in
+ * their places. It is `none` when the function has no such type kept, or a value
+ * given for a `const` parameter is part of it.
+ */
+const abstract_signature (var self: checker) = (
+    generic: declaration_id,
+    arguments: [&]compile_time_argument
+): ?type_id {
+    let kept = self.generic_signatures.get(generic) or return none
+
+    if (kept.placeholders.len() != arguments.len()) return none
+
+    var from: []type_id = {}
+    var to: []type_id = {}
+
+    for (place in 0..arguments.len()) {
+        let placeholder = kept.placeholders[place] or continue
+
+        match (arguments[place]) {
+            of_type(found) => {
+                from.push(placeholder)
+                to.push(found)
+            },
+            of_value(held) => return none
+        }
+    }
+
+    some(self.store.replaced(kept.signature, from, to))
 }
 
 /**
@@ -7833,16 +7976,26 @@ const check_inferred_call (var self: checker) = (
         return types.unknown_type
     }
 
-    if (has_unknown_type(arguments) or self.holds_constrained_argument(arguments)) {
+    if (has_unknown_type(arguments)) {
         if (some(function) = trailing) self.check(function, expectation.anything)
 
         return types.unknown_type
     }
 
-    let made = self.instance_of(generic, arguments, id)
-    let signature = self.resolve(self.program.declarations[made].declared_type)
+    let made = self.instance_or_none(callee, generic, arguments, id)
 
-    self.unit.references[callee] = some(made)
+    let signature = match (made) {
+        some(instance) => self.resolve(self.program.declarations[instance].declared_type),
+        none => match (self.abstract_signature(generic, arguments)) {
+            some(found) => found,
+            none => {
+                if (some(function) = trailing) self.check(function, expectation.anything)
+
+                return types.unknown_type
+            }
+        }
+    }
+
     self.unit.node_types[callee] = signature
 
     let function = match (self.store.kind_of(signature)) {
@@ -7879,7 +8032,10 @@ const check_inferred_call (var self: checker) = (
 
     self.check_markers(callee, signature, given, trailing)
 
-    self.call_result(made, function.result)
+    match (made) {
+        some(instance) => self.call_result(instance, function.result),
+        none => function.result
+    }
 }
 
 /** Whether a parameter's written type is just the name of a `const` parameter of its function. */
@@ -8269,6 +8425,7 @@ const instance_of (var self: checker) = (
     for (found in self.instances) {
         if (found.generic == generic and same_arguments(found.arguments, arguments)) {
             self.note_use(self.owner_of(found.made))
+            self.note_maker(found.made)
 
             return found.made
         }
@@ -8277,8 +8434,62 @@ const instance_of (var self: checker) = (
     let made = self.make_instance(generic, arguments, call)
 
     self.note_use(self.owner_of(made))
+    self.note_maker(made)
 
     made
+}
+
+/** Notes that the owner being checked made an instance, in a kept program. */
+const note_maker (var self: checker) = (made: declaration_id) {
+    if (not self.is_kept) return
+
+    let noted = instance_maker {made, maker = self.owner}
+
+    if (self.noted_makers.has(noted)) return
+
+    self.noted_makers.add(noted)
+    self.instance_makers.push(noted)
+}
+
+/**
+ * Takes back each instance that no owner makes any more, since the calls that made
+ * it were checked again and make another, or none, and then what those made in
+ * turn, so that a kept program has the instances a full check would make.
+ */
+const drop_unmade (var self: checker) = () {
+    while (true) {
+        var still_made = std.set(declaration_id).empty()
+
+        for (one in self.instance_makers) still_made.add(one.made)
+
+        var unmade = std.set(node_place).empty()
+
+        for (one in self.instances) {
+            if (self.program.is_removed(one.made) or still_made.has(one.made)) continue
+
+            unmade.add(self.owner_of(one.made))
+        }
+
+        if (unmade.len() == 0) return
+
+        self.take_back(unmade)
+
+        // What was kept as declared is set back by `take_back`, not removed, as an
+        // instance checked again is; one that nothing makes goes.
+        for (id in 0..self.program.declarations.len()) {
+            if (self.program.is_removed($cast(id))) continue
+
+            if (unmade.has(self.owner_of($cast(id)))) self.remove_declaration($cast(id))
+        }
+
+        var instances: []instance = {}
+
+        for (one in self.instances) {
+            if (not self.program.is_removed(one.made)) instances.push(one)
+        }
+
+        self.instances = instances
+    }
 }
 
 /**
@@ -8696,7 +8907,22 @@ const check_local_member (var self: checker) = (
         none => self.declare_local_member(id, pattern, receiver, value) or return
     }
 
-    if (found.skips_body) return
+    if (found.skips_body) {
+        // One with a `const` parameter constrained by an interface is checked once
+        // too, here, where the names it sees are in scope.
+        if (self.local_generic_of(found.declaration) != none) {
+            let outer_checking = self.checking
+            let outer_kept = self.kept_depth
+
+            self.checking = some(found.declaration)
+            self.kept_depth = 0
+            self.check_constrained_body(found.declaration, value)
+            self.checking = outer_checking
+            self.kept_depth = outer_kept
+        }
+
+        return
+    }
 
     // The body sees the value the method was called on as `self`.
     let outer_self = self.self_type
@@ -9181,54 +9407,188 @@ const signature (var self: checker) = (id: node_id): type_id {
  * once, as written: such a parameter is a type known only by what its interface
  * lists, so that the body uses nothing else, whatever its callers give it. A `const`
  * parameter that is not constrained stands as unknown, as its instances are checked.
+ * The function's type with a placeholder for each `const` parameter that is a type is
+ * kept too, for a call given a constrained type.
  */
-const check_constrained_body (var self: checker) = (literal: node_id) {
+const check_constrained_body (var self: checker) = (generic: declaration_id, literal: node_id) {
     let parts = match (self.unit.tree.nodes[literal]) {
         function_literal(found) => found,
         else => return
     }
 
-    var given: []node_place = {}
+    let _ = self.generic_signatures.remove(generic)
+
+    // A function that gives a type is run for what it is given, and is not stood in for.
+    if (gives_type(self.unit.tree, literal)) return
+
+    var constrained: []node_place = {}
+    var loose: []node_place = {}
+    var loose_types: []type_id = {}
+    var placeholders: []?type_id = {}
 
     for (parameter in self.unit.tree.children(parts.parameters)) {
         if (not is_const_parameter(self.unit.tree, parameter)) continue
 
         let written = match (self.unit.tree.nodes[parameter]) {
             parameter(found) => found,
-            else => continue
+            else => {
+                placeholders.push(none)
+
+                continue
+            }
         }
 
-        let annotation = written.declared_type or continue
+        let annotation = match (written.declared_type) {
+            some(found) => found,
+            none => {
+                placeholders.push(none)
+
+                continue
+            }
+        }
+
         let wanted = self.type_from(annotation)
+        let is_interface = self.store.interface_definition_of(wanted) != none
 
-        if (self.store.interface_definition_of(wanted) == none) continue
+        if (not is_interface and wanted != types.type_type) {
+            placeholders.push(none)
 
-        // The body is checked again when the interface is edited.
-        self.note_type_uses(wanted)
+            continue
+        }
 
         let name = self.store.tables.names.intern(self.text_of(written.name))
         let made = self.store.add(type_kind.constrained({name, constraint = wanted}))
         let place = node_place {file = self.current, node = parameter}
 
-        self.parameter_arguments.set(place, compile_time_argument.of_type(made))
-        given.push(place)
-    }
+        placeholders.push(some(made))
 
-    if (given.len() == 0) return
+        if (is_interface) {
+            // The body is checked again when the interface is edited.
+            self.note_type_uses(wanted)
+            self.parameter_arguments.set(place, compile_time_argument.of_type(made))
+            constrained.push(place)
+        } else {
+            loose.push(place)
+            loose_types.push(made)
+        }
+    }
 
     let outer_constraints = self.is_checking_constraints
 
     self.is_checking_constraints = true
 
-    let signature = self.signature(literal)
+    // With a `const` parameter that is a type and is not constrained, the body is not
+    // checked here, and the function's type is worked out on its own, with that
+    // parameter standing for what it is given too.
+    if (loose.len() > 0 or constrained.len() == 0) {
+        for (place in 0..loose.len()) {
+            self.parameter_arguments.set(loose[place], compile_time_argument.of_type(loose_types[place]))
+        }
 
-    self.check_body(literal, signature)
-    self.unit.node_types[literal] = signature
+        self.keep_generic_signature(generic, literal, placeholders)
+
+        for (place in loose) {
+            let _ = self.parameter_arguments.remove(place)
+        }
+    }
+
+    if (constrained.len() > 0) {
+        let signature = self.signature(literal)
+
+        self.check_body(literal, signature)
+        self.unit.node_types[literal] = signature
+
+        if (loose.len() == 0) {
+            let settled = self.settled(signature)
+
+            if (not self.store.holds_unknown(settled)) {
+                self.generic_signatures.set(generic, {signature = settled, placeholders})
+            }
+        }
+    }
+
     self.is_checking_constraints = outer_constraints
 
-    for (place in given) {
+    for (place in constrained) {
         let _ = self.parameter_arguments.remove(place)
     }
+}
+
+/**
+ * Works out and keeps the type of a function with `const` parameters, with the
+ * placeholders given for them, when it can be: from what is written in its first
+ * line alone, with nothing in it left to its body or unknown. Working it out leaves
+ * nothing behind: its parameters are not declared, and the nodes of the item it is
+ * in are as they were, since its instances are what is checked. What is wrong in its
+ * first line is reported for each instance, not here.
+ */
+const keep_generic_signature (var self: checker) = (
+    generic: declaration_id,
+    literal: node_id,
+    placeholders: [&]?type_id
+) {
+    let first = self.first_node_of_item(literal)
+    var node_types: []type_id = {}
+    var found_types: []type_id = {}
+    var references: []?declaration_id = {}
+
+    for (node in first..=literal) {
+        node_types.push(self.unit.node_types[node])
+        found_types.push(self.unit.found_types[node])
+        references.push(self.unit.references[node])
+    }
+
+    let depth = self.visible.len()
+    let declarations_before = self.program.declarations.len()
+    let errors_before = self.unit.errors.len()
+
+    let signature = self.settled(self.signature(literal))
+    let has_errors = self.unit.errors.len() > errors_before
+
+    self.leave(depth)
+
+    while (self.unit.errors.len() > errors_before) {
+        let _ = self.unit.errors.pop()
+        let _ = self.error_owners[self.current].pop()
+    }
+
+    for (node in first..=literal) {
+        let place = node - first
+
+        self.unit.node_types[node] = node_types[place]
+        self.unit.found_types[node] = found_types[place]
+        self.unit.references[node] = references[place]
+    }
+
+    // An instance its first line made is kept, as its own declaration.
+    for (id in declarations_before..self.program.declarations.len()) {
+        let declared = self.program.declarations[id]
+
+        if (declared.file == self.current and declared.node >= first and declared.node <= literal) {
+            self.remove_declaration($cast(id))
+        }
+    }
+
+    if (has_errors or self.store.holds_unknown(signature)) return
+
+    var kept: []?type_id = {}
+
+    for (one in placeholders) kept.push(one)
+
+    self.generic_signatures.set(generic, {signature, placeholders = kept})
+}
+
+/** The first node of the item at the top of a file that a node is in. */
+const first_node_of_item (self: checker) = (id: node_id): node_id {
+    var first: node_id = 0
+
+    for (item in self.units[self.current].items) {
+        if (item < id and item + 1 > first) {
+            first = item + 1
+        }
+    }
+
+    first
 }
 
 /**
@@ -9286,8 +9646,12 @@ const member_problem (var self: checker) = (
         else => {}
     }
 
-    let found = self.find_member(given, member.name) or return some("it has no {name}")
     let wanted_signature = self.store.substituted(member.signature, given)
+
+    let found = match (self.find_member(given, member.name)) {
+        some(declared) => declared,
+        none => return self.prelude_problem(given, member, wanted_signature, asked)
+    }
 
     match (member.takes_self) {
         some(taken) => {
@@ -9317,6 +9681,41 @@ const member_problem (var self: checker) = (
     if (actual == wanted_signature) return none
 
     some("its {name} is {self.store.print(actual)}, and {asked} asks for {self.store.print(wanted_signature)}")
+}
+
+/**
+ * What is wrong with the method the prelude gives a type for an interface that lists
+ * one by its name, if anything. The prelude gives methods only.
+ */
+const prelude_problem (var self: checker) = (
+    given: type_id,
+    member: types.interface_member,
+    wanted_signature: type_id,
+    asked: string
+): ?string {
+    let name = self.store.tables.names.text(member.name)
+    let found = self.prelude_member(given, name) or return some("it has no {name}")
+
+    let taken = match (member.takes_self) {
+        some(kind) => kind,
+        none => return some("its {name} is a method, and {asked} asks for an associated function")
+    }
+
+    let found_takes = if (found.changes_self) types.self_kind.var_self else types.self_kind.plain
+
+    if (not types.same_receiver(some(found_takes), some(taken))) {
+        let has = types.receiver_text(found_takes)
+        let wants = types.receiver_text(taken)
+
+        return some("its {name} takes {has}, and {asked} asks for one that takes {wants}")
+    }
+
+    if (found.signature == wanted_signature) return none
+
+    let has = self.store.print(found.signature)
+    let wants = self.store.print(wanted_signature)
+
+    some("its {name} is {has}, and {asked} asks for {wants}")
 }
 
 /**
@@ -11844,42 +12243,38 @@ const place_root (self: checker) = (target: node_id): ?node_id {
 }
 
 /**
- * The type of a method every string and strand has, if `text` names one. `trim`
- * gives a part of what it is called on, so a strand. Only a string grows, and only
- * one that can be changed: `append` adds the bytes of a strand, and `push` those
- * of a rune.
+ * The method the prelude gives a string or a strand, `own`, by this name, if it gives
+ * one. `trim` gives a part of what it is called on, so a strand. `append` adds the
+ * bytes of a strand, and `push` those of a rune.
  */
-const text_method (var self: checker) = (target: node_id, own: type_id, text: strand): ?type_id {
+const text_member (var self: checker) = (own: type_id, text: strand): ?prelude_found {
     if (text == "len" or text == "rune_count") {
-        return some(self.store.function({}, types.int_type))
+        return some(reads(self.store.function({}, types.int_type)))
     }
 
-    if (text == "is_empty") return some(self.store.function({}, types.bool_type))
-    if (text == "trim") return some(self.store.function({}, types.strand_type))
+    if (text == "is_empty") return some(reads(self.store.function({}, types.bool_type)))
+    if (text == "trim") return some(reads(self.store.function({}, types.strand_type)))
 
     if (text == "to_string" and own == types.strand_type) {
-        return some(self.store.function({}, types.string_type))
+        return some(reads(self.store.function({}, types.string_type)))
     }
 
+    // Only a string grows, and only one that can be changed.
     if (own == types.string_type) {
-        let changes = match (text) {
+        let changing = match (text) {
             "append" => some(self.store.function({types.strand_type}, types.void_type)),
             "push" => some(self.store.function({types.rune_type}, types.void_type)),
             "clear" => some(self.store.function({}, types.void_type)),
             else => none
         }
 
-        if (some(found) = changes) {
-            self.require_mutable(target)
-
-            return some(found)
-        }
+        if (some(found) = changing) return some({signature = found, changes_self = true})
     }
 
     if (text == "runes") {
         let runes = self.store.add(type_kind.dynamic_array(types.rune_type))
 
-        return some(self.store.function({}, runes))
+        return some(reads(self.store.function({}, runes)))
     }
 
     none
@@ -12151,14 +12546,34 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
 }
 
 /**
- * The methods the prelude gives arrays and strings. `target` is what the method is
- * named on, which has been checked already and has the type `target_type`.
+ * The methods the prelude gives arrays, strings and integers, called on `target`. A
+ * method that changes what it is called on needs something that can be changed.
  */
 const prelude_method (var self: checker) = (
     target: node_id,
     target_type: type_id,
     text: strand
 ): ?type_id {
+    let found = self.prelude_member(target_type, text) or return none
+
+    if (found.changes_self) self.require_mutable(target)
+
+    some(found.signature)
+}
+
+/** A method of the prelude: its type, and whether it changes what it is called on. */
+const prelude_found = record {
+    signature: type_id,
+    changes_self: bool
+}
+
+/** A method of the prelude that only reads what it is called on. */
+const reads = (signature: type_id): prelude_found {
+    {signature, changes_self = false}
+}
+
+/** The method the prelude gives a type by this name, if it gives one. */
+const prelude_member (var self: checker) = (target_type: type_id, text: strand): ?prelude_found {
     var is_dynamic = false
 
     let element = match (self.store.kind_of(target_type)) {
@@ -12169,13 +12584,17 @@ const prelude_method (var self: checker) = (
         },
         fixed_array(parts) => parts.element,
         view(found) => found,
-        type_kind.text or type_kind.text_view => return self.text_method(target, target_type, text),
-        integer(parts) => return self.integer_method(target_type, text),
+        type_kind.text or type_kind.text_view => return self.text_member(target_type, text),
+        integer(parts) => {
+            let signature = self.integer_method(target_type, text) or return none
+
+            return some(reads(signature))
+        },
         else => return none
     }
 
-    if (text == "len") return some(self.store.function({}, types.int_type))
-    if (text == "is_empty") return some(self.store.function({}, types.bool_type))
+    if (text == "len") return some(reads(self.store.function({}, types.int_type)))
+    if (text == "is_empty") return some(reads(self.store.function({}, types.bool_type)))
 
     // Only a view is copied into an array: an array is copied by assigning it.
     let is_view = match (self.store.kind_of(target_type)) {
@@ -12184,34 +12603,25 @@ const prelude_method (var self: checker) = (
     }
 
     if (text == "to_array" and is_view) {
-        return some(self.store.function({}, self.store.add(type_kind.dynamic_array(element))))
+        let copied = self.store.add(type_kind.dynamic_array(element))
+
+        return some(reads(self.store.function({}, copied)))
     }
 
     let maybe = self.store.add(type_kind.option(element))
 
-    if (text == "get") return some(self.store.function({types.int_type}, maybe))
+    if (text == "get") return some(reads(self.store.function({types.int_type}, maybe)))
     if (not is_dynamic) return none
 
     // Only a dynamic array grows and shrinks, and only one that can be changed.
-    if (text == "push") {
-        self.require_mutable(target)
-
-        return some(self.store.function({element}, types.void_type))
+    let changing = match (text) {
+        "push" => self.store.function({element}, types.void_type),
+        "pop" => self.store.function({}, maybe),
+        "clear" => self.store.function({}, types.void_type),
+        else => return none
     }
 
-    if (text == "pop") {
-        self.require_mutable(target)
-
-        return some(self.store.function({}, maybe))
-    }
-
-    if (text == "clear") {
-        self.require_mutable(target)
-
-        return some(self.store.function({}, types.void_type))
-    }
-
-    none
+    some({signature = changing, changes_self = true})
 }
 
 /** Whether any item of a literal is written `name = value`, as a record's are. */
@@ -13786,6 +14196,89 @@ test "a function over a constrained type uses what its interface lists, and what
     std.check.equal(messages(source), "")?
 }
 
+test "a constrained body passes its type on to another function with a const parameter, and knows what it gives" {
+    let source =
+        |"
+        | const shape = interface \{
+        |     area(self): () -> f64,
+        |     new: (f64) -> self
+        | \}
+        |
+        | const sized = interface \{
+        |     area(self): () -> f64
+        | \}
+        |
+        | const made = (const u: shape, size: f64): u \{
+        |     u.new(size)
+        | \}
+        |
+        | const same = (const u: type, value: u): u \{
+        |     value
+        | \}
+        |
+        | const second = (const t: type, const u: type, first: t, other: u): ?u \{
+        |     none
+        | \}
+        |
+        | const measured = (const u: sized, item: u): f64 \{
+        |     item.area()
+        | \}
+        |
+        | const run = (const t: shape, const u: shape, size: f64): f64 \{
+        |     let first = made(t, size)
+        |     let copy = same(first)
+        |     let swapped = second(u, t, made(u, size), first)
+        |     let pair: []t = \{copy, first\}
+        |
+        |     first.area() + copy.area() + measured(first) + measured(t, copy)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "shape: type\nsized: type\nmade: unknown\nu: type\nsize: f64\nsame: unknown\nsecond: unknown\n" +
+        "measured: unknown\nu: type\nitem: u\nrun: unknown\nt: type\nu: type\nsize: f64\n" +
+        "first: t\ncopy: t\nswapped: ?t\npair: []t"
+    )?
+}
+
+test "a constrained body is checked against what a function it passes its type on to gives" {
+    let source =
+        |"
+        | const shape = interface \{
+        |     area(self): () -> f64,
+        |     new: (f64) -> self
+        | \}
+        |
+        | const named = interface \{
+        |     name(self): () -> string
+        | \}
+        |
+        | const made = (const u: shape, size: f64): u \{
+        |     u.new(size)
+        | \}
+        |
+        | const label = (const u: named, item: u): string \{
+        |     item.name()
+        | \}
+        |
+        | const run = (const t: shape, size: f64): int \{
+        |     let first = made(t, size)
+        |     let text = label(first)
+        |
+        |     first.radius
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "t does not satisfy named: it has no name\n" +
+        "t has no field or method named radius\n"
+    )?
+}
+
 test "a constrained body may not use what its interface does not list" {
     let source =
         "const shape = interface \{\n" +
@@ -13804,6 +14297,39 @@ test "a constrained body may not use what its interface does not list" {
         "help: t is known only to have what shape lists: area\n" +
         "t has no field or method named radius\n" +
         "help: t is known only to have what shape lists: area\n"
+    )?
+}
+
+test "an associated function or a function in a function over an interface is checked once too" {
+    let source =
+        |"
+        | const shape = interface \{
+        |     area(self): () -> f64
+        | \}
+        |
+        | const box = record \{
+        |     size: f64
+        | \}
+        |
+        | const measure (box) = (const t: shape, item: t): f64 \{
+        |     item.radius
+        | \}
+        |
+        | const run = () \{
+        |     const inner = record \{
+        |         size: f64
+        |     \}
+        |
+        |     const measure (inner) = (const t: shape, item: t): f64 \{
+        |         item.side
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "t has no field or method named side\n" +
+        "t has no field or method named radius\n"
     )?
 }
 
@@ -13850,6 +14376,65 @@ test "a call checks that its type satisfies the interface, each member that does
     )?
 }
 
+test "a type of the prelude satisfies an interface through the prelude's own methods" {
+    let source =
+        |"
+        | const sized = interface \{
+        |     len(self): () -> int,
+        |     is_empty(self): () -> bool
+        | \}
+        |
+        | const growing = interface \{
+        |     push(var self): (u8) -> void
+        | \}
+        |
+        | const count = (const t: sized, items: t): int \{
+        |     items.len()
+        | \}
+        |
+        | const add = (const t: growing, var items: t) \{
+        |     items.push(1)
+        | \}
+        |
+        | const found = (): int \{
+        |     var bytes: []u8 = \{1\}
+        |
+        |     add(var bytes)
+        |
+        |     count(bytes) + count("text") + count(bytes[0..1])
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    let wrong =
+        |"
+        | const sized = interface \{ len(self): () -> int \}
+        |
+        | const growing = interface \{ push(self): (u8) -> void \}
+        |
+        | const count = (const t: sized, items: t): int \{
+        |     items.len()
+        | \}
+        |
+        | const add = (const t: growing, items: t) \{\}
+        |
+        | const found = (): int \{
+        |     let bytes: []u8 = \{1\}
+        |
+        |     add(bytes)
+        |
+        |     count(5)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(wrong),
+        "[]u8 does not satisfy growing: its push takes var self, and growing asks for one that takes self\n" +
+        "int does not satisfy sized: it has no len\n"
+    )?
+}
+
 test "an interface is only the type of a const parameter" {
     let source =
         "const shape = interface \{\n" +
@@ -13872,7 +14457,55 @@ test "an interface is only the type of a const parameter" {
     std.check.equal(messages(source), refused + refused + refused)?
 }
 
-test "an edit of an interface checks again the bodies it constrains" {
+test "an edit of a function a constrained body passes its type on to checks the body again" {
+    let main =
+        |"
+        | const shape = interface \{
+        |     area(self): () -> f64,
+        |     new: (f64) -> self
+        | \}
+        |
+        | const made = (const u: shape, size: f64): u \{
+        |     u.new(size)
+        | \}
+        |
+        | const same = (const u: type, value: u): u \{
+        |     value
+        | \}
+        |
+        | const run = (const t: shape, size: f64): f64 \{
+        |     let first = made(t, size)
+        |
+        |     same(first).area()
+        | \}
+        |"
+
+    var files: []load.source_file = {}
+
+    files.push({path = "main.ruka", tree = parse.file(main)})
+    files.push({path = "shapes.ruka", tree = parse.file("")})
+
+    var kept = kept_program(files)
+    var texts: []string = {main, ""}
+
+    // What `same` gives is an option, which has no area.
+    let first = edit_kept(var kept, var texts, 0, "(const u: type, value: u): u \{\n    value", "(const u: type, value: u): ?u \{\n    value")
+
+    std.check.equal(first.differences, "")?
+    std.check.equal(messages_of(kept.checked_so_far()[0]), "?t has no method named area\n")?
+
+    // With no const parameter, `same` keeps no type with placeholders.
+    let second = edit_kept(var kept, var texts, 0, "(const u: type, value: u): ?u", "(value: f64): f64")
+
+    std.check.equal(second.differences, "")?
+
+    let third = edit_kept(var kept, var texts, 0, "(value: f64): f64", "(const u: type, value: u): u")
+
+    std.check.equal(third.differences, "")?
+    std.check.equal(messages_of(kept.checked_so_far()[0]), "")?
+}
+
+test "an edit of an interface checks again the bodies it constrains, and where it is satisfied" {
     let main =
         "const shape = interface \{\n" +
         "    area(self): () -> f64,\n" +
@@ -13947,6 +14580,16 @@ test "an edit of an interface checks again the bodies it constrains" {
 
     std.check.equal(second.differences, "")?
     std.check.equal(messages_of(kept.checked_so_far()[0]), "")?
+
+    // With another type for `area`, `circle` satisfies `shape` no more, and no
+    // instance is made for it; with it again, they are made again.
+    let third = edit_kept(var kept, var texts, 0, "    area(self): () -> f64,", "    area(self): () -> int,")
+
+    std.check.equal(third.differences, "")?
+
+    let fourth = edit_kept(var kept, var texts, 0, "    area(self): () -> int,", "    area(self): () -> f64,")
+
+    std.check.equal(fourth.differences, "")?
 }
 
 test "a record is built from its fields and read by them" {
@@ -18613,6 +19256,11 @@ test "a name added where it was missing takes away the error, one edit after ano
 
 test "an edit of a field checks again what reads it, though it does not name the record" {
     std.check.equal(edit_once(0, "    x: int,", "    x: i32,").differences, "")?
+}
+
+test "an edit that changes or takes away a call of a generic leaves no instance it made behind" {
+    std.check.equal(edit_once(1, "x * same(int, 2)", "x * $cast(same(u8, 2))").differences, "")?
+    std.check.equal(edit_once(1, "x * same(int, 2)", "x * 2").differences, "")?
 }
 
 test "an edit of another file, of a function with a const parameter, and of a test" {

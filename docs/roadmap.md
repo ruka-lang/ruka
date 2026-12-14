@@ -108,13 +108,14 @@ The reference's [Interfaces](./reference.md#interfaces) used as constraints on g
 - **Casts between records** with the same public fields.
 - **Comprehensions,** over arrays, views and ranges.
 - **Emit adds or subtracts a small number in one instruction.**
+- **`ruka run <file>`,** which builds a file's program and runs it.
 
 ### 0.6.0: packages, and the rest of the language server
 
 The [packages](./toolchain.md#packages) of the toolchain, and the server working on them.
 
 - **The manifest,** `package.ruka`, with its programs, library and dependencies.
-- **`ruka run`, `ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in.
+- **`ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in, `ruka run` with a program's name among them.
 - **The lock file** and the shared folder of fetched packages.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
 - **Emit saves and restores the registers a function keeps values in two at a time.**
