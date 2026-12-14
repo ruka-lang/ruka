@@ -1,0 +1,101 @@
+/*!
+ * Language tests for interfaces as constraints: a function over `const t: shape`
+ * uses only what `shape` lists, and is built for each type it is called with.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-14
+ */
+
+const std = $import("std")
+
+const shape = interface {
+    area(self): () -> f64,
+    grow(var self): (f64) -> void,
+    new: (f64) -> self
+}
+
+const named = interface {
+    name(self): () -> string
+}
+
+const circle = record {
+    radius: f64
+}
+
+const area (self: circle) = (): f64 {
+    self.radius * self.radius * 3.0
+}
+
+const grow (var self: circle) = (by: f64) {
+    self.radius = self.radius + by
+}
+
+const new (circle) = (radius: f64): circle {
+    {radius}
+}
+
+const name (self: circle) = (): string {
+    "circle"
+}
+
+const square = record {
+    side: f64
+}
+
+const area (self: square) = (): f64 {
+    self.side * self.side
+}
+
+const grow (var self: square) = (by: f64) {
+    self.side = self.side + by
+}
+
+const new (square) = (side: f64): square {
+    {side}
+}
+
+const total_area = (const t: shape, items: [&]t): f64 {
+    var total = 0.0
+
+    for (item in items) {
+        total = total + item.area()
+    }
+
+    total
+}
+
+const grown = (const t: shape, size: f64): t {
+    var made = t.new(size)
+
+    made.grow(1.0)
+    made
+}
+
+const described = (const t: shape and named, item: t): string {
+    "{item.name()} of {item.area()}"
+}
+
+const doubled_area = (const t: shape, item: t): f64 {
+    total_area(t, {item, item})
+}
+
+test "a function over an interface calls the methods of each type it is given" {
+    let circles: []circle = {circle.new(1.0), circle.new(2.0)}
+    let squares: []square = {square.new(2.0), square.new(3.0)}
+
+    std.check.equal(total_area(circles), 15.0)?
+    std.check.equal(total_area(square, squares), 13.0)?
+}
+
+test "an associated function an interface lists is called through the type" {
+    std.check.equal(grown(circle, 1.0), circle {radius = 2.0})?
+    std.check.equal(grown(square, 2.0), square {side = 3.0})?
+}
+
+test "a constraint asks for two interfaces with and" {
+    std.check.equal(described(circle {radius = 1.0}), "circle of 3.0")?
+}
+
+test "a function over an interface passes its type on to another" {
+    std.check.equal(doubled_area(square {side = 2.0}), 8.0)?
+}

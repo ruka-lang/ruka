@@ -392,6 +392,12 @@ const checker = record {
     self_type: ?type_id,
     /** Whether the members of an interface are being read, where `self` is a type. */
     is_in_interface: bool = false,
+    /**
+     * Whether the body of a function with a `const` parameter constrained by an
+     * interface is being checked against what the interface lists, where no instance
+     * is made of what it calls with such a parameter.
+     */
+    is_checking_constraints: bool = false,
     self_is_mutable: bool,
     /** How many loops of the function being checked the checker is inside. */
     loop_depth: int,
@@ -944,6 +950,11 @@ const found_for_declaration (var self: checker) = (id: declaration_id): string {
 
                 if (some(backing) = definition.backing) {
                     shown = shown + " backing {backing}"
+                }
+            },
+            interface_of(place) => {
+                for (member in self.store.tables.interfaces[place].members) {
+                    shown = shown + " " + self.store.print_member(member)
                 }
             },
             else => {}
@@ -4761,6 +4772,15 @@ const check_declaration (var self: checker) = (id: declaration_id) {
         // arguments it is called with, as an instance, since its types may depend on them.
         self.program.declarations[id].is_generic = true
 
+        let outer_checking = self.checking
+        let outer_kept = self.kept_depth
+
+        self.checking = some(id)
+        self.kept_depth = 0
+        self.check_constrained_body(literal)
+        self.checking = outer_checking
+        self.kept_depth = outer_kept
+
         // A type is built when the program is built, from what is known then.
         if (gives_type(self.unit.tree, literal)) {
             let written = match (self.unit.tree.nodes[literal]) {
@@ -7543,8 +7563,8 @@ const check_generic_call (var self: checker) = (
         }
     }
 
-    if (not is_known or has_unknown_type(arguments)) {
-        for (argument in passed) self.check_argument(argument, expectation.anything)
+    if (not is_known or has_unknown_type(arguments) or self.holds_constrained_argument(arguments)) {
+        for (argument in passed) self.check_unplaced_argument(argument)
 
         return types.unknown_type
     }
@@ -7585,6 +7605,92 @@ const check_generic_call (var self: checker) = (
     self.check_markers(callee, signature, passed, trailing)
 
     self.call_result(made, parts.result)
+}
+
+/**
+ * Checks an argument of a call that no instance is made for, for nothing in
+ * particular. A record literal is a record of its own fields, as it is where a
+ * `const` parameter's type is inferred, so that it is not reported as having no type.
+ */
+const check_unplaced_argument (var self: checker) = (argument: node_id) {
+    if (some(made) = self.check_inline_record(argument)) {
+        self.unit.node_types[argument] = made
+
+        return
+    }
+
+    self.check_argument(argument, expectation.anything)
+}
+
+/**
+ * Whether the types decided for a call's `const` parameters satisfy the interfaces
+ * that constrain them. Each that does not is reported at the call.
+ */
+const satisfies_constraints (var self: checker) = (
+    call: node_id,
+    generic: declaration_id,
+    literal: node_id,
+    arguments: [&]compile_time_argument
+): bool {
+    let home = self.program.declarations[generic].file
+    let home_tree = self.units[home].tree
+
+    let parameters = match (home_tree.nodes[literal]) {
+        function_literal(written) => home_tree.children(written.parameters),
+        else => return true
+    }
+
+    var place = 0
+    var is_satisfied = true
+
+    for (parameter in parameters) {
+        if (not is_const_parameter(home_tree, parameter)) continue
+
+        let argument = arguments[place]
+
+        place = place + 1
+
+        let given = match (argument) {
+            of_type(found) => found,
+            else => continue
+        }
+
+        let annotation = match (home_tree.nodes[parameter]) {
+            parameter(found) => found.declared_type or continue,
+            else => continue
+        }
+
+        // The parameter's type is written in its own file.
+        let asking = self.current
+
+        self.enter(home)
+
+        let wanted = self.type_from(annotation)
+
+        self.enter(asking)
+
+        if (not self.satisfies(call, given, wanted)) {
+            is_satisfied = false
+        }
+    }
+
+    is_satisfied
+}
+
+/** Whether a call is given a constrained parameter, while a body is checked against what constrains it. */
+const holds_constrained_argument (self: checker) = (arguments: [&]compile_time_argument): bool {
+    if (not self.is_checking_constraints) return false
+
+    for (argument in arguments) {
+        let holds = match (argument) {
+            of_type(found) => self.store.holds_constrained(found),
+            of_value(held) => false
+        }
+
+        if (holds) return true
+    }
+
+    false
 }
 
 /** What a call of an instance gives: the type it built, for one that builds a type, as a value. */
@@ -7721,7 +7827,13 @@ const check_inferred_call (var self: checker) = (
         return types.unknown_type
     }
 
-    if (has_unknown_type(arguments)) {
+    if (not self.satisfies_constraints(id, generic, literal, arguments)) {
+        if (some(function) = trailing) self.check(function, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    if (has_unknown_type(arguments) or self.holds_constrained_argument(arguments)) {
         if (some(function) = trailing) self.check(function, expectation.anything)
 
         return types.unknown_type
@@ -7959,21 +8071,27 @@ const solve (var self: checker) = (
                 }
             }
         },
-        array_type(written) => match (self.store.kind_of(top)) {
-            dynamic_array(element) => {
-                if (written.is_dynamic) self.solve(home, parameters, written.element, element, is_defaulting, var solved)
-            },
-            view(element) => {
-                if (not written.is_dynamic and written.length == none) {
-                    self.solve(home, parameters, written.element, element, is_defaulting, var solved)
-                }
-            },
-            fixed_array(shape) => {
-                if (written.length != none) {
-                    self.solve(home, parameters, written.element, shape.element, is_defaulting, var solved)
-                }
-            },
-            else => {}
+        array_type(written) => {
+            // An array of any kind is passed where a view is wanted, so a view's
+            // items decide its type from whichever is given.
+            let is_view = not written.is_dynamic and written.length == none
+
+            match (self.store.kind_of(top)) {
+                dynamic_array(element) => {
+                    if (written.is_dynamic or is_view) {
+                        self.solve(home, parameters, written.element, element, is_defaulting, var solved)
+                    }
+                },
+                view(element) => {
+                    if (is_view) self.solve(home, parameters, written.element, element, is_defaulting, var solved)
+                },
+                fixed_array(shape) => {
+                    if (written.length != none or is_view) {
+                        self.solve(home, parameters, written.element, shape.element, is_defaulting, var solved)
+                    }
+                },
+                else => {}
+            }
         },
         option_type(inner) => match (self.store.kind_of(top)) {
             option(element) => self.solve(home, parameters, inner, element, is_defaulting, var solved),
@@ -8064,11 +8182,21 @@ const argument_at_compile_time (var self: checker) = (
         none => types.type_type
     }
 
-    if (wanted == types.type_type) {
+    let is_constraint = self.store.interface_definition_of(wanted) != none
+
+    if (wanted == types.type_type or is_constraint) {
         let found = self.resolve(self.check(value, expectation.anything))
 
         return match (self.store.kind_of(found)) {
-            meta(inner) => some(compile_time_argument.of_type(self.settled(inner))),
+            meta(inner) => {
+                let given = self.settled(inner)
+
+                if (is_constraint and not self.satisfies(value, given, wanted)) {
+                    return some(compile_time_argument.of_type(types.unknown_type))
+                }
+
+                some(compile_time_argument.of_type(given))
+            },
             // A value of type `type` that is known, as `field.value` in a `const for`,
             // is the type it holds.
             type_kind.type_value => {
@@ -9035,11 +9163,253 @@ const signature (var self: checker) = (id: node_id): type_id {
     }
 
     let result = match (parts.return_type) {
-        some(annotation) => self.type_from(annotation),
+        some(annotation) => {
+            let found = self.type_from(annotation)
+
+            self.refuse_interface_value(annotation, found)
+
+            found
+        },
         none => self.fresh(binding.free, none)
     }
 
     self.store.function(parameters, result)
+}
+
+/**
+ * Checks the body of a function with a `const` parameter constrained by an interface,
+ * once, as written: such a parameter is a type known only by what its interface
+ * lists, so that the body uses nothing else, whatever its callers give it. A `const`
+ * parameter that is not constrained stands as unknown, as its instances are checked.
+ */
+const check_constrained_body (var self: checker) = (literal: node_id) {
+    let parts = match (self.unit.tree.nodes[literal]) {
+        function_literal(found) => found,
+        else => return
+    }
+
+    var given: []node_place = {}
+
+    for (parameter in self.unit.tree.children(parts.parameters)) {
+        if (not is_const_parameter(self.unit.tree, parameter)) continue
+
+        let written = match (self.unit.tree.nodes[parameter]) {
+            parameter(found) => found,
+            else => continue
+        }
+
+        let annotation = written.declared_type or continue
+        let wanted = self.type_from(annotation)
+
+        if (self.store.interface_definition_of(wanted) == none) continue
+
+        // The body is checked again when the interface is edited.
+        self.note_type_uses(wanted)
+
+        let name = self.store.tables.names.intern(self.text_of(written.name))
+        let made = self.store.add(type_kind.constrained({name, constraint = wanted}))
+        let place = node_place {file = self.current, node = parameter}
+
+        self.parameter_arguments.set(place, compile_time_argument.of_type(made))
+        given.push(place)
+    }
+
+    if (given.len() == 0) return
+
+    let outer_constraints = self.is_checking_constraints
+
+    self.is_checking_constraints = true
+
+    let signature = self.signature(literal)
+
+    self.check_body(literal, signature)
+    self.unit.node_types[literal] = signature
+    self.is_checking_constraints = outer_constraints
+
+    for (place in given) {
+        let _ = self.parameter_arguments.remove(place)
+    }
+}
+
+/**
+ * Whether a type satisfies an interface: each member is there, of the same type,
+ * with `self` the type, and taking `self` the same way. Each that is not is reported.
+ */
+const satisfies (var self: checker) = (blame: node_id, given: type_id, wanted: type_id): bool {
+    let definition = self.store.interface_definition_of(wanted) or return true
+
+    if (given == types.unknown_type) return false
+
+    // What satisfies an interface is found again when the interface is edited.
+    self.note_type_uses(wanted)
+
+    let shown = self.store.print(given)
+    let asked = self.store.print(wanted)
+    var is_satisfied = true
+
+    for (member in definition.members) {
+        let problem = self.member_problem(blame, given, member, asked) or continue
+
+        self.fail(blame, "{shown} does not satisfy {asked}: {problem}")
+        is_satisfied = false
+    }
+
+    is_satisfied
+}
+
+/** What is wrong with a type's member for an interface that lists one by its name, if anything. */
+const member_problem (var self: checker) = (
+    blame: node_id,
+    given: type_id,
+    member: types.interface_member,
+    asked: string
+): ?string {
+    let name = self.store.tables.names.text(member.name)
+
+    // A parameter constrained in turn has what its interface lists, with the same `self`.
+    match (self.store.kind_of(given)) {
+        constrained(parts) => {
+            let definition = self.store.interface_definition_of(parts.constraint) or return some("it has no {name}")
+
+            for (listed in definition.members) {
+                if (listed.name != member.name) continue
+
+                if (listed.signature == member.signature and types.same_receiver(listed.takes_self, member.takes_self)) {
+                    return none
+                }
+
+                return some("its {name} is not the one {asked} asks for")
+            }
+
+            return some("it has no {name}")
+        },
+        else => {}
+    }
+
+    let found = self.find_member(given, member.name) or return some("it has no {name}")
+    let wanted_signature = self.store.substituted(member.signature, given)
+
+    match (member.takes_self) {
+        some(taken) => {
+            if (not found.takes_self) return some("its {name} belongs to the type, and {asked} asks for a method")
+
+            let found_takes =
+                if (found.changes_self) types.self_kind.var_self
+                else if (found.takes_by_move) types.self_kind.move_self
+                else types.self_kind.plain
+
+            if (not types.same_receiver(some(found_takes), some(taken))) {
+                let has = types.receiver_text(found_takes)
+                let wants = types.receiver_text(taken)
+
+                return some("its {name} takes {has}, and {asked} asks for one that takes {wants}")
+            }
+        },
+        none => {
+            if (found.takes_self) return some("its {name} is a method, and {asked} asks for an associated function")
+        }
+    }
+
+    if (self.local_generic_of(found.declaration) != none) return some("its {name} has a const parameter")
+
+    let actual = self.resolve(self.type_of_declaration(blame, found.declaration))
+
+    if (actual == wanted_signature) return none
+
+    some("its {name} is {self.store.print(actual)}, and {asked} asks for {self.store.print(wanted_signature)}")
+}
+
+/**
+ * The member of a constrained parameter's interface named `text`, used on a value of
+ * it, as `item.area`, or through it, as `t.new`. Anything the interface does not list
+ * is an error.
+ */
+const constrained_member (var self: checker) = (
+    id: node_id,
+    target: node_id,
+    owner: type_id,
+    constraint: type_id,
+    text: strand,
+    is_on_value: bool
+): type_id {
+    let name = self.store.tables.names.intern(text)
+    let definition = self.store.interface_definition_of(constraint) or return types.unknown_type
+    let shown = self.store.print(owner)
+
+    for (member in definition.members) {
+        if (member.name != name) continue
+
+        let signature = self.store.substituted(member.signature, owner)
+
+        let taken = match (member.takes_self) {
+            some(found) => found,
+            none => {
+                if (not is_on_value) return signature
+
+                self.fail_with_help(id, "{text} belongs to the type, not to a value of it", "write {shown}.{text}")
+
+                return types.unknown_type
+            }
+        }
+
+        if (is_on_value) {
+            // A method that changes what it is called on needs something that can be changed.
+            match (taken) {
+                types.self_kind.var_self => self.require_mutable(target),
+                else => {}
+            }
+
+            return signature
+        }
+
+        // A method named through the type takes the value as its first argument.
+        let shape = match (self.store.kind_of(signature)) {
+            function(parts) => parts,
+            else => return types.unknown_type
+        }
+
+        var parameters: []type_id = {
+            match (taken) {
+                types.self_kind.var_self => self.store.add(type_kind.var_parameter(owner)),
+                types.self_kind.move_self => self.store.add(type_kind.move_parameter(owner)),
+                types.self_kind.plain => owner
+            }
+        }
+
+        for (one in self.store.parameters_of(shape.parameters)) {
+            parameters.push(one)
+        }
+
+        return self.store.function(parameters, shape.result)
+    }
+
+    var names: []string = {}
+
+    for (member in definition.members) {
+        names.push(self.store.tables.names.text(member.name))
+    }
+
+    let asked = self.store.print(constraint)
+    let help = if (names.len() == 0) "{asked} lists nothing" else "{shown} is known only to have what {asked} lists: {listed(names)}"
+
+    if (is_on_value) {
+        self.fail_with_help(id, "{shown} has no field or method named {text}", help)
+    } else {
+        self.fail_with_help(id, "{shown} has nothing named {text}", help)
+    }
+
+    types.unknown_type
+}
+
+/**
+ * Reports an interface used as the type of a value, as a parameter's, a field's or a
+ * result's, which only a `const` parameter's type may be.
+ */
+const refuse_interface_value (var self: checker) = (id: node_id, found: type_id) {
+    let inside = self.store.interface_inside(found) or return
+    let shown = self.store.print(inside)
+
+    self.fail(id, "{shown} is an interface, which is only the type of a const parameter, as in (const t: {shown})")
 }
 
 /**
@@ -9085,7 +9455,13 @@ const declare_parameter (var self: checker) = (id: node_id): type_id {
     }
 
     let declared_type = match (parts.declared_type) {
-        some(annotation) => self.type_from(annotation),
+        some(annotation) => {
+            let found = self.type_from(annotation)
+
+            self.refuse_interface_value(annotation, found)
+
+            found
+        },
         none => self.fresh(binding.free, some(id))
     }
 
@@ -9725,7 +10101,7 @@ const add_interface_member (var self: checker) = (
     for (earlier in members) {
         if (earlier.name != member.name) continue
 
-        if (earlier.signature != member.signature or earlier.takes_self != member.takes_self) {
+        if (earlier.signature != member.signature or not types.same_receiver(earlier.takes_self, member.takes_self)) {
             self.fail(id, "{self.store.tables.names.text(member.name)} is listed twice, with different types")
         }
 
@@ -9786,6 +10162,8 @@ const build_fields (var self: checker) = (written: node_range): []types.field {
         }
 
         let field_type = self.type_from(parts.declared_type)
+
+        self.refuse_interface_value(parts.declared_type, field_type)
         var initial: ?u32 = none
 
         if (some(value) = parts.initial) {
@@ -11628,6 +12006,7 @@ const field_of_type (var self: checker) = (
 
     match (self.store.kind_of(target_type)) {
         meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
+        constrained(parts) => return self.constrained_member(id, target, target_type, parts.constraint, text, true),
         module(home) => return self.module_member(id, home, text),
         type_kind.host_module => return self.host_member(id, text),
         type_kind.raw_module => return self.raw_member(id, text),
@@ -11706,6 +12085,11 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
  * is a function from that value to the variant, so `shape.circle(2.0)` is a call.
  */
 const check_type_member (var self: checker) = (id: node_id, owner: type_id, text: strand): type_id {
+    match (self.store.kind_of(owner)) {
+        constrained(parts) => return self.constrained_member(id, id, owner, parts.constraint, text, false),
+        else => {}
+    }
+
     let name = self.store.tables.names.intern(text)
 
     if (some(found) = self.store.find_tag(owner, name)) {
@@ -12432,6 +12816,17 @@ const note_type_uses (var self: checker) = (found: type_id) {
             }
 
             for (one in definition.tags) self.note_type_uses(one.payload)
+        },
+        interface_of(place) => {
+            let definition = self.store.tables.interfaces[place]
+
+            if (definition.name != none) {
+                if (some(owner) = self.type_owners.get(found)) self.note_use(owner)
+
+                return
+            }
+
+            for (member in definition.members) self.note_type_uses(member.signature)
         },
         option(inner) or dynamic_array(inner) or view(inner) or pointer(inner) or reference(inner) => {
             self.note_type_uses(inner)
@@ -13329,6 +13724,229 @@ test "the errors of an interface" {
         messages("const shape = interface \{\}\nconst both = shape and int"),
         "and joins interfaces, and int is not one\n"
     )?
+}
+
+test "a function over a constrained type uses what its interface lists, and what every type allows" {
+    let source =
+        "const shape = interface \{\n" +
+        "    area(self): () -> f64,\n" +
+        "    grow(var self): (f64) -> void,\n" +
+        "    new: (f64) -> self\n" +
+        "\}\n" +
+        "\n" +
+        "const circle = record \{\n" +
+        "    radius: f64\n" +
+        "\}\n" +
+        "\n" +
+        "const area (self: circle) = (): f64 \{\n" +
+        "    self.radius * self.radius * 3.0\n" +
+        "\}\n" +
+        "\n" +
+        "const grow (var self: circle) = (by: f64) \{\n" +
+        "    self.radius = self.radius + by\n" +
+        "\}\n" +
+        "\n" +
+        "const new (circle) = (radius: f64): circle \{\n" +
+        "    \{radius\}\n" +
+        "\}\n" +
+        "\n" +
+        "const total_area = (const t: shape, items: [&]t): f64 \{\n" +
+        "    var total = 0.0\n" +
+        "\n" +
+        "    for (item in items) \{\n" +
+        "        total = total + item.area()\n" +
+        "    \}\n" +
+        "\n" +
+        "    total\n" +
+        "\}\n" +
+        "\n" +
+        "const grown = (const t: shape, size: f64): t \{\n" +
+        "    var made = t.new(size)\n" +
+        "\n" +
+        "    made.grow(1.0)\n" +
+        "    $println(made)\n" +
+        "\n" +
+        "    let copy = made\n" +
+        "    let same = copy == made\n" +
+        "    let text = \"\{made\}\"\n" +
+        "\n" +
+        "    made\n" +
+        "\}\n" +
+        "\n" +
+        "const doubled = (const t: shape, item: t): f64 \{\n" +
+        "    total_area(t, \{item, item\})\n" +
+        "\}\n" +
+        "\n" +
+        "const found = (): f64 \{\n" +
+        "    let circles: []circle = \{circle.new(1.0)\}\n" +
+        "\n" +
+        "    total_area(circles) + total_area(circle, circles) + grown(circle, 2.0).area() + doubled(circle.new(1.0))\n" +
+        "\}"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a constrained body may not use what its interface does not list" {
+    let source =
+        "const shape = interface \{\n" +
+        "    area(self): () -> f64\n" +
+        "\}\n" +
+        "\n" +
+        "const measure = (const t: shape, item: t): f64 \{\n" +
+        "    let made = t.new(1.0)\n" +
+        "\n" +
+        "    item.radius\n" +
+        "\}"
+
+    std.check.equal(
+        messages_with_help(source),
+        "t has nothing named new\n" +
+        "help: t is known only to have what shape lists: area\n" +
+        "t has no field or method named radius\n" +
+        "help: t is known only to have what shape lists: area\n"
+    )?
+}
+
+test "a call checks that its type satisfies the interface, each member that does not" {
+    let source =
+        "const shape = interface \{\n" +
+        "    area(self): () -> f64,\n" +
+        "    grow(var self): (f64) -> void,\n" +
+        "    new: (f64) -> self\n" +
+        "\}\n" +
+        "\n" +
+        "const square = record \{\n" +
+        "    side: f64\n" +
+        "\}\n" +
+        "\n" +
+        "const area (self: square) = (): int \{\n" +
+        "    1\n" +
+        "\}\n" +
+        "\n" +
+        "const grow (self: square) = (by: f64) \{\n" +
+        "\}\n" +
+        "\n" +
+        "const measure = (const t: shape, item: t): f64 \{\n" +
+        "    item.area()\n" +
+        "\}\n" +
+        "\n" +
+        "const first = measure(square, \{side = 1.0\})\n" +
+        "\n" +
+        "const second = (): f64 \{\n" +
+        "    let held: square = \{side = 1.0\}\n" +
+        "\n" +
+        "    measure(held)\n" +
+        "\}"
+
+    let each =
+        "square does not satisfy shape: its area is () -> int, and shape asks for () -> f64\n" +
+        "square does not satisfy shape: its grow takes self, and shape asks for one that takes var self\n" +
+        "square does not satisfy shape: it has no new\n"
+
+    std.check.equal(messages(source), each + each)?
+    std.check.equal(
+        messages("const shape = interface \{ area(self): () -> f64 \}\nconst measure = (const t: shape, item: t) \{\}\nconst a = measure(int, 1)"),
+        "int does not satisfy shape: it has no area\n"
+    )?
+}
+
+test "an interface is only the type of a const parameter" {
+    let source =
+        "const shape = interface \{\n" +
+        "    area(self): () -> f64\n" +
+        "\}\n" +
+        "\n" +
+        "const takes = (item: shape) \{\n" +
+        "\}\n" +
+        "\n" +
+        "const holder = record \{\n" +
+        "    held: shape\n" +
+        "\}\n" +
+        "\n" +
+        "const gives = (): ?shape \{\n" +
+        "    none\n" +
+        "\}"
+
+    let refused = "shape is an interface, which is only the type of a const parameter, as in (const t: shape)\n"
+
+    std.check.equal(messages(source), refused + refused + refused)?
+}
+
+test "an edit of an interface checks again the bodies it constrains" {
+    let main =
+        "const shape = interface \{\n" +
+        "    area(self): () -> f64,\n" +
+        "    grow(var self): (f64) -> void,\n" +
+        "    new: (f64) -> self\n" +
+        "\}\n" +
+        "\n" +
+        "const circle = record \{\n" +
+        "    radius: f64\n" +
+        "\}\n" +
+        "\n" +
+        "const area (self: circle) = (): f64 \{\n" +
+        "    self.radius * self.radius * 3.0\n" +
+        "\}\n" +
+        "\n" +
+        "const grow (var self: circle) = (by: f64) \{\n" +
+        "    self.radius = self.radius + by\n" +
+        "\}\n" +
+        "\n" +
+        "const new (circle) = (radius: f64): circle \{\n" +
+        "    \{radius\}\n" +
+        "\}\n" +
+        "\n" +
+        "const total_area = (const t: shape, items: [&]t): f64 \{\n" +
+        "    var total = 0.0\n" +
+        "\n" +
+        "    for (item in items) \{\n" +
+        "        total = total + item.area()\n" +
+        "    \}\n" +
+        "\n" +
+        "    total\n" +
+        "\}\n" +
+        "\n" +
+        "const grown = (const t: shape, size: f64): t \{\n" +
+        "    var made = t.new(size)\n" +
+        "\n" +
+        "    made.grow(1.0)\n" +
+        "    $println(made)\n" +
+        "\n" +
+        "    let copy = made\n" +
+        "    let same = copy == made\n" +
+        "    let text = \"\{made\}\"\n" +
+        "\n" +
+        "    made\n" +
+        "\}\n" +
+        "\n" +
+        "const doubled = (const t: shape, item: t): f64 \{\n" +
+        "    total_area(t, \{item, item\})\n" +
+        "\}\n" +
+        "\n" +
+        "const found = (): f64 \{\n" +
+        "    let circles: []circle = \{circle.new(1.0)\}\n" +
+        "\n" +
+        "    total_area(circles) + total_area(circle, circles) + grown(circle, 2.0).area() + doubled(circle.new(1.0))\n" +
+        "\}"
+
+    var files: []load.source_file = {}
+
+    files.push({path = "main.ruka", tree = parse.file(main)})
+    files.push({path = "shapes.ruka", tree = parse.file("")})
+
+    var kept = kept_program(files)
+    var texts: []string = {main, ""}
+
+    // Without `new`, the body of `grown` has an error; with it again, none.
+    let first = edit_kept(var kept, var texts, 0, "    grow(var self): (f64) -> void,\n    new: (f64) -> self", "    grow(var self): (f64) -> void")
+
+    std.check.equal(first.differences, "")?
+    std.check.equal(messages_of(kept.checked_so_far()[0]), "t has nothing named new\n")?
+
+    let second = edit_kept(var kept, var texts, 0, "    grow(var self): (f64) -> void\n", "    grow(var self): (f64) -> void,\n    new: (f64) -> self\n")
+
+    std.check.equal(second.differences, "")?
+    std.check.equal(messages_of(kept.checked_so_far()[0]), "")?
 }
 
 test "a record is built from its fields and read by them" {
@@ -16254,6 +16872,24 @@ test "a const argument worked out from a mistake makes no instance" {
 
     std.check.equal(messages_of(found), "nothing here is named missing\nnothing here is named absent\n")?
     std.check.equal(made, 0)?
+}
+
+test "an array passed where a view of a const parameter's type goes decides that type" {
+    let source =
+        |"
+        | const count = (const t: type, items: [&]t): int \{
+        |     items.len()
+        | \}
+        |
+        | const f = (): int \{
+        |     let numbers: []u8 = \{1, 2\}
+        |     let fixed: [2]bool = \{true, false\}
+        |
+        |     count(numbers) + count(fixed) + count(numbers[0..1])
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
 }
 
 test "a record literal passed where a const parameter's type is inferred is a record of its own fields" {

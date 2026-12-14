@@ -131,6 +131,14 @@ const kind = variant {
     interface_of: u32,
     /** `self` where a type goes in an interface: the type that satisfies it. */
     interface_self,
+    /**
+     * A `const` parameter constrained by an interface, as `t` in `(const t: shape)`,
+     * while the body of its function is checked against what the interface lists.
+     */
+    constrained: record {
+        name: name_id,
+        constraint: type_id
+    },
     /** A file, as `$import` gives it: what it declares is reached through it. */
     module: u32,
     /**
@@ -345,6 +353,7 @@ const key_of (self: t) = (made: kind): string {
         range_of(element) => "[..]{element}",
         interface_of(place) => "interface#{place}",
         kind.interface_self => "self",
+        constrained(parts) => "constrained {parts.name} {parts.constraint}",
         module(place) => "module {place}",
         pointer(target) => "pointer {target}",
         reference(target) => "reference {target}",
@@ -553,6 +562,117 @@ const clear_members (var self: t) = (id: type_id) {
             self.tables.interfaces[place].is_defined = false
         },
         else => {}
+    }
+}
+
+/**
+ * The type with `self` of an interface in it made `given`, as a member's type is
+ * for the type that satisfies the interface.
+ */
+const substituted (var self: t) = (id: type_id, given: type_id): type_id {
+    match (self.tables.kinds[id]) {
+        kind.interface_self => given,
+        option(inner) => self.add(kind.option(self.substituted(inner, given))),
+        result(parts) => {
+            let value = self.substituted(parts.value, given)
+            let error = self.substituted(parts.error, given)
+
+            self.add(kind.result({value, error}))
+        },
+        dynamic_array(element) => self.add(kind.dynamic_array(self.substituted(element, given))),
+        fixed_array(parts) => self.add(kind.fixed_array({length = parts.length, element = self.substituted(parts.element, given)})),
+        view(element) => self.add(kind.view(self.substituted(element, given))),
+        range_of(element) => self.add(kind.range_of(self.substituted(element, given))),
+        reference(held) => self.add(kind.reference(self.substituted(held, given))),
+        var_parameter(inner) => self.add(kind.var_parameter(self.substituted(inner, given))),
+        move_parameter(inner) => self.add(kind.move_parameter(self.substituted(inner, given))),
+        function(parts) => {
+            var parameters: []type_id = {}
+
+            for (place in 0..parts.parameters.length) {
+                parameters.push(self.substituted(self.tables.lists[parts.parameters.start + place], given))
+            }
+
+            self.function_called(parameters, self.substituted(parts.result, given), parts.is_once)
+        },
+        else => id
+    }
+}
+
+/** Whether a type is, or holds, a `const` parameter constrained by an interface. */
+const holds_constrained (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        constrained(parts) => true,
+        option(inner) => self.holds_constrained(inner),
+        result(parts) => self.holds_constrained(parts.value) or self.holds_constrained(parts.error),
+        dynamic_array(element) => self.holds_constrained(element),
+        fixed_array(parts) => self.holds_constrained(parts.element),
+        view(element) => self.holds_constrained(element),
+        range_of(element) => self.holds_constrained(element),
+        reference(held) => self.holds_constrained(held),
+        meta(inner) => self.holds_constrained(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_constrained(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_constrained(parts.result)
+        },
+        else => false
+    }
+}
+
+/** The interface a type is, or holds, as `?shape` holds `shape`, if it is one. */
+const interface_inside (self: t) = (id: type_id): ?type_id {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => some(id),
+        option(inner) => self.interface_inside(inner),
+        result(parts) => {
+            if (some(found) = self.interface_inside(parts.value)) return some(found)
+
+            self.interface_inside(parts.error)
+        },
+        dynamic_array(element) => self.interface_inside(element),
+        fixed_array(parts) => self.interface_inside(parts.element),
+        view(element) => self.interface_inside(element),
+        range_of(element) => self.interface_inside(element),
+        reference(held) => self.interface_inside(held),
+        var_parameter(inner) => self.interface_inside(inner),
+        move_parameter(inner) => self.interface_inside(inner),
+        else => none
+    }
+}
+
+/** Whether two members of interfaces take `self` the same way, or are both associated functions. */
+const same_receiver = (first: ?self_kind, second: ?self_kind): bool {
+    match (first) {
+        some(left) => match (second) {
+            some(right) => match (left) {
+                self_kind.plain => match (right) {
+                    self_kind.plain => true,
+                    else => false
+                },
+                self_kind.var_self => match (right) {
+                    self_kind.var_self => true,
+                    else => false
+                },
+                self_kind.move_self => match (right) {
+                    self_kind.move_self => true,
+                    else => false
+                }
+            },
+            none => false
+        },
+        none => second == none
+    }
+}
+
+/** How a method takes `self`, as it is written. */
+const receiver_text = (taken: self_kind): string {
+    match (taken) {
+        self_kind.plain => "self",
+        self_kind.var_self => "var self",
+        self_kind.move_self => "move self"
     }
 }
 
@@ -852,6 +972,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             }
         },
         kind.interface_self => "self",
+        constrained(parts) => self.tables.names.text(parts.name),
         module(place) => "file",
         pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
         reference(target) => "&" + self.print_with(target, is_brief),
@@ -904,15 +1025,7 @@ const print_member (self: t) = (member: interface_member): string {
     let signature = self.print(member.signature)
 
     match (member.takes_self) {
-        some(taken) => {
-            let receiver = match (taken) {
-                self_kind.plain => "self",
-                self_kind.var_self => "var self",
-                self_kind.move_self => "move self"
-            }
-
-            "{name}({receiver}): {signature}"
-        },
+        some(taken) => "{name}({receiver_text(taken)}): {signature}",
         none => "{name}: {signature}"
     }
 }
