@@ -23,6 +23,13 @@ const node_id = tree.node_id
 const node_range = tree.node_range
 const token_id = tree.token_id
 
+/** What the members between the braces of a type are. */
+const member_kind = variant {
+    field,
+    tag,
+    interface_member
+}
+
 /** Everything the parser changes as it goes. */
 const parser = record {
     source: string,
@@ -1041,7 +1048,7 @@ const parse_primary (var self: parser) = (): node_id {
         kind.keyword_self => self.take(node.self_value),
         kind.prelude_name => self.take(node.prelude_name(id)),
         kind.keyword_record or kind.keyword_variant => self.parse_type_primary(),
-        kind.keyword_interface => self.parse_interface(),
+        kind.keyword_interface => self.parse_type_primary(),
         kind.keyword_move => self.parse_move_function(),
         kind.keyword_if => self.parse_if(),
         kind.keyword_const => self.parse_compile_time(),
@@ -1259,8 +1266,22 @@ const parse_array_prefix (var self: parser) = (): node_id {
     self.add(node.array_prefix({is_dynamic, length, element}), start, self.previous_end())
 }
 
-/** Parses a type, with the error type of a result after `!` if it is written. */
+/** Parses a type, with interfaces joined to it by `and`, as a constraint has them. */
 const parse_type (var self: parser) = (): node_id {
+    let start = self.here()
+    var joined = self.parse_result_type()
+
+    while (self.accept(kind.keyword_and)) {
+        let right = self.parse_result_type()
+
+        joined = self.add(node.joined_type({left = joined, right}), start, self.previous_end())
+    }
+
+    joined
+}
+
+/** Parses a type, with the error type of a result after `!` if it is written. */
+const parse_result_type (var self: parser) = (): node_id {
     let start = self.here()
     let value = self.parse_type_prefix()
 
@@ -1358,6 +1379,10 @@ const parse_type_primary (var self: parser) = (): node_id {
         let arguments = self.parse_arguments()
 
         made = self.add(node.call_type({callee, arguments}), start, self.previous_end())
+    } else if (found == kind.keyword_self) {
+        return self.take(node.self_type)
+    } else if (found == kind.keyword_interface) {
+        return self.parse_interface_type()
     } else if (found == kind.keyword_record) {
         made = self.parse_record_type()
     } else if (found == kind.keyword_variant) {
@@ -1511,7 +1536,7 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
  * Parses the braces of a record or variant type and the members in them: the fields
  * of a record when `are_fields`, otherwise the tags of a variant.
  */
-const parse_members (var self: parser) = (are_fields: bool): node_range {
+const parse_members (var self: parser) = (members_are: member_kind): node_range {
     var members: []node_id = {}
 
     if (not self.accept(kind.left_brace)) {
@@ -1521,7 +1546,11 @@ const parse_members (var self: parser) = (are_fields: bool): node_range {
     }
 
     while (not self.at(kind.right_brace) and not self.at(kind.end)) {
-        let member = if (are_fields) self.parse_record_field() else self.parse_variant_tag()
+        let member = match (members_are) {
+            member_kind.field => self.parse_record_field(),
+            member_kind.tag => self.parse_variant_tag(),
+            member_kind.interface_member => self.parse_interface_member()
+        }
 
         if (some(found) = member) {
             members.push(found)
@@ -1543,7 +1572,7 @@ const parse_members (var self: parser) = (are_fields: bool): node_range {
 const parse_record_type (var self: parser) = (): node_id {
     let keyword = self.advance()
     let errors_before = self.errors.len()
-    let fields = self.parse_members(true)
+    let fields = self.parse_members(member_kind.field)
 
     if (fields.length == 0 and self.errors.len() == errors_before) {
         self.errors.push({
@@ -1600,7 +1629,7 @@ const parse_variant_type (var self: parser) = (): node_id {
         self.expect_close(kind.right_parenthesis)
     }
 
-    let tags = self.parse_members(false)
+    let tags = self.parse_members(member_kind.tag)
 
     self.add(node.variant_type({backing, tags}), start, self.previous_end())
 }
@@ -1634,18 +1663,73 @@ const parse_variant_tag (var self: parser) = (): ?node_id {
     ))
 }
 
-/** Reports an interface, which is not built yet, and skips its braces. */
-const parse_interface (var self: parser) = (): node_id {
-    let made = self.fail("interfaces are not built yet")
+/** Parses an interface type: its methods, associated functions and embedded interfaces. */
+const parse_interface_type (var self: parser) = (): node_id {
+    let keyword = self.advance()
+    let members = self.parse_members(member_kind.interface_member)
+
+    self.add(node.interface_type(members), self.token_start(keyword), self.previous_end())
+}
+
+/**
+ * Parses one member of an interface, or gives `none` after reporting what is wrong.
+ * A name with `(` and `self` after it is a method, a name with `:` after it is an
+ * associated function, and anything else is an interface it embeds, which may be a
+ * call that gives one, as `iterable(int)`.
+ */
+const parse_interface_member (var self: parser) = (): ?node_id {
+    let start = self.here()
+
+    if (self.at(kind.name) and self.peek(1).kind == kind.colon) {
+        let name = self.advance()
+
+        self.index = self.index + 1
+
+        let signature = self.parse_type()
+
+        return some(self.add(node.interface_function({name, signature}), start, self.previous_end()))
+    }
+
+    if (not self.at(kind.name) or self.peek(1).kind != kind.left_parenthesis) {
+        return some(self.parse_type())
+    }
+
+    let receiver = self.peek(2).kind
+    let is_method = receiver == kind.keyword_self or receiver == kind.keyword_var or receiver == kind.keyword_move
+
+    if (not is_method) return some(self.parse_type())
+
+    let name = self.advance()
+    var qualifier: ?token_id = none
 
     self.index = self.index + 1
 
-    if (self.accept(kind.left_brace)) {
-        self.skip_to_closing_brace()
-        self.skip(kind.right_brace)
+    if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
+        qualifier = some(self.advance())
     }
 
-    made
+    if (not self.accept(kind.keyword_self)) {
+        let word = match (qualifier) {
+            some(found) => self.text_of(found),
+            none => "("
+        }
+
+        self.add_error("expected self after {word}")
+
+        return none
+    }
+
+    self.expect_close(kind.right_parenthesis)
+
+    if (not self.accept(kind.colon)) {
+        self.add_error("expected : and the type of the method")
+
+        return none
+    }
+
+    let signature = self.parse_type()
+
+    some(self.add(node.interface_method({name, qualifier, signature}), start, self.previous_end()))
 }
 
 /**
@@ -3129,12 +3213,6 @@ test "a match arm without an arrow" {
 test "what is not built yet" {
     let expected: []error.t = {
         {
-            message = "interfaces are not built yet",
-            start = 10,
-            length = 9,
-            help = none
-        },
-        {
             message = "comprehensions are not built yet",
             start = 39,
             length = 3,
@@ -3143,7 +3221,61 @@ test "what is not built yet" {
     }
 
     std.check.equal(file("const a = interface \{ b \}\nconst c = \{x for x in y\}").errors, expected)?
-    std.check.equal(printed_file("const a = interface \{ b \}\nconst c = \{x for x in y\}"), "(const a <error>)\n(const c (literal x))")?
+    std.check.equal(printed_file("const a = interface \{ b \}\nconst c = \{x for x in y\}"), "(const a interface \{b\})\n(const c (literal x))")?
+}
+
+test "an interface lists methods, associated functions and the interfaces it embeds" {
+    let source = "const shape = interface \{\n" +
+        "    area(self): () -> f64,\n" +
+        "    grow(var self): (f64) -> void,\n" +
+        "    take(move self): () -> self,\n" +
+        "    new: (f64) -> self,\n" +
+        "    drawable,\n" +
+        "    shapes.sized,\n" +
+        "    iterable(int)\n" +
+        "\}"
+
+    let expected = "(const shape interface \{" +
+        "area(self): () -> f64, " +
+        "grow(var self): (f64) -> void, " +
+        "take(move self): () -> self, " +
+        "new: (f64) -> self, " +
+        "drawable, " +
+        "shapes.sized, " +
+        "iterable(int)" +
+        "\})"
+
+    std.check.equal(file(source).errors.len(), 0)?
+    std.check.equal(printed_file(source), expected)?
+    std.check.equal(printed_file("const empty = interface \{\}"), "(const empty interface \{\})")?
+}
+
+test "a constraint joins interfaces with and" {
+    std.check.equal(printed_file("const a: shape and drawable = b"), "(const a: shape and drawable b)")?
+    std.check.equal(
+        printed_file("const a: shape and drawable and sized(int) = b"),
+        "(const a: shape and drawable and sized(int) b)"
+    )?
+    std.check.equal(printed_file("const a: ?int!failure = b"), "(const a: ?int!failure b)")?
+}
+
+test "what an interface cannot hold" {
+    std.check.equal(
+        file("const a = interface \{ area(self) \}").errors[0].message,
+        "expected : and the type of the method"
+    )?
+    std.check.equal(
+        file("const a = interface \{ new: \}").errors[0].message,
+        "expected a type"
+    )?
+    std.check.equal(
+        file("const a = interface \{ area(self): () -> f64 size(self): () -> int \}").errors[0].message,
+        "expected \}"
+    )?
+    std.check.equal(
+        file("const a = interface \{ area(var x): () -> f64 \}").errors[0].message,
+        "expected self after var"
+    )?
 }
 
 test "an error of the scanner comes first" {

@@ -268,6 +268,27 @@ const node = variant {
         declared_type: ?node_id,
         value: ?node_id
     },
+    /** What an interface lists: methods, associated functions and the interfaces it embeds. */
+    interface_type: node_range,
+    /** A method an interface lists, as `grow(var self): (f64) -> void`. */
+    interface_method: record {
+        name: token_id,
+        /** `var` or `move`, when written before `self`. */
+        qualifier: ?token_id,
+        signature: node_id
+    },
+    /** An associated function an interface lists, as `new: (f64) -> self`. */
+    interface_function: record {
+        name: token_id,
+        signature: node_id
+    },
+    /** Two interfaces joined with `and`, as a constraint asks for both. */
+    joined_type: record {
+        left: node_id,
+        right: node_id
+    },
+    /** `self` where a type goes, in an interface: the type that satisfies it. */
+    self_type,
 
     bind_pattern: record {
         name: token_id,
@@ -518,6 +539,20 @@ const copy (var self: t) = (id: node_id): node_id {
 
             node.tag_definition({name = parts.name, declared_type, value})
         },
+        interface_type(run) => node.interface_type(self.copy_run(run)),
+        interface_method(parts) => {
+            let signature = self.copy(parts.signature)
+
+            node.interface_method({name = parts.name, qualifier = parts.qualifier, signature})
+        },
+        interface_function(parts) => node.interface_function({name = parts.name, signature = self.copy(parts.signature)}),
+        joined_type(parts) => {
+            let left = self.copy(parts.left)
+            let right = self.copy(parts.right)
+
+            node.joined_type({left, right})
+        },
+        node.self_type => node.self_type,
         value_pattern(inner) => node.value_pattern(self.copy(inner)),
         range_pattern(parts) => {
             let from = self.copy_optional(parts.from)
@@ -1090,6 +1125,18 @@ const print_node (self: t) = (id: node_id): string {
 
             self.token_text(parts.name) + declared_type + value
         },
+        interface_type(members) => "interface \{{self.print_run(members, "", ", ")}\}",
+        interface_method(parts) => {
+            let qualifier = match (parts.qualifier) {
+                some(word) => self.token_text(word) + " ",
+                none => ""
+            }
+
+            "{self.token_text(parts.name)}({qualifier}self): {self.print_node(parts.signature)}"
+        },
+        interface_function(parts) => "{self.token_text(parts.name)}: {self.print_node(parts.signature)}",
+        joined_type(parts) => "{self.print_node(parts.left)} and {self.print_node(parts.right)}",
+        node.self_type => "self",
 
         bind_pattern(parts) => {
             let qualifiers = self.print_qualifiers(parts.name, parts.qualifiers)

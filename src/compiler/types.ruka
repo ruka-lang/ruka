@@ -127,6 +127,10 @@ const kind = variant {
     variant_of: u32,
     /** A range of values of this type, as `0..10` is. */
     range_of: type_id,
+    /** An interface, by its place in the table of interfaces. */
+    interface_of: u32,
+    /** `self` where a type goes in an interface: the type that satisfies it. */
+    interface_self,
     /** A file, as `$import` gives it: what it declares is reached through it. */
     module: u32,
     /**
@@ -193,6 +197,34 @@ const variant_definition = record {
     backing: ?type_id
 }
 
+/** How a method an interface lists takes `self`. */
+const self_kind = variant {
+    plain,
+    var_self,
+    move_self
+}
+
+/**
+ * A member an interface lists: a method, which says how it takes `self`, or an
+ * associated function, which takes no `self`.
+ */
+const interface_member = record {
+    name: name_id,
+    signature: type_id,
+    takes_self: ?self_kind
+}
+
+/**
+ * What an interface is: its name, unless it was written inline, and its members, with
+ * those of the interfaces it embeds. `is_defined` is false while its members are
+ * worked out, so that an interface that embeds itself is found.
+ */
+const interface_definition = record {
+    name: ?name_id,
+    members: []interface_member,
+    is_defined: bool
+}
+
 /** The names of the parts of a range, which only the compiler reads. */
 const range_names = record {
     first: name_id,
@@ -215,7 +247,8 @@ const tables = record {
     /** The names the parts of a range are kept under. */
     range_parts: range_names,
     records: []record_definition,
-    variants: []variant_definition
+    variants: []variant_definition,
+    interfaces: []interface_definition
 }
 
 /** A table of types, which every copy of it shares, so a type one adds is the others' too. */
@@ -254,7 +287,8 @@ const new (t) = (): t {
             names = known,
             range_parts,
             records = {},
-            variants = {}
+            variants = {},
+            interfaces = {}
         })
     }
 
@@ -309,6 +343,8 @@ const key_of (self: t) = (made: kind): string {
         record_of(place) => "record#{place}",
         variant_of(place) => "variant#{place}",
         range_of(element) => "[..]{element}",
+        interface_of(place) => "interface#{place}",
+        kind.interface_self => "self",
         module(place) => "module {place}",
         pointer(target) => "pointer {target}",
         reference(target) => "reference {target}",
@@ -482,6 +518,50 @@ const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
     self.tables.records.push({name, fields})
 
     self.add_with_key(key, kind.record_of($cast(self.tables.records.len() - 1)))
+}
+
+/** A new interface with this name and no members yet. Each named interface is its own type. */
+const new_interface (var self: t) = (name: name_id): type_id {
+    self.tables.interfaces.push({name = some(name), members = {}, is_defined = false})
+
+    self.add(kind.interface_of($cast(self.tables.interfaces.len() - 1)))
+}
+
+/** An interface written inline, or made by joining two, with these members. Each is its own type. */
+const inline_interface (var self: t) = (members: []interface_member): type_id {
+    self.tables.interfaces.push({name = none, members, is_defined = true})
+
+    self.add(kind.interface_of($cast(self.tables.interfaces.len() - 1)))
+}
+
+/** Gives an interface its members, which are then known. */
+const set_members (var self: t) = (id: type_id, members: []interface_member) {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => {
+            self.tables.interfaces[place].members = members
+            self.tables.interfaces[place].is_defined = true
+        },
+        else => {}
+    }
+}
+
+/** Marks an interface as having no members known, while they are worked out again. */
+const clear_members (var self: t) = (id: type_id) {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => {
+            self.tables.interfaces[place].members = {}
+            self.tables.interfaces[place].is_defined = false
+        },
+        else => {}
+    }
+}
+
+/** What an interface is, or `none` for a type that is not one. */
+const interface_definition_of (self: t) = (id: type_id): ?interface_definition {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => some(self.tables.interfaces[place]),
+        else => none
+    }
 }
 
 /** A new variant with this name and no tags yet. Each named variant is its own type. */
@@ -763,6 +843,15 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
         range_of(element) => "[..]" + self.print_with(element, is_brief),
+        interface_of(place) => match (self.tables.interfaces[place].name) {
+            some(name) => self.tables.names.text(name),
+            none => {
+                if (is_brief) return "interface \{...\}"
+
+                self.print_inline_interface(self.tables.interfaces[place].members)
+            }
+        },
+        kind.interface_self => "self",
         module(place) => "file",
         pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
         reference(target) => "&" + self.print_with(target, is_brief),
@@ -792,6 +881,40 @@ const print_inline_record (self: t) = (fields: []field): string {
     }
 
     printed + "\}"
+}
+
+/** An interface that was written inline, or made by joining two with `and`. */
+const print_inline_interface (self: t) = (members: []interface_member): string {
+    var printed = "interface \{"
+
+    for (place in 0..members.len()) {
+        if (place > 0) {
+            printed = printed + ", "
+        }
+
+        printed = printed + self.print_member(members[place])
+    }
+
+    printed + "\}"
+}
+
+/** A member of an interface, as it is written in one. */
+const print_member (self: t) = (member: interface_member): string {
+    let name = self.tables.names.text(member.name)
+    let signature = self.print(member.signature)
+
+    match (member.takes_self) {
+        some(taken) => {
+            let receiver = match (taken) {
+                self_kind.plain => "self",
+                self_kind.var_self => "var self",
+                self_kind.move_self => "move self"
+            }
+
+            "{name}({receiver}): {signature}"
+        },
+        none => "{name}: {signature}"
+    }
 }
 
 /** A variant type that was written inline. */
