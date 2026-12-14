@@ -1,6 +1,6 @@
 # Roadmap
 
-This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and the order they come in. The [reference](./reference.md) says what the language is and the [toolchain](./toolchain.md) how the tool is built; this says when each part of them arrives.
+This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and the order they come in. It is a guide: there will likely be more minor releases before 1.0.0 than the table lists, as work is split or added. The [reference](./reference.md) says what the language is and the [toolchain](./toolchain.md) how the tool is built; this says when each part of them arrives.
 
 ## What 1.0.0 means
 
@@ -13,7 +13,8 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 - **Tests come first.** A feature starts as language tests in `tests/language/` that fail, and is done when they pass.
 - **A milestone is done when its tests pass and its documents say so:** the "built so far" notes in the toolchain, and the site's reference and tools page.
 - **The seed is raised after each release.** A feature the compiler has just learned cannot be used in the tool's own source until a release that has it is the seed (see [Building the tool](./toolchain.md#building-the-tool)). So the first work after a release is to raise the seed in `scripts/build.sh`, and then to use what the release added in the tool's own source. A change that breaks the tool's own source does not wait for a release: the compiler first accepts the old form and the new, that build is published as a seed between releases, `seed-N`, and once the seed is raised to it, the source moves to the new form and the old one goes.
-- **The order can change.** A milestone may be moved when the work shows a better order; this document is changed when it is.
+- **The order can change.** A milestone may be moved, split or added when the work shows a better way; this document is changed when it is.
+- **Work set aside goes to the [backlog](#backlog)** until it is settled enough to be given a milestone.
 
 ## The releases
 
@@ -25,7 +26,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | 0.3.0 | Linux on aarch64 and x86-64 |
 | 0.3.1 | The tool's output and hovers |
 | 0.4.0 | The garbage collector, `local` and `move` |
-| 0.5.0 | Interfaces, iteration and comprehensions |
+| 0.5.0 | Interfaces as constraints, copies and comprehensions |
 | 0.6.0 | Packages, and the rest of the language server |
 | 0.7.0 | Asynchronous code |
 | 0.8.0 | The remaining gaps |
@@ -96,18 +97,17 @@ The [memory model](./reference.md#memory-model) as the reference has it, with th
 - **Inlay hints** for the types of names, of a closure's parameters and of what a pattern binds, and the names of parameters at a call, each switched on or off in the editor.
 - **Seeds between releases,** so that a change that breaks the tool's own source lands within the release.
 
-### 0.5.0: interfaces, iteration and comprehensions
+### 0.5.0: interfaces as constraints, copies and comprehensions
 
-The reference's [Interfaces](./reference.md#interfaces) section, and what is built on it.
+The reference's [Interfaces](./reference.md#interfaces) used as constraints on generic code, so that it says what it needs of a type without reflection. The [plan](./plans/0.5.0.md) has the details; interfaces as hooks and as values are in the [backlog](#backlog).
 
-- **Interfaces** and `$satisfies`, used statically and dynamically.
-- **Printing, a string's braces and `==` through interfaces,** written in Ruka with generics and reflection, in place of the boxes and type descriptions the runtime walks now.
-- **The prelude's interfaces,** the operator interfaces among them, and `castable` behind `$cast`.
-- **Derived methods.**
-- **Iteration:** `for` over any type that can be iterated.
-- **Comprehensions.**
+- **Interfaces** with methods, associated functions and embedded interfaces, and constraints joined with `and`.
+- **Interfaces as constraints,** `(const t: shape, x: t)`: a call checks that its type satisfies the interface, and the body is checked once against it.
+- **`$satisfies`,** and `interface_info` in `$type_info`.
 - **Extending types:** the copies a file makes of a type, `override`, and casts between a type and its copies.
-- **Emit adds or subtracts a small number in one instruction,** as iteration's loops count.
+- **Casts between records** with the same public fields.
+- **Comprehensions,** over arrays, views and ranges.
+- **Emit adds or subtracts a small number in one instruction.**
 
 ### 0.6.0: packages, and the rest of the language server
 
@@ -149,6 +149,17 @@ One choice is made here: whether a pointer may stay in a register through a call
 ### 1.0.0
 
 The release after 0.9.0 has nothing left to fix. From then on the language follows semantic versioning: a change that breaks a program waits for 2.0.0.
+
+## Backlog
+
+Work set aside, to be thought about and given a milestone once settled. What the reference has must land before 1.0.0.
+
+- **Interfaces as hooks:** printing and a string's braces through `format`, `==` through `eq`, comparing through `compare`, `$cast` through `cast`, indexing through `index`, and `for` over any type through `iter` and `next`, with derived `eq` and `format` written in Ruka in place of the runtime's boxes and type descriptions. Set aside on 2026-12-14: since assignment always copies, they are less pressing.
+- **Interface values,** an interface used as an ordinary type so that values of different types can be mixed, as in `[]shape`. Set aside on 2026-12-14, to be considered.
+- **A way to pass a value by reference,** beside copying, which a `var` loop over a type of the program's own, `for (var x in c)`, needs: an iterator cannot hold a writable link into what it walks.
+- **Operators other than indexing and comparing through interfaces,** `+` and the rest, which the reference has but are not wanted for now.
+- **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
+- **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
 
 ## After 1.0.0
 
