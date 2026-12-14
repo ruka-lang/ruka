@@ -468,6 +468,13 @@ const checker = record {
     declared_tables: []node_tables = {},
     /** How many errors each file had before Moves and Escape added theirs. */
     checked_errors: []int = {},
+    /**
+     * The record or variant each declaration at the top of a file declares, which it
+     * declares again when it is checked again, so that what used it still names it.
+     */
+    made_types: std.map(declaration_id, type_id) = std.map(declaration_id, type_id).empty(),
+    /** The owners that ran code while the program was built. */
+    runs_code: std.set(node_place) = std.set(node_place).empty(),
     /** The owner each named record and variant was declared for. */
     type_owners: std.map(type_id, node_place) = std.map(type_id, node_place).empty(),
     /**
@@ -629,34 +636,130 @@ private checked_state = (
  * that used what was found for them, and finishes the program again.
  */
 const check_again (var self: checker) = (changed: [&]declaration_id): []t {
-    var gone = std.set(node_place).empty()
+    var batch = std.set(node_place).empty()
 
-    for (id in changed) gone.add(self.owner_of(id))
+    for (id in changed) batch.add(self.owner_of(id))
 
-    // What used what is checked again is checked again too, and so on.
+    self.drop_finished()
+    self.checked_again = 0
+
+    var rounds = 0
+
+    while (batch.len() > 0) {
+        rounds = rounds + 1
+
+        // A round that comes back again and again is ended by checking again
+        // everything that used what it holds.
+        self.close_batch(var batch, rounds > most_rounds)
+
+        var before = std.map(node_place, string).empty()
+
+        for (owner in batch.items()) before.set(owner, self.found_for(owner))
+
+        self.checked_again = self.checked_again + batch.len()
+        self.take_back(batch)
+        self.check_batch(batch)
+
+        // What used an owner whose outcome changed is checked again in the next round.
+        var next = std.set(node_place).empty()
+
+        for (owner in batch.items()) {
+            let earlier = before.get(owner) or ""
+
+            if (self.found_for(owner) == earlier) continue
+
+            for (one in self.uses) {
+                if (one.used == owner and not batch.has(one.user)) next.add(one.user)
+            }
+        }
+
+        batch = next
+    }
+
+    self.finish()
+}
+
+/** How many rounds `check_again` takes before it checks again all that used what it holds. */
+const most_rounds = 16
+
+/**
+ * Adds to a set of owners to check again those that are checked again with them
+ * whatever is found for them: the instances of a function with a `const` parameter,
+ * which copy its body, and what used an instance, since an instance checked again
+ * is made again; and an owner that ran code while the program was built, when any
+ * owner it reached is in the set, since the code may change and its type may not.
+ * With `takes_all`, every owner that used one in the set is added, and so on.
+ */
+const close_batch (var self: checker) = (var batch: std.set(node_place), takes_all: bool) {
+    var always = std.set(node_place).empty()
+
+    for (one in self.instances) {
+        always.add(self.owner_of(one.generic))
+        always.add(self.owner_of(one.made))
+    }
+
+    for (unit_place in 0..self.units.len()) {
+        for (id in self.units[unit_place].file_level) {
+            if (self.program.declarations[id].is_generic) always.add(self.owner_of(id))
+        }
+
+        for (id in self.units[unit_place].unattached) {
+            if (self.program.declarations[id].is_generic) always.add(self.owner_of(id))
+        }
+    }
+
     var is_growing = true
 
     while (is_growing) {
         is_growing = false
 
+        // What the set reaches through every use, which code that ran may have run.
+        var reached = batch
+
+        if (self.runs_code.len() > 0 or takes_all) {
+            var is_reaching = true
+
+            while (is_reaching) {
+                is_reaching = false
+
+                for (one in self.uses) {
+                    if (reached.has(one.used) and not reached.has(one.user)) {
+                        reached.add(one.user)
+                        is_reaching = true
+                    }
+                }
+            }
+        }
+
+        for (owner in reached.items()) {
+            if (batch.has(owner)) continue
+
+            if (takes_all or self.runs_code.has(owner)) {
+                batch.add(owner)
+                is_growing = true
+            }
+        }
+
         for (one in self.uses) {
-            if (gone.has(one.used) and not gone.has(one.user)) {
-                gone.add(one.user)
+            if (batch.has(one.used) and always.has(one.used) and not batch.has(one.user)) {
+                batch.add(one.user)
                 is_growing = true
             }
         }
     }
+}
 
-    self.checked_again = gone.len()
-    self.take_back(gone)
-
-    // Members first, as when the files were first checked, then everything else in
-    // the order it was first checked in.
+/**
+ * Checks again the owners of a set, which were taken back: members are attached
+ * first, as when the files were first checked, then everything else is checked in
+ * the order it was first checked in.
+ */
+const check_batch (var self: checker) = (batch: std.set(node_place)) {
     for (place in 0..self.units.len()) {
         self.enter($cast(place))
 
         for (id in self.unit.unattached) {
-            if (not gone.has(self.owner_of(id))) continue
+            if (not batch.has(self.owner_of(id))) continue
 
             self.owner = some(self.owner_of(id))
             self.attach_member(id)
@@ -670,23 +773,121 @@ const check_again (var self: checker) = (changed: [&]declaration_id): []t {
         for (index in 0..self.unit.file_level.len()) {
             let id = self.unit.file_level[index]
 
-            if (gone.has(self.owner_of(id))) self.require(id)
+            if (batch.has(self.owner_of(id))) self.require(id)
         }
 
         for (index in 0..self.unit.unattached.len()) {
             let id = self.unit.unattached[index]
 
-            if (gone.has(self.owner_of(id))) self.require(id)
+            if (batch.has(self.owner_of(id))) self.require(id)
         }
 
         for (index in 0..self.unit.tests.len()) {
             let id = self.unit.tests[index]
 
-            if (gone.has({file = self.current, node = id})) self.check_test(id)
+            if (batch.has({file = self.current, node = id})) self.check_test(id)
+        }
+    }
+}
+
+/**
+ * What was found for an owner that what used it may read, as text: for each of its
+ * declarations, its type, the values it was worked out to, what it stands for and
+ * what is known of it, and the fields or tags of a type it declares. An instance or
+ * a test is read by nothing that is not checked again with it, and gives nothing.
+ */
+const found_for (var self: checker) = (owner: node_place): string {
+    var shown = ""
+    let unit = self.units[owner.file]
+
+    for (id in unit.file_level) {
+        if (self.program.declarations[id].node == owner.node) {
+            shown = shown + self.found_for_declaration(id)
         }
     }
 
-    self.finish()
+    for (id in unit.unattached) {
+        if (self.program.declarations[id].node == owner.node) {
+            shown = shown + self.found_for_declaration(id)
+        }
+    }
+
+    shown
+}
+
+/** What was found for a declaration that what used it may read, as `found_for` gives it. */
+const found_for_declaration (var self: checker) = (id: declaration_id): string {
+    let declared = self.program.declarations[id]
+    var shown = "{id}:{self.settled(declared.declared_type)}"
+
+    if (some(number) = declared.folded) {
+        shown = shown + " folded {number}"
+    }
+    if (some(found) = declared.stands_for) {
+        shown = shown + " stands for {found}"
+    }
+    if (some(found) = declared.builds) {
+        shown = shown + " builds {found}"
+    }
+    if (some(found) = declared.value) {
+        shown = shown + " value " + value_text(found)
+    }
+    if (some(found) = declared.first_value) {
+        shown = shown + " first value " + value_text(found)
+    }
+
+    shown = shown + " {declared.is_fraction} {declared.is_generic} {declared.runs_when_built} {declared.is_mutable}"
+
+    // A record or a variant it declares keeps its type, whose fields or tags may change.
+    if (some(made) = self.made_types.get(id)) {
+        match (self.store.kind_of(made)) {
+            record_of(place) => {
+                for (field in self.store.tables.records[place].fields) {
+                    shown = shown + " {field.name}:{field.field_type}:{field.is_private}"
+                }
+            },
+            variant_of(place) => {
+                let definition = self.store.tables.variants[place]
+
+                for (one in definition.tags) {
+                    shown = shown + " {one.name}:{one.payload}:{one.value}"
+                }
+
+                if (some(backing) = definition.backing) {
+                    shown = shown + " backing {backing}"
+                }
+            },
+            else => {}
+        }
+    }
+
+    shown + "\n"
+}
+
+/** A value worked out when the program was built, as text: its type, its bytes and its pointers. */
+const value_text = (found: evaluate.value): string {
+    var shown = "{found.held_as}"
+
+    for (byte in found.bytes) {
+        shown = shown + " {byte}"
+    }
+
+    shown = shown + " |"
+
+    for (pointer in found.pointers) {
+        shown = shown + " {pointer}"
+    }
+
+    shown
+}
+
+/** Takes back the errors Moves and Escape added when the program was last finished, which they find again. */
+const drop_finished (var self: checker) = () {
+    for (place in 0..self.units.len()) {
+        var found = self.units[place]
+
+        while (found.errors.len() > self.checked_errors[place]) found.errors.pop()
+    }
 }
 
 /**
@@ -709,15 +910,12 @@ const keep_declared (var self: checker) = () {
 
 /**
  * Takes back what was found for the owners in `gone`: each declaration they are is
- * as it was declared, and what checking them made is removed. What Moves and Escape
- * found is taken back too, since they are run again over the whole program.
+ * as it was declared, and what checking them made is removed. A record or a variant
+ * one declares keeps its type, which is given its fields or tags again.
  */
 const take_back (var self: checker) = (gone: std.set(node_place)) {
     for (place in 0..self.units.len()) {
         var found = self.units[place]
-
-        while (found.errors.len() > self.checked_errors[place]) found.errors.pop()
-
         var errors: []error.t = {}
         var owners: []?node_place = {}
 
@@ -2113,6 +2311,10 @@ const tag_info = (name: string, payload: type_id, number: evaluate.known): evalu
 
 /** The lowerer compile-time runs share, made at the first run. */
 const shared_lowerer (var self: checker) = (checked: [&]t): &lower.lowerer {
+    if (self.is_kept) {
+        if (some(found) = self.owner) self.runs_code.add(found)
+    }
+
     if (some(found) = self.lowering) return found
 
     let made = $ref(lower.new_lowerer(checked))
@@ -3553,8 +3755,8 @@ const check_declaration (var self: checker) = (id: declaration_id) {
         // A record or a variant that is declared has the declaration's name. Its
         // type is known before its fields are, so that a field may hold it.
         let made = match (self.unit.tree.nodes[parts.value]) {
-            record_type(fields) => self.store.new_record(name),
-            else => self.store.new_variant(name)
+            record_type(fields) => self.declared_type_for(id, true, name),
+            else => self.declared_type_for(id, false, name)
         }
 
         let made_type = self.store.add(type_kind.meta(made))
@@ -3606,6 +3808,34 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     self.self_is_mutable = outer_self_is_mutable
     self.loop_depth = outer_loop_depth
     self.is_deferred = outer_deferred
+}
+
+/**
+ * The record or variant a declaration declares: the one it declared before, if it
+ * is checked again and declares the same kind, with no fields or tags yet, or a new one.
+ */
+const declared_type_for (var self: checker) = (id: declaration_id, is_record: bool, name: name_id): type_id {
+    if (some(earlier) = self.made_types.get(id)) {
+        match (self.store.kind_of(earlier)) {
+            record_of(place) => if (is_record) {
+                self.store.set_fields(earlier, {})
+
+                return earlier
+            },
+            variant_of(place) => if (not is_record) {
+                self.store.set_tags(earlier, {}, none)
+
+                return earlier
+            },
+            else => {}
+        }
+    }
+
+    let made = if (is_record) self.store.new_record(name) else self.store.new_variant(name)
+
+    if (self.is_kept) self.made_types.set(id, made)
+
+    made
 }
 
 /**
@@ -3760,6 +3990,8 @@ const settle_in_place (var self: checker) = (
             self.unit.found_types[node] = self.settled_open(self.unit.found_types[node])
         }
 
+        self.note_types_in(start, last)
+
         for (made in declarations_before..self.program.declarations.len()) {
             self.program.declarations[made].declared_type = self.settled_open(self.program.declarations[made].declared_type)
         }
@@ -3794,6 +4026,12 @@ const settle_in_place (var self: checker) = (
     for (node in nodes_before..self.unit.tree.nodes.len()) {
         self.unit.node_types[node] = self.settled_open(self.unit.node_types[node])
         self.unit.found_types[node] = self.settled_open(self.unit.found_types[node])
+    }
+
+    self.note_types_in(first, last)
+
+    if (nodes_before < self.unit.tree.nodes.len()) {
+        self.note_types_in($cast(nodes_before), $cast(self.unit.tree.nodes.len() - 1))
     }
 
     self.program.declarations[id].declared_type = self.settled_open(self.program.declarations[id].declared_type)
@@ -9583,6 +9821,17 @@ const check_test (var self: checker) = (id: node_id) {
     self.check(parts.body, expectation.exactly(self.return_type))
     self.settle(variables_before, literals_before)
 
+    // A test's nodes are those after the item before it.
+    var first: node_id = 0
+
+    for (item in self.unit.items) {
+        if (item == id) break
+
+        first = item + 1
+    }
+
+    self.note_types_in(first, id)
+
     self.is_in_function = false
     self.is_tail = false
     self.tail_may_end = false
@@ -10887,6 +11136,27 @@ const add_home (var self: checker) = (made: type_id) {
 
     if (some(found) = self.owner) {
         if (not self.type_owners.has(made)) self.type_owners.set(made, found)
+    }
+}
+
+/**
+ * Notes that what is being checked used the declarations of the named records and
+ * variants in the types of the nodes from `first` to `last`. What reads a field,
+ * matches a tag or calls a method of a type has a node of that type, and is checked
+ * again when the type's fields, tags or members change.
+ */
+const note_types_in (var self: checker) = (first: node_id, last: node_id) {
+    if (not self.is_kept) return
+
+    var seen = std.set(type_id).empty()
+
+    for (node in first..=last) {
+        for (found in {self.unit.node_types[node], self.unit.found_types[node]}) {
+            if (seen.has(found)) continue
+
+            seen.add(found)
+            self.note_type_uses(found)
+        }
     }
 }
 
@@ -15958,6 +16228,12 @@ private again_main =
     |     same(int, 2) + same(point, first()).x
     | \}
     |
+    | const doubled = (x: int): int \{
+    |     x * 2
+    | \}
+    |
+    | const twenty = doubled(10)
+    |
     | test "the area" \{
     |     let found = area()
     | \}
@@ -16167,33 +16443,45 @@ test "a declaration checked again twice, and with what uses it, is as a check of
     if (not is_same_summary(second, whole)) return err("checking point and along again changed what was found:\n{differences(second, whole)}")
 }
 
-test "what is checked again is what used it, and the instances it was given to make" {
+test "what used a declaration is checked again only when what was found for it changed" {
     var kept = kept_program(again_files())
     let declared = kept.units[0].file_level
+    let point = declared[1]
+    let limit = declared[3]
     let area = declared[5]
     let first = declared[7]
     let second = declared[8]
-    let point = declared[1]
 
-    // The instances `area` made, which `second` uses too, depend on what they were made of.
-    let _ = kept.check_again({second})
+    // Each is found as it was, so nothing that used it is checked again: not the
+    // instances `area` and `first` made, and not `sum`, though `point` is checked again.
+    for (id in {second, area, first, limit, point}) {
+        let again = summary(kept.check_again({id}))
 
-    std.check.equal(kept.checked_again, 1)?
+        std.check.equal(kept.checked_again, 1)?
+        std.check.equal(is_same_summary(again, summary(program(again_files()))), true)?
+    }
+}
 
-    let _ = kept.check_again({area})
+test "what a function with a const parameter is checked again with is its instances and what made them" {
+    var kept = kept_program(again_files())
+    let same = kept.units[0].file_level[2]
 
-    // `area`, `wrong`, which calls it, and the test, which calls it.
-    std.check.equal(kept.checked_again, 3)?
+    // `same`, `same(int)` and `same(point)`, and `area`, `first` and `second`, which use them.
+    let again = summary(kept.check_again({same}))
 
-    let _ = kept.check_again({first})
+    std.check.equal(kept.checked_again, 6)?
+    std.check.equal(is_same_summary(again, summary(program(again_files()))), true)?
+}
+
+test "what ran a function while the program was built is checked again with it" {
+    var kept = kept_program(again_files())
+    let doubled = kept.units[0].file_level[9]
+
+    // `doubled`, and `twenty`, which was worked out by running it.
+    let again = summary(kept.check_again({doubled}))
 
     std.check.equal(kept.checked_again, 2)?
-
-    // `point`, `sum`, which belongs to it, `area`, `wrong`, the test, `first`, `second`,
-    // and `same(point)`, which was made of it.
-    let _ = kept.check_again({point})
-
-    std.check.equal(kept.checked_again, 8)?
+    std.check.equal(is_same_summary(again, summary(program(again_files()))), true)?
 }
 
 test "a checker checked again many times is worn, and one checked whole is not" {
