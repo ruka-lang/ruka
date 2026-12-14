@@ -458,6 +458,235 @@ const describe = (every: [&]check.t, byte: int): ?description {
     best
 }
 
+/** What a hint shows: a type after a name, or a parameter's name before an argument. */
+const hint_kind = variant {
+    type_of,
+    parameter_name
+}
+
+/** A hint: a label shown at a byte of a file, which is not part of its text. */
+const hint = record {
+    byte: int,
+    label: string,
+    kind: hint_kind
+}
+
+/** Which kinds of hint are shown. Each is, unless it is switched off. */
+const hint_settings = record {
+    /** The type of a name declared without one. */
+    types: bool = true,
+    /** The type of a parameter declared without one. */
+    parameter_types: bool = true,
+    /** The type of each name a pattern binds. */
+    patterns: bool = true,
+    /** The name of the parameter each argument of a call is for. */
+    parameter_names: bool = true
+}
+
+/**
+ * The hints of a checked program's first file at the bytes from `start` to `end`,
+ * in the order of their bytes. What is in a copy of the file's code, as an instance
+ * is, has none, since it is not written in the file.
+ */
+const hints = (every: [&]check.t, start: int, end: int, settings: hint_settings): []hint {
+    if (every.len() == 0) return {}
+
+    let checked = every[0]
+    let parsed = checked.unit.tree
+    var found: []hint = {}
+
+    // A name a declaration binds shows its type as a name, and not as a pattern.
+    var declared_names = std.set(tree.node_id).empty()
+
+    for (node in 0..=parsed.root) {
+        match (parsed.nodes[node]) {
+            declaration(parts) => match (parsed.nodes[parts.pattern]) {
+                bind_pattern(bound) => declared_names.add(parts.pattern),
+                else => {}
+            },
+            else => {}
+        }
+    }
+
+    for (node in 0..=parsed.root) {
+        match (parsed.nodes[node]) {
+            declaration(parts) => {
+                if (not settings.types or parts.declared_type != none or parts.receiver != none) continue
+                if (not declared_names.has(parts.pattern) or states_type(checked, parts.value)) continue
+
+                let name = match (parsed.nodes[parts.pattern]) {
+                    bind_pattern(bound) => bound.name,
+                    else => continue
+                }
+
+                add_type(var found, checked, parts.pattern, name)
+            },
+            parameter(parts) => {
+                if (settings.parameter_types and parts.declared_type == none) {
+                    add_type(var found, checked, $cast(node), parts.name)
+                }
+            },
+            bind_pattern(parts) => {
+                if (not settings.patterns or declared_names.has($cast(node))) continue
+
+                // A name in a pattern may be a tag or a constant, which it matches and
+                // does not bind.
+                let declared = checked.unit.references[node] or continue
+
+                if (checked.program.declarations[declared].name_node != node) continue
+
+                add_type(var found, checked, $cast(node), parts.name)
+            },
+            call(parts) => {
+                if (settings.parameter_names) add_names(var found, every, parts.callee, parts.arguments)
+            },
+            else => {}
+        }
+    }
+
+    var asked: []hint = {}
+
+    for (one in found) {
+        if (one.byte >= start and one.byte <= end) asked.push(one)
+    }
+
+    sorted_hints(asked)
+}
+
+/**
+ * Whether a declaration's value says its type where it is written: a function, a
+ * record literal that names its type, a type, or an imported file.
+ */
+const states_type = (checked: check.t, value: tree.node_id): bool {
+    match (checked.unit.tree.nodes[value]) {
+        function_literal(parts) => return true,
+        data_literal(parts) => return parts.prefix != none,
+        else => {}
+    }
+
+    match (checked.types.kind_of(checked.unit.node_types[value])) {
+        meta(inner) => true,
+        module(found) => true,
+        raw_module or host_module or type_value => true,
+        else => false
+    }
+}
+
+/** Whether a type is known whole, with nothing in it that checking could not work out. */
+const is_known = (store: types.t, found: types.type_id): bool {
+    let has_unknown = store.has_part(found, (part: types.kind): types.search_step {
+        match (part) {
+            types.kind.unknown => matches,
+            variable(number) => matches,
+            else => look_inside
+        }
+    })
+
+    not has_unknown
+}
+
+/** Adds the hint of the type of the name a node binds, after the name's token, if its type is known. */
+const add_type = (var found: []hint, checked: check.t, node: tree.node_id, name: tree.token_id) {
+    let held = match (checked.unit.references[node]) {
+        some(declared) => checked.program.declarations[declared].declared_type,
+        none => checked.unit.node_types[node]
+    }
+
+    if (not is_known(checked.types, held)) return
+
+    let token = checked.unit.tree.tokens[name]
+
+    let label = ": " + checked.types.print_brief(held)
+
+    found.push({byte = token.start + token.length, label, kind = hint_kind.type_of})
+}
+
+/**
+ * Adds the hints of the names of the parameters a call's arguments are for, when
+ * the callee is a function whose parameters are written, and as many as the
+ * arguments. An argument that is a name, or a field, with its parameter's name
+ * has none, as it says it already.
+ */
+const add_names = (
+    var found: []hint,
+    every: [&]check.t,
+    callee: tree.node_id,
+    arguments: tree.node_range
+) {
+    let checked = every[0]
+    let parsed = checked.unit.tree
+    let declared = checked.unit.references[callee] or return
+    let made = checked.program.declarations[declared]
+    let home = every[made.file].unit.tree
+
+    let value = match (home.nodes[made.node]) {
+        declaration(parts) => parts.value,
+        else => return
+    }
+
+    let parameters = match (home.nodes[value]) {
+        function_literal(parts) => home.children(parts.parameters),
+        else => return
+    }
+
+    let given = parsed.children(arguments)
+
+    if (given.len() != parameters.len()) return
+
+    for (place in 0..given.len()) {
+        let name = match (home.nodes[parameters[place]]) {
+            parameter(parts) => home.token_text(parts.name),
+            else => return
+        }
+
+        let argument = given[place]
+
+        let written = match (parsed.nodes[argument]) {
+            argument(parts) => parts.value,
+            else => argument
+        }
+
+        let is_said = match (parsed.nodes[written]) {
+            name(token) => parsed.token_text(token) == name,
+            field(parts) => parsed.token_text(parts.name) == name,
+            else => false
+        }
+
+        if (is_said) continue
+
+        let label = name + ":"
+
+        found.push({byte = parsed.spans[argument].start, label, kind = hint_kind.parameter_name})
+    }
+}
+
+/** Hints in the order of their bytes, those at the same byte in the order they were found. */
+const sorted_hints = (found: [&]hint): []hint {
+    if (found.len() < 2) return found.to_array()
+
+    let middle = found.len() / 2
+    let left = sorted_hints(found[0..middle])
+    let right = sorted_hints(found[middle..found.len()])
+    var merged: []hint = {}
+    var from_left = 0
+    var from_right = 0
+
+    while (from_left < left.len() and from_right < right.len()) {
+        if (right[from_right].byte < left[from_left].byte) {
+            merged.push(right[from_right])
+            from_right = from_right + 1
+        } else {
+            merged.push(left[from_left])
+            from_left = from_left + 1
+        }
+    }
+
+    for (place in from_left..left.len()) merged.push(left[place])
+    for (place in from_right..right.len()) merged.push(right[place])
+
+    merged
+}
+
 /** The two files the tests are about: one that imports the other. */
 const shapes =
     |"
@@ -806,4 +1035,153 @@ test "a method of a string, an array or an integer is described with its type wh
         described_at("to_array()", 1),
         "to_array: () -> []int\n--\nA copy of the view's items, as an array that grows."
     )?
+}
+
+/** A file whose names, parameters, patterns and calls each have hints or are left without. */
+const hinted =
+    |"
+    | const shapes = $import("shapes.ruka")
+    |
+    | const area = (width: int, height: int): int \{
+    |     width * height
+    | \}
+    |
+    | const limit = 10
+    |
+    | const double = (n) \{
+    |     n * 2
+    | \}
+    |
+    | const use = (): int \{
+    |     let corner = shapes.point \{x = 1, y = 2\}
+    |     let sized = area(3, corner.y)
+    |     var width = 4
+    |     let again = area(width, sized)
+    |     let found: ?int = some(2)
+    |     let summed = if (some(held) = found) held else 0
+    |
+    |     for (item in 0..3) \{
+    |         width = width + item
+    |     \}
+    |
+    |     let small = $cast(u8, 3)
+    |     let adder = (x) \{ x + summed \}
+    |
+    |     match (found) \{
+    |         some(value) => value,
+    |         none => 0
+    |     \}
+    |
+    |     again + double(sized) + adder(1)
+    | \}
+    |"
+
+/** The text of the first file of a program with each of its hints written in, as `<: int>`. */
+private with_hints = (text: string, settings: hint_settings): string {
+    let every = checked_by("main.ruka", reader(text))
+    let found = hints(every, 0, text.len(), settings)
+    var shown = ""
+    var from = 0
+
+    for (one in found) {
+        shown = shown + text[from..one.byte] + "<" + one.label + ">"
+        from = one.byte
+    }
+
+    shown + text[from..text.len()]
+}
+
+test "a name, a parameter and what a pattern binds show their types, and an argument its parameter" {
+    std.check.equal(
+        with_hints(hinted, {}),
+        |"
+        | const shapes = $import("shapes.ruka")
+        |
+        | const area = (width: int, height: int): int \{
+        |     width * height
+        | \}
+        |
+        | const limit<: int> = 10
+        |
+        | const double = (n<: int>) \{
+        |     n * 2
+        | \}
+        |
+        | const use = (): int \{
+        |     let corner = shapes.point \{x = 1, y = 2\}
+        |     let sized<: int> = area(<width:>3, <height:>corner.y)
+        |     var width<: int> = 4
+        |     let again<: int> = area(width, <height:>sized)
+        |     let found: ?int = some(2)
+        |     let summed<: int> = if (some(held<: int>) = found) held else 0
+        |
+        |     for (item<: int> in 0..3) \{
+        |         width = width + item
+        |     \}
+        |
+        |     let small<: u8> = $cast(u8, 3)
+        |     let adder = (x<: int>) \{ x + summed \}
+        |
+        |     match (found) \{
+        |         some(value<: int>) => value,
+        |         none => 0
+        |     \}
+        |
+        |     again + double(<n:>sized) + adder(<x:>1)
+        | \}
+        |"
+    )?
+}
+
+test "each kind of hint is left out when it is switched off" {
+    let without_types = with_hints(hinted, {types = false})
+    let without_parameters = with_hints(hinted, {parameter_types = false})
+    let without_patterns = with_hints(hinted, {patterns = false})
+    let without_names = with_hints(hinted, {parameter_names = false})
+
+    std.check.equal(find(without_types, "limit<"), -1)?
+    std.check.equal(find(without_types, "(n<: int>)") > 0, true)?
+    std.check.equal(find(without_parameters, "(n<: int>)"), -1)?
+    std.check.equal(find(without_parameters, "(x<: int>)"), -1)?
+    std.check.equal(find(without_parameters, "limit<: int>") > 0, true)?
+    std.check.equal(find(without_patterns, "held<"), -1)?
+    std.check.equal(find(without_patterns, "item<"), -1)?
+    std.check.equal(find(without_patterns, "value<"), -1)?
+    std.check.equal(find(without_patterns, "sized<: int>") > 0, true)?
+    std.check.equal(find(without_names, "<width:>"), -1)?
+    std.check.equal(find(without_names, "<n:>"), -1)?
+    std.check.equal(find(without_names, "held<: int>") > 0, true)?
+}
+
+test "only the hints in the stretch asked for are given" {
+    let every = checked_by("main.ruka", reader(hinted))
+    let start = find(hinted, "    var width")
+    let end = find(hinted, "    let found")
+    let found = hints(every, start, end, {})
+
+    std.check.equal(found.len(), 3)?
+    std.check.equal(found[0].label, ": int")?
+    std.check.equal(found[1].label, ": int")?
+    std.check.equal(found[2].label, "height:")?
+    std.check.equal(found[2].kind, hint_kind.parameter_name)?
+    std.check.equal(found[0].kind, hint_kind.type_of)?
+}
+
+test "an unnamed record shows briefly in a hint" {
+    let text =
+        |"
+        | const shape = variant \{
+        |     box: record \{width: int, height: int\},
+        |     dot
+        | \}
+        |
+        | const size = (found: shape): int \{
+        |     match (found) \{
+        |         box(parts) => parts.width,
+        |         dot => 0
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(find(with_hints(text, {}), "box(parts<: record \{...\}>)") > 0, true)?
 }

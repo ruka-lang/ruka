@@ -39,7 +39,15 @@ const t = record {
     /** The folder that holds `std/` and `runtime/`, with its last `/`. */
     toolchain: string,
     /** Every file read and parsed so far, and each program checked, by the file it starts at. */
-    kept: answer.kept
+    kept: answer.kept,
+    /** Which kinds of inlay hint the editor shows. */
+    settings: answer.hint_settings,
+    /** Whether the editor answers when it is asked for its settings. */
+    asks_settings: bool,
+    /** Whether the editor shows its hints again when it is asked to. */
+    refreshes_hints: bool,
+    /** How many requests the server has made of the editor, which number their ids. */
+    requests_made: int
 }
 
 /** What handling one message gives: what to send, and the exit code if the server is to end. */
@@ -50,7 +58,16 @@ const outcome = record {
 
 /** A server that knows of no open file. */
 const new = (toolchain: string): t {
-    {documents = {}, is_stopping = false, toolchain, kept = answer.nothing_kept()}
+    {
+        documents = {},
+        is_stopping = false,
+        toolchain,
+        kept = answer.nothing_kept(),
+        settings = {},
+        asks_settings = false,
+        refreshes_hints = false,
+        requests_made = 0
+    }
 }
 
 /** What a hex digit counts for, or -1 for a byte that is not one. */
@@ -301,12 +318,138 @@ const abilities = (): json.value {
         protocol.member("capabilities", json.value.object({
             protocol.member("textDocumentSync", protocol.whole(whole_text)),
             protocol.member("definitionProvider", json.value.boolean(true)),
-            protocol.member("hoverProvider", json.value.boolean(true))
+            protocol.member("hoverProvider", json.value.boolean(true)),
+            protocol.member("inlayHintProvider", json.value.boolean(true))
         })),
         protocol.member("serverInfo", json.value.object({
             protocol.member("name", json.value.text("ruka"))
         }))
     })
+}
+
+/** Whether a JSON value is `true` at a path of names, as the capabilities write what an editor can do. */
+const is_true_at = (found: json.value, path: [&]string): bool {
+    var held = found
+
+    for (name in path) {
+        held = held.get(name) or return false
+    }
+
+    held == json.value.boolean(true)
+}
+
+/**
+ * The settings of hints that the editor's `inlayHints` gives, with every setting it
+ * does not give on. When there is no `inlayHints`, the settings are as they were.
+ */
+const settings_from (self: t) = (section: json.value): answer.hint_settings {
+    let given = section.get("inlayHints") or return self.settings
+
+    let setting = (name: string): bool {
+        match (given.get(name)) {
+            some(found) => found != json.value.boolean(false),
+            none => true
+        }
+    }
+
+    {
+        types = setting("types"),
+        parameter_types = setting("parameterTypes"),
+        patterns = setting("patterns"),
+        parameter_names = setting("parameterNames")
+    }
+}
+
+/**
+ * Takes the settings the editor's section `ruka` gives, and asks the editor to show
+ * its hints again when they change, if it can.
+ */
+const take_settings (var self: t) = (var sent: []string, section: json.value) {
+    let before = self.settings
+    let after = self.settings_from(section)
+
+    self.settings = after
+
+    let is_same =
+        before.types == after.types and before.parameter_types == after.parameter_types and
+        before.patterns == after.patterns and before.parameter_names == after.parameter_names
+
+    if (not is_same and self.refreshes_hints) sent.push(self.asking("workspace/inlayHint/refresh", none))
+}
+
+/** A request the server makes of the editor, with an id of its own. */
+const asking (var self: t) = (method: string, parameters: ?json.value): string {
+    self.requests_made = self.requests_made + 1
+
+    protocol.request("ruka-{self.requests_made}", method, parameters)
+}
+
+/** The request for the editor's settings of the section `ruka`. */
+const settings_request (var self: t) = (): string {
+    let item = json.value.object({protocol.member("section", json.value.text("ruka"))})
+
+    self.asking("workspace/configuration", some(json.value.object({
+        protocol.member("items", json.value.list({item}))
+    })))
+}
+
+/** The hints of the stretch of a file a request asks for, as the protocol writes them. */
+const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) -> ?string): json.value {
+    let path = path_of(protocol.text_in(parameters.get("textDocument") or json.value.null, "uri") or "")
+    let text = self.text_of(path, read_disk) or return json.value.null
+    let lines = position.of(text)
+    let range = parameters.get("range") or return json.value.null
+
+    let byte_at = (name: string): ?int {
+        let place = range.get(name)?
+
+        let line = protocol.whole_in(place, "line")?
+        let character = protocol.whole_in(place, "character")?
+
+        some(lines.byte_of({line, character}))
+    }
+
+    let start = byte_at("start") or return json.value.null
+    let end = byte_at("end") or return json.value.null
+
+    let documents = self.documents
+    let toolchain = self.toolchain
+
+    let read = (wanted: string): ?string {
+        let real = real_path(toolchain, wanted)
+
+        for (one in documents) {
+            if (one.path == real) return some(one.text)
+        }
+
+        read_disk(real)
+    }
+
+    let every = answer.checked(path, read, var self.kept)
+    var items: []json.value = {}
+
+    // The protocol's kinds of hint.
+    let type_kind = 1
+    let parameter_kind = 2
+
+    for (one in answer.hints(every, start, end, self.settings)) {
+        var members: []json.member = {
+            protocol.member("position", place_value(lines.place_of(one.byte))),
+            protocol.member("label", json.value.text(one.label))
+        }
+
+        match (one.kind) {
+            type_of => members.push(protocol.member("kind", protocol.whole(type_kind))),
+            parameter_name => {
+                members.push(protocol.member("kind", protocol.whole(parameter_kind)))
+                members.push(protocol.member("paddingRight", json.value.boolean(true)))
+            }
+        }
+
+        items.push(json.value.object(members))
+    }
+
+    json.value.list(items)
 }
 
 /** A file and a byte in it, as a request about a place names them. */
@@ -437,6 +580,28 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
         return {sent, ending = none}
     }
 
+    if (method == "initialized") {
+        if (self.asks_settings) sent.push(self.settings_request())
+
+        return {sent, ending = none}
+    }
+
+    if (method == "workspace/didChangeConfiguration") {
+        match (parameters.get("settings")) {
+            some(given) => match (given.get("ruka")) {
+                some(section) => self.take_settings(var sent, section),
+                none => if (self.asks_settings) {
+                    sent.push(self.settings_request())
+                }
+            },
+            none => if (self.asks_settings) {
+                sent.push(self.settings_request())
+            }
+        }
+
+        return {sent, ending = none}
+    }
+
     if (method == "textDocument/didClose") {
         self.close(path)
 
@@ -452,11 +617,32 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
         none => return {sent, ending = none}
     }
 
+    // A message with an id and no method answers what the server asked: only the
+    // editor's settings are read from such an answer.
+    if (method.len() == 0) {
+        match (message.result) {
+            list(sections) => {
+                if (sections.len() > 0) self.take_settings(var sent, sections[0])
+            },
+            else => {}
+        }
+
+        return {sent, ending = none}
+    }
+
     if (method == "initialize") {
+        let wants = parameters.get("capabilities") or json.value.null
+
+        self.asks_settings = is_true_at(wants, {"workspace", "configuration"})
+        self.refreshes_hints = is_true_at(wants, {"workspace", "inlayHint", "refreshSupport"})
+        self.settings = self.settings_from(parameters.get("initializationOptions") or json.value.null)
+
         sent.push(protocol.answer(id, abilities()))
     } else if (method == "shutdown") {
         self.is_stopping = true
         sent.push(protocol.answer(id, json.value.null))
+    } else if (method == "textDocument/inlayHint") {
+        sent.push(protocol.answer(id, self.answer_hints(parameters, read_disk)))
     } else if (method == "textDocument/definition" or method == "textDocument/hover") {
         sent.push(protocol.answer(id, self.answer_place(method, parameters, read_disk)))
     } else if (method.len() > 0) {
@@ -569,7 +755,8 @@ test "the server says what it can do, and ends as it is told to" {
     std.check.equal(
         server.sent_for(request(1, "initialize", "\{\}")),
         "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"capabilities\":\{\"textDoc" +
-            "umentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true\},\"ser" +
+            "umentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"inl" +
+            "ayHintProvider\":true\},\"ser" +
             "verInfo\":\{\"name\":\"ruka\"\}\}\}\n"
     )?
     std.check.equal(server.sent_for(told("initialized", "\{\}")), "")?
@@ -691,5 +878,111 @@ test "a diagnostic says an error's help and its trail after its message" {
         "+ cannot be used on a bool\n" +
             "help: compare them with ==\n" +
             "note: this happened in double(bool), made for the call at main.ruka:6:13"
+    )?
+}
+
+/** A file whose names, parameters and calls have hints. */
+const hinted_text =
+    "const limit = 10\n\nconst f = (n) \{\n    n * limit\n\}\n\n" +
+        "const g = (): int \{\n    f(2)\n\}\n"
+
+/** The parameters of a request for the hints of the lines from `first` to `last` of a file. */
+const lines_of = (address: string, first: int, last: int): string {
+    "\{\"textDocument\":\{\"uri\":\"{address}\"\}," +
+        "\"range\":\{\"start\":\{\"line\":{first},\"character\":0\}," +
+        "\"end\":\{\"line\":{last},\"character\":0\}\}\}"
+}
+
+test "the hints of the lines asked for are given, each kind as the settings say" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+    let opened = server.handle(told("textDocument/didOpen", opening(address, hinted_text)), on_disk)
+
+    std.check.equal(
+        server.sent_for(request(2, "textDocument/inlayHint", lines_of(address, 0, 9))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[" +
+            "\{\"position\":\{\"line\":0,\"character\":11\},\"label\":\": int\",\"kind\":1\}," +
+            "\{\"position\":\{\"line\":2,\"character\":12\},\"label\":\": int\",\"kind\":1\}," +
+            "\{\"position\":\{\"line\":7,\"character\":6\},\"label\":\"n:\",\"kind\":2," +
+            "\"paddingRight\":true\}]\}\n"
+    )?
+
+    // Only the lines asked for.
+    std.check.equal(
+        server.sent_for(request(3, "textDocument/inlayHint", lines_of(address, 6, 9))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[" +
+            "\{\"position\":\{\"line\":7,\"character\":6\},\"label\":\"n:\",\"kind\":2," +
+            "\"paddingRight\":true\}]\}\n"
+    )?
+}
+
+test "the settings of hints are read from the options the server starts with, and asked of the editor" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+
+    let starting =
+        "\{\"capabilities\":\{\"workspace\":\{\"configuration\":true," +
+            "\"inlayHint\":\{\"refreshSupport\":true\}\}\}," +
+            "\"initializationOptions\":\{\"inlayHints\":\{\"parameterNames\":false\}\}\}"
+
+    let started = server.handle(request(1, "initialize", starting), on_disk)
+    let opened = server.handle(told("textDocument/didOpen", opening(address, hinted_text)), on_disk)
+
+    std.check.equal(server.settings.parameter_names, false)?
+    std.check.equal(server.settings.types, true)?
+
+    // Once started, the server asks for the editor's settings of the section `ruka`.
+    std.check.equal(
+        server.sent_for(told("initialized", "\{\}")),
+        "\{\"jsonrpc\":\"2.0\",\"id\":\"ruka-1\",\"method\":\"workspace/configuration\"," +
+            "\"params\":\{\"items\":[\{\"section\":\"ruka\"\}]\}\}\n"
+    )?
+
+    // What the editor answers takes the place of the options, a setting not given being
+    // on, and the hints shown are shown again.
+    let answered =
+        "\{\"jsonrpc\":\"2.0\",\"id\":\"ruka-1\"," +
+            "\"result\":[\{\"inlayHints\":\{\"types\":false\}\}]\}"
+
+    std.check.equal(
+        server.sent_for(answered),
+        "\{\"jsonrpc\":\"2.0\",\"id\":\"ruka-2\",\"method\":\"workspace/inlayHint/refresh\"\}\n"
+    )?
+    std.check.equal(server.settings.types, false)?
+    std.check.equal(server.settings.parameter_names, true)?
+
+    std.check.equal(
+        server.sent_for(request(2, "textDocument/inlayHint", lines_of(address, 0, 9))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[" +
+            "\{\"position\":\{\"line\":2,\"character\":12\},\"label\":\": int\",\"kind\":1\}," +
+            "\{\"position\":\{\"line\":7,\"character\":6\},\"label\":\"n:\",\"kind\":2," +
+            "\"paddingRight\":true\}]\}\n"
+    )?
+
+    // Settings sent with a change are taken, and the editor is asked to show the hints again.
+    std.check.equal(
+        server.sent_for(told(
+            "workspace/didChangeConfiguration",
+            "\{\"settings\":\{\"ruka\":\{\"inlayHints\":\{\"parameterTypes\":false\}\}\}\}"
+        )),
+        "\{\"jsonrpc\":\"2.0\",\"id\":\"ruka-3\",\"method\":\"workspace/inlayHint/refresh\"\}\n"
+    )?
+    std.check.equal(server.settings.types, true)?
+    std.check.equal(server.settings.parameter_types, false)?
+
+    // The same settings again change nothing to show.
+    std.check.equal(
+        server.sent_for(told(
+            "workspace/didChangeConfiguration",
+            "\{\"settings\":\{\"ruka\":\{\"inlayHints\":\{\"parameterTypes\":false\}\}\}\}"
+        )),
+        ""
+    )?
+
+    // A change that does not say the settings has them asked for.
+    std.check.equal(
+        server.sent_for(told("workspace/didChangeConfiguration", "\{\"settings\":null\}")),
+        "\{\"jsonrpc\":\"2.0\",\"id\":\"ruka-4\",\"method\":\"workspace/configuration\"," +
+            "\"params\":\{\"items\":[\{\"section\":\"ruka\"\}]\}\}\n"
     )?
 }

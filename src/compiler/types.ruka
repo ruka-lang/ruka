@@ -695,6 +695,19 @@ const is_reserved (var self: t) = (name: strand): bool {
 
 /** A type as it is written in source. */
 const print (self: t) = (id: type_id): string {
+    self.print_with(id, false)
+}
+
+/**
+ * A type as it is written in source, but for a record without a name, which is
+ * `record {...}` wherever it is, where its fields would make it long.
+ */
+const print_brief (self: t) = (id: type_id): string {
+    self.print_with(id, true)
+}
+
+/** A type as it is written in source, briefly or not, as `print` and `print_brief` give it. */
+const print_with (self: t) = (id: type_id, is_brief: bool): string {
     match (self.tables.kinds[id]) {
         kind.unknown => "unknown",
         kind.nothing => "void",
@@ -711,15 +724,15 @@ const print (self: t) = (id: type_id): string {
             else "uint"
         },
         floating(bits) => "f{bits}",
-        option(inner) => "?" + self.print(inner),
+        option(inner) => "?" + self.print_with(inner, is_brief),
         result(parts) => match (self.tables.kinds[parts.error]) {
-            kind.unknown => "!" + self.print(parts.value),
-            variable(number) => "!" + self.print(parts.value),
-            else => self.print(parts.value) + "!" + self.print(parts.error)
+            kind.unknown => "!" + self.print_with(parts.value, is_brief),
+            variable(number) => "!" + self.print_with(parts.value, is_brief),
+            else => self.print_with(parts.value, is_brief) + "!" + self.print_with(parts.error, is_brief)
         },
-        dynamic_array(element) => "[]" + self.print(element),
-        fixed_array(parts) => "[{parts.length}]" + self.print(parts.element),
-        view(element) => "[&]" + self.print(element),
+        dynamic_array(element) => "[]" + self.print_with(element, is_brief),
+        fixed_array(parts) => "[{parts.length}]" + self.print_with(parts.element, is_brief),
+        view(element) => "[&]" + self.print_with(element, is_brief),
         function(parts) => {
             var printed = if (parts.is_once) "move (" else "("
 
@@ -728,25 +741,31 @@ const print (self: t) = (id: type_id): string {
                     printed = printed + ", "
                 }
 
-                printed = printed + self.print(self.tables.lists[parts.parameters.start + place])
+                let parameter = self.tables.lists[parts.parameters.start + place]
+
+                printed = printed + self.print_with(parameter, is_brief)
             }
 
-            printed + ") -> " + self.print(parts.result)
+            printed + ") -> " + self.print_with(parts.result, is_brief)
         },
-        var_parameter(inner) => "var " + self.print(inner),
-        move_parameter(inner) => "move " + self.print(inner),
+        var_parameter(inner) => "var " + self.print_with(inner, is_brief),
+        move_parameter(inner) => "move " + self.print_with(inner, is_brief),
         record_of(place) => match (self.tables.records[place].name) {
             some(name) => self.tables.names.text(name),
-            none => self.print_inline_record(self.tables.records[place].fields)
+            none => {
+                if (is_brief) return "record \{...\}"
+
+                self.print_inline_record(self.tables.records[place].fields)
+            }
         },
         variant_of(place) => match (self.tables.variants[place].name) {
             some(name) => self.tables.names.text(name),
-            none => self.print_inline_variant(self.tables.variants[place].tags)
+            none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
-        range_of(element) => "[..]" + self.print(element),
+        range_of(element) => "[..]" + self.print_with(element, is_brief),
         module(place) => "file",
-        pointer(target) => "raw.ptr(" + self.print(target) + ")",
-        reference(target) => "&" + self.print(target),
+        pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
+        reference(target) => "&" + self.print_with(target, is_brief),
         kind.raw_module => "raw",
         raw_member(found) => "raw.{raw_name(found)}",
         pointer_cast(from) => "(type) -> pointer",
@@ -776,7 +795,7 @@ const print_inline_record (self: t) = (fields: []field): string {
 }
 
 /** A variant type that was written inline. */
-const print_inline_variant (self: t) = (tags: []tag): string {
+const print_inline_variant (self: t) = (tags: []tag, is_brief: bool): string {
     var printed = "variant \{"
 
     for (place in 0..tags.len()) {
@@ -787,7 +806,7 @@ const print_inline_variant (self: t) = (tags: []tag): string {
         printed = printed + self.tables.names.text(tags[place].name)
 
         if (tags[place].payload != void_type) {
-            printed = printed + ": " + self.print(tags[place].payload)
+            printed = printed + ": " + self.print_with(tags[place].payload, is_brief)
         }
     }
 
@@ -926,6 +945,24 @@ test "types print as they are written" {
     std.check.equal(table.print(named), "int!string")?
     std.check.equal(table.print(uint_type), "uint")?
     std.check.equal(table.print(float_type), "f64")?
+}
+
+test "a type printed briefly shows an unnamed record as record \{...\}, wherever it is" {
+    var table = t.new()
+
+    let fields: []field = {{
+        name = table.tables.names.intern("x"),
+        field_type = int_type,
+        is_private = false,
+        initial = none,
+        home = 0
+    }}
+    let unnamed = table.inline_record(fields)
+    let many = table.add(kind.dynamic_array(unnamed))
+
+    std.check.equal(table.print(many), "[]record \{x: int\}")?
+    std.check.equal(table.print_brief(many), "[]record \{...\}")?
+    std.check.equal(table.print_brief(table.add(kind.option(int_type))), "?int")?
 }
 
 test "a message names a value by its type" {

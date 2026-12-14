@@ -23,7 +23,9 @@ const json = std.json
 const message = record {
     id: ?json.value,
     method: string,
-    parameters: json.value
+    parameters: json.value,
+    /** What the editor's answer to something the server asked gives. */
+    result: json.value
 }
 
 /** The codes the protocol gives the failures a server reports. */
@@ -122,7 +124,8 @@ const decode = (body: string): message!string {
     ok({
         id = found.get("id"),
         method,
-        parameters = found.get("params") or json.value.null
+        parameters = found.get("params") or json.value.null,
+        result = found.get("result") or json.value.null
     })
 }
 
@@ -181,6 +184,22 @@ const failure = (id: json.value, code: int, why: string): string {
     }))
 }
 
+/**
+ * Something the server asks of the editor, which answers with the same id. A
+ * request that needs nothing more has no parameters.
+ */
+const request = (id: string, method: string, parameters: ?json.value): string {
+    var members: []json.member = {
+        member("jsonrpc", json.value.text("2.0")),
+        member("id", json.value.text(id)),
+        member("method", json.value.text(method))
+    }
+
+    if (some(given) = parameters) members.push(member("params", given))
+
+    json.encode(json.value.object(members))
+}
+
 /** Something the server tells the editor without being asked, such as a file's errors. */
 const notification = (method: string, parameters: json.value): string {
     json.encode(json.value.object({
@@ -227,6 +246,7 @@ test "a notification has no id, and what is neither has no method" {
     std.check.equal(told.parameters, json.value.null)?
     std.check.equal(answered.id, some(json.value.text("a")))?
     std.check.equal(answered.method, "")?
+    std.check.equal(answered.result, json.value.null)?
 }
 
 test "a message that is not JSON says why" {
