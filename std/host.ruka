@@ -20,6 +20,7 @@ const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern(
 const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
 const macos_error: () -> raw.ptr(i32) = raw.extern("__error")
 const linux_error: () -> raw.ptr(i32) = raw.extern("__errno_location")
+const system_clock: (i32, raw.ptr(i64)) -> i32 = raw.extern("clock_gettime")
 const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
 const system_open: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("fopen")
 const system_read: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fread")
@@ -103,6 +104,23 @@ const text_from_c = (bytes: raw.ptr(u8)): string {
     let text: strand = raw.text(bytes, $cast(system_length(bytes)))
 
     text.to_string()
+}
+
+/** The number of the clock that only goes forward, which the two systems number apart. */
+const monotonic_clock: i32 = const if ($target().os == linux) 1 else 6
+
+/**
+ * The reading of the clock that only goes forward, in nanoseconds from a point the
+ * system chose. C gives it as whole seconds and the nanoseconds after them.
+ */
+const clock_now = (): int {
+    var reading: [2]i64 = {0, 0}
+    let _ = system_clock(monotonic_clock, raw.address_of(var reading).cast(raw.ptr(i64)))
+
+    let seconds: int = $cast(reading[0])
+    let nanoseconds: int = $cast(reading[1])
+
+    seconds * 1000000000 + nanoseconds
 }
 
 /** The numbers the system gives for the failures that `std.files` names. */

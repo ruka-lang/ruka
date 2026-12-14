@@ -6,10 +6,10 @@
  * messages to send out. It reads no input and writes no output, so the tests give
  * it messages as text. `run` is the loop around it that `ruka lsp` starts.
  *
- * A compiled program frees nothing yet, so `run` handles every message in a copy
- * of the server, which ends when the message is answered. What must last from one
- * message to the next, the text of the open files, is kept in files of a folder of
- * the server's own, and the server itself holds nothing that grows.
+ * The server is one program from the first message to the last, and keeps what it
+ * knows in memory: the text of the open files, and every file it has read and parsed,
+ * which it parses again only when the file's text changes. What a message makes and
+ * no longer needs, the collector frees.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-08
@@ -38,9 +38,8 @@ const t = record {
     is_stopping: bool,
     /** The folder that holds `std/` and `runtime/`, with its last `/`. */
     toolchain: string,
-    /** The paths of the documents this message gave a new text, and of those it closed. */
-    changed: []string,
-    closed: []string
+    /** Every file read and parsed so far, so that one whose text is the same is not parsed again. */
+    kept: load.kept_trees
 }
 
 /** What handling one message gives: what to send, and the exit code if the server is to end. */
@@ -51,7 +50,7 @@ const outcome = record {
 
 /** A server that knows of no open file. */
 const new = (toolchain: string): t {
-    {documents = {}, is_stopping = false, toolchain, changed = {}, closed = {}}
+    {documents = {}, is_stopping = false, toolchain, kept = load.kept_trees.empty()}
 }
 
 /** What a hex digit counts for, or -1 for a byte that is not one. */
@@ -151,8 +150,6 @@ const text_of (self: t) = (path: string, read_disk: (string) -> ?string): ?strin
 
 /** Gives an open file a new text, or opens it. */
 const set_text (var self: t) = (path: string, text: string) {
-    self.changed.push(path)
-
     for (place in 0..self.documents.len()) {
         if (self.documents[place].path == path) {
             self.documents[place].text = text
@@ -173,7 +170,6 @@ const close (var self: t) = (path: string) {
     }
 
     self.documents = kept
-    self.closed.push(path)
 }
 
 /** A place in a file as the protocol writes it. */
@@ -250,7 +246,7 @@ const holds = (paths: [&]string, wanted: string): bool {
  * program, unless a program checked before it held it already. The changed file
  * goes last, since a file that imports it covers it.
  */
-const publish (self: t) = (
+const publish (var self: t) = (
     var sent: []string,
     changed: string,
     read_disk: (string) -> ?string
@@ -281,7 +277,7 @@ const publish (self: t) = (
     for (root in roots) {
         if (covered.has(root)) continue
 
-        for (found in answer.errors_of(root, read)) {
+        for (found in answer.errors_of(answer.checked(root, read, var self.kept))) {
             if (covered.has(found.path)) continue
 
             covered.add(found.path)
@@ -334,7 +330,7 @@ const place_asked (self: t) = (
 }
 
 /** The answer to a request about a place: a definition, or what a name is. */
-const answer_place (self: t) = (
+const answer_place (var self: t) = (
     method: string,
     parameters: json.value,
     read_disk: (string) -> ?string
@@ -357,8 +353,10 @@ const answer_place (self: t) = (
         read_disk(real)
     }
 
+    let every = answer.checked(asked.path, read, var self.kept)
+
     if (method == "textDocument/definition") {
-        let found = match (answer.definition(asked.path, read, asked.byte)) {
+        let found = match (answer.definition(every, asked.byte)) {
             some(held) => held,
             none => return json.value.null
         }
@@ -369,7 +367,7 @@ const answer_place (self: t) = (
         })
     }
 
-    let found = match (answer.describe(asked.path, read, asked.byte)) {
+    let found = match (answer.describe(every, asked.byte)) {
         some(held) => held,
         none => return json.value.null
     }
@@ -472,143 +470,6 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
     {sent, ending = none}
 }
 
-const system_identity: () -> i32 = raw.extern("getpid")
-const system_set_mode: (raw.ptr(u8), u16) -> i32 = raw.extern("chmod")
-
-/** Sends a signal to a program. It gives 0 when the program is there to be sent it. */
-const system_signal: (i32, i32) -> i32 = raw.extern("kill")
-
-/** The signal that does nothing, which is sent to find out whether a program is there. */
-const no_signal: i32 = 0
-
-/** What may be done with a folder that is the user's alone: anything, by its owner. */
-const private_mode: u16 = 448
-
-/** The exit codes a copy of the server ends with, to say what the server does next. */
-const goes_on: u8 = 0
-const ended_as_asked: u8 = 10
-const ended_unasked: u8 = 11
-const input_ended: u8 = 12
-
-/** How many messages in a row may fail before the server gives up. */
-const most_failures = 5
-
-/**
- * The folder that every server of the user keeps its files under, with its last `/`:
- * `tmp` in the folder `rukaup` keeps toolchains in, which is what `RUKA_HOME` names,
- * or else `.ruka` in the user's own folder. `none` when neither is known.
- */
-const shared_folder = (named: ?string, user: ?string): ?string {
-    if (some(home) = named) return some(home + "/tmp/")
-
-    some((user?) + "/.ruka/tmp/")
-}
-
-/**
- * Makes a folder that only the user can read or change, whether or not it was there.
- * Gives why it could not be made.
- */
-const make_private = (folder: string): void!string {
-    std.files.make_folder(folder[0..folder.len() - 1]) catch (why) {
-        return err("{folder} could not be made: {why}")
-    }
-
-    // C takes a path that ends with a zero byte.
-    if (system_set_mode(raw.bytes(folder + "\u{0}"), private_mode) != 0) {
-        return err("{folder} could not be made private")
-    }
-
-    ok(void)
-}
-
-/** The number a text is the digits of, or `none` when it is not only digits. */
-const program_number = (text: string): ?i32 {
-    var number = 0
-
-    // The numbers of programs are short, so a longer text is not one.
-    if (text.len() == 0 or text.len() > 9) return none
-
-    for (place in 0..text.len()) {
-        let digit: int = text[place]
-
-        if (digit < '0' or digit > '9') return none
-
-        number = number * 10 + digit - '0'
-    }
-
-    some($cast(number))
-}
-
-/**
- * Removes what servers that were ended left under the folder they share. Each kept
- * its files in a folder named by its process number, so one whose program is not
- * running is left over, and so is one with the number of this server, which has
- * kept nothing yet.
- */
-const remove_left_over = (shared: string, own: i32, is_running: (i32) -> bool) {
-    let entries = std.files.list(shared) catch (why) {
-        return
-    }
-
-    for (one in entries) {
-        if (not one.is_folder) continue
-
-        let number = program_number(one.name) or continue
-
-        if (number == own or not is_running(number)) remove_all(shared + one.name + "/")
-    }
-}
-
-/** Removes a file, or a folder that holds nothing. Nothing is done if that fails. */
-const remove = (path: string) {
-    let removed = std.files.remove(path)
-}
-
-/** Where the text of an open file is kept. Only a file with a full path is kept. */
-const kept_at = (folder: string, path: string): ?string {
-    if (path.len() == 0 or path[0] != '/') return none
-
-    some(folder + "open" + path)
-}
-
-/** Reads the open files kept under a folder, each by the path it has below `open`. */
-const read_kept = (var documents: []document, folder: string, below: string) {
-    let entries = std.files.list(folder + "open" + below) catch (why) {
-        return
-    }
-
-    for (one in entries) {
-        let path = below + "/" + one.name
-
-        if (one.is_folder) {
-            read_kept(var documents, folder, path)
-
-            continue
-        }
-
-        if (some(text) = read_file(folder + "open" + path)) {
-            documents.push({path, text})
-        }
-    }
-}
-
-/** Removes everything kept under a folder, and the folder. */
-const remove_all = (folder: string) {
-    let entries = std.files.list(folder) catch (why) {
-        return
-    }
-
-    for (one in entries) {
-        if (one.is_folder) {
-            remove_all(folder + one.name + "/")
-        } else {
-            remove(folder + one.name)
-        }
-    }
-
-    remove(folder)
-}
-
 /** The text of a file on disk, or `none` if it cannot be read. */
 const read_file = (path: string): ?string {
     match (std.files.read(path)) {
@@ -617,143 +478,28 @@ const read_file = (path: string): ?string {
     }
 }
 
-/** What the server knew when the last message had been handled. */
-const restore = (folder: string, toolchain: string): t {
-    var state = new(toolchain)
-
-    read_kept(var state.documents, folder, "")
-
-    if (some(marked) = read_file(folder + "stopping")) {
-        state.is_stopping = true
-    }
-
-    state
-}
-
-/** Keeps what a message changed, for the messages after it. */
-const keep = (folder: string, state: t) {
-    for (path in state.closed) {
-        if (some(place) = kept_at(folder, path)) remove(place)
-    }
-
-    for (one in state.documents) {
-        if (not holds(state.changed, one.path)) continue
-
-        let place = match (kept_at(folder, one.path)) {
-            some(found) => found,
-            none => continue
-        }
-
-        let made = std.files.make_folder(load.folder_of(place))
-        let written = std.files.write(place, one.text)
-    }
-
-    if (state.is_stopping) {
-        let made = std.files.make_folder(folder)
-        let written = std.files.write(folder + "stopping", "")
-    }
-}
-
-/**
- * Reads one message from standard input, handles it, and writes what it gives to
- * standard output. It is run in a copy of the server, and ends the copy with a
- * code that says whether the server goes on.
- */
-const serve_one = (folder: string, toolchain: string) {
-    let body = match (protocol.read(std.console.input)) {
-        some(found) => found,
-        none => {
-            std.process.exit(input_ended)
-
-            return
-        }
-    }
-
-    var state = restore(folder, toolchain)
-    let result = state.handle(body, read_file)
-
-    for (one in result.sent) {
-        std.console.out.print(protocol.framed(one))
-    }
-
-    keep(folder, state)
-
-    if (some(code) = result.ending) {
-        std.process.exit(if (code == 0) ended_as_asked else ended_unasked)
-    }
-}
-
 /**
  * Serves an editor over standard input and output until it says to end, or stops
- * sending, and keeps what must last between messages under `folder`. Gives the exit
- * code of the program: 0 when the editor asked the server to shut down before it
- * told it to exit, as the protocol has it, and 1 otherwise.
+ * sending. Gives the exit code of the program: 0 when the editor asked the server to
+ * shut down before it told it to exit, as the protocol has it, and 1 otherwise.
  */
-const serve = (folder: string): u8 {
+const run = (): u8 {
     let bin = load.folder_of(std.process.path())
     let toolchain = load.folder_of(bin[0..bin.len() - 1])
-    var failures = 0
+    var state = new(toolchain)
 
-    while (failures < most_failures) {
-        let ended = std.host.in_copy(() {
-            serve_one(folder, toolchain)
-        })
+    while (true) {
+        let body = protocol.read(std.console.input) or return 1
+        let result = state.handle(body, read_file)
 
-        let code = match (ended) {
-            ok(found) => found,
-            err(why) => -1
+        for (one in result.sent) {
+            std.console.out.print(protocol.framed(one))
         }
 
-        if (code == goes_on) {
-            failures = 0
-
-            continue
-        }
-
-        if (code == ended_as_asked or code == ended_unasked or code == input_ended) {
-            remove_all(folder)
-
-            return if (code == ended_as_asked) 0 else 1
-        }
-
-        // The copy was ended by a mistake in the server. The message it was given
-        // is lost, and the server goes on with the next.
-        failures = failures + 1
+        if (some(code) = result.ending) return if (code == 0) 0 else 1
     }
-
-    remove_all(folder)
 
     1
-}
-
-/** Serves an editor with a folder of this server's own, and gives the exit code. */
-const run = (): u8 {
-    let named = std.process.variable("RUKA_HOME")
-
-    let shared = match (shared_folder(named, std.process.variable("HOME"))) {
-        some(found) => found,
-        none => {
-            std.console.error.println(
-                "neither RUKA_HOME nor HOME is set, so there is nowhere to keep the open files"
-            )
-
-            return 1
-        }
-    }
-
-    make_private(shared) catch (why) {
-        std.console.error.println(why)
-
-        return 1
-    }
-
-    let own = system_identity()
-
-    remove_left_over(shared, own, (number: i32): bool {
-        system_signal(number, no_signal) == 0
-    })
-
-    serve("{shared}{own}/")
 }
 
 /** The files on disk in the tests: one that an open file imports. */
@@ -884,7 +630,11 @@ test "opening and changing a file sends its errors, and closing it takes them aw
             " not fit in a u8\\nhelp: a u8 holds 0 to 255\"\}]\}\}\n"
     )?
     std.check.equal(server.documents.len(), 1)?
-    std.check.equal(server.changed.len(), 2)?
+
+    // The changed file is parsed again, and kept as it is now.
+    let kept = server.kept.get("/work/main.ruka") or return err("the changed file is not kept")
+
+    std.check.equal(kept.source, "const one: u8 = 300\n")?
 
     std.check.equal(
         server.sent_for(
@@ -894,7 +644,6 @@ test "opening and changing a file sends its errors, and closing it takes them aw
             "arams\":\{\"uri\":\"file:///work/main.ruka\",\"diagnostics\":[]\}\}\n"
     )?
     std.check.equal(server.documents.len(), 0)?
-    std.check.equal(server.closed.len(), 1)?
 }
 
 test "a name is found where it is declared, and described, through an open file" {
@@ -943,39 +692,4 @@ test "a diagnostic says an error's help and its trail after its message" {
             "help: compare them with ==\n" +
             "note: this happened in double(bool), made for the call at main.ruka:6:13"
     )?
-}
-
-test "the servers of a user share a folder where toolchains are kept" {
-    std.check.equal(shared_folder(some("/kept"), some("/home/one")), some("/kept/tmp/"))?
-    std.check.equal(shared_folder(none, some("/home/one")), some("/home/one/.ruka/tmp/"))?
-    std.check.equal(shared_folder(none, none), none)?
-}
-
-test "the folder of a server that has ended is removed, and no other" {
-    let shared = "/tmp/ruka-server-test/"
-
-    make_private(shared)?
-
-    for (name in {"12", "34", "56", "notes"}) {
-        let place = shared + name + "/open/work"
-        let made = std.files.make_folder(place)
-        let written = std.files.write(place + "/main.ruka", "")
-    }
-
-    let own: i32 = 34
-
-    remove_left_over(shared, own, (number: i32): bool {
-        number == 56 or number == own
-    })
-
-    var left = ""
-
-    for (one in std.files.list(shared)!) {
-        left = left + one.name + " "
-    }
-
-    remove_all(shared)
-
-    std.check.equal(left, "56 notes ")?
-    std.check.equal(std.files.list(shared), err(std.files.error.not_found))?
 }

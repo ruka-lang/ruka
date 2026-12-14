@@ -222,6 +222,30 @@ const runtime_root = "runtime:root.ruka"
  * name `read` gives it the first time.
  */
 const program = (entry: string, also: [&]string, read: (string) -> ?found_source): []source_file {
+    var kept = kept_trees.empty()
+
+    program_keeping(entry, also, read, var kept)
+}
+
+/** A file as it was read and parsed, kept so that it is parsed again only when its text changes. */
+const kept_tree = record {
+    source: string,
+    tree: tree.t
+}
+
+/** The files read and parsed so far, by where each really is. */
+const kept_trees = std.map(string, kept_tree)
+
+/**
+ * The files of a program, as `program` gives them, where a file whose text is what
+ * `kept` holds for it is not parsed again. `kept` is given each file read.
+ */
+const program_keeping = (
+    entry: string,
+    also: [&]string,
+    read: (string) -> ?found_source,
+    var kept: kept_trees
+): []source_file {
     var files: []source_file = {}
     var paths: []string = {entry}
 
@@ -251,7 +275,13 @@ const program = (entry: string, also: [&]string, read: (string) -> ?found_source
             continue
         }
 
-        let parsed = parse.file(found.source)
+        let parsed = match (kept.get(found.place)) {
+            some(earlier) => if (earlier.source == found.source) earlier.tree else parse.file(found.source),
+            none => parse.file(found.source)
+        }
+
+        kept.set(found.place, {source = found.source, tree = parsed})
+
         var names: []string = {path}
 
         if (found.name != path) {
@@ -351,6 +381,37 @@ test "a program is every file its imports reach, each once" {
     let reordered: []string = {"src/main.ruka", "std:root.ruka", "src/lib/a.ruka"}
 
     std.check.equal(with_more, reordered)?
+}
+
+test "a kept file is parsed again only when its text has changed" {
+    var main_source = "const a = $import(\"a.ruka\")\nconst b = 1"
+
+    let reads = (texts: [&]string): (string) -> ?found_source {
+        let main_text = texts[0]
+
+        (path: string): ?found_source {
+            if (path == "main.ruka") return some({source = main_text, place = path, name = path})
+            if (path == "a.ruka") return some({source = "const two = 2", place = path, name = path})
+
+            none
+        }
+    }
+
+    var kept = kept_trees.empty()
+    let first = program_keeping("main.ruka", {}, reads({main_source}), var kept)
+
+    std.check.equal(kept.len(), 2)?
+    std.check.equal(first[0].tree.source, main_source)?
+
+    // The changed file is read anew, and the other is the tree kept for it.
+    main_source = "const a = $import(\"a.ruka\")\nconst b = 3"
+
+    let second = program_keeping("main.ruka", {}, reads({main_source}), var kept)
+
+    std.check.equal(second[0].tree.source, main_source)?
+    std.check.equal(second[0].tree.print(), "(const a (call $import \"a.ruka\"))\n(const b 3)")?
+    std.check.equal(second[1].tree.print(), first[1].tree.print())?
+    std.check.equal(kept.len(), 2)?
 }
 
 test "a file reached by two names is one file, known by the first name it was read by" {

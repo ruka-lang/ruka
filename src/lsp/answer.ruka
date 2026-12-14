@@ -46,22 +46,28 @@ const reference = record {
 }
 
 /**
- * The errors of every file of the program that starts at `entry`: those of reading
- * each file, then those of checking it. A file with none is given too, so that an
- * editor can take away the errors it showed before.
+ * The program that starts at `entry`, checked, its files read by `read`. A file
+ * whose text is what `kept` holds for it is not parsed again.
  */
-const errors_of = (entry: string, read: (string) -> ?string): []file_errors {
-    let files = load.program(entry, {load.runtime_root}, load.read_by_name(read))
-    let every = check.program(files)
+const checked = (entry: string, read: (string) -> ?string, var kept: load.kept_trees): []check.t {
+    check.program(load.program_keeping(entry, {load.runtime_root}, load.read_by_name(read), var kept))
+}
+
+/**
+ * The errors of every file of a checked program: those of reading each file, then
+ * those of checking it. A file with none is given too, so that an editor can take
+ * away the errors it showed before.
+ */
+const errors_of = (every: [&]check.t): []file_errors {
     var found: []file_errors = {}
 
-    for (place in 0..files.len()) {
+    for (one in every) {
         var errors: []error.t = {}
 
-        for (one in files[place].tree.errors) errors.push(one)
-        for (one in every[place].unit.errors) errors.push(one)
+        for (made in one.unit.tree.errors) errors.push(made)
+        for (made in one.unit.errors) errors.push(made)
 
-        found.push({path = files[place].path, source = files[place].tree.source, errors})
+        found.push({path = one.path, source = one.unit.tree.source, errors})
     }
 
     found
@@ -101,10 +107,8 @@ const name_at = (checked: check.t, byte: int): ?reference {
     best
 }
 
-/** Where the name at a byte of the file at `entry` is declared, if it is a name. */
-const definition = (entry: string, read: (string) -> ?string, byte: int): ?location {
-    let every = check.program(load.program(entry, {load.runtime_root}, load.read_by_name(read)))
-
+/** Where the name at a byte of a checked program's first file is declared, if it is a name. */
+const definition = (every: [&]check.t, byte: int): ?location {
     if (every.len() == 0) return none
 
     let found = name_at(every[0], byte)?
@@ -396,10 +400,8 @@ const from_prelude = (name: strand): ?description {
     some({signature = found.signature, documentation = found.documentation})
 }
 
-/** What the name at a byte of the file at `entry` is, if it is a name. */
-const describe = (entry: string, read: (string) -> ?string, byte: int): ?description {
-    let every = check.program(load.program(entry, {load.runtime_root}, load.read_by_name(read)))
-
+/** What the name at a byte of a checked program's first file is, if it is a name. */
+const describe = (every: [&]check.t, byte: int): ?description {
     if (every.len() == 0) return none
 
     if (some(found) = name_at(every[0], byte)) return described_declaration(every, found)
@@ -466,6 +468,13 @@ const main =
     |"
 
 /** Reads the two files of the tests, and nothing else. */
+/** The program that starts at `entry`, checked, with nothing kept from before. */
+private checked_by = (entry: string, read: (string) -> ?string): []check.t {
+    var kept = load.kept_trees.empty()
+
+    checked(entry, read, var kept)
+}
+
 const read = (path: string): ?string {
     if (path == "main.ruka") return some(main)
     if (path == "shapes.ruka") return some(shapes)
@@ -483,7 +492,7 @@ const find = (text: string, wanted: string): int {
 }
 
 test "the errors of every file of a program are given, with the files that have none" {
-    let found = errors_of("main.ruka", read)
+    let found = errors_of(checked_by("main.ruka", read))
 
     std.check.equal(found.len(), 2)?
     std.check.equal(found[0].path, "main.ruka")?
@@ -500,16 +509,16 @@ test "a file that does not parse gives the errors of reading it" {
         none
     }
 
-    let found = errors_of("main.ruka", broken)
+    let found = errors_of(checked_by("main.ruka", broken))
 
     std.check.equal(found.len(), 1)?
     std.check.equal(found[0].errors.len() > 0, true)?
 }
 
 test "a name leads to where it is declared, in its own file or another" {
-    let nearby = definition("main.ruka", read, find(main, "(start)") + 1)!
-    let member = definition("main.ruka", read, find(main, "along") + 2)!
-    let imported = definition("main.ruka", read, find(main, "shapes.along"))!
+    let nearby = definition(checked_by("main.ruka", read), find(main, "(start)") + 1)!
+    let member = definition(checked_by("main.ruka", read), find(main, "along") + 2)!
+    let imported = definition(checked_by("main.ruka", read), find(main, "shapes.along"))!
 
     std.check.equal(nearby.path, "main.ruka")?
     std.check.equal(nearby.source[nearby.start..nearby.end], "start")?
@@ -522,12 +531,12 @@ test "a name leads to where it is declared, in its own file or another" {
 }
 
 test "what is not a name leads nowhere" {
-    let nowhere = match (definition("main.ruka", read, find(main, "1, y"))) {
+    let nowhere = match (definition(checked_by("main.ruka", read), find(main, "1, y"))) {
         some(found) => found.path,
         none => "none"
     }
 
-    let unknown = match (definition("main.ruka", read, find(main, "missing") + 1)) {
+    let unknown = match (definition(checked_by("main.ruka", read), find(main, "missing") + 1)) {
         some(found) => found.path,
         none => "none"
     }
@@ -537,10 +546,10 @@ test "what is not a name leads nowhere" {
 }
 
 test "a name is described by its type and the comment above its declaration" {
-    let along = describe("main.ruka", read, find(main, "along") + 1)!
-    let point = describe("main.ruka", read, find(main, "point") + 1)!
-    let start = describe("main.ruka", read, find(main, "start") + 1)!
-    let first = describe("main.ruka", read, find(main, "first"))!
+    let along = describe(checked_by("main.ruka", read), find(main, "along") + 1)!
+    let point = describe(checked_by("main.ruka", read), find(main, "point") + 1)!
+    let start = describe(checked_by("main.ruka", read), find(main, "start") + 1)!
+    let first = describe(checked_by("main.ruka", read), find(main, "first"))!
 
     std.check.equal(along.signature, "along: (point) -> int")?
     std.check.equal(along.documentation, "How far along a point is.")?
@@ -634,7 +643,7 @@ private shown_at = (wanted: string, into: int): string {
         none
     }
 
-    match (describe("figures.ruka", reading, find(figures, wanted) + into)) {
+    match (describe(checked_by("figures.ruka", reading), find(figures, wanted) + into)) {
         some(found) => found.signature,
         none => "nothing"
     }
@@ -676,7 +685,7 @@ test "a receiver is described where it is declared and where it is used" {
 }
 
 test "a method of a type in another file is described where it is called" {
-    let doubled = describe("main.ruka", read, find(main, "doubled") + 1)!
+    let doubled = describe(checked_by("main.ruka", read), find(main, "doubled") + 1)!
 
     std.check.equal(doubled.signature, "doubled: () -> point")?
     std.check.equal(doubled.documentation, "A point as far again from where it starts.")?
@@ -689,9 +698,9 @@ test "the prelude's functions and types are described" {
         none
     }
 
-    let printing = describe("figures.ruka", reading, find(figures, "$println") + 1)!
-    let casting = describe("figures.ruka", reading, find(figures, "$cast") + 1)!
-    let whole = describe("figures.ruka", reading, find(figures, "int, 1.5"))!
+    let printing = describe(checked_by("figures.ruka", reading), find(figures, "$println") + 1)!
+    let casting = describe(checked_by("figures.ruka", reading), find(figures, "$cast") + 1)!
+    let whole = describe(checked_by("figures.ruka", reading), find(figures, "int, 1.5"))!
 
     std.check.equal(printing.signature, "$println(value)")?
     std.check.equal(printing.documentation, "Writes a value to standard output, and ends the line.")?
@@ -708,7 +717,7 @@ private described_at = (wanted: string, into: int): string {
         none
     }
 
-    match (describe("figures.ruka", reading, find(figures, wanted) + into)) {
+    match (describe(checked_by("figures.ruka", reading), find(figures, wanted) + into)) {
         some(found) => found.signature + "\n--\n" + found.documentation,
         none => "nothing"
     }

@@ -87,7 +87,6 @@ toolchains/
     0.1.0/          a toolchain: bin/ruka, std/ and runtime/
 current             a link to the toolchain in use
 default             the version in use, as text
-tmp/                what running language servers keep, which is theirs and not rukaup's
 ```
 
 - **One version is in use for the user.** `current` is a link to its toolchain, and `current/bin` is on the `PATH`, so `ruka` is that toolchain's and finds the `std` beside it as any `ruka` does. The link is written from the folder it is in, so the folder may be moved. A version for one package is not chosen yet: that waits for packages.
@@ -182,8 +181,7 @@ Formatting is not a feature, since the tool has no formatter.
 **The basic server, for the first release, has the first two rows:** errors, go to definition and hover. References, rename and completion come after it.
 
 - **What it serves.** Until packages exist, the unit is an open file and everything it imports. Text the editor holds and has not saved takes the place of the file on disk.
-- **Every message is handled in a copy of the server** (`std.host.in_copy`). A compiled program frees nothing yet, and a check of the tool's own source takes 50 MB, so the server itself holds nothing that grows: its loop starts a copy, the copy reads one message, answers it and ends, and the system takes its memory back. A copy that a mistake in the server ends loses only its own message; after five in a row the server gives up.
-- **The text of the open files is kept on disk between messages,** in `~/.ruka/tmp`, or `tmp` in the folder `RUKA_HOME` names, which only the user can read. Each server has a folder there named by its process number, and a file is kept below its `open/` by its full path. The folder is removed when the server ends, and what a server that was ended left behind is removed by the next one that starts. With neither `RUKA_HOME` nor `HOME` set the server says so and does not start. When the collector exists the server can keep what it checked in memory, and redo only what an edit changes.
+- **The server is one program from the first message to the last,** and keeps what it knows in memory, which the collector frees as messages leave it behind: the text of the open files, and every file it has read and parsed, by where the file is. A file whose text is what was kept for it is not parsed again. Each message that needs the errors, a definition or a description checks its program once, from the files kept. A mistake in the server ends it, and the editor starts it again. Checking the tool's own source on each of 60 changes in a row, the server holds 191 MB at most, as it does after 20.
 - **The editor sends a file's whole text** each time it changes, and the server answers with the errors of every open file and of the files those import. Each open file is checked as the start of a program, unless a program checked before it held it; the changed file goes last, since a file that imports it covers it.
 - **A name leads to its declaration** by the checker's table of references: the smallest stretch of the file that holds the cursor and refers to a declaration. A field of a record has no declaration of its own, so it leads nowhere yet.
 - **Hover shows the name with its type,** as source, and the doc comment above a declaration at the top of a file. A type is shown as it is declared, at most ten lines of it: the first seven, a line of `...`, and the last two. A field or a tag shows its name and type where it is declared, read or matched, `self` shows its type, a method of a string, an array or an integer shows its type at the call with what it does, and a function or a type of the prelude shows what the reference says of it, from a table the server keeps in `src/lsp/prelude.ruka`, which a test holds to the reference's tables.
@@ -359,6 +357,7 @@ The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordina
 | `host.allocate(size)` | a block of `size` bytes of the heap, which holds no pointers and which the collector frees once nothing holds it. A text given to C, the room a file or a line is read into, and `std.json`'s room for a number or a string are taken from it, not from `malloc`. |
 | `host.collect()` | frees every block the program can no longer reach, through the runtime's collector. `std.memory.collect` is over it. |
 | `host.in_use()` | how many bytes the program's blocks take, their headers and what their size classes round them up to counted. `std.memory.in_use` is over it. |
+| `host.clock_now()` | the reading of the clock that only goes forward, in nanoseconds, from `clock_gettime` with the monotonic clock, which macOS numbers 6 and Linux 1. `std.time.now` is over it. |
 
 The reason for a failure is the string `not_found`, `permission_denied` or `is_directory`, or else what the system said; `std.files` turns it into its `error` variant.
 

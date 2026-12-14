@@ -1,0 +1,76 @@
+/*!
+ * Time as a program measures it: a clock that only goes forward, whose readings
+ * are instants, and the durations between them. The clock says nothing of the date
+ * or the time of day, and a change to the system's clock does not move it.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-14
+ */
+
+const host = $import("host.ruka")
+const check = $import("check.ruka")
+
+/** A reading of the clock. Only the span between two readings means anything. */
+const instant = record {
+    /** The clock's reading, in nanoseconds from a point the system chose. */
+    private reading: int
+}
+
+/** A length of time, in whole nanoseconds. */
+const duration = record {
+    private length: int
+}
+
+/** The clock's reading now. */
+const now = (): instant {
+    instant {reading = host.clock_now()}
+}
+
+/** How long it is from `earlier` to this instant. */
+const since (self: instant) = (earlier: instant): duration {
+    duration {length = self.reading - earlier.reading}
+}
+
+/** How long it is from this instant to now. */
+const elapsed (self: instant) = (): duration {
+    now().since(self)
+}
+
+/** The duration in nanoseconds. */
+const nanoseconds (self: duration) = (): int {
+    self.length
+}
+
+/** The duration in whole microseconds, any part of one left out. */
+const microseconds (self: duration) = (): int {
+    self.length / 1000
+}
+
+/** The duration in whole milliseconds, any part of one left out. */
+const milliseconds (self: duration) = (): int {
+    self.length / 1000000
+}
+
+/** The duration in whole seconds, any part of one left out. */
+const seconds (self: duration) = (): int {
+    self.length / 1000000000
+}
+
+test "the clock only goes forward" {
+    let first = now()
+    let second = now()
+
+    check.equal(second.since(first).nanoseconds() >= 0, true)?
+    check.equal(first.elapsed().nanoseconds() >= 0, true)?
+}
+
+test "a duration is read in whole units, any part of one left out" {
+    let start = instant {reading = 1000}
+    let later = instant {reading = 2500003000}
+    let taken = later.since(start)
+
+    check.equal(taken.nanoseconds(), 2500002000)?
+    check.equal(taken.microseconds(), 2500002)?
+    check.equal(taken.milliseconds(), 2500)?
+    check.equal(taken.seconds(), 2)?
+}
