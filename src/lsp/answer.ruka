@@ -46,11 +46,41 @@ const reference = record {
 }
 
 /**
- * The program that starts at `entry`, checked, its files read by `read`. A file
- * whose text is what `kept` holds for it is not parsed again.
+ * What is kept from one check to the next: every file read and parsed, and each
+ * program checked, by the file it starts at, held where it is so that it is not
+ * copied.
  */
-const checked = (entry: string, read: (string) -> ?string, var kept: load.kept_trees): []check.t {
-    check.program(load.program_keeping(entry, {load.runtime_root}, load.read_by_name(read), var kept))
+const kept = record {
+    trees: load.kept_trees,
+    programs: std.map(string, &check.checker)
+}
+
+/** Nothing kept yet. */
+const nothing_kept = (): kept {
+    {trees = load.kept_trees.empty(), programs = std.map(string, &check.checker).empty()}
+}
+
+/**
+ * The program that starts at `entry`, checked, its files read by `read`. A file
+ * whose text is what `held` holds for it is not parsed again. A program checked
+ * before with the same files is checked again only where a file changed, unless
+ * checking it again has left so much behind that it is better checked whole.
+ */
+const checked = (entry: string, read: (string) -> ?string, var held: kept): []check.t {
+    let files = load.program_keeping(entry, {load.runtime_root}, load.read_by_name(read), var held.trees)
+
+    if (files.len() == 0) return {}
+
+    if (some(found) = held.programs.get(entry)) {
+        var state = found
+
+        if (not state.is_worn() and state.has_files(files)) return state.check_files(files)
+    }
+
+    let made = $ref(check.kept_program(files))
+
+    held.programs.set(entry, made)
+    made.results()
 }
 
 /**
@@ -470,9 +500,9 @@ const main =
 /** Reads the two files of the tests, and nothing else. */
 /** The program that starts at `entry`, checked, with nothing kept from before. */
 private checked_by = (entry: string, read: (string) -> ?string): []check.t {
-    var kept = load.kept_trees.empty()
+    var held = nothing_kept()
 
-    checked(entry, read, var kept)
+    checked(entry, read, var held)
 }
 
 const read = (path: string): ?string {
@@ -500,6 +530,39 @@ test "the errors of every file of a program are given, with the files that have 
     std.check.equal(found[0].errors[0].message, "nothing here is named missing")?
     std.check.equal(found[1].path, "shapes.ruka")?
     std.check.equal(found[1].errors.len(), 0)?
+}
+
+/** What reads the two files the tests are about, with `main_text` for the first. */
+private reader = (main_text: string): (string) -> ?string {
+    (path: string): ?string {
+        if (path == "main.ruka") return some(main_text)
+        if (path == "shapes.ruka") return some(shapes)
+
+        none
+    }
+}
+
+test "a program kept from one check to the next is checked again only where a file changed" {
+    var held = nothing_kept()
+
+    let first = errors_of(checked("main.ruka", reader(main), var held))
+
+    std.check.equal(first[0].errors[0].message, "nothing here is named missing")?
+    std.check.equal(held.programs.len(), 1)?
+
+    // The edit changes one declaration, whose type is what it was.
+    let fixed = main[0..find(main, "missing")] + "1" + main[find(main, "missing") + 7..main.len()]
+    let second = errors_of(checked("main.ruka", reader(fixed), var held))
+    let program = held.programs.get("main.ruka") or return err("the program is not kept")
+
+    std.check.equal(second[0].errors.len(), 0)?
+    std.check.equal(program.checked_again, 1)?
+
+    // Without its import, the program has other files, and is checked whole again.
+    let alone = errors_of(checked("main.ruka", reader("const one = 1\n"), var held))
+
+    std.check.equal(alone.len(), 1)?
+    std.check.equal(alone[0].errors.len(), 0)?
 }
 
 test "a file that does not parse gives the errors of reading it" {

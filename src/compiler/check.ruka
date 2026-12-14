@@ -460,12 +460,17 @@ const checker = record {
     noted_uses: std.set(use) = std.set(use).empty(),
     uses: []use = {},
     /**
-     * The declarations, the type variables and the tables of each file's nodes as they
-     * were once the files were declared, which a declaration checked again starts from.
+     * Each declaration at the top of a file as it was declared, by its number, and the
+     * tables of each file's nodes as they were once the files were declared, which a
+     * declaration checked again starts from.
      */
-    declared: []declaration = {},
-    declared_bindings: []binding = {},
+    declared: []?declaration = {},
     declared_tables: []node_tables = {},
+    /**
+     * The copies of code made in each file, for instances and for the items of a
+     * `const for`, in the order they were made, which an edit of the file makes again.
+     */
+    copies: []copy_made = {},
     /** How many errors each file had before Moves and Escape added theirs. */
     checked_errors: []int = {},
     /**
@@ -487,6 +492,16 @@ const checker = record {
     whole_variables: int = 0,
     /** How many declarations, instances and tests the last `check_again` checked again. */
     checked_again: int = 0
+}
+
+/** A copy of a node of a file, made after every node the file had: its nodes are `first` to `root`. */
+const copy_made = record {
+    file: file_id,
+    source: node_id,
+    first: node_id,
+    root: node_id,
+    /** The instance it was made for, or the owner that made it for a `const for`. */
+    owner: ?node_place
 }
 
 /** That `user` used what was found for `used`, so that it is checked again when `used` is. */
@@ -642,7 +657,16 @@ const check_again (var self: checker) = (changed: [&]declaration_id): []t {
 
     self.drop_finished()
     self.checked_again = 0
+    self.run_rounds(batch)
+    self.finish()
+}
 
+/**
+ * Checks again the owners of a set, and in rounds after it what used an owner whose
+ * outcome changed, until nothing more changes.
+ */
+const run_rounds (var self: checker) = (first: std.set(node_place)) {
+    var batch = first
     var rounds = 0
 
     while (batch.len() > 0) {
@@ -660,23 +684,71 @@ const check_again (var self: checker) = (changed: [&]declaration_id): []t {
         self.take_back(batch)
         self.check_batch(batch)
 
-        // What used an owner whose outcome changed is checked again in the next round.
-        var next = std.set(node_place).empty()
+        batch = self.users_of_changed(batch, before)
+    }
+}
 
-        for (owner in batch.items()) {
-            let earlier = before.get(owner) or ""
+/**
+ * What used an owner of a set that was checked again whose outcome is not what it
+ * was before, which is checked again in the next round.
+ */
+const users_of_changed (var self: checker) = (
+    batch: std.set(node_place),
+    before: std.map(node_place, string)
+): std.set(node_place) {
+    var next = std.set(node_place).empty()
 
+    for (owner in batch.items()) {
+        if (some(earlier) = before.get(owner)) {
             if (self.found_for(owner) == earlier) continue
-
-            for (one in self.uses) {
-                if (one.used == owner and not batch.has(one.user)) next.add(one.user)
-            }
         }
 
-        batch = next
+        for (one in self.uses) {
+            if (one.used == owner and not batch.has(one.user)) next.add(one.user)
+        }
     }
 
-    self.finish()
+    next
+}
+
+/** Whether a kept program has these files, in this order, by their paths. */
+const has_files (self: checker) = (files: [&]load.source_file): bool {
+    if (files.len() != self.units.len()) return false
+
+    for (place in 0..files.len()) {
+        if (files[place].path != self.units[place].path) return false
+    }
+
+    true
+}
+
+/**
+ * Checks again the files of a kept program whose text is not what was checked, as
+ * `check_edited` does, and gives what checking the program found. The files are
+ * those the program has, as `has_files` says.
+ */
+const check_files (var self: checker) = (files: [&]load.source_file): []t {
+    // A file may be reached by a name it was not reached by before.
+    for (place in 0..files.len()) {
+        for (name in files[place].names) {
+            if (not self.unit_paths.has(name)) self.unit_paths.set(name, $cast(place))
+        }
+    }
+
+    var found = self.results()
+
+    for (place in 0..files.len()) {
+        if (files[place].tree.source != self.units[place].tree.source) {
+            found = self.check_edited($cast(place), files[place].tree)
+        }
+    }
+
+    found
+}
+
+/** What checking the program found, as `finish` gave it. */
+const results (self: checker) = (): []t {
+    self.checked_so_far()
 }
 
 /** How many rounds `check_again` takes before it checks again all that used what it holds. */
@@ -891,12 +963,836 @@ const drop_finished (var self: checker) = () {
 }
 
 /**
+ * Checks again what an edit of a file changed, `parsed` being the file's tree as it
+ * is now, and finishes the program again. The file keeps the same imports, or the
+ * program is to be checked whole again.
+ *
+ * An item at the top of the file whose text is what it was keeps what was found for
+ * it, moved to the nodes and bytes it is at now. One whose text changed is checked
+ * again, as the same declaration when it has the name, and the receiver, of one
+ * that is gone. One that is gone is removed, and what used it is checked again; one
+ * that is new is checked. When the names the file declares are not what they were,
+ * everything with an error is checked again too, since a name it could not find
+ * may be there now. Instances and the copies of `const for` that were made in the
+ * file are made again, since the file's new tree has none.
+ */
+const check_edited (var self: checker) = (file: file_id, parsed: tree.t): []t {
+    self.drop_finished()
+    self.checked_again = 0
+
+    let old_tree = self.units[file].tree
+    let old_items = self.units[file].items
+    let new_items = top_items(parsed)
+    let pairs = paired_items(old_tree, old_items, parsed, new_items)
+
+    // What is checked again first, as the owners it was known by in the old tree.
+    var batch = std.set(node_place).empty()
+    var gone_items: []node_id = {}
+
+    for (place in 0..old_items.len()) {
+        let item = old_items[place]
+
+        match (pairs.old_to_new[place]) {
+            some(other) => if (not pairs.is_same[place]) batch.add({file, node = item}),
+            none => {
+                batch.add({file, node = item})
+                gone_items.push(item)
+            }
+        }
+    }
+
+    // A copy made in the file is made again only from a source that is the same.
+    let plan = self.plan_copies(file, old_tree, old_items, parsed, new_items, pairs)
+
+    for (index in 0..self.copies.len()) {
+        if (self.copies[index].file != file or plan.can_make[index]) continue
+
+        if (some(owner) = self.copies[index].owner) batch.add(owner)
+    }
+
+    // What used what is gone is checked again with it.
+    for (one in self.uses) {
+        for (item in gone_items) {
+            if (one.used == node_place {file, node = item}) batch.add(one.user)
+        }
+    }
+
+    if (not same_names(old_tree, old_items, parsed, new_items)) {
+        for (place in 0..self.units.len()) {
+            for (owner in self.error_owners[place]) {
+                if (some(found) = owner) batch.add(found)
+            }
+        }
+    }
+
+    self.close_batch(var batch, false)
+
+    var before = std.map(node_place, string).empty()
+
+    for (owner in batch.items()) before.set(owner, self.found_for(owner))
+
+    self.checked_again = batch.len()
+    self.take_back(batch)
+
+    // The declarations of items that are gone are removed with what checking them made.
+    var gone_declarations = std.set(declaration_id).empty()
+
+    for (id in 0..self.program.declarations.len()) {
+        let declared = self.program.declarations[id]
+
+        if (declared.file != file or self.declared_at($cast(id)) == none) continue
+
+        for (item in gone_items) {
+            if (declared.node == item) gone_declarations.add($cast(id))
+        }
+    }
+
+    for (id in gone_declarations.items()) self.remove_declaration(id)
+
+    let moved = self.move_file(file, parsed, pairs, plan, batch)
+
+    // The owners are known by where they are in the new tree from here on.
+    var first = std.set(node_place).empty()
+    var moved_before = std.map(node_place, string).empty()
+
+    for (owner in batch.items()) {
+        if (some(found) = moved.key_of(owner)) first.add(found)
+    }
+
+    for (owner in before.keys()) {
+        if (some(found) = moved.key_of(owner)) moved_before.set(found, before.get(owner) or "")
+    }
+
+    for (item in moved.added) {
+        first.add({file, node = item})
+        self.checked_again = self.checked_again + 1
+    }
+
+    self.check_batch(first)
+    self.run_rounds(self.users_of_changed(first, moved_before))
+    self.finish()
+}
+
+/** The items at the top of a file: its declarations and tests, in the order written. */
+private top_items = (parsed: tree.t): []node_id {
+    var items: []node_id = {}
+
+    match (parsed.nodes[parsed.root]) {
+        file(found) => {
+            for (item in parsed.children(found)) items.push(item)
+        },
+        else => {}
+    }
+
+    items
+}
+
+/** The first node of an item: the one after the item before it. */
+private first_of = (items: [&]node_id, place: int): node_id {
+    if (place == 0) 0 else items[place - 1] + 1
+}
+
+/**
+ * The text an item is written with, with the comments and blank lines before it, up
+ * to the item before it: what is the same when the item is the same.
+ */
+private item_text = (parsed: tree.t, items: [&]node_id, place: int): strand {
+    let start: int = if (place == 0) 0 else parsed.spans[items[place - 1]].end
+    let end: int = parsed.spans[items[place]].end
+
+    parsed.source[start..end].trim()
+}
+
+/**
+ * What an item is known by when its text changed: the name it declares, after the
+ * receiver it is declared on if it has one, or the description of a test. An item
+ * that declares names by a pattern is known by nothing, and is a new item when it
+ * changes.
+ */
+private item_name = (parsed: tree.t, item: node_id): string {
+    match (parsed.nodes[item]) {
+        declaration(parts) => match (parsed.nodes[parts.pattern]) {
+            bind_pattern(found) => {
+                let name = parsed.source[parsed.spans[parts.pattern].start..parsed.spans[parts.pattern].end]
+
+                match (parts.receiver) {
+                    some(receiver) => {
+                        let written = parsed.source[parsed.spans[receiver].start..parsed.spans[receiver].end]
+
+                        "{written} {name}"
+                    },
+                    none => name.to_string()
+                }
+            },
+            else => ""
+        },
+        test_block(parts) => {
+            let written = parsed.source[parsed.spans[parts.description].start..parsed.spans[parts.description].end]
+
+            "test {written}"
+        },
+        else => ""
+    }
+}
+
+/**
+ * Which item of a file's new tree each item of its old tree is, if any: the same
+ * text at the start and at the end of the file, then, between, the same name.
+ */
+private item_pairs = record {
+    /** For each old item, by its place, the place of the new item it is. */
+    old_to_new: []?int,
+    /** For each old item, whether its text is what it was. */
+    is_same: []bool
+}
+
+private paired_items = (
+    old_tree: tree.t,
+    old_items: [&]node_id,
+    new_tree: tree.t,
+    new_items: [&]node_id
+): item_pairs {
+    var old_to_new: []?int = {}
+    var is_same: []bool = {}
+    var taken: []bool = {}
+
+    for (old_items) {
+        old_to_new.push(none)
+        is_same.push(false)
+    }
+
+    for (new_items) taken.push(false)
+
+    // The same text, from the start, and then from the end, with as many nodes.
+    var front = 0
+
+    while (front < old_items.len() and front < new_items.len()) {
+        if (not same_item(old_tree, old_items, front, new_tree, new_items, front)) break
+
+        old_to_new[front] = some(front)
+        is_same[front] = true
+        taken[front] = true
+        front = front + 1
+    }
+
+    var back = 0
+
+    while (back < old_items.len() - front and back < new_items.len() - front) {
+        let old_place = old_items.len() - 1 - back
+        let new_place = new_items.len() - 1 - back
+
+        if (not same_item(old_tree, old_items, old_place, new_tree, new_items, new_place)) break
+
+        old_to_new[old_place] = some(new_place)
+        is_same[old_place] = true
+        taken[new_place] = true
+        back = back + 1
+    }
+
+    // Between, an item that changed is the one with its name, if only one has it.
+    for (old_place in front..old_items.len() - back) {
+        let name = item_name(old_tree, old_items[old_place])
+
+        if (name == "") continue
+
+        var found: ?int = none
+        var count = 0
+
+        for (new_place in front..new_items.len() - back) {
+            if (taken[new_place] or item_name(new_tree, new_items[new_place]) != name) continue
+
+            found = some(new_place)
+            count = count + 1
+        }
+
+        var old_count = 0
+
+        for (other in front..old_items.len() - back) {
+            if (item_name(old_tree, old_items[other]) == name) {
+                old_count = old_count + 1
+            }
+        }
+
+        if (count != 1 or old_count != 1) continue
+
+        if (some(new_place) = found) {
+            old_to_new[old_place] = some(new_place)
+            taken[new_place] = true
+        }
+    }
+
+    {old_to_new, is_same}
+}
+
+/** Whether an old item and a new one are written the same, with as many nodes. */
+private same_item = (
+    old_tree: tree.t,
+    old_items: [&]node_id,
+    old_place: int,
+    new_tree: tree.t,
+    new_items: [&]node_id,
+    new_place: int
+): bool {
+    let old_count = old_items[old_place] - first_of(old_items, old_place)
+    let new_count = new_items[new_place] - first_of(new_items, new_place)
+
+    old_count == new_count and item_text(old_tree, old_items, old_place) == item_text(new_tree, new_items, new_place)
+}
+
+/** Whether a file's old tree and its new one declare the same names, in any order. */
+private same_names = (
+    old_tree: tree.t,
+    old_items: [&]node_id,
+    new_tree: tree.t,
+    new_items: [&]node_id
+): bool {
+    var old_names: []string = {}
+    var new_names: []string = {}
+
+    for (item in old_items) old_names.push(declared_names(old_tree, item))
+    for (item in new_items) new_names.push(declared_names(new_tree, item))
+
+    let old_sorted = sorted_text(old_names)
+    let new_sorted = sorted_text(new_names)
+
+    if (old_sorted.len() != new_sorted.len()) return false
+
+    for (place in 0..old_sorted.len()) {
+        if (old_sorted[place] != new_sorted[place]) return false
+    }
+
+    true
+}
+
+/** The names an item declares, as text: its name, or the pattern it takes them out with. */
+private declared_names = (parsed: tree.t, item: node_id): string {
+    match (parsed.nodes[item]) {
+        declaration(parts) => {
+            let pattern = parsed.source[parsed.spans[parts.pattern].start..parsed.spans[parts.pattern].end]
+
+            match (parts.receiver) {
+                some(receiver) => "{parsed.source[parsed.spans[receiver].start..parsed.spans[receiver].end]} {pattern}",
+                none => pattern.to_string()
+            }
+        },
+        else => ""
+    }
+}
+
+/**
+ * Where what was found for the nodes of a file's old tree is in its new one: the
+ * node each old node is now, for those of items that are the same, and for the node
+ * of an item that changed but is the same declaration; and the new items.
+ */
+private moved_nodes = record {
+    file: file_id,
+    node_map: []?node_id,
+    added: []node_id
+}
+
+/** What an owner is known by in the new tree, or `none` when it is gone. */
+const key_of (self: moved_nodes) = (owner: node_place): ?node_place {
+    if (owner.file != self.file) return some(owner)
+    if (owner.node >= self.node_map.len()) return none
+
+    let node = self.node_map[owner.node] or return none
+
+    some({file = self.file, node})
+}
+
+/** The node an old node is now, if it is one. */
+const node_of (self: moved_nodes) = (old: node_id): ?node_id {
+    if (old >= self.node_map.len()) return none
+
+    self.node_map[old]
+}
+
+/**
+ * Gives a file its new tree, moving what was found for what is the same to where it
+ * is now, and declares the file's items again: an item that is the same declaration
+ * keeps the declarations it had, and a new one is declared as new.
+ */
+const move_file (var self: checker) = (
+    file: file_id,
+    new_tree: tree.t,
+    pairs: item_pairs,
+    plan: copy_plan,
+    gone: std.set(node_place)
+): moved_nodes {
+    var found = self.units[file]
+    var parsed = new_tree
+    let old_tree = found.tree
+    let old_items = found.items
+    var node_map = plan.node_map
+    var byte_shift = plan.byte_shift
+
+    // The copies are made again, in the order they were made, after every node of
+    // the new tree, unless what they were made for is checked again and makes its own.
+    var copies: []copy_made = {}
+
+    for (index in 0..self.copies.len()) {
+        let one = self.copies[index]
+
+        if (one.file != file) {
+            copies.push(one)
+
+            continue
+        }
+
+        if (not plan.can_make[index] or self.is_gone(one.owner, gone)) continue
+
+        let source = node_map[one.source] or continue
+        let first: node_id = $cast(parsed.nodes.len())
+        let root = parsed.copy(source)
+
+        if (root - first != one.root - one.first) continue
+
+        for (node in one.first..=one.root) {
+            node_map[node] = some(first + (node - one.first))
+            byte_shift[node] = byte_shift[one.source]
+        }
+
+        var owner = one.owner
+
+        if (some(written) = one.owner) {
+            if (written.file == file) {
+                owner = some({file, node = node_map[written.node] or written.node})
+            }
+        }
+
+        copies.push({file, source, first, root, owner})
+    }
+
+    self.copies = copies
+
+    let new_items = top_items(parsed)
+    let moved = moved_nodes {file, node_map, added = {}}
+
+    // The declarations each old item that is still there had, before the file is declared again.
+    var old_declarations = std.map(node_id, []declaration_id).empty()
+
+    for (id in 0..self.program.declarations.len()) {
+        let declared = self.program.declarations[id]
+
+        if (declared.file != file or self.declared_at($cast(id)) == none or self.program.is_removed($cast(id))) continue
+
+        var held = old_declarations.get(declared.node) or {}
+
+        held.push($cast(id))
+        old_declarations.set(declared.node, held)
+    }
+
+    // The errors that stay are those of items that are the same, at their new bytes.
+    var errors: []error.t = {}
+    var error_owners: []?node_place = {}
+
+    for (index in 0..found.errors.len()) {
+        let owner = self.error_owners[file][index] or continue
+        let new_owner = moved.key_of(owner) or continue
+        var error = found.errors[index]
+
+        if (owner.file == file) {
+            error.start = $cast($cast(int, error.start) + byte_shift[owner.node])
+        }
+
+        errors.push(error)
+        error_owners.push(some(new_owner))
+    }
+
+    // The checked tables of the old tree, which what is the same is copied from.
+    let old_node_types = found.node_types
+    let old_found_types = found.found_types
+    let old_references = found.references
+    let old_chosen = found.chosen
+    let old_named_fields = found.named_fields
+    let old_worked_out = found.worked_out
+
+    var node_types: []type_id = {}
+    var found_types: []type_id = {}
+    var references: []?declaration_id = {}
+
+    for (parsed.nodes) {
+        node_types.push(types.unknown_type)
+        found_types.push(types.unknown_type)
+        references.push(none)
+    }
+
+    found.tree = parsed
+    found.lines = position.of(parsed.source)
+    found.node_types = node_types
+    found.found_types = found_types
+    found.references = references
+    found.items = {}
+    found.file_level = {}
+    found.unattached = {}
+    found.tests = {}
+    found.file_names = std.map(name_id, declaration_id).empty()
+    found.chosen = std.map(node_id, []node_id).empty()
+    found.named_fields = std.map(node_id, string).empty()
+    found.worked_out = std.map(node_id, evaluate.value).empty()
+    found.errors = errors
+    self.error_owners[file] = error_owners
+
+    // The file is declared again, and each item that is the same declaration takes
+    // back the numbers its declarations had, so that what used them still names them.
+    let declarations_before = self.program.declarations.len()
+
+    self.enter(file)
+    self.owner = none
+    self.declare_file()
+
+    var new_declarations = std.map(node_id, []declaration_id).empty()
+
+    for (id in declarations_before..self.program.declarations.len()) {
+        let declared = self.program.declarations[id]
+        var held = new_declarations.get(declared.node) or {}
+
+        held.push($cast(id))
+        new_declarations.set(declared.node, held)
+    }
+
+    var renamed = std.map(declaration_id, declaration_id).empty()
+
+    for (place in 0..old_items.len()) {
+        let new_place = pairs.old_to_new[place] or continue
+        let earlier = old_declarations.get(old_items[place]) or {}
+        let later = new_declarations.get(new_items[new_place]) or {}
+
+        if (earlier.len() != later.len()) continue
+
+        for (index in 0..earlier.len()) {
+            let old_id = earlier[index]
+            let new_id = later[index]
+            let made = self.program.declarations[new_id]
+
+            if (pairs.is_same[place]) {
+                self.program.declarations[old_id].node = made.node
+                self.program.declarations[old_id].name_node = made.name_node
+            } else {
+                self.program.declarations[old_id] = made
+            }
+
+            self.declared[old_id] = some(made)
+            self.remove_declaration(new_id)
+            renamed.set(new_id, old_id)
+        }
+    }
+
+    // A pattern's parts name the value they are taken out of, by its number.
+    for (id in 0..self.program.declarations.len()) {
+        if (some(whole) = self.program.declarations[id].whole) {
+            if (some(old_id) = renamed.get(whole)) {
+                self.program.declarations[id].whole = some(old_id)
+            }
+        }
+    }
+
+    for (index in 0..found.file_level.len()) {
+        if (some(old_id) = renamed.get(found.file_level[index])) {
+            found.file_level[index] = old_id
+        }
+    }
+
+    for (index in 0..found.unattached.len()) {
+        if (some(old_id) = renamed.get(found.unattached[index])) {
+            found.unattached[index] = old_id
+        }
+    }
+
+    for (key in found.file_names.keys()) {
+        let id = found.file_names.get(key) or continue
+
+        if (some(old_id) = renamed.get(id)) found.file_names.set(key, old_id)
+    }
+
+    for (node in 0..found.references.len()) {
+        let id = found.references[node] or continue
+
+        if (some(old_id) = renamed.get(id)) {
+            found.references[node] = some(old_id)
+        }
+    }
+
+    for (id in declarations_before..self.program.declarations.len()) {
+        if (not self.program.is_removed($cast(id))) self.keep_declaration($cast(id))
+    }
+
+    var added: []node_id = {}
+
+    for (new_place in 0..new_items.len()) {
+        var is_taken = false
+
+        for (place in 0..old_items.len()) {
+            if (pairs.old_to_new[place] == some(new_place)) {
+                is_taken = true
+            }
+        }
+
+        if (not is_taken) added.push(new_items[new_place])
+    }
+
+    self.declared_tables[file] = {
+        node_types = found.node_types,
+        found_types = found.found_types,
+        references = found.references
+    }
+
+    // What was found for what is the same is copied to where it is now.
+    for (old in 0..old_tree.nodes.len()) {
+        let node = moved.node_of($cast(old)) or continue
+
+        found.node_types[node] = old_node_types[old]
+        found.found_types[node] = old_found_types[old]
+
+        if (old_references[old] != none) {
+            found.references[node] = old_references[old]
+        }
+    }
+
+    for (key in old_chosen.keys()) {
+        let node = moved.node_of(key) or continue
+        var chosen: []node_id = {}
+        var is_whole = true
+
+        for (one in old_chosen.get(key) or {}) {
+            match (moved.node_of(one)) {
+                some(now) => chosen.push(now),
+                none => {
+                    is_whole = false
+                }
+            }
+        }
+
+        if (is_whole) found.chosen.set(node, chosen)
+    }
+
+    for (key in old_named_fields.keys()) {
+        let node = moved.node_of(key) or continue
+
+        found.named_fields.set(node, old_named_fields.get(key) or "")
+    }
+
+    for (key in old_worked_out.keys()) {
+        let node = moved.node_of(key) or continue
+        let value = old_worked_out.get(key) or continue
+
+        found.worked_out.set(node, value)
+    }
+
+    // What else knows the file's nodes, or owners in it, knows them where they are now.
+    for (id in 0..declarations_before) {
+        let declared = self.program.declarations[id]
+
+        if (declared.file != file or self.program.is_removed($cast(id)) or self.declared_at($cast(id)) != none) continue
+
+        if (some(node) = moved.node_of(declared.node)) {
+            self.program.declarations[id].node = node
+        }
+
+        if (some(start) = declared.first_node) {
+            self.program.declarations[id].first_node = moved.node_of(start)
+        }
+        if (some(node) = moved.node_of(declared.name_node)) {
+            self.program.declarations[id].name_node = node
+        }
+    }
+
+    for (index in 0..self.declaration_owners.len()) {
+        if (some(owner) = self.declaration_owners[index]) {
+            self.declaration_owners[index] = moved.key_of(owner)
+        }
+    }
+
+    for (index in 0..self.member_owners.len()) {
+        if (some(owner) = self.member_owners[index]) {
+            self.member_owners[index] = moved.key_of(owner)
+        }
+    }
+
+    for (index in 0..self.capture_owners.len()) {
+        if (some(owner) = self.capture_owners[index]) {
+            self.capture_owners[index] = moved.key_of(owner)
+        }
+    }
+
+    for (place in 0..self.error_owners.len()) {
+        if (place == file) continue
+
+        for (index in 0..self.error_owners[place].len()) {
+            if (some(owner) = self.error_owners[place][index]) {
+                self.error_owners[place][index] = moved.key_of(owner)
+            }
+        }
+    }
+
+    self.noted_captures = std.set(capture).empty()
+
+    for (index in 0..self.program.captures.len()) {
+        var one = self.program.captures[index]
+
+        if (one.file == file) {
+            if (some(node) = moved.node_of(one.literal)) {
+                one.literal = node
+            }
+        }
+
+        self.program.captures[index] = one
+        self.noted_captures.add(one)
+    }
+
+    var uses: []use = {}
+
+    self.noted_uses = std.set(use).empty()
+
+    for (one in self.uses) {
+        let used = moved.key_of(one.used) or continue
+        let user = moved.key_of(one.user) or continue
+        let made = use {used, user}
+
+        if (self.noted_uses.has(made)) continue
+
+        uses.push(made)
+        self.noted_uses.add(made)
+    }
+
+    self.uses = uses
+
+    var type_owners = std.map(type_id, node_place).empty()
+
+    for (key in self.type_owners.keys()) {
+        let owner = self.type_owners.get(key) or continue
+
+        if (some(now) = moved.key_of(owner)) type_owners.set(key, now)
+    }
+
+    self.type_owners = type_owners
+    self.runs_code = moved_owners(moved, self.runs_code)
+
+    var members_ahead = std.map(node_place, declared_member).empty()
+
+    for (key in self.members_ahead.keys()) {
+        let member = self.members_ahead.get(key) or continue
+        let now = moved.key_of(key) or continue
+
+        members_ahead.set(now, member)
+    }
+
+    self.members_ahead = members_ahead
+
+    var caller_users = std.set(node_place).empty()
+
+    for (key in self.program.caller_users.items()) {
+        if (some(now) = moved.key_of(key)) caller_users.add(now)
+    }
+
+    self.program.caller_users = caller_users
+
+    var parameter_arguments = std.map(node_place, compile_time_argument).empty()
+
+    for (key in self.parameter_arguments.keys()) {
+        let argument = self.parameter_arguments.get(key) or continue
+        let now = moved.key_of(key) or continue
+
+        parameter_arguments.set(now, argument)
+    }
+
+    self.parameter_arguments = parameter_arguments
+
+    {file, node_map, added}
+}
+
+/**
+ * Which copies made in a file can be made again in its new tree: those whose source
+ * is in an item that is the same, or in a copy that can be made again. With it, the
+ * node each old node of an item that is the same is now, and how many bytes each
+ * old node moved.
+ */
+private copy_plan = record {
+    can_make: []bool,
+    node_map: []?node_id,
+    byte_shift: []int
+}
+
+const plan_copies (self: checker) = (
+    file: file_id,
+    old_tree: tree.t,
+    old_items: [&]node_id,
+    new_tree: tree.t,
+    new_items: [&]node_id,
+    pairs: item_pairs
+): copy_plan {
+    var node_map: []?node_id = {}
+    var byte_shift: []int = {}
+
+    // Whether each old node can be copied from: it is in an item that is the same,
+    // or in a copy that can be made again.
+    var is_copied: []bool = {}
+
+    for (old_tree.nodes) {
+        node_map.push(none)
+        byte_shift.push(0)
+        is_copied.push(false)
+    }
+
+    for (place in 0..old_items.len()) {
+        let new_place = pairs.old_to_new[place] or continue
+        let old_item = old_items[place]
+        let new_item = new_items[new_place]
+
+        if (pairs.is_same[place]) {
+            let old_first = first_of(old_items, place)
+            let new_first = first_of(new_items, new_place)
+            let new_start: int = $cast(new_tree.spans[new_item].start)
+            let old_start: int = $cast(old_tree.spans[old_item].start)
+
+            for (node in old_first..=old_item) {
+                node_map[node] = some(new_first + (node - old_first))
+                byte_shift[node] = new_start - old_start
+                is_copied[node] = true
+            }
+        } else {
+            node_map[old_item] = some(new_item)
+        }
+    }
+
+    // A copy's source is before it, in the file or in a copy made earlier.
+    var can_make: []bool = {}
+
+    for (one in self.copies) {
+        let is_made = one.file == file and one.source < is_copied.len() and is_copied[one.source]
+
+        if (is_made and one.file == file) {
+            for (node in one.first..=one.root) {
+                is_copied[node] = true
+            }
+        }
+
+        can_make.push(is_made)
+    }
+
+    {can_make, node_map, byte_shift}
+}
+
+/** A set of owners, each known by where it is in a file's new tree, without those that are gone. */
+private moved_owners = (moved: moved_nodes, owners: std.set(node_place)): std.set(node_place) {
+    var now = std.set(node_place).empty()
+
+    for (owner in owners.items()) {
+        if (some(found) = moved.key_of(owner)) now.add(found)
+    }
+
+    now
+}
+
+/**
  * Keeps the declarations, the type variables and the tables of each file's nodes as
  * they are once the files are declared, before anything is checked.
  */
 const keep_declared (var self: checker) = () {
-    self.declared = self.program.declarations
-    self.declared_bindings = self.bindings
+    self.declared = {}
+
+    for (one in self.program.declarations) self.declared.push(some(one))
+
     self.declared_tables = {}
 
     for (one in self.units) {
@@ -931,17 +1827,15 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
     }
 
     for (id in 0..self.program.declarations.len()) {
-        if (id < self.declared.len()) {
-            if (not gone.has(self.owner_of($cast(id)))) continue
+        if (some(base) = self.declared_at($cast(id))) {
+            if (self.program.is_removed($cast(id)) or not gone.has(self.owner_of($cast(id)))) continue
 
-            self.program.declarations[id] = self.declared[id]
+            self.program.declarations[id] = base
 
             // Its type is the variable it was declared with, which is free again.
-            let declared_type = self.declared[id].declared_type
-
-            match (self.store.kind_of(declared_type)) {
+            match (self.store.kind_of(base.declared_type)) {
                 variable(number) => {
-                    self.bindings[number] = self.declared_bindings[number]
+                    self.bindings[number] = binding.free
                 },
                 else => {}
             }
@@ -949,11 +1843,7 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
             continue
         }
 
-        if (self.is_gone(self.declaration_owners[id], gone)) {
-            while (self.program.removed.len() <= id) self.program.removed.push(false)
-
-            self.program.removed[id] = true
-        }
+        if (self.is_gone(self.declaration_owners[id], gone)) self.remove_declaration($cast(id))
     }
 
     var members: []member = {}
@@ -1050,6 +1940,27 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
 
     // Compile-time code lowered what it ran from what was found, which may change.
     self.lowering = none
+}
+
+/** A declaration at the top of a file as it was declared, or `none` for one made as code was checked. */
+const declared_at (self: checker) = (id: declaration_id): ?declaration {
+    if (id >= self.declared.len()) return none
+
+    self.declared[id]
+}
+
+/** Keeps a declaration at the top of a file as it is declared. */
+const keep_declaration (var self: checker) = (id: declaration_id) {
+    while (self.declared.len() <= id) self.declared.push(none)
+
+    self.declared[id] = some(self.program.declarations[id])
+}
+
+/** Marks a declaration removed, so that nothing reads it. */
+const remove_declaration (var self: checker) = (id: declaration_id) {
+    while (self.program.removed.len() <= id) self.program.removed.push(false)
+
+    self.program.removed[id] = true
 }
 
 /** Whether something made for `owner` is taken back with `gone`. */
@@ -1476,9 +2387,14 @@ const check_compile_for (var self: checker) = (
     let outer_at = self.compile_time_loop_at
 
     for (item in items) {
+        let first_copied: node_id = $cast(self.unit.tree.nodes.len())
         let copied = self.unit.tree.copy(body)
 
         self.grow_tables()
+
+        if (self.is_kept) {
+            self.copies.push({file = self.current, source = body, first = first_copied, root = copied, owner = self.owner})
+        }
 
         let depth = self.visible.len()
 
@@ -7139,6 +8055,16 @@ const make_instance (var self: checker) = (
     // instance of, and with the types it was given. A value it was given was worked
     // out by what made it, which it is checked again with.
     let instance_owner = node_place {file = self.current, node = copied}
+
+    if (self.is_kept) {
+        self.copies.push({
+            file = self.current,
+            source = declared.node,
+            first = first_node,
+            root = copied,
+            owner = some(instance_owner)
+        })
+    }
 
     self.owner = some(instance_owner)
     self.note_use(self.owner_of(generic))
@@ -16499,4 +17425,113 @@ test "a checker checked again many times is worn, and one checked whole is not" 
     }
 
     std.check.equal(kept.is_worn(), true)?
+}
+
+/** A text with the first place `old` is in it given `new` in its place. */
+private replaced = (text: string, old: string, new: string): string {
+    for (place in 0..text.len()) {
+        if (place + old.len() > text.len()) break
+
+        if (text[place..place + old.len()] == old) {
+            return text[0..place] + new + text[place + old.len()..text.len()]
+        }
+    }
+
+    text
+}
+
+/** What checking an edit of a kept program gave, set beside a whole check of the edited program. */
+private edit_outcome = record {
+    /** What the two found differently, or nothing when they found the same. */
+    differences: string,
+    checked_again: int
+}
+
+/**
+ * Edits a file of the kept program, `texts` being the text of each of its files,
+ * and compares what the kept program finds with a whole check of the edited files.
+ */
+private edit_kept = (var kept: checker, var texts: []string, file: int, old: string, new: string): edit_outcome {
+    let edited = replaced(texts[file], old, new)
+
+    texts[file] = edited
+
+    let again = summary(kept.check_edited($cast(file), parse.file(edited)))
+
+    var files: []load.source_file = {}
+
+    files.push({path = "main.ruka", tree = parse.file(texts[0])})
+    files.push({path = "shapes.ruka", tree = parse.file(texts[1])})
+
+    let whole = summary(program(files))
+
+    {
+        differences = if (is_same_summary(again, whole)) "" else differences(again, whole),
+        checked_again = kept.checked_again
+    }
+}
+
+/** Edits the program of the tests of checking again once, as `edit_kept` does. */
+private edit_once = (file: int, old: string, new: string): edit_outcome {
+    var kept = kept_program(again_files())
+    var texts: []string = {again_main, again_shapes}
+
+    edit_kept(var kept, var texts, file, old, new)
+}
+
+test "an edit of a function's body checks again only that function" {
+    let found = edit_once(0, "same(int, corner.sum()) + shapes", "same(int, corner.sum()) + 1 + shapes")
+
+    std.check.equal(found.differences, "")?
+    std.check.equal(found.checked_again, 1)?
+}
+
+test "an edit of a constant checks again what used it, and no further when what that found is the same" {
+    let found = edit_once(0, "const limit = 10", "const limit = 11")
+
+    std.check.equal(found.differences, "")?
+
+    // `limit`, and `area`, which used it.
+    std.check.equal(found.checked_again, 2)?
+}
+
+test "a declaration added before others moves them, and checks again what has errors" {
+    let found = edit_once(0, "const point = record", "const extra = 3\n\nconst point = record")
+
+    std.check.equal(found.differences, "")?
+
+    // `extra`, and `wrong`, which has an error that a new name might take away.
+    std.check.equal(found.checked_again, 2)?
+}
+
+test "a declaration taken away, or named again, checks again what used it" {
+    std.check.equal(edit_once(0, "const twenty = doubled(10)\n", "").differences, "")?
+    std.check.equal(edit_once(0, "const limit = 10", "const limits = 10").differences, "")?
+}
+
+test "a name added where it was missing takes away the error, one edit after another" {
+    var kept = kept_program(again_files())
+    var texts: []string = {again_main, again_shapes}
+
+    let first = edit_kept(var kept, var texts, 0, "let add = adder(2)", "let add = adder(missing)")
+
+    std.check.equal(first.differences, "")?
+
+    let second = edit_kept(var kept, var texts, 0, "const limit = 10", "const limit = 10\n\nconst missing = 2")
+
+    std.check.equal(second.differences, "")?
+
+    let third = edit_kept(var kept, var texts, 0, "\n\nconst missing = 2", "")
+
+    std.check.equal(third.differences, "")?
+}
+
+test "an edit of a field checks again what reads it, though it does not name the record" {
+    std.check.equal(edit_once(0, "    x: int,", "    x: i32,").differences, "")?
+}
+
+test "an edit of another file, of a function with a const parameter, and of a test" {
+    std.check.equal(edit_once(1, "x * same(int, 2)", "x * same(int, 3)").differences, "")?
+    std.check.equal(edit_once(0, "    value\n", "    let kept = value\n\n    kept\n").differences, "")?
+    std.check.equal(edit_once(0, "let found = area()", "let found = area() + 1").differences, "")?
 }
