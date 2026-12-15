@@ -575,6 +575,8 @@ const checker = record {
     open_names: []open_name = {},
     /** The fields and methods used on values of no known type, innermost function last. */
     open_uses: []open_use = {},
+    /** The record literals of the pass whose types nothing has decided. */
+    open_literals: []open_literal = {},
     /** The types found for names by a pass over the function they are in, for the next one. */
     found_names: []found_name = {},
     /** The types declared in the functions being checked, which keep their types between passes. */
@@ -588,6 +590,9 @@ const checker = record {
     variables_floor: int = 0,
     nodes_floor: int = 0,
     /** What each variable made before that function was before it was decided, in order. */
+    /** What was known of each variable a trial has decided, to be put back after it. */
+    tried_bindings: []earlier_binding = {},
+    is_trying: bool = false,
     decided_before: []earlier_binding = {},
     /** The declarations required since the outermost of those functions began, as they were before. */
     begun: []begun_declaration = {},
@@ -646,7 +651,18 @@ const open_use = record {
 const use_of_open = variant {
     member: name_id,
     indexed,
-    looped
+    looped,
+    /** It is a record literal, whose type is to be found. */
+    filled
+}
+
+/** A record literal whose type nothing said where it is written. */
+const open_literal = record {
+    node: node_id,
+    /** Its type, which is a variable until something decides it. */
+    held_as: type_id,
+    /** The records and variants declared in the functions around it. */
+    types_around: []type_id
 }
 
 /** The type a name was found to have. */
@@ -692,6 +708,7 @@ const attempt = record {
     decided_before: int,
     open_names: int,
     open_uses: int,
+    open_literals: int,
     found_names: int,
     runs_made: int,
     /** How many errors each file had, or nothing when none had any. */
@@ -4294,6 +4311,8 @@ const set_binding (var self: checker) = (number: u32, known: binding) {
         self.decided_before.push({ number, known = self.bindings[number] })
     }
 
+    if (self.is_trying) self.tried_bindings.push({ number, known = self.bindings[number] })
+
     self.bindings[number] = known
 }
 
@@ -6058,7 +6077,8 @@ const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open)
     let what = match (used) {
         member(name) => "its fields are used",
         indexed => "it is indexed",
-        looped => "it is looped over"
+        looped => "it is looped over",
+        filled => "it is made"
     }
 
     self.fail_with_help(
@@ -6107,7 +6127,7 @@ const key_of_name (var self: checker) = (id: node_id): name_key {
 /** The type an earlier pass found for a name, if one did. */
 const found_type (self: checker) = (key: name_key): ?type_id {
     for (one in self.found_names) {
-        if (one.key == key) return some(one.held_as)
+        if (one.key.place == key.place and one.key == key) return some(one.held_as)
     }
 
     none
@@ -6275,6 +6295,7 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
         decided_before = self.decided_before.len(),
         open_names = self.open_names.len(),
         open_uses = self.open_uses.len(),
+        open_literals = self.open_literals.len(),
         found_names = self.found_names.len(),
         runs_made = self.runs_made,
         errors,
@@ -6369,7 +6390,7 @@ const names_decided_by_use (var self: checker) = (checking: attempt): []found_na
 /** Whether a name is among those found. */
 private holds_name = (found: [&]found_name, key: name_key): bool {
     for (one in found) {
-        if (one.key == key) return true
+        if (one.key.place == key.place and one.key == key) return true
     }
 
     false
@@ -6429,15 +6450,17 @@ const went_wrong (self: checker) = (checking: attempt): bool {
 
 /**
  * The parameters nothing decided the types of, with the type each is found to have: an
- * array for one used as an array, and for any other the one type in scope that fits.
+ * array for one used as an array, and for any other the one type in scope that fits. The
+ * record literals nothing decided are among them, each with the one record that fits it.
  */
 const names_in_scope (var self: checker) = (var checking: attempt): []found_name {
-    var found: []found_name = {}
+    var found = self.literals_in_scope(var checking)
 
     for (index in checking.open_names..self.open_names.len()) {
         let name = self.open_names[index]
 
         if (not name.is_parameter or not self.is_undecided(name.held_as)) continue
+        if (holds_name(found, name.key)) continue
 
         if (self.is_used_as_array(checking, name.held_as)) {
             found.push({ key = name.key, held_as = self.array_for(name) })
@@ -6474,7 +6497,8 @@ const is_used_as_array (self: checker) = (checking: attempt, held_as: type_id): 
 
         match (one.used) {
             member(name) => {},
-            indexed or looped => return true
+            indexed or looped => return true,
+            filled => {}
         }
     }
 
@@ -6569,7 +6593,36 @@ const types_that_fit (var self: checker) = (
     name: open_name,
     used: [&]name_id
 ): fitting_types {
-    var candidates = name.types_around
+    var candidates = self.types_in_scope(var checking, name.types_around)
+
+    for (one in self.store.method_types()) candidates.push(one)
+
+    var fits: []type_id = {}
+
+    for (candidate in candidates) {
+        if (not holds_type(fits, candidate) and self.has_every(candidate, used)) fits.push(candidate)
+    }
+
+    let any_array = self.store.add(type_kind.dynamic_array(types.unknown_type))
+
+    { fits, fits_array = self.has_every(any_array, used) }
+}
+
+/** Whether a type is among these. */
+private holds_type = (listed: [&]type_id, wanted: type_id): bool {
+    for (one in listed) {
+        if (one == wanted) return true
+    }
+
+    false
+}
+
+/**
+ * The records, variants and copies the file being checked names, after those declared in
+ * the functions around a place, `types_around`. What is checked depends on them all.
+ */
+const types_in_scope (var self: checker) = (var checking: attempt, types_around: []type_id): []type_id {
+    var candidates = types_around
 
     checking.looked_in_scope = true
 
@@ -6592,25 +6645,614 @@ const types_that_fit (var self: checker) = (
 
     for (one in candidates) checking.looked_at.push(one)
 
-    for (one in self.store.method_types()) candidates.push(one)
+    candidates
+}
 
+/**
+ * The numbers and the record literals of a pass whose types are not decided, found by the
+ * variable each is of: `last` has the last of those of a variable, and `earlier` the one
+ * before each, or itself for the first.
+ */
+const parts_by_variable = record {
+    last: std.map(u32, int),
+    earlier: []int
+}
+
+/** Adds the part at the next place, whose type is `held_as`. */
+const add (var self: parts_by_variable) = (held_as: type_kind) {
+    let place = self.earlier.len()
+
+    match (held_as) {
+        variable(number) => {
+            self.earlier.push(self.last.get(number) or place)
+            self.last.set(number, place)
+        },
+        else => self.earlier.push(place)
+    }
+}
+
+/** The places of the parts whose type is a variable, the last first. */
+const places_of (self: parts_by_variable) = (number: u32): []int {
+    var found: []int = {}
+    var place = self.last.get(number) or return found
+
+    while (true) {
+        found.push(place)
+
+        if (self.earlier[place] == place) break
+
+        place = self.earlier[place]
+    }
+
+    found
+}
+
+/** What of a pass is not decided yet, which is looked at again after each trial. */
+const undecided_parts = record {
+    numbers: parts_by_variable,
+    literals: parts_by_variable
+}
+
+/** What of a pass is not decided yet. */
+const undecided_in (self: checker) = (checking: attempt): undecided_parts {
+    var numbers = parts_by_variable { last = std.map(u32, int).empty(), earlier = {} }
+    var literals = parts_by_variable { last = std.map(u32, int).empty(), earlier = {} }
+
+    for (place in checking.literals..self.literals.len()) {
+        numbers.add(self.store.kind_of(self.resolve(self.literals[place].literal_type)))
+    }
+
+    for (place in checking.open_literals..self.open_literals.len()) {
+        literals.add(self.store.kind_of(self.resolve(self.open_literals[place].held_as)))
+    }
+
+    { numbers, literals }
+}
+
+/**
+ * The names of the record literals nothing decided the types of, each with the one record
+ * that fits. One inside another that a record is found for is left for the next pass, where
+ * the field it is given to says what it is.
+ */
+const literals_in_scope (var self: checker) = (var checking: attempt): []found_name {
+    var found: []found_name = {}
+
+    if (self.open_literals.len() == checking.open_literals) return found
+
+    let undecided = self.undecided_in(checking)
+    var records = std.map(type_id, type_id).empty()
+    var looked_for = std.set(type_id).empty()
+    var outer: ?tree.span = none
+    var place = self.open_literals.len()
+
+    // A literal comes after those inside it, so the last is looked at first.
+    while (place > checking.open_literals) {
+        place = place - 1
+
+        let one = self.open_literals[place]
+        let top = self.resolve(one.held_as)
+        let own_span = self.unit.tree.spans[one.node]
+
+        if (some(around) = outer) {
+            if (own_span.start >= around.start and own_span.end <= around.end) continue
+        }
+
+        if (not self.is_undecided(top)) continue
+
+        // Literals that must be of one type, as the items of an array are, are looked for once.
+        if (not looked_for.has(top)) {
+            looked_for.add(top)
+
+            let fits = self.records_that_fit(var checking, undecided, self.literals_of(checking, undecided, top))
+
+            if (fits.len() == 1) records.set(top, fits[0])
+        }
+
+        if (records.has(top)) {
+            outer = some(own_span)
+        }
+    }
+
+    for (index in checking.open_names..self.open_names.len()) {
+        let name = self.open_names[index]
+
+        if (some(held_as) = records.get(self.resolve(name.held_as))) found.push({ key = name.key, held_as })
+    }
+
+    found
+}
+
+/** The record literals of a pass whose type is the one a variable stands for, in the order written. */
+const literals_of (self: checker) = (
+    checking: attempt,
+    undecided: undecided_parts,
+    top: type_id
+): []open_literal {
+    let number = match (self.store.kind_of(top)) {
+        variable(found) => found,
+        else => return {}
+    }
+
+    let places = undecided.literals.places_of(number)
+    var found: []open_literal = {}
+
+    for (index in 0..places.len()) {
+        found.push(self.open_literals[checking.open_literals + places[places.len() - 1 - index]])
+    }
+
+    found
+}
+
+/**
+ * The records in scope that every one of these literals fits, which are all to be of one
+ * type: those with exactly the fields each names, all public, that take the values given.
+ * Of several, it is those with every field and method they are used for; when none has
+ * them, what is wrong is the use, which is reported there once the type is known.
+ */
+const records_that_fit (var self: checker) = (
+    var checking: attempt,
+    undecided: undecided_parts,
+    literals: [&]open_literal
+): []type_id {
+    let used = self.names_used_on(checking, literals[0].held_as)
     var fits: []type_id = {}
+    var has_uses: []type_id = {}
 
-    for (candidate in candidates) {
-        var is_listed = false
+    for (candidate in self.types_in_scope(var checking, literals[0].types_around)) {
+        if (holds_type(fits, candidate)) continue
 
-        for (one in fits) {
-            if (one == candidate) {
-                is_listed = true
+        var is_named = true
+
+        for (one in literals) {
+            if (not self.has_fields_of(candidate, one)) {
+                is_named = false
+
+                break
             }
         }
 
-        if (not is_listed and self.has_every(candidate, used)) fits.push(candidate)
+        if (not is_named or not self.takes_values(checking, undecided, candidate, literals)) continue
+
+        fits.push(candidate)
+
+        if (self.has_every(candidate, used)) has_uses.push(candidate)
     }
 
-    let any_array = self.store.add(type_kind.dynamic_array(types.unknown_type))
+    if (has_uses.len() > 0) has_uses else fits
+}
 
-    { fits, fits_array = self.has_every(any_array, used) }
+/** Whether a type is a record whose fields are exactly those a literal names, all of them public. */
+const has_fields_of (var self: checker) = (candidate: type_id, literal: open_literal): bool {
+    let is_record = match (self.store.kind_of(candidate)) {
+        record_of(place) => true,
+        else => false
+    }
+
+    if (not is_record) return false
+
+    let given = self.fields_given(literal.node)
+    let fields = self.store.fields_of(candidate)
+
+    if (fields.len() != given.len()) return false
+
+    for (one in fields) {
+        if (one.is_private) return false
+    }
+
+    for (one in given) {
+        if (self.store.find_field(candidate, one.name) == none) return false
+    }
+
+    true
+}
+
+/** A field a record literal gives, and the node of its value. */
+const given_field = record {
+    name: name_id,
+    value: node_id
+}
+
+/** The fields a record literal gives, in the order they are written. */
+const fields_given (var self: checker) = (literal: node_id): []given_field {
+    var found: []given_field = {}
+
+    let items = match (self.unit.tree.nodes[literal]) {
+        data_literal(parts) => self.unit.tree.children(parts.items),
+        else => return found
+    }
+
+    for (one in items) {
+        let parts = match (self.unit.tree.nodes[one]) {
+            item(written) => written,
+            else => continue
+        }
+
+        let name = self.item_name(parts.name, parts.value) or continue
+
+        found.push({ name = self.store.tables.names.intern(self.text_of(name)), value = parts.value })
+    }
+
+    found
+}
+
+/**
+ * Whether the fields of a record take the values these literals give them. They are put
+ * together to see, and everything that decides is then undone.
+ */
+const takes_values (var self: checker) = (
+    checking: attempt,
+    undecided: undecided_parts,
+    candidate: type_id,
+    literals: [&]open_literal
+): bool {
+    var takes_all = true
+
+    self.is_trying = true
+
+    for (one in literals) {
+        for (given in self.fields_given(one.node)) {
+            let field = self.store.find_field(candidate, given.name) or continue
+
+            if (not self.value_goes(given.value, field.field_type)) {
+                takes_all = false
+
+                break
+            }
+        }
+
+        if (not takes_all) break
+    }
+
+    let is_kept = takes_all and self.still_fit(checking, undecided)
+
+    self.end_trial()
+
+    is_kept
+}
+
+/** Puts back what was known of each variable before a trial. */
+const end_trial (var self: checker) = () {
+    self.is_trying = false
+
+    while (some(tried) = self.tried_bindings.pop()) {
+        self.bindings[tried.number] = tried.known
+    }
+}
+
+/**
+ * Whether the numbers and the record literals of a pass that had no type before a trial
+ * fit the types it has given them.
+ */
+const still_fit (var self: checker) = (checking: attempt, undecided: undecided_parts): bool {
+    var place = 0
+
+    // Looking into a literal may decide more, which is looked at in turn.
+    while (place < self.tried_bindings.len()) {
+        let number = self.tried_bindings[place].number
+
+        place = place + 1
+
+        for (index in undecided.numbers.places_of(number)) {
+            if (self.misfit(self.literals[checking.literals + index]) != none) return false
+        }
+
+        for (index in undecided.literals.places_of(number)) {
+            let one = self.open_literals[checking.open_literals + index]
+            let top = self.resolve(one.held_as)
+
+            if (self.is_decided(top) and not self.value_goes(one.node, top)) return false
+        }
+    }
+
+    true
+}
+
+/**
+ * Whether a value that was checked with nothing wanted of it goes where `wanted` is. A
+ * literal is looked into, since what is wanted says what it is.
+ */
+const value_goes (var self: checker) = (value: node_id, wanted: type_id): bool {
+    let found = self.unit.node_types[value]
+
+    let inner = match (self.literal_expectation(value, expectation.exactly(wanted))) {
+        exactly(expected) => self.resolve(expected),
+        else => self.resolve(wanted)
+    }
+
+    match (self.unit.tree.nodes[value]) {
+        data_literal(parts) => {
+            if (parts.prefix == none) return self.literal_goes(value, self.unit.tree.children(parts.items), inner)
+        },
+        rune_literal(literal) => if (self.check_rune(literal, expectation.exactly(inner)) == inner) return true,
+        name(literal) => if (self.is_bare_tag(value)) return self.has_tag(inner, literal),
+        call(parts) => if (self.is_bare_tag(parts.callee)) {
+            match (self.unit.tree.nodes[parts.callee]) {
+                name(literal) => return self.has_tag(inner, literal),
+                else => {}
+            }
+        },
+        else => {}
+    }
+
+    if (self.fits(found, wanted)) return true
+
+    match (self.wraps(found, wanted)) {
+        wrapping.one_side => true,
+        else => false
+    }
+}
+
+/** Whether a node is a name that stands for nothing, which may be a tag of the variant wanted. */
+const is_bare_tag (self: checker) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        name(literal) =>
+            self.unit.references[id] == none and self.resolve(self.unit.node_types[id]) == types.unknown_type,
+        else => false
+    }
+}
+
+/** Whether a type, or what an option of it holds, is a variant with the tag written. */
+const has_tag (var self: checker) = (wanted: type_id, literal: token_id): bool {
+    let inner = match (self.store.kind_of(wanted)) {
+        option(held) => self.resolve(held),
+        else => wanted
+    }
+
+    self.store.find_tag(inner, self.store.tables.names.intern(self.text_of(literal))) != none
+}
+
+/** Whether a literal with no type in front of it goes where a value of type `wanted` is wanted. */
+const literal_goes (var self: checker) = (literal: node_id, items: [&]node_id, wanted: type_id): bool {
+    let element = match (self.store.kind_of(wanted)) {
+        record_of(place) => return self.record_goes(literal, wanted),
+        dynamic_array(found) or view(found) => found,
+        fixed_array(parts) => {
+            let count: u64 = $cast(items.len())
+
+            if (count != parts.length) return false
+
+            parts.element
+        },
+        variable(number) => return true,
+        else => return false
+    }
+
+    if (self.names_a_field(items)) return false
+
+    for (one in items) {
+        if (not self.value_goes(self.item_value(one), element)) return false
+    }
+
+    true
+}
+
+/** Whether a literal goes where this record is wanted, where a field with a default may be left out. */
+const record_goes (var self: checker) = (literal: node_id, wanted: type_id): bool {
+    let given = self.fields_given(literal)
+
+    for (one in given) {
+        let field = self.store.find_field(wanted, one.name) or return false
+
+        if (self.is_hidden_field(wanted, field.is_private)) return false
+        if (not self.value_goes(one.value, field.field_type)) return false
+    }
+
+    for (field in self.store.fields_of(wanted)) {
+        if (field.initial != none) continue
+
+        var is_given = false
+
+        for (one in given) {
+            if (one.name == field.name) {
+                is_given = true
+            }
+        }
+
+        if (not is_given) return false
+    }
+
+    true
+}
+
+/** Whether a record literal of a pass is of the type a variable stands for. */
+const is_of_literal (self: checker) = (checking: attempt, top: type_id): bool {
+    for (place in checking.open_literals..self.open_literals.len()) {
+        if (self.resolve(self.open_literals[place].held_as) == top) return true
+    }
+
+    false
+}
+
+/**
+ * Reports the record literals that are of the type a variable stands for, since no record
+ * in scope fits them, or several do.
+ */
+const refuse_open_literals (var self: checker) = (var checking: attempt, top: type_id) {
+    let undecided = self.undecided_in(checking)
+    let literals = self.literals_of(checking, undecided, top)
+    let fits = self.records_that_fit(var checking, undecided, literals)
+
+    self.say_unfit(var checking, undecided, literals, fits)
+
+    for (literal in literals) {
+        for (given in self.fields_given(literal.node)) self.give_up_open(self.unit.node_types[given.value])
+    }
+
+    self.give_up(top)
+}
+
+/** Says why no one record is the type of these literals: several fit, `fits`, or none does. */
+const say_unfit (var self: checker) = (
+    var checking: attempt,
+    undecided: undecided_parts,
+    literals: [&]open_literal,
+    fits: [&]type_id
+) {
+    if (fits.len() > 0) {
+        var choices: []string = {}
+
+        for (one in fits) {
+            if (choices.len() == most_choices) {
+                choices.push("another")
+
+                break
+            }
+
+            choices.push(self.store.print(one))
+        }
+
+        return self.fail_with_help(
+            literals[0].node,
+            "this record could be {listed_with(choices, "or")}",
+            "write the one it is in front, as in {choices[0]} \{…\}, or give what it is assigned to a type"
+        )
+    }
+
+    // Of several that are to be of one type, the one to blame is the first that does not
+    // fit what those before it do.
+    var blamed = literals[0]
+    var nearest: []type_id = {}
+
+    for (count in 1..=literals.len()) {
+        blamed = literals[count - 1]
+
+        let still_fits = self.records_that_fit(var checking, undecided, literals[0..count])
+
+        if (still_fits.len() == 0) break
+
+        nearest = still_fits
+    }
+
+    let given = self.fields_given(blamed.node)
+    var names: []string = {}
+
+    for (one in given) {
+        // What is wrong with the value has been reported, and may be all that is.
+        if (self.resolve(self.unit.node_types[one.value]) == types.unknown_type) return
+
+        names.push(self.store.tables.names.text(one.name))
+    }
+
+    if (nearest.len() == 0) {
+        nearest = self.types_in_scope(var checking, blamed.types_around)
+    }
+
+    var shown: ?string = none
+    var fewest = 0
+
+    for (candidate in nearest) {
+        let differences = self.differences_from(checking, undecided, candidate, given)
+
+        if (differences.len() == 0) continue
+        if (shown != none and differences.len() >= fewest) continue
+
+        fewest = differences.len()
+        shown = some("the nearest is {self.store.print(candidate)}, but {listed(differences)}")
+    }
+
+    let word = if (names.len() == 1) "field" else "fields"
+
+    self.fail_with_help(
+        blamed.node,
+        "no record this file names fits the {word} {listed(names)}",
+        shown or "write its type in front, as in point \{…\}, or take a record with these fields out of its file by name"
+    )
+}
+
+/**
+ * How a record differs from what a literal gives, for an error. There are none when it is
+ * no record, or has none of the fields given.
+ */
+const differences_from (var self: checker) = (
+    checking: attempt,
+    undecided: undecided_parts,
+    candidate: type_id,
+    given: [&]given_field
+): []string {
+    var differences: []string = {}
+    var absent: []string = {}
+    var shared = 0
+
+    match (self.store.kind_of(candidate)) {
+        record_of(place) => {},
+        else => return differences
+    }
+
+    let fields = self.store.fields_of(candidate)
+
+    for (one in given) {
+        let field = match (self.store.find_field(candidate, one.name)) {
+            some(found) => found,
+            none => {
+                absent.push(self.store.tables.names.text(one.name))
+
+                continue
+            }
+        }
+
+        shared = shared + 1
+
+        self.is_trying = true
+
+        let goes = self.value_goes(one.value, field.field_type) and self.still_fit(checking, undecided)
+
+        self.end_trial()
+
+        if (goes) continue
+
+        let name = self.store.tables.names.text(one.name)
+        let wanted = self.describe(field.field_type)
+
+        differences.push("its {name} is {wanted}, which {self.shown_value(one.value)} is not")
+    }
+
+    if (shared == 0) return {}
+
+    for (field in fields) {
+        if (field.is_private) {
+            return { "it has private fields, so a function of {self.store.print(candidate)} makes one" }
+        }
+    }
+
+    if (absent.len() > 0) differences.push("it has no {listed_with(absent, "or")}")
+
+    for (field in fields) {
+        var is_given = false
+
+        for (one in given) {
+            if (one.name == field.name) {
+                is_given = true
+            }
+        }
+
+        if (is_given) continue
+
+        let name = self.store.tables.names.text(field.name)
+
+        differences.push(
+            if (field.initial == none) "it has {name} too"
+            else "it has {name} too, which is left out only where the type is written"
+        )
+    }
+
+    differences
+}
+
+/** The most characters of a value an error shows as it is written. */
+const most_shown = 24
+
+/** A value as an error names it: as it is written, when that is short, or else by its type. */
+const shown_value (var self: checker) = (value: node_id): string {
+    let written = self.source_of(value)
+    let found = self.describe(self.unit.node_types[value])
+
+    if (written.len() > most_shown) return found
+
+    for (place in 0..written.len()) {
+        if (written[place] == '\n') return found
+    }
+
+    written.to_string()
 }
 
 /** Whether a value of a type has every one of these fields and methods, as this file sees it. */
@@ -6786,6 +7428,7 @@ const start_pass (var self: checker) = (var checking: attempt) {
     while (self.wholes.len() > checking.wholes) self.wholes.pop()
     while (self.open_names.len() > checking.open_names) self.open_names.pop()
     while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
+    while (self.open_literals.len() > checking.open_literals) self.open_literals.pop()
 
     self.forget_leaning(checking.leaning)
 
@@ -6822,6 +7465,7 @@ const finish_attempt (var self: checker) = (var checking: attempt) {
 
     while (self.open_names.len() > checking.open_names) self.open_names.pop()
     while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
+    while (self.open_literals.len() > checking.open_literals) self.open_literals.pop()
     while (self.found_names.len() > checking.found_names) self.found_names.pop()
 
     self.names_floor = checking.outer_names_floor
@@ -6849,6 +7493,19 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
         // It was reported with another use of the same value.
         if (top == types.unknown_type) continue
 
+        if (self.is_undecided(top) and self.is_of_literal(checking, top)) {
+            self.refuse_open_literals(var checking, top)
+
+            continue
+        }
+
+        // It must be of one type with a number that was written, as another item of an array is.
+        if (one.used == use_of_open.filled) {
+            self.fail(one.target, "a record literal and {self.describe(top)} cannot be of one type")
+
+            continue
+        }
+
         var parameter: ?open_name = none
         var is_reported_later = false
 
@@ -6873,14 +7530,29 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
 
         if (some(name) = parameter) {
             self.refuse_open_parameter(var checking, name)
-
-            match (self.store.kind_of(top)) {
-                variable(number) => self.set_binding(number, binding.bound(types.unknown_type)),
-                else => {}
-            }
+            self.give_up(top)
         } else if (not is_reported_later) {
             self.refuse_open_use(one.target, one.used)
         }
+    }
+}
+
+/** Leaves a type that was reported unknown, so that it is reported once. */
+const give_up (var self: checker) = (top: type_id) {
+    match (self.store.kind_of(top)) {
+        variable(number) => self.set_binding(number, binding.bound(types.unknown_type)),
+        else => {}
+    }
+}
+
+/** Leaves the open part of a type unknown, as the items of a `{}` in a record that was reported. */
+const give_up_open (var self: checker) = (found: type_id) {
+    let top = self.resolve(found)
+
+    match (self.store.kind_of(top)) {
+        variable(number) => if (self.is_undecided(top)) self.give_up(top),
+        dynamic_array(inner) or option(inner) => self.give_up_open(inner),
+        else => {}
     }
 }
 
@@ -7306,8 +7978,24 @@ const range_help (self: checker) = (id: type_id, bits: u16, is_signed: bool): ?s
     some("{name} holds -{limit} to {limit - 1}")
 }
 
+/** What is wrong with a number in the type it has, and what may help. */
+const number_misfit = record {
+    message: string,
+    help: ?string
+}
+
 /** Checks that a number that was written fits the type it turned out to have. */
 const check_fit (var self: checker) = (written: pending_literal) {
+    let found = self.misfit(written) or return
+
+    match (found.help) {
+        some(help) => self.fail_with_help(written.blame, found.message, help),
+        none => self.fail(written.blame, found.message)
+    }
+}
+
+/** What is wrong with a number that was written in the type it turned out to have, if anything is. */
+const misfit (self: checker) = (written: pending_literal): ?number_misfit {
     let target = self.resolve(written.literal_type)
     var is_negative = written.is_negative
     var shown = ""
@@ -7330,9 +8018,7 @@ const check_fit (var self: checker) = (written: pending_literal) {
             value = match (literal_value(text)) {
                 some(found) => found,
                 none => {
-                    self.fail(written.blame, "{shown} is too large to be written as a number")
-
-                    return
+                    return some({ message = "{shown} is too large to be written as a number", help = none })
                 }
             }
         }
@@ -7340,27 +8026,22 @@ const check_fit (var self: checker) = (written: pending_literal) {
 
     match (self.store.kind_of(target)) {
         integer(parts) => {
-            if (fits_integer(value, is_negative, parts.bits, parts.is_signed)) return
+            if (fits_integer(value, is_negative, parts.bits, parts.is_signed)) return none
 
-            let message = "{shown} does not fit in {self.store.describe(target)}"
-
-            match (self.range_help(target, parts.bits, parts.is_signed)) {
-                some(help) => self.fail_with_help(written.blame, message, help),
-                none => self.fail(written.blame, message)
-            }
+            some({
+                message = "{shown} does not fit in {self.store.describe(target)}",
+                help = self.range_help(target, parts.bits, parts.is_signed)
+            })
         },
         floating(bits) => {
             let one: u64 = 1
             let exact_bits: u16 = if (bits == 32) 24 else 53
 
-            if (value <= one << exact_bits) return
+            if (value <= one << exact_bits) return none
 
-            self.fail(
-                written.blame,
-                "{shown} cannot be held exactly by {self.store.describe(target)}"
-            )
+            some({ message = "{shown} cannot be held exactly by {self.store.describe(target)}", help = none })
         },
-        else => {}
+        else => none
     }
 }
 
@@ -7428,6 +8109,11 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         rune_literal(literal) => self.check_rune(literal, wanted),
         string_literal(parts) => self.check_string(parts),
         name(literal) => self.check_name(id, literal, wanted),
+        prelude_name(literal) => {
+            self.refuse_prelude_name(id, self.unit.tree.prelude_text(literal))
+
+            types.unknown_type
+        },
         unary(parts) => self.check_unary(id, parts.operator, parts.operand, wanted),
         binary(parts) => self.check_binary(id, parts.operator, parts.left, parts.right, wanted),
         call(parts) => self.check_call(id, parts.callee, parts.arguments, parts.trailing, wanted),
@@ -8094,7 +8780,7 @@ const check_call (var self: checker) = (
     wanted: expectation
 ): type_id {
     match (self.unit.tree.nodes[callee]) {
-        prelude_name(literal) => return self.check_prelude_call(id, literal, arguments, wanted),
+        prelude_name(literal) => return self.check_prelude_call(id, callee, literal, arguments, wanted),
         else => {}
     }
 
@@ -8588,6 +9274,7 @@ const check_argument (var self: checker) = (id: node_id, wanted: expectation) {
 /** Checks a call of one of the prelude's functions, which are written with `@`. */
 const check_prelude_call (var self: checker) = (
     id: node_id,
+    callee: node_id,
     literal: token_id,
     arguments: node_range,
     wanted: expectation
@@ -8674,7 +9361,60 @@ const check_prelude_call (var self: checker) = (
         return types.never_type
     }
 
-    self.not_handled(id)
+    self.refuse_prelude_name(callee, name)
+
+    for (argument in given) self.check(self.argument_value(argument), expectation.anything)
+
+    types.unknown_type
+}
+
+/** The functions of the prelude that are called with a `$` before their names. */
+const prelude_functions: []string = {
+    "$println",
+    "$print",
+    "$cast",
+    "$ref",
+    "$field",
+    "$type_info",
+    "$satisfies",
+    "$type_of",
+    "$type",
+    "$int",
+    "$uint",
+    "$error",
+    "$read_file",
+    "$list_dir",
+    "$embed",
+    "$caller",
+    "$target",
+    "$location",
+    "$fill",
+    "$import",
+    "$size_of",
+    "$align_of",
+    "$panic"
+}
+
+/**
+ * Reports a name with a `$` that the prelude has no function of, or has one of that is not
+ * built yet, or is not called where it is written.
+ */
+const refuse_prelude_name (var self: checker) = (id: node_id, name: strand) {
+    if (name == "$all" or name == "$first" or name == "$timeout") {
+        return self.fail(id, "{name} works with tasks, which this version of ruka does not build yet")
+    }
+
+    for (known in prelude_functions) {
+        if (name == known) {
+            return self.fail_with_help(
+                id,
+                "{name} can only be called",
+                "to pass it on, write a function that calls it"
+            )
+        }
+    }
+
+    self.fail(id, "the prelude has nothing named {name}")
 }
 
 /**
@@ -15253,20 +15993,20 @@ const check_literal (var self: checker) = (
                 return types.unknown_type
             }
         },
-        else => {}
+        variable or type_kind.anything => {},
+        else => {
+            if (has_target and self.names_a_field(given)) {
+                self.fail(id, "expected {self.describe(target)}, found a record literal")
+                self.check_record_literal(id, given, types.unknown_type)
+
+                return target
+            }
+        }
     }
 
-    // Nothing says what the literal is. Named fields make it a record, which needs
-    // a type; anything else is a dynamic array of what its items are.
-    if (self.names_a_field(given)) {
-        self.fail_with_help(
-            id,
-            "nothing says what type this record is",
-            "write the type in front, as in point \{…\}, or give what it is assigned to a type"
-        )
-
-        return self.check_record_literal(id, given, types.unknown_type)
-    }
+    // Nothing says what the literal is. Named fields make it a record, whose type is
+    // found; anything else is a dynamic array of what its items are.
+    if (self.names_a_field(given)) return self.check_open_literal(id, given, items)
 
     if (given.len() == 0) {
         return self.store.add(type_kind.dynamic_array(self.type_to_find(id, some(id), false)))
@@ -15277,6 +16017,59 @@ const check_literal (var self: checker) = (
     self.check_items(given[1..given.len()], element)
 
     self.store.add(type_kind.dynamic_array(element))
+}
+
+/**
+ * Checks a record literal that nothing where it is written says the type of. Its type is
+ * found from how it is used, or is the one record in scope that fits.
+ */
+const check_open_literal (var self: checker) = (
+    id: node_id,
+    given: [&]node_id,
+    items: node_range
+): type_id {
+    if (self.attempt_depth == 0) {
+        self.fail_with_help(
+            id,
+            "nothing says what type this record is",
+            "write the type in front, as in point \{…\}, or give what it is assigned to a type"
+        )
+
+        return self.check_record_literal(id, given, types.unknown_type)
+    }
+
+    let held_as = self.type_to_find(id, none, false)
+
+    if (self.is_decided(held_as)) {
+        return self.check_literal(id, none, items, self.literal_expectation(id, expectation.exactly(held_as)))
+    }
+
+    let errors_before = self.unit.errors.len()
+
+    self.check_record_literal(id, given, types.unknown_type)
+
+    // One that gives a field twice, or a value with no name, is not looked for.
+    let is_whole = self.fields_given(id).len() == given.len() and not self.repeats_field(id)
+
+    if (not is_whole and self.unit.errors.len() > errors_before) return types.unknown_type
+
+    self.open_literals.push({ node = id, held_as, types_around = self.types_in_functions() })
+    self.note_open_use(held_as, id, use_of_open.filled)
+
+    held_as
+}
+
+/** Whether a record literal gives a field more than once. */
+const repeats_field (var self: checker) = (id: node_id): bool {
+    var seen = std.set(name_id).empty()
+
+    for (one in self.fields_given(id)) {
+        if (seen.has(one.name)) return true
+
+        seen.add(one.name)
+    }
+
+    false
 }
 
 /**
@@ -16416,8 +17209,10 @@ private signatures = (source: string): string {
     let found = file(parse.file(source))
     var listed: []string = {}
 
-    for (one in found.program.declarations) {
-        if (not one.is_file_level) continue
+    for (id in 0..found.program.declarations.len()) {
+        let one = found.program.declarations[id]
+
+        if (not one.is_file_level or found.program.is_removed($cast(id))) continue
 
         match (found.types.kind_of(one.declared_type)) {
             function(parts) => {
@@ -17579,6 +18374,224 @@ test "what is used as a whole number and turns out to be something else is an er
     )?
 }
 
+/** A record of each kind a literal may be told apart by, for the tests of finding them. */
+private record_source = |"
+    | const point = record \{ x: f64, y: f64 \}
+    |
+    | const circle = record \{ center: point, radius: f64 \}
+    |
+    | const person = record \{ name: string, age: u8, tags: []string = \{\} \}
+    |
+    | const hidden = record \{ private code: int, word: string \}
+    |
+    | const takes = (p: point): f64 \{ p.x \}
+    |
+    |"
+
+test "a record literal with no type takes the one record in scope that fits" {
+    let added =
+        |"
+        | const given = () \{ \{ x = 2, y = 3.5 \} \}
+        |
+        | const held = () \{
+        |     let here = \{ y = 1, x = 2 \}
+        |
+        |     here.x
+        | \}
+        |
+        | const many = () \{ \{ \{ x = 1, y = 2 \}, \{ x = 3, y = 4 \} \} \}
+        |
+        | const nested = () \{ \{ center = \{ x = 1, y = 2 \}, radius = 3 \} \}
+        |
+        | const through = (x, y) \{ \{ x = x, y = y \} \}
+        |
+        | const whole = () \{ \{ name = "a", age = 3, tags = \{ "b" \} \} \}
+        |
+        | const either = (is_on: bool) \{
+        |     if (is_on) \{ \{ x = 1, y = 2 \} \} else \{ \{ x = 3, y = 4 \} \}
+        | \}
+        |"
+
+    std.check.equal(messages(record_source + added), "")?
+    std.check.equal(
+        signatures(record_source + added),
+        "takes: (point) -> f64\ngiven: () -> point\nheld: () -> f64\nmany: () -> []point\n" +
+            "nested: () -> circle\nthrough: (f64, f64) -> point\nwhole: () -> person\neither: (bool) -> point"
+    )?
+    std.check.equal(
+        messages(record_source + "const start = \{ x = 1, y = 2 \}\n\nconst reads = (): f64 \{ start.x \}"),
+        ""
+    )?
+}
+
+test "the values of a record literal tell apart records with the same fields" {
+    let added =
+        |"
+        | const small = record \{ id: u8 \}
+        |
+        | const named = record \{ id: string \}
+        |
+        | const list = record \{ id: [2]int \}
+        |
+        | const maybe = record \{ id: ?bool \}
+        |
+        | const color = variant \{ red, green: int \}
+        |
+        | const paint = record \{ id: color \}
+        |
+        | const a = () \{ \{ id = 200 \} \}
+        |
+        | const b = () \{ \{ id = "a" \} \}
+        |
+        | const c = () \{ \{ id = \{ 1, 2 \} \} \}
+        |
+        | const d = () \{ \{ id = true \} \}
+        |
+        | const e = () \{ \{ id = green(3) \} \}
+        |"
+
+    std.check.equal(messages(added), "")?
+    std.check.equal(
+        signatures(added),
+        "a: () -> small\nb: () -> named\nc: () -> list\nd: () -> maybe\ne: () -> paint"
+    )?
+}
+
+test "how a record literal is used comes before the records in scope" {
+    let added =
+        |"
+        | const spot = record \{ x: f64, y: f64 \}
+        |
+        | const passed = () \{
+        |     let here = \{ x = 1, y = 2 \}
+        |
+        |     takes(here)
+        |     here
+        | \}
+        |
+        | const changed = (p: spot) \{
+        |     var here = \{ x = 1, y = 2 \}
+        |
+        |     here = p
+        |     here
+        | \}
+        |
+        | const beside = (p: spot) \{ \{ \{ x = 1, y = 2 \}, p \} \}
+        |
+        | const within = () \{
+        |     const part = record \{ size: int \}
+        |
+        |     let made = \{ size = 3 \}
+        |
+        |     made.size
+        | \}
+        |"
+
+    std.check.equal(messages(record_source + added), "")?
+    std.check.equal(
+        signatures(record_source + added),
+        "takes: (point) -> f64\npassed: () -> point\nchanged: (spot) -> spot\nbeside: (spot) -> []spot\n" +
+            "within: () -> int"
+    )?
+}
+
+test "a record literal that several records fit is an error that names them" {
+    std.check.equal(
+        messages_with_help(
+            "const a = record \{ x: int \}\n\nconst b = record \{ x: f64 \}\n\nconst f = () \{ \{ x = 1 \} \}"
+        ),
+        "this record could be a or b\n" +
+            "help: write the one it is in front, as in a \{…\}, or give what it is assigned to a type\n"
+    )?
+    std.check.equal(
+        messages(
+            "const a = record \{ x: int \}\n\nconst b = a\n\nconst show (self: b) = () \{\}\n\n" +
+                "const f = () \{ \{ x = 1 \} \}"
+        ),
+        "this record could be a or b\n"
+    )?
+}
+
+test "a record literal that no record fits is an error that shows how the nearest differs" {
+    let in_function = (written: string): string {
+        messages_with_help(record_source + "const f = () \{ " + written + " \}")
+    }
+
+    std.check.equal(
+        in_function("\{ x = 1, z = 2 \}"),
+        "no record this file names fits the fields x and z\nhelp: the nearest is point, but it has no z and it has y too\n"
+    )?
+    std.check.equal(
+        in_function("\{ x = \"a\", y = 2 \}"),
+        "no record this file names fits the fields x and y\n" +
+            "help: the nearest is point, but its x is an f64, which \"a\" is not\n"
+    )?
+    std.check.equal(
+        in_function("\{ name = \"a\", age = 300, tags = \{\} \}"),
+        "no record this file names fits the fields name, age and tags\n" +
+            "help: the nearest is person, but its age is a u8, which 300 is not\n"
+    )?
+    std.check.equal(
+        in_function("\{ name = \"a\", age = 3 \}"),
+        "no record this file names fits the fields name and age\n" +
+            "help: the nearest is person, but it has tags too, which is left out only where the type is written\n"
+    )?
+    std.check.equal(
+        in_function("\{ code = 1, word = \"a\" \}"),
+        "no record this file names fits the fields code and word\n" +
+            "help: the nearest is hidden, but it has private fields, so a function of hidden makes one\n"
+    )?
+    std.check.equal(
+        in_function("\{ q = 1 \}"),
+        "no record this file names fits the field q\n" +
+            "help: write its type in front, as in point \{…\}, or take a record with these fields out of its file by name\n"
+    )?
+    std.check.equal(
+        in_function("\{ x = missing, z = 1 \}"),
+        "nothing here is named missing\n"
+    )?
+    std.check.equal(messages("const n: int = \{ x = 1 \}"), "expected an int, found a record literal\n")?
+    std.check.equal(
+        in_function("\{ \{ x = 1, y = 2 \}, 3 \}"),
+        "a record literal and a number cannot be of one type\n"
+    )?
+    std.check.equal(
+        messages(record_source + "const f = () \{\n    let a = \{ x = 1, y = 2 \}\n\n    a.zed\n\}"),
+        "a point has no field or method named zed\n"
+    )?
+}
+
+test "a record literal inside one given to a const parameter is found in scope" {
+    let added =
+        |"
+        | const keep = (const t: type, value: t): t \{ value \}
+        |
+        | const f = () \{ keep(\{ at = \{ x = 1, y = 2 \} \}).at \}
+        |
+        | const g = () \{ keep(\{ x = 1, y = 2 \}).x \}
+        |"
+
+    std.check.equal(messages(record_source + added), "")?
+    std.check.equal(
+        signatures(record_source + added),
+        "takes: (point) -> f64\nf: () -> point\ng: () -> int\n" +
+            "keep(record \{ at: point \}): (record \{ at: point \}) -> record \{ at: point \}\n" +
+            "keep(record \{ x: int, y: int \}): (record \{ x: int, y: int \}) -> record \{ x: int, y: int \}"
+    )?
+}
+
+test "a name with a $ that the prelude does not have is an error that says so" {
+    std.check.equal(
+        messages("const f = () \{\n    let a = $nothing(3)\n    let b = $all(a)\n\}"),
+        "the prelude has nothing named $nothing\n" +
+            "$all works with tasks, which this version of ruka does not build yet\n"
+    )?
+    std.check.equal(
+        messages("const f = () \{\n    let a = $println\n    let b = $nothing\n\}"),
+        "$println can only be called\nthe prelude has nothing named $nothing\n"
+    )?
+}
+
 test "a comprehension ends a function whose result is not written" {
     std.check.equal(signatures("const f = () \{\n    \{ n * 2 for (n in 0..3) \}\n\}"), "f: () -> []int")?
     std.check.equal(messages("const f = () \{\n    \{ n * 2 for (n in 0..3) \}\n\}"), "")?
@@ -18508,7 +19521,7 @@ test "the mistakes of a record literal" {
         messages(pair_source + "const p: pair = \{a = 1, a = 2, b = 3\}"),
         "the field a is given twice\n"
     )?
-    std.check.equal(messages("const p = \{a = 1\}"), "nothing says what type this record is\n")?
+    std.check.equal(messages("const p = \{a = 1\}"), "no record this file names fits the field a\n")?
     std.check.equal(
         messages("const pair = record \{a: int, a: string\}"),
         "the field a is written twice\n"
@@ -21417,7 +22430,7 @@ test "a record literal passed where a const parameter's type is inferred is a re
     std.check.equal(
         messages(source),
         "the field dave is given twice\n" +
-            "nothing says what type this record is\n"
+            "no record this file names fits the field x\n"
     )?
 }
 
@@ -23376,6 +24389,12 @@ private scope_main =
     |     r.inside + r.outside
     | \}
     |
+    | const start = \{ x = 1, y = 2 \}
+    |
+    | const rings = () \{
+    |     \{ \{ inside = 1, outside = 2 \}, \{ inside = start.x, outside = 3 \} \}
+    | \}
+    |
     | const main = () \{
     |     let spot = point \{ x = 1.0, y = 2.0 \}
     |
@@ -23406,7 +24425,7 @@ private scope_files = (main: string, shapes: string): []load.source_file {
 test "an edit of what is in scope checks again what was found there, as a whole check does" {
     std.check.equal(program(scope_files(scope_main, scope_shapes))[0].unit.errors.len(), 0)?
 
-    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0 }
+    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0 }
 
     let olds: []string = {
         "const point = record",
@@ -23419,7 +24438,9 @@ test "an edit of what is in scope checks again what was found there, as a whole 
         "ring = record \{ inside: f64",
         "const size = 3",
         "    p.x\n",
-        "p.length()"
+        "p.length()",
+        "const shapes = $import(\"shapes.ruka\")",
+        "const start = \{ x = 1, y = 2 \}"
     }
 
     let news: []string = {
@@ -23434,7 +24455,10 @@ test "an edit of what is in scope checks again what was found there, as a whole 
         "ring = record \{ private inside: f64",
         "const size = record \{ x: f64 \}",
         "    p.y\n",
-        "p.x"
+        "p.x",
+        // Another record a literal fits, and a literal that fits none.
+        "const shapes = $import(\"shapes.ruka\")\nconst spot = record \{ y: int, x: int \}",
+        "const start = \{ x = 1, w = 2 \}"
     }
 
     for (place in 0..olds.len()) {

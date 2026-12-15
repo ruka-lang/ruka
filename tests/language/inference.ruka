@@ -185,3 +185,49 @@ test "a parameter used as an array is a view, or an array that grows when it is 
     std.check.equal(numbers, { 2, 3 })?
     std.check.equal(names, { "c", "b", "a" })?
 }
+
+const segment = record { from: point, to: point, name: ?string }
+
+/** The type of each is found in scope, the parts of one from the record they go in. */
+const across = (width, height) {
+    { from = { x = 0, y = 0 }, to = { x = width, y = height }, name = "across" }
+}
+
+test "a record literal takes the one record in scope that fits it" {
+    let here = { x = 2, y = 3 }
+    let line = across(3.0, 4.0)
+    let points = { { x = 1, y = 2 }, here, { y = 5, x = 4 } }
+
+    std.check.equal(here, point { x = 2.0, y = 3.0 })?
+    std.check.equal(line.to.x * line.to.y, 12.0)?
+    std.check.equal(line.name, some("across"))?
+    std.check.equal(total_of(points), 28.0)?
+}
+
+const pixel = record { column: u8, row: u8, shade: u8 }
+
+const shade_of = (one: pixel): u8 { one.shade }
+
+test "a record literal in a function finds the types there, and how it is used comes first" {
+    const label = record { text: string, count: u8 }
+
+    let first = { text = "a", count = 2 }
+    let dark = { column = 1, row = 2, shade = 250 }
+    var last = { text = "", count = 0 }
+
+    last = first
+
+    std.check.equal(last.count, 2)?
+    std.check.equal(shade_of(dark), 250)?
+    std.check.equal("{last}", "label \{ text = \"a\", count = 2 \}")?
+}
+
+/** Worked out while the program is built. */
+const origin = { x = 0, y = 0 }
+
+const farthest = { across(1.0, 2.0), across(5.0, 6.0) }
+
+test "a constant that is a record literal is one too" {
+    std.check.equal(origin.x, 0.0)?
+    std.check.equal(farthest[1].to.y, 6.0)?
+}
