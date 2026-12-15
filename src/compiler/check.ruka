@@ -267,6 +267,25 @@ const binding = variant {
     bound: type_id
 }
 
+/** What a value that must be a whole number is used for. */
+const whole_use = variant {
+    index,
+    range_end,
+    /** An operand of this operator, which `not` takes a `bool` for too. */
+    operand: token_id
+}
+
+/**
+ * A value used as a whole number before its type was decided. Once it is, it may turn out
+ * to be no such number.
+ */
+const pending_whole = record {
+    file: file_id,
+    blame: node_id,
+    held_as: type_id,
+    used: whole_use
+}
+
 /** A number that was written, whose value is checked once its type is decided. */
 const pending_literal = record {
     /** The expression an error about it points at, which includes its minus sign. */
@@ -409,6 +428,8 @@ const checker = record {
      */
     failures: []u32,
     literals: []pending_literal,
+    /** The values used as whole numbers whose types were not decided then. */
+    wholes: []pending_whole = {},
     /** The tags and values the arms of the match being checked have handled. */
     covered: []name_id,
     /** The whole numbers the arms of the match being checked have handled. */
@@ -598,7 +619,9 @@ const name_key = record {
     file: file_id,
     place: u32,
     made_in: name_id,
-    count: int
+    count: int,
+    /** How many arrays it is in: none for the name itself, one for what it holds as an array. */
+    depth: int = 0
 }
 
 /** A name, or a function's result, whose type is found from how it is used. */
@@ -612,11 +635,18 @@ const open_name = record {
     types_around: []type_id
 }
 
-/** A field or a method used on a value whose type was not known there. */
+/** A use of a value whose type was not known there: of a field or a method, or as an array. */
 const open_use = record {
     held_as: type_id,
     target: node_id,
-    name: name_id
+    used: use_of_open
+}
+
+/** What a value of no known type was used for. */
+const use_of_open = variant {
+    member: name_id,
+    indexed,
+    looped
 }
 
 /** The type a name was found to have. */
@@ -649,6 +679,7 @@ const attempt = record {
     passes: int,
     variables: int,
     literals: int,
+    wholes: int,
     declarations: int,
     members: int,
     captures: int,
@@ -4246,7 +4277,11 @@ const describe (var self: checker) = (id: type_id): string {
             else => "a value of unknown type"
         },
         type_kind.nothing => "no value",
-        else => self.store.describe(self.settled(top))
+        else => {
+            let found = self.settled(top)
+
+            if (self.is_array_of_unknown(found)) "an array" else self.store.describe(found)
+        }
     }
 }
 
@@ -5741,11 +5776,14 @@ const checked_so_far (self: checker) = (): []t {
 /**
  * Finishes the type variables made since `variables_before`: a number that nothing
  * else decided takes its default, and a name whose type nothing decided is an error.
- * Then checks that each number written since `literals_before` fits its type. What a
+ * Then checks that each number written since `literals_before` fits its type, and that
+ * what was used as a whole number since `wholes_before` is one. What a
  * function around this one shares, as the two call each other, is left for it to finish.
  */
-const settle (var self: checker) = (variables_before: int, literals_before: int) {
+const settle (var self: checker) = (variables_before: int, literals_before: int, wholes_before: int) {
     let shared = self.variables_shared()
+
+    self.default_indexes(wholes_before, shared)
 
     for (number in variables_before..self.bindings.len()) {
         if (holds_number(shared, $cast(number))) continue
@@ -5805,6 +5843,22 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
             else => false
         }
 
+        // What an array holds is told apart from the array, whose own type was found.
+        if (some(name) = self.name_of_items($cast(number))) {
+            let shown = match (self.unit.tree.nodes[origin]) {
+                parameter(parts) => self.text_of(parts.name).to_string(),
+                else => text.to_string()
+            }
+
+            self.fail_with_help(
+                origin,
+                "the type of {self.part_of_name(name, shown)} cannot be told from how they are used",
+                "write its type after the name, as in {text}: {self.written_type(name, "int")}"
+            )
+
+            continue
+        }
+
         let help =
             if (is_name) "write its type after it, as in {text}: int"
             else "say what type it is where its value goes, as in let found: ?int = {text}"
@@ -5823,6 +5877,146 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
     }
 
     while (self.literals.len() > literals_before) self.literals.pop()
+
+    self.check_wholes(wholes_before, shared)
+}
+
+/** Makes an `int` of each type that nothing decided and that an index or an end of a range is of. */
+const default_indexes (var self: checker) = (wholes_before: int, shared: [&]u32) {
+    for (place in wholes_before..self.wholes.len()) {
+        let one = self.wholes[place]
+
+        match (one.used) {
+            operand(operator) => continue,
+            index or range_end => {}
+        }
+
+        match (self.store.kind_of(self.resolve(one.held_as))) {
+            variable(number) => {
+                if (self.bindings[number] == binding.free and not holds_number(shared, number)) {
+                    self.set_binding(number, binding.bound(types.int_type))
+                }
+            },
+            else => {}
+        }
+    }
+}
+
+/**
+ * Reports what was used as a whole number since `wholes_before` and turned out to be
+ * something else. One whose type a function around this one decides is left for it.
+ */
+const check_wholes (var self: checker) = (wholes_before: int, shared: [&]u32) {
+    let asking = self.current
+    var left: []pending_whole = {}
+    var written: ?pending_whole = none
+    var is_reported = false
+
+    for (place in wholes_before..self.wholes.len()) {
+        let one = self.wholes[place]
+        let top = self.resolve(one.held_as)
+
+        match (self.store.kind_of(top)) {
+            variable(number) => {
+                if (holds_number(shared, number)) {
+                    left.push(one)
+
+                    continue
+                }
+            },
+            else => {}
+        }
+
+        self.enter(one.file)
+
+        if (not self.may_be_whole(top, one.used)) {
+            // A number that was written took its type from what is beside it, which is to blame.
+            match (self.unit.tree.nodes[one.blame]) {
+                integer_literal(literal) => {
+                    written = some(one)
+                },
+                else => {
+                    self.refuse_whole(one.blame, top, one.used)
+
+                    is_reported = true
+                }
+            }
+        }
+
+        self.enter(asking)
+    }
+
+    if (some(one) = written) {
+        if (not is_reported) {
+            self.enter(one.file)
+            self.refuse_whole(one.blame, one.held_as, one.used)
+            self.enter(asking)
+        }
+    }
+
+    while (self.wholes.len() > wholes_before) self.wholes.pop()
+
+    for (one in left) self.wholes.push(one)
+}
+
+/** Whether a value of this type may be used as a whole number is used here. */
+const may_be_whole (self: checker) = (held_as: type_id, used: whole_use): bool {
+    if (self.is_integer(held_as)) return true
+
+    match (used) {
+        operand(operator) => {
+            let takes_bool = self.unit.tree.tokens[operator].kind == token_kind.keyword_not
+
+            takes_bool and self.resolve(held_as) == types.bool_type
+        },
+        index or range_end => false
+    }
+}
+
+/** Reports a value used as a whole number that is not one. */
+const refuse_whole (var self: checker) = (id: node_id, held_as: type_id, used: whole_use) {
+    let found = self.describe(held_as)
+
+    let message = match (used) {
+        index => "an index is a whole number, not {found}",
+        range_end => "a range runs over whole numbers, not {found}",
+        operand(operator) => "{self.text_of(operator)} cannot be used on {found}"
+    }
+
+    self.fail(id, message)
+}
+
+/**
+ * Whether a value may be used as a whole number is, which is reported when it may not.
+ * When its type is still to be decided, it is looked at again once it is.
+ */
+const takes_whole (var self: checker) = (id: node_id, held_as: type_id, used: whole_use): bool {
+    if (not self.may_be_whole(held_as, used)) {
+        self.refuse_whole(id, held_as, used)
+
+        return false
+    }
+
+    match (self.store.kind_of(self.resolve(held_as))) {
+        variable(number) => self.wholes.push({ file = self.current, blame = id, held_as, used }),
+        else => {}
+    }
+
+    true
+}
+
+/** The name found to be an array whose items are of the type a variable stands for, if one is. */
+const name_of_items (self: checker) = (number: u32): ?open_name {
+    for (place in self.names_floor..self.open_names.len()) {
+        let name = self.open_names[place]
+
+        match (self.store.kind_of(name.held_as)) {
+            variable(held) => if (name.key.depth > 0 and held == number) return some(name),
+            else => {}
+        }
+    }
+
+    none
 }
 
 /**
@@ -5859,13 +6053,28 @@ private holds_number = (numbers: [&]u32, wanted: u32): bool {
     false
 }
 
-/** Reports a field or a method used on a value whose type nothing said before. */
-const refuse_open_use (var self: checker) = (target: node_id) {
+/** Reports a use of a value whose type nothing said before. */
+const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open) {
+    let what = match (used) {
+        member(name) => "its fields are used",
+        indexed => "it is indexed",
+        looped => "it is looped over"
+    }
+
     self.fail_with_help(
         target,
-        "the type of this must be known before its fields are used",
+        "the type of this must be known before {what}",
         "give it a type where it is declared"
     )
+}
+
+/**
+ * Notes a use of a value whose type is not known yet. What says it may come later, and
+ * is known in the next pass.
+ */
+const note_open_use (var self: checker) = (held_as: type_id, target: node_id, used: use_of_open) {
+    if (self.attempt_depth > 0) self.open_uses.push({ held_as, target, used })
+    else self.refuse_open_use(target, used)
 }
 
 /** What tells a name whose type is to be found from any other, in each pass over its function. */
@@ -5885,7 +6094,9 @@ const key_of_name (var self: checker) = (id: node_id): name_key {
     for (index in self.names_floor..self.open_names.len()) {
         let key = self.open_names[index].key
 
-        if (key.count > 0 and key.file == file and key.place == place and key.made_in == made_in) {
+        if (key.count == 0 or key.depth > 0) continue
+
+        if (key.file == file and key.place == place and key.made_in == made_in) {
             count = count + 1
         }
     }
@@ -5910,17 +6121,52 @@ const found_type (self: checker) = (key: name_key): ?type_id {
 const type_to_find (var self: checker) = (id: node_id, origin: ?node_id, is_parameter: bool): type_id {
     if (self.attempt_depth == 0) return self.fresh(binding.free, origin)
 
-    let key = self.key_of_name(id)
-    let held_as = self.found_type(key) or self.fresh(binding.free, origin)
     var types_around: []type_id = {}
 
     if (is_parameter) {
         types_around = self.types_in_functions()
     }
 
+    self.open_name_type(self.key_of_name(id), id, origin, is_parameter, types_around)
+}
+
+/**
+ * The type of the name `key` stands for, as `type_to_find` gives it. One found to be an
+ * array has what it holds to be found the same way.
+ */
+const open_name_type (var self: checker) = (
+    key: name_key,
+    id: node_id,
+    origin: ?node_id,
+    is_parameter: bool,
+    types_around: []type_id
+): type_id {
+    var held_as = self.found_type(key) or self.fresh(binding.free, origin)
+
+    if (self.is_array_of_unknown(held_as)) {
+        var inner = key
+
+        inner.depth = key.depth + 1
+
+        let element = self.open_name_type(inner, id, origin, is_parameter, types_around)
+
+        held_as = match (self.store.kind_of(held_as)) {
+            view(found) => self.store.add(type_kind.view(element)),
+            else => self.store.add(type_kind.dynamic_array(element))
+        }
+    }
+
     self.open_names.push({ key, node = id, held_as, is_parameter, types_around })
 
     held_as
+}
+
+/** Whether a type is that of a name found to be an array, of which nothing more is known yet. */
+const is_array_of_unknown (self: checker) = (id: type_id): bool {
+    match (self.store.kind_of(id)) {
+        dynamic_array(element) or view(element) => element == types.unknown_type,
+        else => false
+    }
 }
 
 /** The records and variants in scope declared in the functions around this place, innermost first. */
@@ -6016,6 +6262,7 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
         passes = 1,
         variables = self.bindings.len(),
         literals = self.literals.len(),
+        wholes = self.wholes.len(),
         declarations = self.program.declarations.len(),
         members = self.program.members.len(),
         captures = self.program.captures.len(),
@@ -6049,9 +6296,9 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
 }
 
 /**
- * Whether a declaration is to be checked again, and makes it ready to be: when a field
- * or a method was used on a value before anything said its type, and the type was found
- * since. What use decided comes first, then the types in scope, then the default of a
+ * Whether a declaration is to be checked again, and makes it ready to be: when a value
+ * was used, for a field or a method or as an array, before anything said its type, and the
+ * type was found since. What use decided comes first, then the types in scope, then the default of a
  * number. Each pass finds a type that no earlier one did, so there is a last one.
  */
 const needs_another_pass (var self: checker) = (var checking: attempt): bool {
@@ -6180,7 +6427,10 @@ const went_wrong (self: checker) = (checking: attempt): bool {
     false
 }
 
-/** The parameters nothing decided the types of that one type in scope fits, with that type. */
+/**
+ * The parameters nothing decided the types of, with the type each is found to have: an
+ * array for one used as an array, and for any other the one type in scope that fits.
+ */
 const names_in_scope (var self: checker) = (var checking: attempt): []found_name {
     var found: []found_name = {}
 
@@ -6189,11 +6439,21 @@ const names_in_scope (var self: checker) = (var checking: attempt): []found_name
 
         if (not name.is_parameter or not self.is_undecided(name.held_as)) continue
 
+        if (self.is_used_as_array(checking, name.held_as)) {
+            found.push({ key = name.key, held_as = self.array_for(name) })
+
+            continue
+        }
+
         let used = self.names_used_on(checking, name.held_as)
 
         if (used.len() == 0) continue
 
         let fitting = self.types_that_fit(var checking, name, used)
+
+        if (fitting.fits.len() == 0 and fitting.fits_array) {
+            found.push({ key = name.key, held_as = self.array_for(name) })
+        }
 
         if (fitting.fits.len() == 1 and not fitting.fits_array) {
             found.push({ key = name.key, held_as = fitting.fits[0] })
@@ -6203,6 +6463,37 @@ const names_in_scope (var self: checker) = (var checking: attempt): []found_name
     found
 }
 
+/** Whether a pass indexed or looped over a value of a type that was not known. */
+const is_used_as_array (self: checker) = (checking: attempt, held_as: type_id): bool {
+    let top = self.resolve(held_as)
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        if (self.resolve(one.held_as) != top) continue
+
+        match (one.used) {
+            member(name) => {},
+            indexed or looped => return true
+        }
+    }
+
+    false
+}
+
+/**
+ * The array a parameter used as one is, of what is still to be found: a view, which any
+ * array can be given for with no copy, unless the function changes it or takes it over.
+ * An array inside another is one that grows, since a view is only of an array's own items.
+ */
+const array_for (var self: checker) = (name: open_name): type_id {
+    let is_own = name.key.depth > 0 or self.is_var_parameter(name.node) or self.is_move_parameter(name.node)
+
+    if (is_own) return self.store.add(type_kind.dynamic_array(types.unknown_type))
+
+    self.store.add(type_kind.view(types.unknown_type))
+}
+
 /** The numbers whose methods were used before anything said their types, with the default of each. */
 const names_by_default (self: checker) = (checking: attempt): []found_name {
     var found: []found_name = {}
@@ -6210,7 +6501,11 @@ const names_by_default (self: checker) = (checking: attempt): []found_name {
     for (index in checking.open_names..self.open_names.len()) {
         let name = self.open_names[index]
 
-        if (self.names_used_on(checking, name.held_as).len() == 0) continue
+        let is_used =
+            self.names_used_on(checking, name.held_as).len() > 0 or
+            self.is_used_as_array(checking, name.held_as)
+
+        if (not is_used) continue
 
         let number = match (self.store.kind_of(self.resolve(name.held_as))) {
             variable(made) => made,
@@ -6245,15 +6540,20 @@ const names_used_on (self: checker) = (checking: attempt, held_as: type_id): []n
 
         if (self.resolve(one.held_as) != top) continue
 
+        let member = match (one.used) {
+            member(name) => name,
+            else => continue
+        }
+
         var is_listed = false
 
         for (other in used) {
-            if (other == one.name) {
+            if (other == member) {
                 is_listed = true
             }
         }
 
-        if (not is_listed) used.push(one.name)
+        if (not is_listed) used.push(member)
     }
 
     used
@@ -6483,6 +6783,7 @@ const start_pass (var self: checker) = (var checking: attempt) {
     }
 
     while (self.literals.len() > checking.literals) self.literals.pop()
+    while (self.wholes.len() > checking.wholes) self.wholes.pop()
     while (self.open_names.len() > checking.open_names) self.open_names.pop()
     while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
 
@@ -6509,7 +6810,7 @@ const start_pass (var self: checker) = (var checking: attempt) {
  */
 const finish_attempt (var self: checker) = (var checking: attempt) {
     self.refuse_open_uses(var checking)
-    self.settle(checking.variables, checking.literals)
+    self.settle(checking.variables, checking.literals, checking.wholes)
 
     if (checking.passes > 1) self.drop_unmade_since(checking)
 
@@ -6539,7 +6840,7 @@ const finish_attempt (var self: checker) = (var checking: attempt) {
     }
 }
 
-/** Reports the fields and methods the last pass used on values whose types nothing said in time. */
+/** Reports what the last pass used values for whose types nothing said in time. */
 const refuse_open_uses (var self: checker) = (var checking: attempt) {
     for (place in checking.open_uses..self.open_uses.len()) {
         let one = self.open_uses[place]
@@ -6578,9 +6879,31 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
                 else => {}
             }
         } else if (not is_reported_later) {
-            self.refuse_open_use(one.target)
+            self.refuse_open_use(one.target, one.used)
         }
     }
+}
+
+/**
+ * The type to write for a name when `type_of_it` is that of the part of it a key stands
+ * for: the name's own, or what it holds as an array.
+ */
+const written_type (self: checker) = (name: open_name, type_of_it: string): string {
+    if (name.key.depth == 0) return type_of_it
+
+    let is_own = self.is_var_parameter(name.node) or self.is_move_parameter(name.node)
+    var written = if (is_own) "[]" else "[&]"
+
+    for (1..name.key.depth) {
+        written = written + "[]"
+    }
+
+    written + type_of_it
+}
+
+/** The name an open type is of, for an error: itself, or what it holds as an array. */
+const part_of_name (self: checker) = (name: open_name, text: string): string {
+    if (name.key.depth == 0) text else "the items of {text}"
 }
 
 /** Reports a parameter whose type neither its use nor the types in scope say, with the types that fit. */
@@ -6591,16 +6914,8 @@ const refuse_open_parameter (var self: checker) = (var checking: attempt, name: 
     let written = self.unit.tree.source[place.start..place.end]
 
     let text = match (self.unit.tree.nodes[name.node]) {
-        parameter(parts) => self.text_of(parts.name),
-        else => written
-    }
-
-    if (fitting.fits.len() == 0 and fitting.fits_array) {
-        return self.fail_with_help(
-            name.node,
-            "the type of {text} cannot be told from how it is used",
-            "write its type after it, as in {written}: []int"
-        )
+        parameter(parts) => self.part_of_name(name, self.text_of(parts.name).to_string()),
+        else => written.to_string()
     }
 
     if (fitting.fits.len() == 0) {
@@ -6632,7 +6947,7 @@ const refuse_open_parameter (var self: checker) = (var checking: attempt, name: 
     self.fail_with_help(
         name.node,
         "the type of {text} could be {listed_with(choices, "or")}",
-        "write the one it is after the name, as in {written}: {choices[0]}"
+        "write the one it is after the name, as in {written}: {self.written_type(name, choices[0])}"
     )
 }
 
@@ -7449,11 +7764,7 @@ const check_unary (var self: checker) = (
     if (self.unit.tree.tokens[operator].kind == token_kind.keyword_not) {
         let found = self.check(operand, expectation.anything)
 
-        if (self.resolve(found) == types.bool_type or self.is_integer(found)) return found
-
-        self.fail(operand, "not cannot be used on {self.describe(found)}")
-
-        return types.unknown_type
+        return if (self.takes_whole(operand, found, whole_use.operand(operator))) found else types.unknown_type
     }
 
     // A minus sign in front of a number that was written is part of the number.
@@ -7724,11 +8035,11 @@ const check_binary (var self: checker) = (
             let left_type = operands.left
             let right_type = operands.right
 
-            if (self.refuse_operand(left, symbol, left_type, self.is_integer(left_type))) {
+            if (not self.takes_whole(left, left_type, whole_use.operand(operator))) {
                 return types.unknown_type
             }
 
-            if (self.refuse_operand(right, symbol, right_type, self.is_integer(right_type))) {
+            if (not self.takes_whole(right, right_type, whole_use.operand(operator))) {
                 return types.unknown_type
             }
 
@@ -7738,11 +8049,11 @@ const check_binary (var self: checker) = (
             let left_type = self.check(left, self.operand_expectation(wanted))
             let right_type = self.check(right, expectation.anything)
 
-            if (self.refuse_operand(left, symbol, left_type, self.is_integer(left_type))) {
+            if (not self.takes_whole(left, left_type, whole_use.operand(operator))) {
                 return types.unknown_type
             }
 
-            if (self.refuse_operand(right, symbol, right_type, self.is_integer(right_type))) {
+            if (not self.takes_whole(right, right_type, whole_use.operand(operator))) {
                 return types.unknown_type
             }
 
@@ -14599,12 +14910,7 @@ const field_of_type (var self: checker) = (
         type_kind.raw_module => return self.raw_member(id, text),
         pointer(held) => return self.pointer_member(id, target_type, held, text),
         variable(number) => {
-            // What says its type may come later, and is known in the next pass.
-            if (self.attempt_depth > 0) {
-                self.open_uses.push({ held_as = target_type, target, name = field_name })
-            } else {
-                self.refuse_open_use(target)
-            }
+            self.note_open_use(target_type, target, use_of_open.member(field_name))
 
             return types.unknown_type
         },
@@ -15208,13 +15514,7 @@ const check_record_literal (var self: checker) = (
 const check_bound (var self: checker) = (id: node_id): type_id {
     let found = self.check(id, expectation.anything)
 
-    if (not self.is_integer(found)) {
-        self.fail(id, "a range runs over whole numbers, not {self.describe(found)}")
-
-        return types.unknown_type
-    }
-
-    found
+    if (self.takes_whole(id, found, whole_use.range_end)) found else types.unknown_type
 }
 
 /**
@@ -15259,11 +15559,12 @@ const check_index (var self: checker) = (id: node_id, target: node_id, index: no
         type_kind.text or type_kind.text_view => self.store.integer(8, false),
         type_kind.unknown => types.unknown_type,
         variable(number) => {
-            self.fail_with_help(
-                target,
-                "the type of this must be known before it is indexed",
-                "give it a type where it is declared"
-            )
+            // A number that was written is no array, whatever says its type.
+            if (self.bindings[number] == binding.free) {
+                self.note_open_use(target_type, target, use_of_open.indexed)
+            } else {
+                self.fail(target, "{self.describe(target_type)} cannot be indexed")
+            }
 
             types.unknown_type
         },
@@ -15294,9 +15595,7 @@ const check_index (var self: checker) = (id: node_id, target: node_id, index: no
 
     let index_type = self.check(index, expectation.anything)
 
-    if (not self.is_integer(index_type)) {
-        self.fail(index, "an index is a whole number, not {self.describe(index_type)}")
-    }
+    self.takes_whole(index, index_type, whole_use.index)
 
     element
 }
@@ -15343,6 +15642,12 @@ const check_iterable (var self: checker) = (iterable: node_id): type_id {
         view(found) or range_of(found) => found,
         type_kind.unknown => types.unknown_type,
         else => {
+            if (self.is_undecided(iterable_type)) {
+                self.note_open_use(iterable_type, iterable, use_of_open.looped)
+
+                return types.unknown_type
+            }
+
             self.fail_with_help(
                 iterable,
                 "{self.describe(iterable_type)} cannot be looped over",
@@ -15443,8 +15748,10 @@ const check_comprehension (var self: checker) = (
         else => {
             let found = self.check(parts.value, expectation.anything)
 
-            if (target == types.unknown_type) self.store.add(type_kind.dynamic_array(found))
-            else {
+            // Nothing says what is wanted at the end of a function whose result is not written.
+            if (target == types.unknown_type or self.is_undecided(target)) {
+                self.store.add(type_kind.dynamic_array(found))
+            } else {
                 self.fail(id, "a comprehension is an array, and {self.describe(target)} is wanted")
 
                 types.unknown_type
@@ -16104,6 +16411,38 @@ private messages = (source: string): string {
     listed
 }
 
+/** The functions a file declares at its top, each with its type, one to a line. */
+private signatures = (source: string): string {
+    let found = file(parse.file(source))
+    var listed: []string = {}
+
+    for (one in found.program.declarations) {
+        if (not one.is_file_level) continue
+
+        match (found.types.kind_of(one.declared_type)) {
+            function(parts) => {
+                listed.push("{found.types.tables.names.text(one.name)}: {found.types.print(one.declared_type)}")
+            },
+            else => {}
+        }
+    }
+
+    joined_lines(listed)
+}
+
+/** Texts on a line each. */
+private joined_lines = (texts: [&]string): string {
+    var joined = ""
+
+    for (place in 0..texts.len()) {
+        if (place > 0) joined.push('\n')
+
+        joined.append(texts[place])
+    }
+
+    joined
+}
+
 /** The members of the interface a file declares under this name, as an interface lists them. */
 private members_of = (checking: t, name: string): string {
     for (found in checking.program.declarations) {
@@ -16430,6 +16769,138 @@ test "use decides before scope whichever parameter is written first" {
 
         std.check.equal(messages(source), "")?
     }
+}
+
+test "a parameter that is looped over or indexed is a view, and one that is changed an array that grows" {
+    let source =
+        |"
+        | const sum = (xs) \{
+        |     var total = 0
+        |
+        |     for (x in xs) \{
+        |         total = total + x
+        |     \}
+        |
+        |     total
+        | \}
+        |
+        | const first = (xs): string \{
+        |     if (xs.len() == 0) return ""
+        |
+        |     xs[0]
+        | \}
+        |
+        | const set_first = (var xs, x: u8) \{
+        |     xs[0] = x
+        | \}
+        |
+        | const last = (var xs): ?f64 \{
+        |     xs.pop()
+        | \}
+        |
+        | const doubled = (xs) \{
+        |     \{ x * 2 for (x in xs) \}
+        | \}
+        |
+        | const corner = (rows): bool \{
+        |     rows[0][1]
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "sum: ([&]int) -> int\nfirst: ([&]string) -> string\nset_first: (var []u8, u8) -> void\n" +
+            "last: (var []f64) -> ?f64\ndoubled: ([&]int) -> []int\ncorner: ([&][]bool) -> bool"
+    )?
+}
+
+test "what an array holds is found from the fields, methods and types in scope as a parameter is" {
+    let source =
+        |"
+        | const point = record \{ x: f64, y: f64 \}
+        |
+        | const highest = (points) \{
+        |     var found = 0.0
+        |
+        |     for (one in points) \{
+        |         if (one.y > found) \{ found = one.y \}
+        |     \}
+        |
+        |     found
+        | \}
+        |
+        | const crossed = (points) \{
+        |     points[0].x + points[1].y
+        | \}
+        |
+        | const inner = (rows) \{
+        |     for (row in rows) \{
+        |         for (one in row) $println(one.x)
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "highest: ([&]point) -> f64\ncrossed: ([&]point) -> f64\ninner: ([&][]point) -> void"
+    )?
+}
+
+test "what an array is passed to decides it before how it is used does" {
+    let source =
+        |"
+        | const takes = (xs: []int): int \{ xs.len() \}
+        |
+        | const given = (xs) \{
+        |     for (x in xs) $println(x)
+        |
+        |     takes(xs)
+        | \}
+        |
+        | const letters = (text) \{
+        |     let shown: string = text
+        |
+        |     text[0]
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "takes: ([]int) -> int\ngiven: ([]int) -> int\nletters: (string) -> u8"
+    )?
+}
+
+test "an array whose items nothing decides is an error about the items" {
+    std.check.equal(
+        messages_with_help("const f = (xs) \{\n    for (x in xs) $println(x)\n\}"),
+        "the type of the items of xs cannot be told from how they are used\n" +
+            "help: write its type after the name, as in xs: [&]int\n"
+    )?
+    std.check.equal(
+        messages_with_help("const f = (var xs) \{\n    xs[0] = xs[1]\n\}"),
+        "the type of the items of xs cannot be told from how they are used\n" +
+            "help: write its type after the name, as in var xs: []int\n"
+    )?
+    std.check.equal(
+        messages_with_help(
+            "const a = record \{ x: int \}\n\nconst b = record \{ x: int \}\n\n" +
+                "const f = (xs) \{\n    xs[0].x\n\}"
+        ),
+        "the type of the items of xs could be a or b\n" +
+            "help: write the one it is after the name, as in xs: [&]a\n"
+    )?
+    std.check.equal(
+        messages("const f = (xs) \{\n    xs.width + xs[0]\n\}"),
+        "an array has no method named width\n" +
+            "the type of the items of xs cannot be told from how they are used\n"
+    )?
+    std.check.equal(
+        messages("const f = (n) \{\n    for (x in n + 1) $println(x)\n\}"),
+        "a number cannot be looped over\n"
+    )?
 }
 
 test "a parameter that several types in scope fit, or none, is an error that says so" {
@@ -17024,6 +17495,93 @@ test "a comprehension is an array of its value for each item it keeps" {
         "zeros: []int\nsmall: []u8\nx: int\nwide: []i64\nx: int\nfixed: [4]int\nx: int\ntripled: [3]int\n" +
         "x: int\nsums: [2]int\nx: int\ny: int\nwords: []string\nx: int"
     )?
+}
+
+test "a parameter used as an index or an end of a range is an int unless something else says" {
+    let source =
+        |"
+        | const at = (xs: [&]string, place) \{ xs[place] \}
+        |
+        | const part = (xs: [&]int, first, last) \{ xs[first..last].len() \}
+        |
+        | const count = (first, last) \{
+        |     for (n in first..last) $println(n)
+        | \}
+        |
+        | const small = (xs: [&]int, place) \{
+        |     let kept: u8 = place
+        |
+        |     xs[place]
+        | \}
+        |
+        | const later = (xs: [&]int, place) \{
+        |     let found = xs[place]
+        |     let kept: u8 = place
+        |
+        |     found
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "at: ([&]string, int) -> string\npart: ([&]int, int, int) -> int\ncount: (int, int) -> void\n" +
+            "small: ([&]int, u8) -> int\nlater: ([&]int, u8) -> int"
+    )?
+}
+
+test "what is used as a whole number and turns out to be something else is an error" {
+    let source =
+        |"
+        | const half = (x: f64): f64 \{ x / 2.0 \}
+        |
+        | const a = (xs: [&]int, n) \{
+        |     let found = xs[n]
+        |
+        |     half(n)
+        | \}
+        |
+        | const b = () \{
+        |     let n = 1
+        |
+        |     for (i in n..3) $println(i)
+        |
+        |     half(n)
+        | \}
+        |
+        | const c = (n, m) \{
+        |     let mixed = n & m
+        |
+        |     half(n)
+        | \}
+        |
+        | const d = (n) \{
+        |     let shifted = 1 << n
+        |     let turned = not n
+        |
+        |     half(n)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "an index is a whole number, not an f64\n" +
+            "a range runs over whole numbers, not an f64\n" +
+            "& cannot be used on an f64\n" +
+            "& cannot be used on an f64\n" +
+            "<< cannot be used on an f64\n" +
+            "not cannot be used on an f64\n"
+    )?
+    std.check.equal(
+        messages("const f = (a, b) \{\n    a & b\n\}"),
+        "the type of a cannot be told from how it is used\n" +
+            "the type of b cannot be told from how it is used\n"
+    )?
+}
+
+test "a comprehension ends a function whose result is not written" {
+    std.check.equal(signatures("const f = () \{\n    \{ n * 2 for (n in 0..3) \}\n\}"), "f: () -> []int")?
+    std.check.equal(messages("const f = () \{\n    \{ n * 2 for (n in 0..3) \}\n\}"), "")?
 }
 
 test "the mistakes of a comprehension" {

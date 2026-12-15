@@ -19,6 +19,7 @@ const check = $import("../compiler/check.ruka")
 const emit = $import("../compiler/emit/emit.ruka")
 const load = $import("../compiler/load.ruka")
 const lower = $import("../compiler/lower.ruka")
+const parse = $import("../compiler/parse.ruka")
 const progress = $import("../progress.ruka")
 const write = $import("../compiler/write/write.ruka")
 const runner = $import("runner.ruka")
@@ -130,11 +131,13 @@ const files_of = (path: ?string): []listed {
  * wrong with the file as a whole.
  */
 const find_faults = (
-    checked: check.t,
+    every: [&]check.t,
     file: u32,
     lowered: lower.t,
     var faults: []?string
 ): ?runner.file_problem {
+    let checked = every[file]
+
     if (checked.unit.tree.errors.len() > 0) {
         let first = checked.unit.tree.errors[0]
 
@@ -169,8 +172,10 @@ const find_faults = (
         if (problem.file != file) continue
 
         let found = problem.found
+        // What uses something that does not check cannot be lowered, and that is what is wrong.
+        let reason = error_used(every, checked, top, found.start) or found.message
 
-        if (lay_to_functions(checked, top, found.start, found.message, file, lowered, var faults)) {
+        if (lay_to_functions(checked, top, found.start, reason, file, lowered, var faults)) {
             continue
         }
 
@@ -182,6 +187,43 @@ const find_faults = (
     let problem = whole or return none
 
     lay_to_file(problem, file, lowered, var faults)
+}
+
+/**
+ * What is wrong with the first declaration that the one around `start` uses and that
+ * does not check, if it uses one.
+ */
+const error_used = (every: [&]check.t, checked: check.t, top: [&]u32, start: u32): ?string {
+    var first = 0
+
+    for (declared in top) {
+        let span = checked.unit.tree.spans[declared]
+
+        if (start >= span.end) {
+            first = $cast(declared + 1)
+
+            continue
+        }
+
+        for (node in first..$cast(int, declared)) {
+            let used = checked.unit.references[node] or continue
+            let declaration = checked.program.declarations[used]
+            let home = every[declaration.file].unit
+            let place = home.tree.spans[declaration.node]
+
+            for (found in home.errors) {
+                if (found.start < place.start or found.start >= place.end) continue
+
+                let name = checked.types.tables.names.text(declaration.name)
+
+                return some("it uses {name}, which does not check: {found.message}")
+            }
+        }
+
+        return none
+    }
+
+    none
 }
 
 /**
@@ -283,7 +325,7 @@ const run = (path: ?string, read: (string) -> ?load.found_source): void!std.file
     for (one in lowered.program.functions) faults.push(none)
 
     for (place in 0..every.len()) {
-        let problem = find_faults(every[place], $cast(place), lowered, var faults)
+        let problem = find_faults(every, $cast(place), lowered, var faults)
 
         for (one in wanted) {
             // A file of the toolchain is known by the toolchain's name, not the path given.
@@ -358,6 +400,39 @@ const run = (path: ?string, read: (string) -> ?load.found_source): void!std.file
     let ended = std.process.run(program_path, {})?
 
     std.process.exit($cast(ended))
+}
+
+test "a test that uses a function that does not check says what is wrong with the function" {
+    let source =
+        |"
+        | const a = (n) \{\}
+        |
+        | test "first" \{
+        |     a(2)
+        | \}
+        |
+        | test "second" \{
+        |     $println(1)
+        | \}
+        |"
+
+    let every = { check.file(parse.file(source)) }
+    let lowered = lower.program(every)
+    var faults: []?string = {}
+
+    for (one in lowered.program.functions) faults.push(none)
+
+    let whole = find_faults(every, 0, lowered, var faults)
+    var listed: []string = {}
+
+    for (block in lowered.tests) listed.push(faults[block.function] or "nothing")
+
+    let expected: []string = {
+        "it uses a, which does not check: the type of n cannot be told from how it is used",
+        "nothing"
+    }
+
+    std.check.equal(listed, expected)?
 }
 
 test "with no path, the tests are those under src and tests" {
