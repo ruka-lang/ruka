@@ -9,13 +9,13 @@
 const std = $import("std")
 
 const shape = interface {
-    area(self): () -> f64,
-    grow(var self): (f64) -> void,
+    area: (self) () -> f64,
+    grow: (var self) (f64) -> void,
     new: (f64) -> self
 }
 
 const named = interface {
-    name(self): () -> string
+    name: (self) () -> string
 }
 
 const circle = record {
@@ -108,7 +108,7 @@ test "a function over an interface passes its type on to another" {
 }
 
 const sized = interface {
-    len(self): () -> int
+    len: (self) () -> int
 }
 
 const length_of = (const t: sized, item: t): int {
@@ -132,4 +132,84 @@ test "an associated function over an interface may be declared in a function" {
     }
 
     std.check.equal(measurer.measure(square {side = 3.0}), 18.0)?
+}
+
+/** The names of what an interface lists, in order, as `$type_info` gives them. */
+const member_names = (const t: type): string {
+    var names = ""
+
+    const if (interface_info(info) = $type_info(t)) {
+        const for (one in info.declarations) {
+            names = names + one.name + " "
+        }
+    }
+
+    names
+}
+
+/** Whether a type describes a method that changes its value by `f64`, as `grow` does. */
+const grows = (const t: type): bool {
+    var found = false
+
+    const if (interface_info(info) = $type_info(t)) {
+        const for (one in info.declarations) {
+            const if (one.value == (var self) (f64) -> void) {
+                found = true
+            }
+        }
+    } else if (record_info(info) = $type_info(t)) {
+        const for (one in info.declarations) {
+            const if (one.value == (var t) (f64) -> void) {
+                found = true
+            }
+        }
+    }
+
+    found
+}
+
+test "$type_info describes an interface by its name and what it lists, a method by its type" {
+    std.check.equal(member_names(shape), "area grow new ")?
+    std.check.equal(member_names(shape and named), "area grow new name ")?
+    std.check.equal(grows(shape), true)?
+    std.check.equal(grows(named), false)?
+    std.check.equal(grows(circle), true)?
+}
+
+/** What a type is, as code that builds types might ask. */
+const kind_of = (const t: type): string {
+    const if ($satisfies(t, shape)) "a shape" else if ($satisfies(t, sized)) "sized" else "neither"
+}
+
+test "$satisfies says whether a type satisfies an interface" {
+    std.check.equal(kind_of(circle), "a shape")?
+    std.check.equal(kind_of(square), "a shape")?
+    std.check.equal(kind_of([]u8), "sized")?
+    std.check.equal(kind_of(int), "neither")?
+    std.check.equal($satisfies(circle, named), true)?
+    std.check.equal($satisfies(square, named), false)?
+}
+
+const measured = $type(interface_info({
+    name = some("measured"),
+    declarations = {{name = "area", value = (self) () -> f64}}
+}))
+
+const shape_again = $type($type_info(shape))
+
+const doubled = (const t: measured, item: t): f64 {
+    item.area() * 2.0
+}
+
+const regrown = (const t: shape_again, size: f64): t {
+    var made = t.new(size)
+
+    made.grow(1.0)
+    made
+}
+
+test "$type builds an interface from what describes it" {
+    std.check.equal(doubled(square {side = 3.0}), 18.0)?
+    std.check.equal(regrown(circle, 1.0), circle {radius = 2.0})?
+    std.check.equal(member_names(measured), "area ")?
 }

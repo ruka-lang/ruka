@@ -1066,9 +1066,14 @@ const parse_primary (var self: parser) = (): node_id {
     }
 }
 
-/** Parses what starts with `(`: a function, a function's type, or an expression in parentheses. */
+/**
+ * Parses what starts with `(`: a function, a function's or a method's type, or an
+ * expression in parentheses.
+ */
 const parse_parenthesised (var self: parser) = (): node_id {
-    if (self.closing_parenthesis_is_followed_by_arrow()) return self.parse_parenthesised_type()
+    if (self.is_followed_by_arrow(self.index) or self.is_followed_by_function(self.index)) {
+        return self.parse_parenthesised_type()
+    }
 
     if (some(function) = self.try_function()) return function
 
@@ -1454,14 +1459,11 @@ const parse_type_path (var self: parser) = (): node_id {
     self.add(node.named_type({first, names}), start, self.previous_end())
 }
 
-/**
- * Whether the parenthesis the parser is at closes just before `->`, which makes what
- * it holds the parameters of a function type and not a type in parentheses.
- */
-const closing_parenthesis_is_followed_by_arrow (self: parser) = (): bool {
+/** Where the parenthesis at `opening` is closed, if it is. */
+const closing_parenthesis (self: parser) = (opening: int): ?int {
     var depth = 0
 
-    for (index in self.index..self.tokens.len()) {
+    for (index in opening..self.tokens.len()) {
         let found = self.tokens[index].kind
 
         if (found == kind.left_parenthesis) {
@@ -1472,12 +1474,33 @@ const closing_parenthesis_is_followed_by_arrow (self: parser) = (): bool {
             depth = depth - 1
         }
 
-        if (depth == 0) {
-            return index + 1 < self.tokens.len() and self.tokens[index + 1].kind == kind.arrow
-        }
+        if (depth == 0) return some(index)
     }
 
-    false
+    none
+}
+
+/**
+ * Whether the parenthesis at `opening` closes just before `->`, which makes what it
+ * holds the parameters of a function type and not a type in parentheses.
+ */
+const is_followed_by_arrow (self: parser) = (opening: int): bool {
+    let closing = self.closing_parenthesis(opening) or return false
+
+    closing + 1 < self.tokens.len() and self.tokens[closing + 1].kind == kind.arrow
+}
+
+/**
+ * Whether the parenthesis at `opening` closes just before a function type's
+ * parameters, which makes what it holds the receiver of a method type.
+ */
+const is_followed_by_function (self: parser) = (opening: int): bool {
+    let closing = self.closing_parenthesis(opening) or return false
+
+    if (closing + 1 >= self.tokens.len()) return false
+    if (self.tokens[closing + 1].kind != kind.left_parenthesis) return false
+
+    self.is_followed_by_arrow(closing + 1)
 }
 
 /**
@@ -1500,11 +1523,32 @@ const parse_parameter_type (var self: parser) = (): node_id {
     self.add(node.var_parameter_type(inner), start, self.previous_end())
 }
 
-/** Parses what starts with `(` in a type: a function type, or a type in parentheses. */
+/**
+ * Parses what starts with `(` in a type: a method type, a function type, or a type
+ * in parentheses.
+ */
 const parse_parenthesised_type (var self: parser) = (): node_id {
     let start = self.here()
 
-    if (not self.closing_parenthesis_is_followed_by_arrow()) {
+    if (self.is_followed_by_function(self.index)) {
+        self.index = self.index + 1
+
+        var qualifier: ?token_id = none
+
+        if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
+            qualifier = some(self.advance())
+        }
+
+        let receiver = self.parse_type()
+
+        self.expect_close(kind.right_parenthesis)
+
+        let function = self.parse_parenthesised_type()
+
+        return self.add(node.method_type({qualifier, receiver, function}), start, self.previous_end())
+    }
+
+    if (not self.is_followed_by_arrow(self.index)) {
         self.index = self.index + 1
 
         let inner = self.parse_type()
@@ -1526,8 +1570,9 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
     self.expect_close(kind.right_parenthesis)
     self.skip(kind.arrow)
 
+    // A function gives no interface, so `and` after its result joins what follows it.
     let listed = self.add_list(parameters)
-    let result = self.parse_type()
+    let result = self.parse_result_type()
 
     self.add(node.function_type({parameters = listed, result}), start, self.previous_end())
 }
@@ -1673,9 +1718,9 @@ const parse_interface_type (var self: parser) = (): node_id {
 
 /**
  * Parses one member of an interface, or gives `none` after reporting what is wrong.
- * A name with `(` and `self` after it is a method, a name with `:` after it is an
- * associated function, and anything else is an interface it embeds, which may be a
- * call that gives one, as `iterable(int)`.
+ * A name with `:` after it is a method or an associated function, by its type, and
+ * anything else is an interface it embeds, which may be a call that gives one, as
+ * `iterable(int)`.
  */
 const parse_interface_member (var self: parser) = (): ?node_id {
     let start = self.here()
@@ -1687,49 +1732,25 @@ const parse_interface_member (var self: parser) = (): ?node_id {
 
         let signature = self.parse_type()
 
-        return some(self.add(node.interface_function({name, signature}), start, self.previous_end()))
+        return some(self.add(node.interface_member({name, signature}), start, self.previous_end()))
     }
 
-    if (not self.at(kind.name) or self.peek(1).kind != kind.left_parenthesis) {
-        return some(self.parse_type())
-    }
+    // `area(self)` reads as a call that gives an interface, which it is not meant as.
+    if (self.at(kind.name) and self.peek(1).kind == kind.left_parenthesis) {
+        let receiver = self.peek(2).kind
+        let is_method =
+            receiver == kind.keyword_self or receiver == kind.keyword_var or receiver == kind.keyword_move
 
-    let receiver = self.peek(2).kind
-    let is_method = receiver == kind.keyword_self or receiver == kind.keyword_var or receiver == kind.keyword_move
+        if (is_method) {
+            let name = self.text_of($cast(self.index))
 
-    if (not is_method) return some(self.parse_type())
+            self.add_error("a method is listed by its type, as {name}: (self) () -> f64")
 
-    let name = self.advance()
-    var qualifier: ?token_id = none
-
-    self.index = self.index + 1
-
-    if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
-        qualifier = some(self.advance())
-    }
-
-    if (not self.accept(kind.keyword_self)) {
-        let word = match (qualifier) {
-            some(found) => self.text_of(found),
-            none => "("
+            return none
         }
-
-        self.add_error("expected self after {word}")
-
-        return none
     }
 
-    self.expect_close(kind.right_parenthesis)
-
-    if (not self.accept(kind.colon)) {
-        self.add_error("expected : and the type of the method")
-
-        return none
-    }
-
-    let signature = self.parse_type()
-
-    some(self.add(node.interface_method({name, qualifier, signature}), start, self.previous_end()))
+    some(self.parse_type())
 }
 
 /**
@@ -3224,21 +3245,24 @@ test "what is not built yet" {
     std.check.equal(printed_file("const a = interface \{ b \}\nconst c = \{x for x in y\}"), "(const a interface \{b\})\n(const c (literal x))")?
 }
 
-test "an interface lists methods, associated functions and the interfaces it embeds" {
-    let source = "const shape = interface \{\n" +
-        "    area(self): () -> f64,\n" +
-        "    grow(var self): (f64) -> void,\n" +
-        "    take(move self): () -> self,\n" +
-        "    new: (f64) -> self,\n" +
-        "    drawable,\n" +
-        "    shapes.sized,\n" +
-        "    iterable(int)\n" +
-        "\}"
+test "an interface lists methods and associated functions by their types, and the interfaces it embeds" {
+    let source =
+        |"
+        | const shape = interface \{
+        |     area: (self) () -> f64,
+        |     grow: (var self) (f64) -> void,
+        |     take: (move self) () -> self,
+        |     new: (f64) -> self,
+        |     drawable,
+        |     shapes.sized,
+        |     iterable(int)
+        | \}
+        |"
 
     let expected = "(const shape interface \{" +
-        "area(self): () -> f64, " +
-        "grow(var self): (f64) -> void, " +
-        "take(move self): () -> self, " +
+        "area: (self) () -> f64, " +
+        "grow: (var self) (f64) -> void, " +
+        "take: (move self) () -> self, " +
         "new: (f64) -> self, " +
         "drawable, " +
         "shapes.sized, " +
@@ -3248,6 +3272,17 @@ test "an interface lists methods, associated functions and the interfaces it emb
     std.check.equal(file(source).errors.len(), 0)?
     std.check.equal(printed_file(source), expected)?
     std.check.equal(printed_file("const empty = interface \{\}"), "(const empty interface \{\})")?
+}
+
+test "a method's type is its receiver's type, then the parameters and result of a function" {
+    std.check.equal(printed_file("const a: (circle) () -> f64 = b"), "(const a: (circle) () -> f64 b)")?
+    std.check.equal(printed_file("const a: (var circle) (f64, int) -> void = b"), "(const a: (var circle) (f64, int) -> void b)")?
+    std.check.equal(printed_file("const a: (move shapes.circle) () -> self = b"), "(const a: (move shapes.circle) () -> self b)")?
+    std.check.equal(printed_file("const a: (circle) = b"), "(const a: circle b)")?
+    std.check.equal(printed_file("const a: (int) -> int = b"), "(const a: (int) -> int b)")?
+    std.check.equal(printed_file("const a: ((circle) () -> f64) -> int = b"), "(const a: ((circle) () -> f64) -> int b)")?
+    std.check.equal(printed_file("const a = (var self) (f64) -> void"), "(const a (var self) (f64) -> void)")?
+    std.check.equal(printed_file("const a = b == (f64) -> void and c"), "(const a (and (== b (f64) -> void) c))")?
 }
 
 test "a constraint joins interfaces with and" {
@@ -3261,20 +3296,16 @@ test "a constraint joins interfaces with and" {
 
 test "what an interface cannot hold" {
     std.check.equal(
-        file("const a = interface \{ area(self) \}").errors[0].message,
-        "expected : and the type of the method"
+        file("const a = interface \{ area(self): () -> f64 \}").errors[0].message,
+        "a method is listed by its type, as area: (self) () -> f64"
     )?
     std.check.equal(
         file("const a = interface \{ new: \}").errors[0].message,
         "expected a type"
     )?
     std.check.equal(
-        file("const a = interface \{ area(self): () -> f64 size(self): () -> int \}").errors[0].message,
+        file("const a = interface \{ area: (self) () -> f64 size: (self) () -> int \}").errors[0].message,
         "expected \}"
-    )?
-    std.check.equal(
-        file("const a = interface \{ area(var x): () -> f64 \}").errors[0].message,
-        "expected self after var"
     )?
 }
 

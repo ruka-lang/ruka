@@ -411,8 +411,6 @@ const checker = record {
     declared_members: std.map(declaration_id, int),
     /** The type of `self` in the method being checked, if it is one. */
     self_type: ?type_id,
-    /** Whether the members of an interface are being read, where `self` is a type. */
-    is_in_interface: bool = false,
     /**
      * Whether the body of a function with a `const` parameter constrained by an
      * interface is being checked against what the interface lists, where no instance
@@ -2995,6 +2993,10 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
                 return some(evaluate.encode(self.store, self.platform_types_of().location, found))
             }
 
+            if (text == "$satisfies") {
+                return self.unit.worked_out.get(id)
+            }
+
             if (text != "$type_info") return none
 
             let given = self.unit.tree.children(parts.arguments)
@@ -3195,12 +3197,20 @@ const prelude_type (var self: checker) = (text: strand): ?type_id {
  *
  *     const type_info = variant \{
  *         record_info: record \{ name: ?string, fields: []field_info, declarations: []declaration_info \},
- *         variant_info: record \{ name: ?string, backing: ?type, tags: []tag_info, declarations: []declaration_info \}
+ *         variant_info: record \{
+ *             name: ?string,
+ *             backing: ?type,
+ *             tags: []tag_info,
+ *             declarations: []declaration_info
+ *         \},
+ *         interface_info: record \{ name: ?string, declarations: []declaration_info \}
  *     \}
  *
  *     const field_info = record \{ name: string, value: type, is_private: bool, has_default: bool \}
  *     const tag_info = record \{ name: string, holds: ?type, number: ?i64 \}
- *     const declaration_info = record \{ name: string, value: type, takes_self: bool \}
+ *     const declaration_info = record \{ name: string, value: type \}
+ *
+ * A method's value is its method type, which says how it takes `self`.
  */
 const reflection_types_of (var self: checker) = (): reflection_types {
     if (some(made) = self.reflection) return made
@@ -3224,8 +3234,7 @@ const reflection_types_of (var self: checker) = (): reflection_types {
 
     let declaration_info = self.prelude_record("declaration_info", {
         self.prelude_field("name", types.string_type),
-        self.prelude_field("value", types.type_type),
-        self.prelude_field("takes_self", types.bool_type)
+        self.prelude_field("value", types.type_type)
     })
 
     let declarations = self.store.add(type_kind.dynamic_array(declaration_info))
@@ -3243,11 +3252,17 @@ const reflection_types_of (var self: checker) = (): reflection_types {
         self.prelude_field("declarations", declarations)
     })
 
+    let interface_shape = self.store.inline_record({
+        self.prelude_field("name", optional_text),
+        self.prelude_field("declarations", declarations)
+    })
+
     let made = self.store.new_variant(self.store.tables.names.intern("type_info"))
 
     self.store.set_tags(made, {
         {name = self.store.tables.names.intern("record_info"), payload = record_shape},
-        {name = self.store.tables.names.intern("variant_info"), payload = variant_shape}
+        {name = self.store.tables.names.intern("variant_info"), payload = variant_shape},
+        {name = self.store.tables.names.intern("interface_info"), payload = interface_shape}
     }, none)
 
     let found: reflection_types = {type_info = made, field_info, tag_info, declaration_info}
@@ -3287,6 +3302,26 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
     }
 
     let name = if (is_inline) absent() else present(evaluate.known.text(printed))
+
+    // What an interface declares is what it lists, each by its type.
+    if (some(definition) = self.store.interface_definition_of(owner)) {
+        let interface_name = match (definition.name) {
+            some(found) => present(evaluate.known.text(self.store.tables.names.text(found))),
+            none => absent()
+        }
+
+        var members: []evaluate.known = {}
+
+        for (member in definition.members) {
+            members.push(evaluate.known.parts({
+                evaluate.known.text(self.store.tables.names.text(member.name)),
+                evaluate.known.whole($cast(self.store.member_type(member)))
+            }))
+        }
+
+        return interface_info(interface_name, members)
+    }
+
     let declarations = self.declarations_info(owner)
 
     match (self.store.kind_of(owner)) {
@@ -3357,10 +3392,28 @@ const declarations_info (var self: checker) = (owner: type_id): []evaluate.known
 
         if (declared.is_private and declared.file != self.current) continue
 
+        var value = self.settled(declared.declared_type)
+
+        // A method is described by its method type, which takes its receiver first.
+        if (found.takes_self) {
+            let receiver =
+                if (found.changes_self) self.store.add(type_kind.var_parameter(owner))
+                else if (found.takes_by_move) self.store.add(type_kind.move_parameter(owner))
+                else owner
+
+            match (self.store.kind_of(value)) {
+                function(parts) => {
+                    let after = self.store.parameters_of(parts.parameters)
+
+                    value = self.store.method(receiver, after, parts.result)
+                },
+                else => {}
+            }
+        }
+
         listed.push(evaluate.known.parts({
             evaluate.known.text(self.store.tables.names.text(found.name)),
-            evaluate.known.whole($cast(self.settled(declared.declared_type))),
-            flag(found.takes_self)
+            evaluate.known.whole($cast(value))
         }))
     }
 
@@ -3385,8 +3438,7 @@ const declarations_info (var self: checker) = (owner: type_id): []evaluate.known
 
         listed.push(evaluate.known.parts({
             evaluate.known.text(text),
-            evaluate.known.whole($cast(value_type)),
-            flag(false)
+            evaluate.known.whole($cast(value_type))
         }))
     }
 
@@ -3413,6 +3465,14 @@ const record_info = (name: evaluate.known, fields: []evaluate.known, declaration
     evaluate.known.tagged({
         tag = 0,
         payload = some(evaluate.known.parts({name, evaluate.known.items(fields), evaluate.known.items(declarations)}))
+    })
+}
+
+/** The `interface_info` tag of `type_info`. */
+const interface_info = (name: evaluate.known, declarations: []evaluate.known): evaluate.known {
+    evaluate.known.tagged({
+        tag = 2,
+        payload = some(evaluate.known.parts({name, evaluate.known.items(declarations)}))
     })
 }
 
@@ -3688,21 +3748,17 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
             self.unit.found_types[id] = types.bool_type
 
             // Two types are compared by whether they are the same type.
-            match (self.store.kind_of(left_type)) {
-                meta(left) => match (self.store.kind_of(right_type)) {
-                    meta(right) => {
-                        let is_same = self.settled(left) == self.settled(right)
+            if (self.is_type_value(left_type) and self.is_type_value(right_type)) {
+                let left = self.known_type(parts.left, left_type)?
+                let right = self.known_type(parts.right, right_type)?
+                let is_same = left == right
 
-                        if (operator == "==") return some(is_same)
-                        if (operator == "!=") return some(not is_same)
+                if (operator == "==") return some(is_same)
+                if (operator == "!=") return some(not is_same)
 
-                        self.fail(id, "types are compared with == and !=")
+                self.fail(id, "types are compared with == and !=")
 
-                        return none
-                    },
-                    else => {}
-                },
-                else => {}
+                return none
             }
 
             let left = self.fold(parts.left)?
@@ -3722,6 +3778,38 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
 
             none
         }
+    }
+}
+
+/** Whether a value of this type is a type: one named where it is written, or any `type`. */
+const is_type_value (self: checker) = (found: type_id): bool {
+    if (found == types.type_type) return true
+
+    match (self.store.kind_of(found)) {
+        meta(inner) => true,
+        else => false
+    }
+}
+
+/**
+ * The type a value that is a type stands for, when it is known: the one named where
+ * it is written, or the one it was worked out to when the program is built, as the
+ * `value` of a `declaration_info` that a `const for` reads is.
+ */
+const known_type (var self: checker) = (id: node_id, found: type_id): ?type_id {
+    match (self.store.kind_of(found)) {
+        meta(inner) => return some(self.settled(inner)),
+        else => {}
+    }
+
+    let known = match (self.known_value_of(id)) {
+        some(value) => value,
+        none => self.run_value(id, types.type_type)?
+    }
+
+    match (evaluate.decode(self.store, known)?) {
+        whole(number) => some($cast(number)),
+        else => none
     }
 }
 
@@ -3834,7 +3922,7 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
 
             if (is_same and result == parts.result) return top
 
-            self.store.function_called(parameters, result, parts.is_once)
+            self.store.function_made(parameters, result, parts.is_once, parts.is_method)
         },
         var_parameter(inner) => {
             let settled_inner = self.settled_as(inner, keeps_open)
@@ -3981,14 +4069,14 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
             range_of(other) => self.unify(element, other),
             else => false
         },
-        // A function that may be called once is not one that may be called again.
+        // A function that may be called once is not one that may be called again, and
+        // a method's type is not a function's, though it goes where one is wanted.
         function(parts) => match (right_kind) {
-            function(other) => parts.is_once == other.is_once and self.unify_functions(
-                parts.parameters,
-                parts.result,
-                other.parameters,
-                other.result
-            ),
+            function(other) => {
+                if (parts.is_once != other.is_once or parts.is_method != other.is_method) return false
+
+                self.unify_functions(parts.parameters, parts.result, other.parameters, other.result)
+            },
             else => false
         },
         meta(inner) => match (right_kind) {
@@ -4100,9 +4188,19 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
         // A function that never returns is called like one that gives any type:
         // whoever waits for what it gives is never given anything wrong.
         // A function that may be called again goes where one called once is wanted.
+        // A method's type goes where a function that takes its receiver first is.
         function(source) => match (self.store.kind_of(to)) {
             function(target) => {
                 if (source.is_once and not target.is_once) return false
+
+                if (source.is_method and not target.is_method and source.is_once == target.is_once) {
+                    return self.unify_functions(
+                        source.parameters,
+                        source.result,
+                        target.parameters,
+                        target.result
+                    )
+                }
 
                 if (not source.is_once and target.is_once) {
                     return self.unify_functions(source.parameters, source.result, target.parameters, target.result)
@@ -5551,7 +5649,8 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         errdefer_statement(parts) => self.check_errdefer(id, parts.binding, parts.body),
         match_expression(parts) => self.check_match(parts.subject, parts.arms, wanted),
         record_type or variant_type or named_type or option_type or reference_type or range_type or task_type or
-            result_type or array_type or function_type or interface_type or joined_type or self_type =>
+            result_type or array_type or function_type or method_type or interface_type or
+            joined_type or self_type =>
             self.store.add(type_kind.meta(self.type_from(id))),
         node.invalid => types.unknown_type,
         else => self.not_handled(id)
@@ -6658,11 +6757,27 @@ const check_prelude_call (var self: checker) = (
 
     if (name == "$type_info") {
         let value = self.one_value(id, "$type_info", given) or return types.unknown_type
+        let described = self.type_of_value(value)
 
-        self.type_of_value(value)
+        // A body checked once knows a constrained type only by what its interface lists.
+        match (self.store.kind_of(self.resolve(described))) {
+            constrained(parts) => {
+                let shown = self.store.print(described)
+                let constraint = self.store.print(parts.constraint)
+
+                self.fail_with_help(
+                    value,
+                    "$type_info cannot describe {shown}, which is known only by what {constraint} lists",
+                    "take const {shown}: type to look into a type"
+                )
+            },
+            else => {}
+        }
 
         return self.type_info_type()
     }
+
+    if (name == "$satisfies") return self.check_satisfies_call(id, given)
 
     if (name == "$type_of") {
         let value = self.one_value(id, "$type_of", given) or return types.unknown_type
@@ -6814,6 +6929,14 @@ const check_type_from_info (var self: checker) = (id: node_id, given: [&]node_id
         none => return self.not_handled(value)
     }
 
+    let name = match (option_in(parts[0])) {
+        some(written) => some(self.store.tables.names.intern(text_in(written))),
+        none => none
+    }
+
+    // An interface's declarations are what it lists, which are built.
+    if (tagged.tag == 2) return self.interface_from_info(value, name, items_in(parts[1]))
+
     // A record's info is its name, fields and declarations; a variant's has its backing too.
     let declarations = if (tagged.tag == 0) parts[2] else parts[3]
 
@@ -6823,14 +6946,35 @@ const check_type_from_info (var self: checker) = (id: node_id, given: [&]node_id
         return types.unknown_type
     }
 
-    let name = match (option_in(parts[0])) {
-        some(written) => some(self.store.tables.names.intern(text_in(written))),
-        none => none
-    }
-
     if (tagged.tag == 0) return self.record_from_info(value, name, items_in(parts[1]))
 
     self.variant_from_info(value, name, option_in(parts[1]), items_in(parts[2]))
+}
+
+/**
+ * Builds the interface an `interface_info` describes, from its name and its
+ * `declaration_info`s, each a method by its method type or an associated function
+ * by its function type, as an interface lists them.
+ */
+const interface_from_info (var self: checker) = (
+    id: node_id,
+    name: ?name_id,
+    listed: []evaluate.known
+): type_id {
+    var members: []types.interface_member = {}
+    let errors_before = self.unit.errors.len()
+
+    for (one in listed) {
+        let parts = parts_in(one)
+        let signature: type_id = $cast(whole_in(parts[1]))
+        let member = self.member_of_type(id, text_in(parts[0]), signature) or continue
+
+        self.add_interface_member(var members, member, id)
+    }
+
+    if (self.unit.errors.len() > errors_before) return types.unknown_type
+
+    self.store.built_interface(name, members)
 }
 
 /** Builds the record a `record_info` describes, from its name and its `field_info`s. */
@@ -9592,6 +9736,53 @@ const first_node_of_item (self: checker) = (id: node_id): node_id {
 }
 
 /**
+ * Checks `$satisfies(t, interface)`, a `bool` worked out when the program is built,
+ * and keeps what it was worked out to for the `const if` that reads it and for Lower.
+ */
+const check_satisfies_call (var self: checker) = (id: node_id, given: [&]node_id): type_id {
+    if (given.len() != 2) {
+        self.fail(id, "$satisfies takes a type and an interface")
+
+        return types.bool_type
+    }
+
+    let described = self.type_argument(given[0])
+    let wanted = self.type_argument(given[1])
+
+    if (described == types.unknown_type or wanted == types.unknown_type) return types.bool_type
+
+    if (self.store.interface_definition_of(wanted) == none) {
+        let shown = self.store.print(wanted)
+
+        self.fail(given[1], "{shown} is not an interface, and $satisfies asks whether a type satisfies one")
+
+        return types.bool_type
+    }
+
+    // What satisfies an interface is found again when the interface is edited.
+    self.note_type_uses(wanted)
+    self.note_type_uses(described)
+
+    let answer = self.is_satisfied(id, described, wanted)
+
+    self.unit.worked_out.set(id, evaluate.encode(self.store, types.bool_type, flag(answer)))
+
+    types.bool_type
+}
+
+/** Whether a type satisfies an interface, as `satisfies` finds, with nothing reported. */
+const is_satisfied (var self: checker) = (blame: node_id, given: type_id, wanted: type_id): bool {
+    let definition = self.store.interface_definition_of(wanted) or return true
+    let asked = self.store.print(wanted)
+
+    for (member in definition.members) {
+        if (self.member_problem(blame, given, member, asked) != none) return false
+    }
+
+    true
+}
+
+/**
  * Whether a type satisfies an interface: each member is there, of the same type,
  * with `self` the type, and taking `self` the same way. Each that is not is reported.
  */
@@ -9779,7 +9970,7 @@ const constrained_member (var self: checker) = (
             parameters.push(one)
         }
 
-        return self.store.function(parameters, shape.result)
+        return self.store.function_made(parameters, shape.result, false, true)
     }
 
     var names: []string = {}
@@ -9805,6 +9996,12 @@ const constrained_member (var self: checker) = (
  * result's, which only a `const` parameter's type may be.
  */
 const refuse_interface_value (var self: checker) = (id: node_id, found: type_id) {
+    if (self.store.holds_interface_self(found)) {
+        self.fail(id, "self is the type that satisfies an interface, and is the type of a value only in one")
+
+        return
+    }
+
     let inside = self.store.interface_inside(found) or return
     let shown = self.store.print(inside)
 
@@ -10038,6 +10235,7 @@ const is_type_node (self: checker) = (id: node_id): bool {
         result_type(parts) => true,
         array_type(parts) => true,
         function_type(parts) => true,
+        method_type(parts) => true,
         record_type(fields) => true,
         variant_type(parts) => true,
         interface_type(members) => true,
@@ -10104,6 +10302,28 @@ const type_from (var self: checker) = (id: node_id): type_id {
 
             self.store.function_called(parameters, self.type_from(parts.result), parts.is_once)
         },
+        method_type(parts) => {
+            let written = self.type_from(parts.receiver)
+
+            let receiver = match (parts.qualifier) {
+                some(word) => {
+                    if (self.text_of(word) == "var") self.store.add(type_kind.var_parameter(written))
+                    else self.store.add(type_kind.move_parameter(written))
+                },
+                none => written
+            }
+
+            let function = self.type_from(parts.function)
+
+            match (self.store.kind_of(function)) {
+                function(found) => {
+                    let after = self.store.parameters_of(found.parameters)
+
+                    self.store.method(receiver, after, found.result)
+                },
+                else => types.unknown_type
+            }
+        },
         var_parameter_type(inner) => self.store.add(type_kind.var_parameter(self.type_from(inner))),
         move_parameter_type(inner) => self.store.add(type_kind.move_parameter(self.type_from(inner))),
         record_type(fields) => self.store.inline_record(self.build_fields(fields)),
@@ -10119,13 +10339,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
 
             self.joined(id, left, right)
         },
-        node.self_type => {
-            if (self.is_in_interface) return self.store.add(type_kind.interface_self)
-
-            self.fail(id, "self stands for a type only in an interface")
-
-            types.unknown_type
-        },
+        node.self_type => self.store.add(type_kind.interface_self),
         node.invalid => types.unknown_type,
 
         // A type is a value, so any other expression stands for the type it gives,
@@ -10405,24 +10619,10 @@ const build_members (var self: checker) = (written: node_range): []types.interfa
 
     for (id in self.unit.tree.children(written)) {
         match (self.unit.tree.nodes[id]) {
-            interface_method(parts) => {
-                let taken = match (parts.qualifier) {
-                    some(word) => {
-                        if (self.text_of(word) == "var") types.self_kind.var_self else types.self_kind.move_self
-                    },
-                    none => types.self_kind.plain
-                }
+            interface_member(parts) => {
+                let member = self.interface_member_from(id, parts.name, parts.signature) or continue
 
-                let signature = self.member_signature(id, parts.name, parts.signature, "a method")
-                let name = self.store.tables.names.intern(self.text_of(parts.name))
-
-                self.add_interface_member(var members, {name, signature, takes_self = some(taken)}, id)
-            },
-            interface_function(parts) => {
-                let signature = self.member_signature(id, parts.name, parts.signature, "an associated function")
-                let name = self.store.tables.names.intern(self.text_of(parts.name))
-
-                self.add_interface_member(var members, {name, signature, takes_self = none}, id)
+                self.add_interface_member(var members, member, id)
             },
             else => {
                 let embedded = self.type_from(id)
@@ -10438,34 +10638,82 @@ const build_members (var self: checker) = (written: node_range): []types.interfa
 }
 
 /**
- * The type of a member of an interface, where `self` is the type that satisfies it.
- * It is a function's type; any other is an error, and stands as unknown.
+ * A member an interface lists, from its name and type, where `self` is the type that
+ * satisfies the interface: a method with a method type that takes `self`, or an
+ * associated function with a function type. It is kept as the function it is after
+ * its receiver, with how it takes `self`. Any other type is an error.
  */
-const member_signature (var self: checker) = (
+const interface_member_from (var self: checker) = (
     id: node_id,
     name: token_id,
-    written: node_id,
-    what: string
-): type_id {
-    let outer_in_interface = self.is_in_interface
-
-    self.is_in_interface = true
-
+    written: node_id
+): ?types.interface_member {
     let signature = self.type_from(written)
 
-    self.is_in_interface = outer_in_interface
+    self.member_of_type(id, self.text_of(name), signature)
+}
 
-    match (self.store.kind_of(signature)) {
-        function(parts) => signature,
-        type_kind.unknown => types.unknown_type,
+/** A member an interface lists, from its name and its type, as `interface_member_from` takes it. */
+const member_of_type (var self: checker) = (
+    id: node_id,
+    text: strand,
+    signature: type_id
+): ?types.interface_member {
+    let interned = self.store.tables.names.intern(text)
+
+    let unknown = types.interface_member {name = interned, signature = types.unknown_type, takes_self = none}
+
+    let parts = match (self.store.kind_of(signature)) {
+        function(found) => found,
+        type_kind.unknown => return some(unknown),
         else => {
             let shown = self.store.print(signature)
 
-            self.fail(id, "{self.text_of(name)} has the type {shown}, and {what} of an interface has a function type")
+            let wanted = "a member of an interface has a function's or a method's type"
 
-            types.unknown_type
+            self.fail(id, "{text} has the type {shown}, and {wanted}")
+
+            return some(unknown)
         }
     }
+
+    if (not parts.is_method) return some({name = interned, signature, takes_self = none})
+
+    let taken = self.store.parameters_of(parts.parameters)
+
+    var receiver = taken[0]
+    var kind = types.self_kind.plain
+
+    match (self.store.kind_of(receiver)) {
+        var_parameter(inner) => {
+            receiver = inner
+            kind = types.self_kind.var_self
+        },
+        move_parameter(inner) => {
+            receiver = inner
+            kind = types.self_kind.move_self
+        },
+        else => {}
+    }
+
+    match (self.store.kind_of(receiver)) {
+        type_kind.interface_self => {},
+        else => {
+            let owner = self.store.print(receiver)
+
+            let example = "{text}: (self) () -> f64"
+
+            self.fail(id, "{text} is a method of {owner}, and a method an interface lists takes self, as {example}")
+
+            return none
+        }
+    }
+
+    var after: []type_id = {}
+
+    for (place in 1..taken.len()) after.push(taken[place])
+
+    some({name = interned, signature = self.store.function(after, parts.result), takes_self = some(kind)})
 }
 
 /** The members of an interface that another embeds, or none, after an error, for any other type. */
@@ -12522,7 +12770,7 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
             parameters.push(one)
         }
 
-        return self.store.function(parameters, shape.result)
+        return self.store.function_made(parameters, shape.result, false, true)
     }
 
     if (some(found) = prelude_associated(self.store, owner, text)) {
@@ -14067,13 +14315,65 @@ private fallible_source =
     |
     |"
 
+test "a method read through its type has a method type, and goes where a function goes" {
+    let source =
+        |"
+        | const circle = record \{
+        |     radius: f64
+        | \}
+        |
+        | const area (self: circle) = (): f64 \{
+        |     self.radius
+        | \}
+        |
+        | const grow (var self: circle) = (by: f64) \{
+        |     self.radius = self.radius + by
+        | \}
+        |
+        | const take (move self: circle) = (): circle \{
+        |     self
+        | \}
+        |
+        | const apply = (measure: (circle) -> f64, item: circle): f64 \{
+        |     measure(item)
+        | \}
+        |
+        | const found = (): f64 \{
+        |     let measure = circle.area
+        |     let growing = circle.grow
+        |     let taking = circle.take
+        |     let written: (circle) () -> f64 = circle.area
+        |     var item = circle \{radius = 1.0\}
+        |
+        |     circle.grow(var item, 1.0)
+        |
+        |     apply(circle.area, item) + measure(item) + written(item)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "circle: type\narea: () -> f64\ngrow: (f64) -> void\nby: f64\ntake: () -> circle\n" +
+        "apply: ((circle) -> f64, circle) -> f64\nmeasure: (circle) -> f64\nitem: circle\nfound: () -> f64\n" +
+        "measure: (circle) () -> f64\ngrowing: (var circle) (f64) -> void\ntaking: (move circle) () -> circle\n" +
+        "written: (circle) () -> f64\nitem: circle"
+    )?
+
+    std.check.equal(
+        messages("const circle = record \{ radius: f64 \}\nconst a = (x: (circle) () -> f64): (circle) -> f64 \{ x \}\nconst b = (x: (circle) -> f64): (circle) () -> f64 \{ x \}"),
+        "expected a method (circle) () -> f64, found a function (circle) -> f64\n"
+    )?
+}
+
 test "an interface lists methods and associated functions, with self standing for the type" {
     let source = "const shape = interface \{\n" +
-        "    area(self): () -> f64,\n" +
-        "    grow(var self): (f64) -> void,\n" +
+        "    area: (self) () -> f64,\n" +
+        "    grow: (var self) (f64) -> void,\n" +
         "    new: (f64) -> self\n" +
         "\}\n" +
-        "const sized = interface \{ size(self): () -> int \}\n" +
+        "const sized = interface \{ size: (self) () -> int \}\n" +
         "const both = interface \{ shape, sized \}\n" +
         "const joined = shape and sized\n" +
         "const empty = interface \{\}"
@@ -14083,20 +14383,20 @@ test "an interface lists methods and associated functions, with self standing fo
 }
 
 test "an interface lists what it embeds with its own members, once each" {
-    let source = "const shape = interface \{ area(self): () -> f64 \}\n" +
-        "const solid = interface \{ shape, area(self): () -> f64, volume(self): () -> f64 \}\n" +
+    let source = "const shape = interface \{ area: (self) () -> f64 \}\n" +
+        "const solid = interface \{ shape, area: (self) () -> f64, volume: (self) () -> f64 \}\n" +
         "const both = solid and shape"
 
     let checking = file(parse.file(source))
 
     std.check.equal(messages_of(checking), "")?
-    std.check.equal(members_of(checking, "solid"), "area(self): () -> f64, volume(self): () -> f64")?
-    std.check.equal(members_of(checking, "both"), "area(self): () -> f64, volume(self): () -> f64")?
+    std.check.equal(members_of(checking, "solid"), "area: (self) () -> f64, volume: (self) () -> f64")?
+    std.check.equal(members_of(checking, "both"), "area: (self) () -> f64, volume: (self) () -> f64")?
 }
 
 test "an interface made by a function, as one with a parameter is" {
     let source = "const holder = (const item: type): type \{\n" +
-        "    interface \{ get(self): (int) -> item \}\n" +
+        "    interface \{ get: (self) (int) -> item \}\n" +
         "\}\n" +
         "const holds_int = holder(int)"
 
@@ -14105,31 +14405,32 @@ test "an interface made by a function, as one with a parameter is" {
 
 test "the errors of an interface" {
     std.check.equal(
-        messages("const a = interface \{ area(self): int \}"),
-        "area has the type int, and a method of an interface has a function type\n"
+        messages("const a = interface \{ size: int \}"),
+        "size has the type int, and a member of an interface has a function's or a method's type\n"
     )?
     std.check.equal(
-        messages("const a = interface \{ size: int \}"),
-        "size has the type int, and an associated function of an interface has a function type\n"
+        messages("const circle = record \{ radius: f64 \}\nconst a = interface \{ area: (circle) () -> f64 \}"),
+        "area is a method of circle, and a method an interface lists takes self, as area: (self) () -> f64\n"
     )?
     std.check.equal(
         messages("const a = interface \{ int \}"),
         "int is not an interface, so it cannot be embedded in one\n"
     )?
     std.check.equal(
-        messages("const a = interface \{ area(self): () -> f64, area(var self): () -> f64 \}"),
+        messages("const a = interface \{ area: (self) () -> f64, area: (var self) () -> f64 \}"),
         "area is listed twice, with different types\n"
     )?
     std.check.equal(
-        messages("const a = interface \{ area(self): () -> f64 \}\nconst b = interface \{ a, area(self): () -> int \}"),
+        messages("const a = interface \{ area: (self) () -> f64 \}\nconst b = interface \{ a, area: (self) () -> int \}"),
         "area is listed twice, with different types\n"
     )?
     std.check.equal(messages("const a = interface \{ a \}"), "a embeds itself\n")?
     std.check.equal(messages("const a = interface \{ b \}\nconst b = interface \{ a \}"), "a embeds itself\n")?
     std.check.equal(
         messages("const a = (x: self): int \{ 1 \}"),
-        "self stands for a type only in an interface\n"
+        "self is the type that satisfies an interface, and is the type of a value only in one\n"
     )?
+    std.check.equal(messages("const a = (self) () -> f64\nconst b = (var self) (self) -> self"), "")?
     std.check.equal(
         messages("const shape = interface \{\}\nconst both = shape and int"),
         "and joins interfaces, and int is not one\n"
@@ -14139,8 +14440,8 @@ test "the errors of an interface" {
 test "a function over a constrained type uses what its interface lists, and what every type allows" {
     let source =
         "const shape = interface \{\n" +
-        "    area(self): () -> f64,\n" +
-        "    grow(var self): (f64) -> void,\n" +
+        "    area: (self) () -> f64,\n" +
+        "    grow: (var self) (f64) -> void,\n" +
         "    new: (f64) -> self\n" +
         "\}\n" +
         "\n" +
@@ -14200,12 +14501,12 @@ test "a constrained body passes its type on to another function with a const par
     let source =
         |"
         | const shape = interface \{
-        |     area(self): () -> f64,
+        |     area: (self) () -> f64,
         |     new: (f64) -> self
         | \}
         |
         | const sized = interface \{
-        |     area(self): () -> f64
+        |     area: (self) () -> f64
         | \}
         |
         | const made = (const u: shape, size: f64): u \{
@@ -14248,12 +14549,12 @@ test "a constrained body is checked against what a function it passes its type o
     let source =
         |"
         | const shape = interface \{
-        |     area(self): () -> f64,
+        |     area: (self) () -> f64,
         |     new: (f64) -> self
         | \}
         |
         | const named = interface \{
-        |     name(self): () -> string
+        |     name: (self) () -> string
         | \}
         |
         | const made = (const u: shape, size: f64): u \{
@@ -14282,7 +14583,7 @@ test "a constrained body is checked against what a function it passes its type o
 test "a constrained body may not use what its interface does not list" {
     let source =
         "const shape = interface \{\n" +
-        "    area(self): () -> f64\n" +
+        "    area: (self) () -> f64\n" +
         "\}\n" +
         "\n" +
         "const measure = (const t: shape, item: t): f64 \{\n" +
@@ -14304,7 +14605,7 @@ test "an associated function or a function in a function over an interface is ch
     let source =
         |"
         | const shape = interface \{
-        |     area(self): () -> f64
+        |     area: (self) () -> f64
         | \}
         |
         | const box = record \{
@@ -14336,8 +14637,8 @@ test "an associated function or a function in a function over an interface is ch
 test "a call checks that its type satisfies the interface, each member that does not" {
     let source =
         "const shape = interface \{\n" +
-        "    area(self): () -> f64,\n" +
-        "    grow(var self): (f64) -> void,\n" +
+        "    area: (self) () -> f64,\n" +
+        "    grow: (var self) (f64) -> void,\n" +
         "    new: (f64) -> self\n" +
         "\}\n" +
         "\n" +
@@ -14371,7 +14672,7 @@ test "a call checks that its type satisfies the interface, each member that does
 
     std.check.equal(messages(source), each + each)?
     std.check.equal(
-        messages("const shape = interface \{ area(self): () -> f64 \}\nconst measure = (const t: shape, item: t) \{\}\nconst a = measure(int, 1)"),
+        messages("const shape = interface \{ area: (self) () -> f64 \}\nconst measure = (const t: shape, item: t) \{\}\nconst a = measure(int, 1)"),
         "int does not satisfy shape: it has no area\n"
     )?
 }
@@ -14380,12 +14681,12 @@ test "a type of the prelude satisfies an interface through the prelude's own met
     let source =
         |"
         | const sized = interface \{
-        |     len(self): () -> int,
-        |     is_empty(self): () -> bool
+        |     len: (self) () -> int,
+        |     is_empty: (self) () -> bool
         | \}
         |
         | const growing = interface \{
-        |     push(var self): (u8) -> void
+        |     push: (var self) (u8) -> void
         | \}
         |
         | const count = (const t: sized, items: t): int \{
@@ -14409,9 +14710,9 @@ test "a type of the prelude satisfies an interface through the prelude's own met
 
     let wrong =
         |"
-        | const sized = interface \{ len(self): () -> int \}
+        | const sized = interface \{ len: (self) () -> int \}
         |
-        | const growing = interface \{ push(self): (u8) -> void \}
+        | const growing = interface \{ push: (self) (u8) -> void \}
         |
         | const count = (const t: sized, items: t): int \{
         |     items.len()
@@ -14438,7 +14739,7 @@ test "a type of the prelude satisfies an interface through the prelude's own met
 test "an interface is only the type of a const parameter" {
     let source =
         "const shape = interface \{\n" +
-        "    area(self): () -> f64\n" +
+        "    area: (self) () -> f64\n" +
         "\}\n" +
         "\n" +
         "const takes = (item: shape) \{\n" +
@@ -14461,7 +14762,7 @@ test "an edit of a function a constrained body passes its type on to checks the 
     let main =
         |"
         | const shape = interface \{
-        |     area(self): () -> f64,
+        |     area: (self) () -> f64,
         |     new: (f64) -> self
         | \}
         |
@@ -14508,8 +14809,8 @@ test "an edit of a function a constrained body passes its type on to checks the 
 test "an edit of an interface checks again the bodies it constrains, and where it is satisfied" {
     let main =
         "const shape = interface \{\n" +
-        "    area(self): () -> f64,\n" +
-        "    grow(var self): (f64) -> void,\n" +
+        "    area: (self) () -> f64,\n" +
+        "    grow: (var self) (f64) -> void,\n" +
         "    new: (f64) -> self\n" +
         "\}\n" +
         "\n" +
@@ -14571,23 +14872,23 @@ test "an edit of an interface checks again the bodies it constrains, and where i
     var texts: []string = {main, ""}
 
     // Without `new`, the body of `grown` has an error; with it again, none.
-    let first = edit_kept(var kept, var texts, 0, "    grow(var self): (f64) -> void,\n    new: (f64) -> self", "    grow(var self): (f64) -> void")
+    let first = edit_kept(var kept, var texts, 0, "    grow: (var self) (f64) -> void,\n    new: (f64) -> self", "    grow: (var self) (f64) -> void")
 
     std.check.equal(first.differences, "")?
     std.check.equal(messages_of(kept.checked_so_far()[0]), "t has nothing named new\n")?
 
-    let second = edit_kept(var kept, var texts, 0, "    grow(var self): (f64) -> void\n", "    grow(var self): (f64) -> void,\n    new: (f64) -> self\n")
+    let second = edit_kept(var kept, var texts, 0, "    grow: (var self) (f64) -> void\n", "    grow: (var self) (f64) -> void,\n    new: (f64) -> self\n")
 
     std.check.equal(second.differences, "")?
     std.check.equal(messages_of(kept.checked_so_far()[0]), "")?
 
     // With another type for `area`, `circle` satisfies `shape` no more, and no
     // instance is made for it; with it again, they are made again.
-    let third = edit_kept(var kept, var texts, 0, "    area(self): () -> f64,", "    area(self): () -> int,")
+    let third = edit_kept(var kept, var texts, 0, "    area: (self) () -> f64,", "    area: (self) () -> int,")
 
     std.check.equal(third.differences, "")?
 
-    let fourth = edit_kept(var kept, var texts, 0, "    area(self): () -> int,", "    area(self): () -> f64,")
+    let fourth = edit_kept(var kept, var texts, 0, "    area: (self) () -> int,", "    area: (self) () -> f64,")
 
     std.check.equal(fourth.differences, "")?
 }
@@ -18027,6 +18328,43 @@ test "$type_info gives a type's fields and tags, which a const if and a const fo
     std.check.equal(messages(source), "maybe is not known when the program is built, so a const if cannot read it\n")?
 }
 
+test "a type a const for reads from a type_info is compared with another when the program is built" {
+    let source =
+        |"
+        | const point = record \{x: f64\}
+        |
+        | const scale (var self: point) = (by: f64) \{
+        |     self.x = self.x * by
+        | \}
+        |
+        | const count = (const t: type): int \{
+        |     var found = 0
+        |
+        |     const if (record_info(info) = $type_info(t)) \{
+        |         const for (field in info.fields) \{
+        |             const if (field.value == f64) \{
+        |                 found = found + 1
+        |             \}
+        |         \}
+        |
+        |         const for (one in info.declarations) \{
+        |             const if (one.value == (var point) (f64) -> void and one.value != (f64) -> void) \{
+        |                 found = found + 1
+        |             \}
+        |         \}
+        |     \}
+        |
+        |     found
+        | \}
+        |
+        | const f = (): int \{
+        |     count(point)
+        | \}
+        |"
+
+    std.check.equal(messages_with_runtime(source), "")?
+}
+
 test "a name read after a call where a type is written is a type the call's type declares" {
     let source =
         |"
@@ -18124,6 +18462,49 @@ test "$type builds a record or a variant from a type_info" {
         |"
 
     std.check.equal(messages_with_runtime(source), "expected record \{left: int, right: string\}, found a pair\n")?
+}
+
+test "the mistakes of describing and building an interface" {
+    let source =
+        |"
+        | const shape = interface \{
+        |     area: (self) () -> f64
+        | \}
+        |
+        | const measure = (const t: shape, item: t): f64 \{
+        |     let info = $type_info(t)
+        |
+        |     item.area()
+        | \}
+        |
+        | const not_function = $type(interface_info(\{
+        |     name = none,
+        |     declarations = \{\{name = "area", value = int\}\}
+        | \}))
+        |
+        | const not_self = $type(interface_info(\{
+        |     name = none,
+        |     declarations = \{\{name = "area", value = (int) () -> f64\}\}
+        | \}))
+        |
+        | const twice = $type(interface_info(\{
+        |     name = none,
+        |     declarations = \{\{name = "area", value = (self) () -> f64\}, \{name = "area", value = (self) () -> int\}\}
+        | \}))
+        |
+        | const not_interface = $satisfies(int, int)
+        | const not_type = $satisfies(3, shape)
+        |"
+
+    std.check.equal(
+        messages_with_runtime(source),
+        "$type_info cannot describe t, which is known only by what shape lists\n" +
+            "area has the type int, and a member of an interface has a function's or a method's type\n" +
+            "area is a method of int, and a method an interface lists takes self, as area: (self) () -> f64\n" +
+            "area is listed twice, with different types\n" +
+            "int is not an interface, and $satisfies asks whether a type satisfies one\n" +
+            "expected a type, found a number\n"
+    )?
 }
 
 test "the mistakes of $type" {

@@ -114,7 +114,12 @@ const kind = variant {
         parameters: type_range,
         result: type_id,
         /** Whether it may be called once, as a `move` function that moves out what it captured may. */
-        is_once: bool = false
+        is_once: bool = false,
+        /**
+         * Whether it is a method's type, `(circle) () -> f64`: its first parameter is
+         * the receiver, a `var_parameter` or a `move_parameter` for one taken so.
+         */
+        is_method: bool = false
     },
     /**
      * A parameter that its function changes, as the first of `(var int, int) -> void`
@@ -340,6 +345,10 @@ const key_of (self: t) = (made: kind): string {
         function(parts) => {
             var key = if (parts.is_once) "move(" else "("
 
+            if (parts.is_method) {
+                key = "method" + key
+            }
+
             for (place in 0..parts.parameters.length) {
                 key = key + "{self.tables.lists[parts.parameters.start + place]},"
             }
@@ -411,6 +420,52 @@ const function (var self: t) = (parameters: []type_id, result: type_id): type_id
 
 /** The type of a function with these parameters and this result, which may be called once or not. */
 const function_called (var self: t) = (parameters: []type_id, result: type_id, is_once: bool): type_id {
+    self.function_made(parameters, result, is_once, false)
+}
+
+/**
+ * The type of a method: `receiver` is the type it takes, a `var_parameter` or a
+ * `move_parameter` for one it takes so, and `parameters` those after it.
+ */
+const method (var self: t) = (receiver: type_id, parameters: [&]type_id, result: type_id): type_id {
+    var all: []type_id = {receiver}
+
+    for (parameter in parameters) all.push(parameter)
+
+    self.function_made(all, result, false, true)
+}
+
+/** The type of a function that takes what a method's type does, its receiver first. */
+const plain_function (var self: t) = (id: type_id): type_id {
+    match (self.tables.kinds[id]) {
+        function(parts) => {
+            if (not parts.is_method) return id
+
+            var parameters: []type_id = {}
+
+            for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
+
+            self.function_made(parameters, parts.result, parts.is_once, false)
+        },
+        else => id
+    }
+}
+
+/** Whether a type is a method's type. */
+const is_method (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        function(parts) => parts.is_method,
+        else => false
+    }
+}
+
+/** The type of a function, whichever it is: one called once, a method's, or neither. */
+const function_made (var self: t) = (
+    parameters: [&]type_id,
+    result: type_id,
+    is_once: bool,
+    is_method: bool
+): type_id {
     let start = self.tables.lists.len()
 
     for (parameter in parameters) self.tables.lists.push(parameter)
@@ -418,7 +473,8 @@ const function_called (var self: t) = (parameters: []type_id, result: type_id, i
     let made = kind.function({
         parameters = {start = $cast(start), length = $cast(parameters.len())},
         result,
-        is_once
+        is_once,
+        is_method
     })
 
     let count_before = self.tables.kinds.len()
@@ -453,7 +509,7 @@ const called_once (var self: t) = (function_type: type_id): type_id {
 
             for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
 
-            self.function_called(parameters, parts.result, true)
+            self.function_made(parameters, parts.result, true, parts.is_method)
         },
         else => function_type
     }
@@ -527,6 +583,27 @@ const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
     self.tables.records.push({name, fields})
 
     self.add_with_key(key, kind.record_of($cast(self.tables.records.len() - 1)))
+}
+
+/**
+ * The interface `$type` builds from a description, found again when another
+ * describes one with the same name and members, as a record built so is.
+ */
+const built_interface (var self: t) = (name: ?name_id, members: []interface_member): type_id {
+    var key = match (name) {
+        some(found) => "interface {self.tables.names.text(found)} \{",
+        none => "interface \{"
+    }
+
+    for (member in members) {
+        key = key + "{member.name}:{member.signature}:{self.print_member(member)},"
+    }
+
+    if (some(known) = self.tables.keys.get(key)) return known
+
+    self.tables.interfaces.push({name, members, is_defined = true})
+
+    self.add_with_key(key, kind.interface_of($cast(self.tables.interfaces.len() - 1)))
 }
 
 /** A new interface with this name and no members yet. Each named interface is its own type. */
@@ -612,7 +689,9 @@ const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): 
                 parameters.push(self.replaced(self.tables.lists[parts.parameters.start + place], from, to))
             }
 
-            self.function_called(parameters, self.replaced(parts.result, from, to), parts.is_once)
+            let result = self.replaced(parts.result, from, to)
+
+            self.function_made(parameters, result, parts.is_once, parts.is_method)
         },
         else => id
     }
@@ -980,9 +1059,18 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         view(element) => "[&]" + self.print_with(element, is_brief),
         function(parts) => {
             var printed = if (parts.is_once) "move (" else "("
+            var first = 0
 
-            for (place in 0..parts.parameters.length) {
-                if (place > 0) {
+            // A method's receiver is written in parentheses of its own.
+            if (parts.is_method and parts.parameters.length > 0) {
+                let receiver = self.tables.lists[parts.parameters.start]
+
+                printed = printed + self.print_with(receiver, is_brief) + ") ("
+                first = 1
+            }
+
+            for (place in first..parts.parameters.length) {
+                if (place > first) {
                     printed = printed + ", "
                 }
 
@@ -1070,8 +1158,49 @@ const print_member (self: t) = (member: interface_member): string {
     let signature = self.print(member.signature)
 
     match (member.takes_self) {
-        some(taken) => "{name}({receiver_text(taken)}): {signature}",
+        some(taken) => "{name}: ({receiver_text(taken)}) {signature}",
         none => "{name}: {signature}"
+    }
+}
+
+/** The type a member of an interface has as it is written: a method's type for a method. */
+const member_type (var self: t) = (member: interface_member): type_id {
+    let taken = member.takes_self or return member.signature
+    let interface_self = self.add(kind.interface_self)
+
+    let receiver = match (taken) {
+        self_kind.plain => interface_self,
+        self_kind.var_self => self.add(kind.var_parameter(interface_self)),
+        self_kind.move_self => self.add(kind.move_parameter(interface_self))
+    }
+
+    match (self.tables.kinds[member.signature]) {
+        function(parts) => self.method(receiver, self.parameters_of(parts.parameters), parts.result),
+        else => member.signature
+    }
+}
+
+/** Whether a type is, or holds, `self`, the type that satisfies an interface. */
+const holds_interface_self (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        kind.interface_self => true,
+        option(inner) => self.holds_interface_self(inner),
+        result(parts) => self.holds_interface_self(parts.value) or self.holds_interface_self(parts.error),
+        dynamic_array(element) => self.holds_interface_self(element),
+        fixed_array(parts) => self.holds_interface_self(parts.element),
+        view(element) => self.holds_interface_self(element),
+        range_of(element) => self.holds_interface_self(element),
+        reference(held) => self.holds_interface_self(held),
+        var_parameter(inner) => self.holds_interface_self(inner),
+        move_parameter(inner) => self.holds_interface_self(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_interface_self(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_interface_self(parts.result)
+        },
+        else => false
     }
 }
 
@@ -1129,7 +1258,7 @@ const describe (self: t) = (id: type_id): string {
         pointer(target) => "a pointer, " + printed,
         reference(target) => "a " + printed,
         kind.anything => "any value",
-        function(parts) => "a function " + printed,
+        function(parts) => (if (parts.is_method) "a method " else "a function ") + printed,
         record_of(place) =>
             if (self.tables.records[place].name == none) printed else with_article(printed),
         variant_of(place) =>
