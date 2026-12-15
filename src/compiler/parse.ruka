@@ -1881,12 +1881,27 @@ const try_parameters (var self: parser) = (): ?node_range {
         let start = self.here()
         var qualifiers: u32 = 0
 
+        var is_constant = false
+
         while (is_parameter_qualifier(self.current().kind)) {
+            is_constant = is_constant or self.at(kind.keyword_const)
             self.index = self.index + 1
             qualifiers = qualifiers + 1
         }
 
         if (not self.at(kind.name)) return none
+
+        let has_type = self.peek(1).kind == kind.colon
+
+        // Use decides the type of other parameters, but never of one that is `const`.
+        if (is_constant and not has_type) {
+            let written = self.text_of($cast(self.index))
+
+            self.add_error_with_help(
+                "the type of a const parameter is always written",
+                "write it after the name, as in const {written}: type"
+            )
+        }
 
         let name = self.advance()
         var declared_type: ?node_id = none
@@ -3424,6 +3439,20 @@ test "trying a function and going back leaves no nodes behind" {
 
     std.check.equal(parsed.nodes.len(), 1)?
     std.check.equal(parsed.lists.len(), 0)?
+}
+
+test "the type of a const parameter is written" {
+    let made = file("const f = (const t, x: t, const count: int, y) \{ x \}")
+
+    std.check.equal(made.errors.len(), 1)?
+    std.check.equal(made.errors[0].message, "the type of a const parameter is always written")?
+    std.check.equal(made.errors[0].help or "", "write it after the name, as in const t: type")?
+    std.check.equal(made.source[made.errors[0].start..made.errors[0].start + made.errors[0].length], "t")?
+
+    // In a function in another, and in one that is only a value.
+    std.check.equal(file("const f = () \{\n    const g = (const size) \{ size \}\n\}").errors.len(), 1)?
+    std.check.equal(file("const f = () \{\n    use((const a, const b: type) \{ a \})\n\}").errors.len(), 1)?
+    std.check.equal(file("const f = (const t: type, const size: uint, x) \{ x \}").errors.len(), 0)?
 }
 
 test "an argument given by name is reported, and its value is still read" {

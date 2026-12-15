@@ -8605,7 +8605,10 @@ const argument_at_compile_time (var self: checker) = (
             },
             type_kind.unknown => none,
             else => {
-                self.fail(value, "the argument for {name} must be a type")
+                // With no type written, the parameter is what is wrong, and was reported.
+                if (parts.declared_type != none) {
+                    self.fail(value, "the argument for {name} must be a type")
+                }
 
                 none
             }
@@ -9730,6 +9733,7 @@ const check_constrained_body (var self: checker) = (generic: declaration_id, lit
 
         self.check_body(literal, signature)
         self.unit.node_types[literal] = signature
+        self.refuse_constrained_parameters(self.unit.tree.children(parts.parameters))
 
         if (loose.len() == 0) {
             let settled = self.settled(signature)
@@ -9744,6 +9748,36 @@ const check_constrained_body (var self: checker) = (generic: declaration_id, lit
 
     for (place in constrained) {
         let _ = self.parameter_arguments.remove(place)
+    }
+}
+
+/**
+ * Reports each parameter with no type written whose use gave it one that comes from a
+ * `const` parameter, as `t` or `[]t`. Such a type is always written, so that the first
+ * line of a generic function says what it is generic over.
+ */
+const refuse_constrained_parameters (var self: checker) = (parameters: [&]node_id) {
+    for (parameter in parameters) {
+        let written = match (self.unit.tree.nodes[parameter]) {
+            parameter(found) => found,
+            else => continue
+        }
+
+        if (written.declared_type != none) continue
+
+        let made = self.unit.references[parameter] or continue
+        let found = self.settled_open(self.program.declarations[made].declared_type)
+
+        if (not self.store.holds_constrained(found)) continue
+
+        let name = self.text_of(written.name)
+        let shown = self.store.print(found)
+
+        self.fail_with_help(
+            parameter,
+            "the type of {name} comes from a const parameter, so it is written",
+            "write it after the name, as in {name}: {shown}"
+        )
     }
 }
 
@@ -15176,6 +15210,74 @@ test "a constrained body may not use what its interface does not list" {
         "help: t is known only to have what shape lists: area\n" +
         "t has no field or method named radius\n" +
         "help: t is known only to have what shape lists: area\n"
+    )?
+}
+
+test "a call of a function whose const parameter has no type reports nothing more" {
+    std.check.equal(messages("const f = (const n) \{ 1 \}\n\nconst g = (): int \{ f(1) \}"), "")?
+    std.check.equal(messages("const f = (const t, x: t) \{ x \}\n\nconst g = (): int \{ f(int, 1) \}"), "")?
+}
+
+test "a parameter whose type comes from a const parameter is written" {
+    let interfaces =
+        "const shape = interface \{\n" +
+        "    area: (self) () -> f64\n" +
+        "\}\n" +
+        "\n" +
+        "const circle = record \{ radius: f64 \}\n" +
+        "\n" +
+        "const area (self: circle) = (): f64 \{\n" +
+        "    self.radius\n" +
+        "\}\n" +
+        "\n" +
+        "const measure = (const t: shape, item: t): f64 \{\n" +
+        "    item.area()\n" +
+        "\}\n" +
+        "\n"
+
+    // Reported once, where it is declared, and not at the call or for its instance.
+    std.check.equal(
+        messages_with_help(
+            interfaces +
+            "const once = (const t: shape, item) \{\n" +
+            "    measure(t, item)\n" +
+            "\}\n" +
+            "\n" +
+            "const found = (): f64 \{\n" +
+            "    once(circle, circle \{ radius = 1.0 \})\n" +
+            "\}"
+        ),
+        "the type of item comes from a const parameter, so it is written\n" +
+        "help: write it after the name, as in item: t\n"
+    )?
+
+    std.check.equal(
+        messages_with_help(
+            interfaces +
+            "const all = (const t: shape, items, count) \{\n" +
+            "    let held: []t = items\n" +
+            "\n" +
+            "    held.len() + count + 1\n" +
+            "\}"
+        ),
+        "the type of items comes from a const parameter, so it is written\n" +
+        "help: write it after the name, as in items: []t\n"
+    )?
+
+    // One that does not come from it is still found from its use.
+    std.check.equal(
+        messages(
+            interfaces +
+            "const some_of = (const t: shape, item: t, count) \{\n" +
+            "    item.area() * 2.0\n" +
+            "    count + 1\n" +
+            "\}\n" +
+            "\n" +
+            "const found = (): int \{\n" +
+            "    some_of(circle \{ radius = 1.0 \}, 2)\n" +
+            "\}"
+        ),
+        ""
     )?
 }
 
