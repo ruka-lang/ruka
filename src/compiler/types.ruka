@@ -114,7 +114,12 @@ const kind = variant {
         parameters: type_range,
         result: type_id,
         /** Whether it may be called once, as a `move` function that moves out what it captured may. */
-        is_once: bool = false
+        is_once: bool = false,
+        /**
+         * Whether it is a method's type, `(circle) () -> f64`: its first parameter is
+         * the receiver, a `var_parameter` or a `move_parameter` for one taken so.
+         */
+        is_method: bool = false
     },
     /**
      * A parameter that its function changes, as the first of `(var int, int) -> void`
@@ -127,6 +132,24 @@ const kind = variant {
     variant_of: u32,
     /** A range of values of this type, as `0..10` is. */
     range_of: type_id,
+    /** An interface, by its place in the table of interfaces. */
+    interface_of: u32,
+    /**
+     * A copy of a type, by its place in the table of copies: a type of its own with
+     * its original's data. `kind_of` gives its original's kind, so that it is held,
+     * built and read as its original is; only its name and its members are its own.
+     */
+    copy_of: u32,
+    /** `self` where a type goes in an interface: the type that satisfies it. */
+    interface_self,
+    /**
+     * A `const` parameter constrained by an interface, as `t` in `(const t: shape)`,
+     * while the body of its function is checked against what the interface lists.
+     */
+    constrained: record {
+        name: name_id,
+        constraint: type_id
+    },
     /** A file, as `$import` gives it: what it declares is reached through it. */
     module: u32,
     /**
@@ -193,6 +216,40 @@ const variant_definition = record {
     backing: ?type_id
 }
 
+/** How a method an interface lists takes `self`. */
+const self_kind = variant {
+    plain,
+    var_self,
+    move_self
+}
+
+/**
+ * A member an interface lists: a method, which says how it takes `self`, or an
+ * associated function, which takes no `self`.
+ */
+const interface_member = record {
+    name: name_id,
+    signature: type_id,
+    takes_self: ?self_kind
+}
+
+/**
+ * What an interface is: its name, unless it was written inline, and its members, with
+ * those of the interfaces it embeds. `is_defined` is false while its members are
+ * worked out, so that an interface that embeds itself is found.
+ */
+const interface_definition = record {
+    name: ?name_id,
+    members: []interface_member,
+    is_defined: bool
+}
+
+/** What a copy is: its name, and the type it is a copy of, which may be a copy too. */
+const copy_definition = record {
+    name: name_id,
+    original: type_id
+}
+
 /** The names of the parts of a range, which only the compiler reads. */
 const range_names = record {
     first: name_id,
@@ -215,7 +272,9 @@ const tables = record {
     /** The names the parts of a range are kept under. */
     range_parts: range_names,
     records: []record_definition,
-    variants: []variant_definition
+    variants: []variant_definition,
+    interfaces: []interface_definition,
+    copies: []copy_definition
 }
 
 /** A table of types, which every copy of it shares, so a type one adds is the others' too. */
@@ -254,7 +313,9 @@ const new (t) = (): t {
             names = known,
             range_parts,
             records = {},
-            variants = {}
+            variants = {},
+            interfaces = {},
+            copies = {}
         })
     }
 
@@ -298,6 +359,10 @@ const key_of (self: t) = (made: kind): string {
         function(parts) => {
             var key = if (parts.is_once) "move(" else "("
 
+            if (parts.is_method) {
+                key = "method" + key
+            }
+
             for (place in 0..parts.parameters.length) {
                 key = key + "{self.tables.lists[parts.parameters.start + place]},"
             }
@@ -309,6 +374,10 @@ const key_of (self: t) = (made: kind): string {
         record_of(place) => "record#{place}",
         variant_of(place) => "variant#{place}",
         range_of(element) => "[..]{element}",
+        interface_of(place) => "interface#{place}",
+        copy_of(place) => "copy#{place}",
+        kind.interface_self => "self",
+        constrained(parts) => "constrained {parts.name} {parts.constraint}",
         module(place) => "module {place}",
         pointer(target) => "pointer {target}",
         reference(target) => "reference {target}",
@@ -351,7 +420,46 @@ const is_text (self: t) = (id: type_id): bool {
 }
 
 const kind_of (self: t) = (id: type_id): kind {
-    self.tables.kinds[id]
+    match (self.tables.kinds[id]) {
+        copy_of(place) => self.kind_of(self.tables.copies[place].original),
+        else => self.tables.kinds[id]
+    }
+}
+
+/** A new copy of `original`, named `name`. Each copy is its own type. */
+const new_copy (var self: t) = (name: name_id, original: type_id): type_id {
+    self.tables.copies.push({name, original})
+
+    self.add(kind.copy_of($cast(self.tables.copies.len() - 1)))
+}
+
+/** What a type is a copy of, if it is a copy. */
+const original_of (self: t) = (id: type_id): ?type_id {
+    match (self.tables.kinds[id]) {
+        copy_of(place) => some(self.tables.copies[place].original),
+        else => none
+    }
+}
+
+/** The name of a copy, which is its own and not its original's. */
+const copy_name (self: t) = (id: type_id): ?name_id {
+    match (self.tables.kinds[id]) {
+        copy_of(place) => some(self.tables.copies[place].name),
+        else => none
+    }
+}
+
+/** Whether a type is a copy of another. */
+const is_copy (self: t) = (id: type_id): bool {
+    self.original_of(id) != none
+}
+
+/** The type a copy is made from in the end, through any copies between; itself for any other. */
+const first_original (self: t) = (id: type_id): type_id {
+    match (self.original_of(id)) {
+        some(found) => self.first_original(found),
+        none => id
+    }
 }
 
 /** The integer type of this width. */
@@ -366,6 +474,52 @@ const function (var self: t) = (parameters: []type_id, result: type_id): type_id
 
 /** The type of a function with these parameters and this result, which may be called once or not. */
 const function_called (var self: t) = (parameters: []type_id, result: type_id, is_once: bool): type_id {
+    self.function_made(parameters, result, is_once, false)
+}
+
+/**
+ * The type of a method: `receiver` is the type it takes, a `var_parameter` or a
+ * `move_parameter` for one it takes so, and `parameters` those after it.
+ */
+const method (var self: t) = (receiver: type_id, parameters: [&]type_id, result: type_id): type_id {
+    var all: []type_id = {receiver}
+
+    for (parameter in parameters) all.push(parameter)
+
+    self.function_made(all, result, false, true)
+}
+
+/** The type of a function that takes what a method's type does, its receiver first. */
+const plain_function (var self: t) = (id: type_id): type_id {
+    match (self.tables.kinds[id]) {
+        function(parts) => {
+            if (not parts.is_method) return id
+
+            var parameters: []type_id = {}
+
+            for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
+
+            self.function_made(parameters, parts.result, parts.is_once, false)
+        },
+        else => id
+    }
+}
+
+/** Whether a type is a method's type. */
+const is_method (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        function(parts) => parts.is_method,
+        else => false
+    }
+}
+
+/** The type of a function, whichever it is: one called once, a method's, or neither. */
+const function_made (var self: t) = (
+    parameters: [&]type_id,
+    result: type_id,
+    is_once: bool,
+    is_method: bool
+): type_id {
     let start = self.tables.lists.len()
 
     for (parameter in parameters) self.tables.lists.push(parameter)
@@ -373,7 +527,8 @@ const function_called (var self: t) = (parameters: []type_id, result: type_id, i
     let made = kind.function({
         parameters = {start = $cast(start), length = $cast(parameters.len())},
         result,
-        is_once
+        is_once,
+        is_method
     })
 
     let count_before = self.tables.kinds.len()
@@ -408,7 +563,7 @@ const called_once (var self: t) = (function_type: type_id): type_id {
 
             for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
 
-            self.function_called(parameters, parts.result, true)
+            self.function_made(parameters, parts.result, true, parts.is_method)
         },
         else => function_type
     }
@@ -484,6 +639,229 @@ const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
     self.add_with_key(key, kind.record_of($cast(self.tables.records.len() - 1)))
 }
 
+/**
+ * The interface `$type` builds from a description, found again when another
+ * describes one with the same name and members, as a record built so is.
+ */
+const built_interface (var self: t) = (name: ?name_id, members: []interface_member): type_id {
+    var key = match (name) {
+        some(found) => "interface {self.tables.names.text(found)} \{",
+        none => "interface \{"
+    }
+
+    for (member in members) {
+        key = key + "{member.name}:{member.signature}:{self.print_member(member)},"
+    }
+
+    if (some(known) = self.tables.keys.get(key)) return known
+
+    self.tables.interfaces.push({name, members, is_defined = true})
+
+    self.add_with_key(key, kind.interface_of($cast(self.tables.interfaces.len() - 1)))
+}
+
+/** A new interface with this name and no members yet. Each named interface is its own type. */
+const new_interface (var self: t) = (name: name_id): type_id {
+    self.tables.interfaces.push({name = some(name), members = {}, is_defined = false})
+
+    self.add(kind.interface_of($cast(self.tables.interfaces.len() - 1)))
+}
+
+/** An interface written inline, or made by joining two, with these members. Each is its own type. */
+const inline_interface (var self: t) = (members: []interface_member): type_id {
+    self.tables.interfaces.push({name = none, members, is_defined = true})
+
+    self.add(kind.interface_of($cast(self.tables.interfaces.len() - 1)))
+}
+
+/** Gives an interface its members, which are then known. */
+const set_members (var self: t) = (id: type_id, members: []interface_member) {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => {
+            self.tables.interfaces[place].members = members
+            self.tables.interfaces[place].is_defined = true
+        },
+        else => {}
+    }
+}
+
+/** Marks an interface as having no members known, while they are worked out again. */
+const clear_members (var self: t) = (id: type_id) {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => {
+            self.tables.interfaces[place].members = {}
+            self.tables.interfaces[place].is_defined = false
+        },
+        else => {}
+    }
+}
+
+/**
+ * The type with `self` of an interface in it made `given`, as a member's type is
+ * for the type that satisfies the interface.
+ */
+const substituted (var self: t) = (id: type_id, given: type_id): type_id {
+    let interface_self = self.add(kind.interface_self)
+
+    self.replaced(id, {interface_self}, {given})
+}
+
+/**
+ * The type with each type of `from` in it made the type at the same place in `to`.
+ * Each is replaced at once, not in turn, so that what one is made is not made
+ * another after it, as when two are swapped.
+ */
+const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): type_id {
+    for (place in 0..from.len()) {
+        if (from[place] == id) return to[place]
+    }
+
+    match (self.tables.kinds[id]) {
+        option(inner) => self.add(kind.option(self.replaced(inner, from, to))),
+        result(parts) => {
+            let value = self.replaced(parts.value, from, to)
+            let error = self.replaced(parts.error, from, to)
+
+            self.add(kind.result({value, error}))
+        },
+        dynamic_array(element) => self.add(kind.dynamic_array(self.replaced(element, from, to))),
+        fixed_array(parts) => {
+            let element = self.replaced(parts.element, from, to)
+
+            self.add(kind.fixed_array({length = parts.length, element}))
+        },
+        view(element) => self.add(kind.view(self.replaced(element, from, to))),
+        range_of(element) => self.add(kind.range_of(self.replaced(element, from, to))),
+        reference(held) => self.add(kind.reference(self.replaced(held, from, to))),
+        meta(inner) => self.add(kind.meta(self.replaced(inner, from, to))),
+        var_parameter(inner) => self.add(kind.var_parameter(self.replaced(inner, from, to))),
+        move_parameter(inner) => self.add(kind.move_parameter(self.replaced(inner, from, to))),
+        function(parts) => {
+            var parameters: []type_id = {}
+
+            for (place in 0..parts.parameters.length) {
+                parameters.push(self.replaced(self.tables.lists[parts.parameters.start + place], from, to))
+            }
+
+            let result = self.replaced(parts.result, from, to)
+
+            self.function_made(parameters, result, parts.is_once, parts.is_method)
+        },
+        else => id
+    }
+}
+
+/** Whether a type is, or holds, `unknown`. */
+const holds_unknown (self: t) = (id: type_id): bool {
+    if (id == unknown_type) return true
+
+    match (self.tables.kinds[id]) {
+        option(inner) => self.holds_unknown(inner),
+        result(parts) => self.holds_unknown(parts.value) or self.holds_unknown(parts.error),
+        dynamic_array(element) => self.holds_unknown(element),
+        fixed_array(parts) => self.holds_unknown(parts.element),
+        view(element) => self.holds_unknown(element),
+        range_of(element) => self.holds_unknown(element),
+        reference(held) => self.holds_unknown(held),
+        meta(inner) => self.holds_unknown(inner),
+        var_parameter(inner) => self.holds_unknown(inner),
+        move_parameter(inner) => self.holds_unknown(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_unknown(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_unknown(parts.result)
+        },
+        else => false
+    }
+}
+
+/** Whether a type is, or holds, a `const` parameter constrained by an interface. */
+const holds_constrained (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        constrained(parts) => true,
+        option(inner) => self.holds_constrained(inner),
+        result(parts) => self.holds_constrained(parts.value) or self.holds_constrained(parts.error),
+        dynamic_array(element) => self.holds_constrained(element),
+        fixed_array(parts) => self.holds_constrained(parts.element),
+        view(element) => self.holds_constrained(element),
+        range_of(element) => self.holds_constrained(element),
+        reference(held) => self.holds_constrained(held),
+        meta(inner) => self.holds_constrained(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_constrained(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_constrained(parts.result)
+        },
+        else => false
+    }
+}
+
+/** The interface a type is, or holds, as `?shape` holds `shape`, if it is one. */
+const interface_inside (self: t) = (id: type_id): ?type_id {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => some(id),
+        option(inner) => self.interface_inside(inner),
+        result(parts) => {
+            if (some(found) = self.interface_inside(parts.value)) return some(found)
+
+            self.interface_inside(parts.error)
+        },
+        dynamic_array(element) => self.interface_inside(element),
+        fixed_array(parts) => self.interface_inside(parts.element),
+        view(element) => self.interface_inside(element),
+        range_of(element) => self.interface_inside(element),
+        reference(held) => self.interface_inside(held),
+        var_parameter(inner) => self.interface_inside(inner),
+        move_parameter(inner) => self.interface_inside(inner),
+        else => none
+    }
+}
+
+/** Whether two members of interfaces take `self` the same way, or are both associated functions. */
+const same_receiver = (first: ?self_kind, second: ?self_kind): bool {
+    match (first) {
+        some(left) => match (second) {
+            some(right) => match (left) {
+                self_kind.plain => match (right) {
+                    self_kind.plain => true,
+                    else => false
+                },
+                self_kind.var_self => match (right) {
+                    self_kind.var_self => true,
+                    else => false
+                },
+                self_kind.move_self => match (right) {
+                    self_kind.move_self => true,
+                    else => false
+                }
+            },
+            none => false
+        },
+        none => second == none
+    }
+}
+
+/** How a method takes `self`, as it is written. */
+const receiver_text = (taken: self_kind): string {
+    match (taken) {
+        self_kind.plain => "self",
+        self_kind.var_self => "var self",
+        self_kind.move_self => "move self"
+    }
+}
+
+/** What an interface is, or `none` for a type that is not one. */
+const interface_definition_of (self: t) = (id: type_id): ?interface_definition {
+    match (self.tables.kinds[id]) {
+        interface_of(place) => some(self.tables.interfaces[place]),
+        else => none
+    }
+}
+
 /** A new variant with this name and no tags yet. Each named variant is its own type. */
 const new_variant (var self: t) = (name: name_id): type_id {
     self.tables.variants.push({name = some(name), tags = {}, backing = none})
@@ -539,7 +917,7 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
 const fields_of (self: t) = (id: type_id): []field {
     let nothing: []field = {}
 
-    match (self.tables.kinds[id]) {
+    match (self.kind_of(id)) {
         record_of(place) => self.tables.records[place].fields,
         range_of(element) => {
             let names = self.tables.range_parts
@@ -627,7 +1005,7 @@ const find_field (self: t) = (id: type_id, name: name_id): ?field {
 const tags_of (self: t) = (id: type_id): []tag {
     let nothing: []tag = {}
 
-    match (self.tables.kinds[id]) {
+    match (self.kind_of(id)) {
         variant_of(place) => self.tables.variants[place].tags,
         else => nothing
     }
@@ -735,9 +1113,18 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         view(element) => "[&]" + self.print_with(element, is_brief),
         function(parts) => {
             var printed = if (parts.is_once) "move (" else "("
+            var first = 0
 
-            for (place in 0..parts.parameters.length) {
-                if (place > 0) {
+            // A method's receiver is written in parentheses of its own.
+            if (parts.is_method and parts.parameters.length > 0) {
+                let receiver = self.tables.lists[parts.parameters.start]
+
+                printed = printed + self.print_with(receiver, is_brief) + ") ("
+                first = 1
+            }
+
+            for (place in first..parts.parameters.length) {
+                if (place > first) {
                     printed = printed + ", "
                 }
 
@@ -763,6 +1150,17 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
         range_of(element) => "[..]" + self.print_with(element, is_brief),
+        copy_of(place) => self.tables.names.text(self.tables.copies[place].name),
+        interface_of(place) => match (self.tables.interfaces[place].name) {
+            some(name) => self.tables.names.text(name),
+            none => {
+                if (is_brief) return "interface \{...\}"
+
+                self.print_inline_interface(self.tables.interfaces[place].members)
+            }
+        },
+        kind.interface_self => "self",
+        constrained(parts) => self.tables.names.text(parts.name),
         module(place) => "file",
         pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
         reference(target) => "&" + self.print_with(target, is_brief),
@@ -792,6 +1190,73 @@ const print_inline_record (self: t) = (fields: []field): string {
     }
 
     printed + "\}"
+}
+
+/** An interface that was written inline, or made by joining two with `and`. */
+const print_inline_interface (self: t) = (members: []interface_member): string {
+    var printed = "interface \{"
+
+    for (place in 0..members.len()) {
+        if (place > 0) {
+            printed = printed + ", "
+        }
+
+        printed = printed + self.print_member(members[place])
+    }
+
+    printed + "\}"
+}
+
+/** A member of an interface, as it is written in one. */
+const print_member (self: t) = (member: interface_member): string {
+    let name = self.tables.names.text(member.name)
+    let signature = self.print(member.signature)
+
+    match (member.takes_self) {
+        some(taken) => "{name}: ({receiver_text(taken)}) {signature}",
+        none => "{name}: {signature}"
+    }
+}
+
+/** The type a member of an interface has as it is written: a method's type for a method. */
+const member_type (var self: t) = (member: interface_member): type_id {
+    let taken = member.takes_self or return member.signature
+    let interface_self = self.add(kind.interface_self)
+
+    let receiver = match (taken) {
+        self_kind.plain => interface_self,
+        self_kind.var_self => self.add(kind.var_parameter(interface_self)),
+        self_kind.move_self => self.add(kind.move_parameter(interface_self))
+    }
+
+    match (self.tables.kinds[member.signature]) {
+        function(parts) => self.method(receiver, self.parameters_of(parts.parameters), parts.result),
+        else => member.signature
+    }
+}
+
+/** Whether a type is, or holds, `self`, the type that satisfies an interface. */
+const holds_interface_self (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        kind.interface_self => true,
+        option(inner) => self.holds_interface_self(inner),
+        result(parts) => self.holds_interface_self(parts.value) or self.holds_interface_self(parts.error),
+        dynamic_array(element) => self.holds_interface_self(element),
+        fixed_array(parts) => self.holds_interface_self(parts.element),
+        view(element) => self.holds_interface_self(element),
+        range_of(element) => self.holds_interface_self(element),
+        reference(held) => self.holds_interface_self(held),
+        var_parameter(inner) => self.holds_interface_self(inner),
+        move_parameter(inner) => self.holds_interface_self(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_interface_self(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_interface_self(parts.result)
+        },
+        else => false
+    }
 }
 
 /** A variant type that was written inline. */
@@ -832,7 +1297,10 @@ const with_article = (word: string): string {
 const describe (self: t) = (id: type_id): string {
     let printed = self.print(id)
 
-    match (self.tables.kinds[id]) {
+    // A copy is named by its own name, whatever its original is.
+    if (self.is_copy(id)) return with_article(printed)
+
+    match (self.kind_of(id)) {
         kind.unknown => "a value of unknown type",
         variable(number) => "a value of unknown type",
         integer(parts) => if (parts.is_signed) "an " + printed else "a " + printed,
@@ -848,7 +1316,7 @@ const describe (self: t) = (id: type_id): string {
         pointer(target) => "a pointer, " + printed,
         reference(target) => "a " + printed,
         kind.anything => "any value",
-        function(parts) => "a function " + printed,
+        function(parts) => (if (parts.is_method) "a method " else "a function ") + printed,
         record_of(place) =>
             if (self.tables.records[place].name == none) printed else with_article(printed),
         variant_of(place) =>

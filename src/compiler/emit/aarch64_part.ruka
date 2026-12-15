@@ -271,21 +271,12 @@ const write_checked (var self: writer) = (
         steps.checked_operation.add => {
             self.add(code.three({operation = operation.add_flags, target, left, right}))
 
-            // An unsigned sum that does not fit carries out of the top.
-            self.add(code.jump_if({
-                condition =
-                    if (is_signed) condition.overflowed
-                    else condition.unsigned_greater_equal,
-                target = otherwise
-            }))
+            self.add(code.jump_if({condition = did_not_fit(false, is_signed), target = otherwise}))
         },
         steps.checked_operation.subtract => {
             self.add(code.three({operation = operation.subtract_flags, target, left, right}))
 
-            self.add(code.jump_if({
-                condition = if (is_signed) condition.overflowed else condition.unsigned_less,
-                target = otherwise
-            }))
+            self.add(code.jump_if({condition = did_not_fit(true, is_signed), target = otherwise}))
         },
         // The product fits a register when its upper half is only the sign of its
         // lower half, or for an unsigned product only zeroes.
@@ -307,6 +298,40 @@ const write_checked (var self: writer) = (
             }
         }
     }
+}
+
+/** Adds a small number or takes it away, and jumps to `otherwise`, if it is given, when that does not fit. */
+const write_adjust (var self: writer) = (
+    takes_away: bool,
+    is_signed: bool,
+    target: arm.register,
+    source: arm.register,
+    amount: u16,
+    otherwise: ?arm.label
+) {
+    let failed = match (otherwise) {
+        some(found) => found,
+        none => {
+            let plain = if (takes_away) operation.subtract else operation.add
+
+            return self.add(code.by_number({operation = plain, target, source, amount}))
+        }
+    }
+
+    let tested = if (takes_away) operation.subtract_flags else operation.add_flags
+
+    self.add(code.by_number({operation = tested, target, source, amount}))
+    self.add(code.jump_if({condition = did_not_fit(takes_away, is_signed), target = failed}))
+}
+
+/**
+ * The condition that holds when a sum, or a difference, did not fit 64 bits. An
+ * unsigned sum that does not fit carries out of the top.
+ */
+const did_not_fit = (takes_away: bool, is_signed: bool): condition {
+    if (is_signed) condition.overflowed
+    else if (takes_away) condition.unsigned_less
+    else condition.unsigned_greater_equal
 }
 
 /**
@@ -376,6 +401,14 @@ const write (var self: writer) = (found: steps.step) {
             held_in(parts.target),
             held_in(parts.left),
             held_in(parts.right),
+            parts.otherwise
+        ),
+        adjust(parts) => self.write_adjust(
+            parts.takes_away,
+            parts.is_signed,
+            held_in(parts.target),
+            held_in(parts.source),
+            parts.amount,
             parts.otherwise
         ),
         // The processor gives only the quotient, so what is left is worked out from it.

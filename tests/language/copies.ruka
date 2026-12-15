@@ -1,0 +1,110 @@
+/*!
+ * Language tests for copies: a type that a file attaches members to through an
+ * alias, which has its original's data and members, its own name, and `override`.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-14
+ */
+
+const std = $import("std")
+
+const point = record {
+    x: f64,
+    y: f64
+}
+
+const sum (self: point) = (): f64 {
+    self.x + self.y
+}
+
+const describe (self: point) = (): string {
+    "a point"
+}
+
+const plus (self: point) = (other: point): point {
+    {x = self.x + other.x, y = self.y + other.y}
+}
+
+const place = point
+
+const label (self: place) = (): string {
+    "place at {self.x}"
+}
+
+override describe (self: place) = (): string {
+    "a place"
+}
+
+const meters = f64
+
+const to_feet (self: meters) = (): f64 {
+    $cast(f64, self) * 3.0
+}
+
+const summed = interface {
+    sum: (self) () -> f64
+}
+
+const total = (const t: summed, item: t): f64 {
+    item.sum()
+}
+
+test "a copy has its original's data and methods, and its own" {
+    let here: place = {x = 1.0, y = 2.0}
+
+    std.check.equal(here.sum(), 3.0)?
+    std.check.equal(here.label(), "place at 1.0")?
+    std.check.equal(here.plus(here), place {x = 2.0, y = 4.0})?
+}
+
+test "override replaces what a copy inherits, and its original keeps its own" {
+    let here: place = {x = 1.0, y = 2.0}
+    let there = point {x = 1.0, y = 2.0}
+
+    std.check.equal(here.describe(), "a place")?
+    std.check.equal(there.describe(), "a point")?
+}
+
+test "a copy of a record prints its own name, and a copy of a number as the number" {
+    let here: place = {x = 1.0, y = 2.0}
+    let length: meters = 2.0
+
+    std.check.equal("{here}", "place \{x = 1.0, y = 2.0\}")?
+    std.check.equal("{length}", "2.0")?
+}
+
+test "$cast goes between a copy and its original" {
+    let here: place = {x = 1.0, y = 2.0}
+    let plain: point = $cast(here)
+    let back: place = $cast(plain)
+    let length: meters = 2.0
+
+    std.check.equal(plain.describe(), "a point")?
+    std.check.equal(back, here)?
+    std.check.equal($cast(f64, length), 2.0)?
+    std.check.equal(length.to_feet(), 6.0)?
+    std.check.equal((length + 1.0).to_feet(), 9.0)?
+}
+
+test "a copy satisfies what its original does" {
+    let here: place = {x = 1.0, y = 2.0}
+
+    std.check.equal(total(here), 3.0)?
+    std.check.equal($satisfies(place, summed), true)?
+}
+
+const pair = record {
+    y: f64,
+    x: f64
+}
+
+test "a record casts to another with the same fields, in any order" {
+    let here = point {x = 1.0, y = 2.0}
+    let there: pair = $cast(here)
+    let back: point = $cast(there)
+    let inline: record {x: f64, y: f64} = $cast(here)
+
+    std.check.equal(there, pair {y = 2.0, x = 1.0})?
+    std.check.equal(back, here)?
+    std.check.equal(inline.x + inline.y, 3.0)?
+}

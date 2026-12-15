@@ -779,6 +779,9 @@ const binds (var self: analyser) = (var looked: search, node: node_id): bool {
         for_expression(parts) => {
             if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
         },
+        comprehension(parts) => {
+            if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
+        },
         match_expression(parts) => {
             var grown = false
 
@@ -918,6 +921,11 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
             for (item in unit.tree.children(parts.items)) {
                 if (self.derives(looked, item)) return mark_stored(var looked, node)
             }
+        },
+        comprehension(parts) => {
+            if (not self.is_heap(unit.node_types[node])) return
+
+            if (self.derives(looked, parts.value)) mark_stored(var looked, node)
         },
         call(parts) => self.call_keeps(var looked, node),
         else => {}
@@ -1152,6 +1160,11 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
             }
 
             false
+        },
+        comprehension(parts) => {
+            if (self.is_heap(wanted)) return false
+
+            self.derives(looked, parts.value)
         },
         call(parts) => self.call_gives(looked, value),
         else => false

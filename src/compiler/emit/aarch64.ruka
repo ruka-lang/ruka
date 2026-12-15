@@ -116,6 +116,16 @@ const code = variant {
         left: register,
         right: register
     },
+    /**
+     * Works out a register and a small number, up to 4095. The operation is one of
+     * adding or subtracting, with or without setting the flags.
+     */
+    by_number: record {
+        operation: operation,
+        target: register,
+        source: register,
+        amount: u16
+    },
     /** `from` less the product of the other two. */
     multiply_subtract: record {
         target: register,
@@ -439,6 +449,8 @@ const print = (found: code): string {
         three(parts) =>
             "{print_operation(parts.operation)} {print_register(parts.target)}, " +
                 "{print_register(parts.left)}, {print_register(parts.right)}",
+        by_number(parts) =>
+            "{print_operation(parts.operation)} x{parts.target}, x{parts.source}, #{parts.amount}",
         multiply_subtract(parts) =>
             "msub x{parts.target}, x{parts.first}, x{parts.second}, x{parts.from}",
         invert(parts) => "mvn x{parts.target}, x{parts.source}",
@@ -650,6 +662,14 @@ const encode = (found: code, distance: int): u32 {
             let right: u32 = parts.right
 
             operation_bits(parts.operation) | (right << 16) | (left << 5) | target
+        },
+        // Each is its form of three registers with two of the highest bits changed.
+        by_number(parts) => {
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+            let amount: u32 = parts.amount
+
+            (operation_bits(parts.operation) ^ 0x1A000000) | (amount << 10) | (source << 5) | target
         },
         multiply_subtract(parts) => {
             let target: u32 = parts.target
@@ -1091,6 +1111,18 @@ test "each instruction of three registers is encoded" {
 
     std.check.equal(encode(remainder, 0), 0x9B0AA569)?
     std.check.equal(encode(code.invert({target = 9, source = 9}), 0), 0xAA2903E9)?
+}
+
+test "a small number is added or taken away as it is" {
+    let of = (what: operation, target: register, source: register, amount: u16): code {
+        code.by_number({operation = what, target, source, amount})
+    }
+
+    std.check.equal(encode(of(operation.add, 19, 20, 1), 0), 0x91000693)?
+    std.check.equal(encode(of(operation.subtract, 19, 20, 4095), 0), 0xD13FFE93)?
+    std.check.equal(encode(of(operation.add_flags, 9, 10, 16), 0), 0xB1004149)?
+    std.check.equal(encode(of(operation.subtract_flags, 9, 9, 1), 0), 0xF1000529)?
+    std.check.equal(print(of(operation.subtract_flags, 9, 10, 1)), "subs x9, x10, #1")?
 }
 
 test "comparisons and the conditions they set are encoded" {

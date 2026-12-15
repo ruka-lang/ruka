@@ -157,6 +157,12 @@ const code = variant {
         target: register,
         source: register
     },
+    /** Adds a small number to a register, or takes it away, and sets the flags by the result. */
+    by_number: record {
+        takes_away: bool,
+        target: register,
+        amount: u16
+    },
     one: record {
         operation: single,
         operand: register
@@ -471,6 +477,11 @@ const print = (found: code): string {
         shift(parts) => "{print_shift(parts.kind)} {names_64[parts.target]}, cl",
         shift_by(parts) => "{print_shift(parts.kind)} {names_64[parts.target]}, {parts.amount}",
         compare(parts) => "cmp {names_64[parts.left]}, {names_64[parts.right]}",
+        by_number(parts) => {
+            let word = if (parts.takes_away) "sub" else "add"
+
+            "{word} {names_64[parts.target]}, {parts.amount}"
+        },
         compare_number(parts) => "cmp {names_64[parts.left]}, {parts.amount}",
         flip_bit(parts) => "btc {names_64[parts.target]}, {parts.bit}",
         set(parts) => "set{print_condition(parts.condition)} {names_8[parts.target]}",
@@ -816,6 +827,24 @@ const encode = (found: code, distance: int): []u8 {
             bytes
         },
         compare(parts) => on_register(true, parts.right, parts.left, {0x39}),
+        // A number that fits a signed byte is written as one.
+        by_number(parts) => {
+            let field: u8 = if (parts.takes_away) 5 else 0
+
+            if (parts.amount <= 127) {
+                var bytes = on_register(true, field, parts.target, {0x83})
+
+                bytes.push($cast(parts.amount))
+
+                return bytes
+            }
+
+            var bytes = on_register(true, field, parts.target, {0x81})
+
+            put_32(var bytes, parts.amount)
+
+            bytes
+        },
         compare_number(parts) => {
             var bytes = on_register(true, 7, parts.left, {0x81})
             let amount: int = parts.amount
@@ -1108,6 +1137,17 @@ test "a shift is by the count in cl, or by a fixed number of bits" {
         {0x49, 0xC1, 0xFB, 0x3F},
         "sar r11, 63"
     )?
+}
+
+test "a small number is added or taken away in a byte when it fits one, and in four when not" {
+    let of = (takes_away: bool, target: register, amount: u16): code {
+        code.by_number({takes_away, target, amount})
+    }
+
+    encoded_as(of(false, rax, 1), 0, {0x48, 0x83, 0xC0, 0x01}, "add rax, 1")?
+    encoded_as(of(true, 10, 127), 0, {0x49, 0x83, 0xEA, 0x7F}, "sub r10, 127")?
+    encoded_as(of(false, rcx, 128), 0, {0x48, 0x81, 0xC1, 0x80, 0x00, 0x00, 0x00}, "add rcx, 128")?
+    encoded_as(of(true, rax, 4095), 0, {0x48, 0x81, 0xE8, 0xFF, 0x0F, 0x00, 0x00}, "sub rax, 4095")?
 }
 
 test "a comparison sets the flags, and a condition of them is put in a register" {

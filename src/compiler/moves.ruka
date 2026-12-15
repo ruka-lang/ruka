@@ -209,10 +209,15 @@ const visit (var self: mover) = (id: node_id) {
 
             if (some(pattern) = parts.pattern) self.give_new_values(pattern)
         },
-        while_expression(parts) => self.visit_loop(id, parts.label, some(parts.condition), none, parts.body),
+        while_expression(parts) =>
+            self.visit_loop(id, parts.label, some(parts.condition), none, none, parts.body),
         for_expression(parts) => {
             self.visit(parts.iterable)
-            self.visit_loop(id, parts.label, none, parts.pattern, parts.body)
+            self.visit_loop(id, parts.label, none, parts.pattern, none, parts.body)
+        },
+        comprehension(parts) => {
+            self.visit(parts.iterable)
+            self.visit_loop(id, none, none, parts.pattern, parts.filter, parts.value)
         },
         either_reading(parts) => self.visit(parts.as_value),
         return_expression(value) => {
@@ -415,13 +420,15 @@ const visit_deferred (var self: mover) = (body: node_id) {
 
 /**
  * Walks a loop. A name declared outside it that a pass moves, and does not give a new
- * value, would be moved again by the next pass, so it is an error.
+ * value, would be moved again by the next pass, so it is an error. A `filter`, which a
+ * comprehension may have, runs before the body, which a pass it fails for leaves out.
  */
 const visit_loop (var self: mover) = (
     id: node_id,
     label: ?tree.token_id,
     condition: ?node_id,
     pattern: ?node_id,
+    filter: ?node_id,
     body: node_id
 ) {
     let found = self.units[self.file].tree
@@ -439,11 +446,18 @@ const visit_loop (var self: mover) = (
     let after_condition = self.current
 
     if (some(bound) = pattern) self.give_new_values(bound)
+    if (some(kept) = filter) self.visit(kept)
+
+    let after_filter = self.current
 
     self.visit(body)
 
     let frame = self.loops.pop() or return
     var ended = self.current
+
+    if (filter != none) {
+        ended = joined(ended, after_filter)
+    }
 
     for (one in frame.continues) {
         ended = joined(ended, one)
@@ -937,6 +951,31 @@ test "a value moved in a loop is given a new value before the next pass" {
     std.check.equal(
         messages(consume + source),
         "data is moved in a loop, and is not given a new value before the next pass\n"
+    )?
+}
+
+test "a comprehension runs its filter and then its value, for each item" {
+    let source =
+        |"
+        | const item_moved = (rows: [][]int): []int \{
+        |     \{row.len() for (row in rows) if (consume(move row) > 0)\}
+        | \}
+        |
+        | const moved_last = (rows: [][]int): []int \{
+        |     \{consume(move row) for (row in rows) if (row.len() > 0)\}
+        | \}
+        |
+        | const moved_each_time = (): []int \{
+        |     let data: []int = \{1\}
+        |
+        |     \{place for (place in 0..3) if (consume(move data) > 0)\}
+        | \}
+        |"
+
+    std.check.equal(
+        messages(consume + source),
+        "row was moved by consume\n" +
+            "data is moved in a loop, and is not given a new value before the next pass\n"
     )?
 }
 

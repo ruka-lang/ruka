@@ -108,13 +108,14 @@ The reference's [Interfaces](./reference.md#interfaces) used as constraints on g
 - **Casts between records** with the same public fields.
 - **Comprehensions,** over arrays, views and ranges.
 - **Emit adds or subtracts a small number in one instruction.**
+- **`ruka run <file>`,** which builds a file's program and runs it.
 
 ### 0.6.0: packages, and the rest of the language server
 
 The [packages](./toolchain.md#packages) of the toolchain, and the server working on them.
 
 - **The manifest,** `package.ruka`, with its programs, library and dependencies.
-- **`ruka run`, `ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in.
+- **`ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in, `ruka run` with a program's name among them.
 - **The lock file** and the shared folder of fetched packages.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
 - **Emit saves and restores the registers a function keeps values in two at a time.**
@@ -160,6 +161,7 @@ Work set aside, to be thought about and given a milestone once settled. What the
 - **Operators other than indexing and comparing through interfaces,** `+` and the rest, which the reference has but are not wanted for now.
 - **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
 - **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
+- **A bare `self` inferred,** as any name with no type written is: from how it is used, from the fields it is read by, or from the types in scope, with a choice left open an error. Until then a receiver at the top of a file names its type unless the file declares one record or variant. Set aside on 2026-12-14.
 
 ## After 1.0.0
 

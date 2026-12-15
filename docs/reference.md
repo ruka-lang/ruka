@@ -342,9 +342,10 @@ let evens = {x for (x in 0..100) if (x % 2 == 0)}
 let rows = {row for (ok(row) in results)}
 ```
 
-- The head is the head of a `for` loop, with the same rules: its pattern may be refutable, in which case items that do not match are skipped, and it may be left out (`{0 for (0..8)}`).
+- The head is the head of a `for` loop, with the same rules: its pattern may be refutable, in which case items that do not match are skipped, and it may be left out (`{0 for (0..8)}`). A comprehension only reads its items, so a `var` pattern is an error.
 - A trailing `if (condition)` keeps only the items for which the condition holds. The condition is evaluated before the value.
 - The value is evaluated once for each item kept, in order.
+- `break` and `continue` in the value or the condition are errors, unless they are for a loop written inside it: leaving an item out is the condition's job. `return` leaves the function, as it does anywhere.
 
 A comprehension is an array literal, so its type is decided the same way: dynamic with no result location, and pinned by a prefix or an annotation (`[]u32 {f(x) for (x in source)}`). It may be a fixed array only when the number of items is known at compile time: the source is a range with compile-time bounds or a fixed array, and there is no `if` and no refutable pattern.
 
@@ -451,7 +452,7 @@ The record form works because `from` takes its argument's type as an inferred `c
 
 A set has `empty`, `from` (an array of items), `add`, `remove` (gives whether it held the item), `has`, `len`, `is_empty` and `items`. The order of keys and items is unspecified.
 
-A key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those; any other key type is a compile error. Keys are compared with `==`. Until [interfaces](#interfaces) are built, a map is read and changed through its methods; `m[k]` and a `for` over a map come with them.
+A key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those; any other key type is a compile error. Keys are compared with `==`. Until the language reaches a type's methods through its [prelude interfaces](#prelude-interfaces), a map is read and changed through its methods; `m[k]` and a `for` over a map come with them.
 
 ## Memory model
 
@@ -623,10 +624,21 @@ This keeps assignment apart from the other uses of `=`: naming a field (`point {
 `$cast(T, value)` converts `value` to `T`. The target may come from the result location instead: `let n: u8 = $cast(big)`. `$cast` calls the value's `cast` method from the `castable` interface. The prelude defines casts between numeric types; the compiler derives casts for structural conversions:
 
 - a [type copy](#extending-types) and its original
-- records whose public fields have the same names and types
+- records with the same fields
 - a variant with tag values and its backing integer type
 
 Invalid casts are compile errors, reported through `$error`.
+
+Two records cast to each other when they have exactly the same fields, by name and type, in any order, so that data moves between two records that describe the same thing. A field's type must be the same type, not one that casts to it. A record with a private field casts to no other record, but a copy and its original always cast.
+
+```ruka
+const point = record { x: f64, y: f64 }
+const position = record { y: f64, x: f64 }
+
+const moved = (from: point): position {
+    $cast(from)
+}
+```
 
 A `rune` casts to and from any integer type. `$cast(u32, 'A')` is `65`, and panics when the number does not fit in the target, as any integer cast does. `$cast(rune, 0x41)` is `'A'`, and panics when the number is not a Unicode scalar value: above `0x10FFFF`, or a surrogate. A `rune` does not cast to or from a float.
 
@@ -1022,6 +1034,8 @@ const run_once = (move action: move () -> int): int {
 }
 ```
 
+The type of a method has its receiver's type in parentheses before the rest, as `(circle) () -> f64` (see [Method values](#method-values)).
+
 Ruka has no overloading (one name, one function) and no variadic parameters (pass an array).
 
 ## Closures
@@ -1191,7 +1205,9 @@ The terms used in this document: **fields** are a record's runtime data, **metho
 
 ### Method values
 
-`p.length` without a call is a bound function value of type `() -> f64`: it keeps a copy of `p` as it was when it was read. `point.length` is the unbound function, taking the receiver as its first argument, and may be called directly: `point.length(p)`. A method with a `var self` receiver takes it as a `var` parameter: `point.scale` is a `(var point, f64) -> void`, called as `point.scale(var p, 2.0)`.
+`p.length` without a call is a bound function value of type `() -> f64`: it keeps a copy of `p` as it was when it was read. `point.length` is the unbound function, taking the receiver as its first argument, and may be called directly: `point.length(p)`.
+
+The unbound function has a **method type**: the receiver's type in parentheses, then the method's parameters and result as a function type has them. `point.length` is a `(point) () -> f64`. The receiver of a method with `var self` is written `var`, and one with `move self` is written `move`: `point.scale` is a `(var point) (f64) -> void`, called as `point.scale(var p, 2.0)`. A method type fits where the function that takes the receiver first is wanted, as `(point) -> f64`.
 
 ```ruka
 let lengths = points.map(point.length)
@@ -1199,21 +1215,29 @@ let lengths = points.map(point.length)
 
 ### Extending types
 
-A type from another file, or a prelude type, is extended by naming it in your file. `const meters = f64` is an alias, the same type as `f64`, until the file attaches a method or associated function to `meters`. Then `meters` becomes a distinct type (a *copy*) with the same data. A copy keeps every method, associated function, and operator of the original and adds its own. Converting between a copy and its original uses `$cast` and costs nothing at runtime.
+A type is extended by giving it another name in your file. `const meters = f64` is an alias, the same type as `f64`, until the file attaches a method or an associated function to `meters`. Then `meters` becomes a distinct type (a *copy*) with the same data. Any type can be copied: a prelude type, one from another file, or one of the file's own. Attaching to a type the file does not declare, by the type's own name, is an error that asks for an alias.
 
 ```ruka
 const meters = f64
 
-const to_feet (self) = (): f64 {
+const to_feet (self: meters) = (): f64 {
     $cast(f64, self) * 3.28084
 }
+
+const height: meters = 1.8
 ```
 
-Redefining something a copy inherited requires `override`, which stands in for `const`. Using `override` when nothing is inherited is an error, and `private override` is not allowed.
+A copy has every method, associated function and operator of its original, with the copy in place of the original wherever their types have it, and adds its own. When `place` is a copy of `point`, whose `plus` is a `(point) (point) -> point`, the `plus` of `place` is a `(place) (place) -> place`. So a copy satisfies every [interface](#interfaces) its original does.
+
+A number written out takes the type of a copy, as in `height + 1.0`. A value typed as the original does not: converting between a copy and its original, or between two copies of one original, uses `$cast`, and costs nothing at runtime. A copy of a record prints with its own name, as `place {x = 1.0, y = 2.0}`, and a copy of a number prints as the number does.
+
+Redefining something a copy inherited requires `override`, which stands in for `const`. What it defines has the same type as what it replaces, with the copy in place of the original. Using `override` when nothing is inherited is an error, and `private override` is not allowed.
 
 ```ruka
-override format (self) = (): string {
-    "{$cast(f64, self)} m"
+const place = point
+
+override length (self: place) = (): f64 {
+    self.x.abs() + self.y.abs()
 }
 ```
 
@@ -1248,21 +1272,40 @@ const main = () {
 
 ## Interfaces
 
-An interface lists method signatures, separated by commas. A type *satisfies* an interface when its methods match; no declaration is needed. `$satisfies(point, shape)` in a type's file checks it at the definition, which gives clearer errors.
+An interface lists methods and associated functions by their names and types, separated by commas. A type *satisfies* an interface when it has each of them; no declaration is needed.
 
 ```ruka
 const shape = interface {
-    area(self): () -> f64,
-    perimeter(self): () -> f64
+    area: (self) () -> f64,
+    scale: (var self) (f64) -> void,
+    new: (f64) -> self
 }
 ```
 
-Interfaces list only methods taking `self`. An interface may embed others by name, and constraints may combine interfaces with `and`:
+- **A method** is listed with a [method type](#method-values), whose receiver is always `self`: `(self)`, `(var self)` or `(move self)`.
+- **An associated function** is listed with a function type. A constant that a type carries is asked for as one, `zero: () -> self`.
+- **`self`** is a type here: the type that satisfies the interface. It may be written wherever a type is, as in `eq: (self) (self) -> bool`, and means something only in an interface.
+
+A type satisfies an interface when each member is there with the same name and the same type, with `self` standing for the type. How a method takes `self` is part of its type, so `(var self)` does not match `(self)`.
+
+An interface may embed others by name, and constraints may combine interfaces with `and`:
 
 ```ruka
 const drawable = interface {
     shape,
-    draw(self): (&canvas) -> void
+    draw: (self) (&canvas) -> void
+}
+```
+
+A member listed twice, by the interface or by one it embeds, must have the same type each time.
+
+An interface itself takes no parameters. One that needs a type is given by a [function that builds it](#building-types):
+
+```ruka
+const source = (const item: type): type {
+    interface {
+        next: (var self) () -> ?item
+    }
 }
 ```
 
@@ -1279,6 +1322,27 @@ const total_area = (const t: shape, items: [&]t): f64 {
     }
 
     total
+}
+
+const grown = (const t: shape, size: f64): t {
+    var made = t.new(size)
+
+    made.scale(2.0)
+    made
+}
+```
+
+The body is checked once, against the interface, whatever the function is called with. It may use only what the interface lists, methods on a value and associated functions on the type, and what every type allows: printing, a string's braces, `==` and `!=`, assigning and passing. Anything else is an error in the body, a field of the type or [`$type_info`](#reflection) of it among them. A call checks that its type satisfies the interface, and its errors name each member that is missing or does not match.
+
+`$satisfies(t, interface)` is a `bool` known while the program is built, for code that builds or chooses by a type to ask whether it satisfies an interface:
+
+```ruka
+const describe = (const t: type, value: t): string {
+    const if ($satisfies(t, shape)) {
+        "a shape of {value.area()}"
+    } else {
+        "{value}"
+    }
 }
 ```
 
@@ -1300,12 +1364,12 @@ The prelude defines the interfaces the language itself uses:
 
 | Interface | Method | Used by |
 | --- | --- | --- |
-| `printable` | `format(self): () -> string` | string interpolation, `$print`, `$println` |
-| `equatable` | `eq(self): (other) -> bool` | `==`, `!=` |
-| `comparable` | `compare(self): (other) -> ordering` | `<`, `<=`, `>`, `>=` |
-| `castable` | `cast(self): (const t: type) -> t` | `$cast` |
-| `iterable(item)` | `iter(self): () -> iterator(item)` | `for` |
-| `iterator(item)` | `next(var self): () -> ?item` | `for` |
+| `printable` | `format: (self) () -> string` | string interpolation, `$print`, `$println` |
+| `equatable` | `eq: (self) (self) -> bool` | `==`, `!=` |
+| `comparable` | `compare: (self) (self) -> ordering` | `<`, `<=`, `>`, `>=` |
+| `castable` | `cast: (self) (const t: type) -> t` | `$cast` |
+| `iterable(item)` | `iter: (self) () -> iterator(item)` | `for` |
+| `iterator(item)` | `next: (var self) () -> ?item` | `for` |
 
 `ordering` is the prelude variant `less`, `equal`, `greater`.
 
@@ -1652,7 +1716,7 @@ Compile-time code may run any Ruka code, and may read files and list directories
 
 ### Generics
 
-A `const` parameter makes a function generic. Each distinct set of compile-time arguments produces a separate compiled function.
+A `const` parameter makes a function generic. Each distinct set of compile-time arguments produces a separate compiled function. The body of a function over `const t: type` is checked for each type it is used with; one whose parameter is constrained by an [interface](#static-and-dynamic-use) is checked once.
 
 ```ruka
 const swap = (const t: type, var a: t, var b: t) {
@@ -1720,7 +1784,7 @@ const to_text = (const t: type, value: t): string {
 
 `$type_of(e)` gives the type of an expression, without running it. `$type_info(t)` gives a variant of the prelude describing a type, and `$type(info)` builds a type from one. There is no runtime reflection: these run while the program is built (see [Compile-time values in runtime code](#compile-time-values-in-runtime-code)).
 
-Every type is a record or a variant, the prelude's types too, so a description has two cases for generic code to handle:
+Every type is a record or a variant, the prelude's types too, so a description of a type that values have is one of two cases. An interface is described by a third:
 
 ```ruka
 const type_info = variant {
@@ -1734,17 +1798,21 @@ const type_info = variant {
         backing: ?type,
         tags: []tag_info,
         declarations: []declaration_info
+    },
+    interface_info: record {
+        name: ?string,
+        declarations: []declaration_info
     }
 }
 
 const field_info = record { name: string, value: type, is_private: bool, has_default: bool }
 const tag_info = record { name: string, holds: ?type, number: ?i64 }
-const declaration_info = record { name: string, value: type, takes_self: bool }
+const declaration_info = record { name: string, value: type }
 ```
 
 - **`name`** is the type's name, and `none` for an inline record or variant.
 - **Fields and tags are in the order written,** not the order they are stored in.
-- **`declarations`** lists a type's methods, associated functions and associated values, by name and type. A value is read with `$field`, so a description never holds a value of any type.
+- **`declarations`** lists a type's methods, associated functions and associated values, by name and type. A method's type is its [method type](#method-values), which says how it takes `self`. A value is read with `$field`, so a description never holds a value of any type. An interface's are its members, those of the interfaces it embeds among them, in the order written.
 - **A private field or declaration is listed** only when `$type_info` is called in the type's own file, so generic code never lists a field it could not read.
 - **`has_default`** says whether a field has a default; its value cannot be read.
 
@@ -1766,7 +1834,7 @@ A prelude type's parameters and properties are associated values that the prelud
 
 What a prelude type holds inside, such as an array's pointer and length, is private to the prelude.
 
-`$type` builds only records and variants, each a type of its own named as `name` says; building from the same description twice gives the same type. A description with declarations, or with a field that has a default, is a compile error, since `$type` has no values for them. Every other type is written as it is: `[]t`, `?t`, `&t`.
+`$type` builds only records, variants and interfaces, each a type of its own named as `name` says; building from the same description twice gives the same type. A description of a record or a variant with declarations, or with a field that has a default, is a compile error, since `$type` has no values for them. Every other type is written as it is: `[]t`, `?t`, `&t`.
 
 `$field(value, name)` reads or writes a field by a compile-time name, and on a type reads an associated value: `$field(t, "bits")` is `t.bits`. On a variant it reads a tag by its name, and gives `some` with what the tag holds when the value has that tag and `none` when it does not; a tag that holds nothing gives a `?void`. So generic code walks a variant's tags with `const for (tag in info.tags)`.
 
@@ -1878,7 +1946,7 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `$type_info(t)` | A description of a type, a `type_info`. |
 | `$type(info)` | Build a type from a description. |
 | `$field(value, name)` | Read or write a field by compile-time name; on a variant, gives `?` what a tag holds. |
-| `$satisfies(t, interface)` | Check at compile time that a type satisfies an interface. |
+| `$satisfies(t, interface)` | Whether a type satisfies an interface, a `bool` known at compile time. |
 | `$error(message)` | Report a compile error. |
 | `$panic(message)` | Panic at runtime. |
 | `$embed(path)` | A file's contents as a compile-time string. |

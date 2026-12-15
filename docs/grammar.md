@@ -283,9 +283,12 @@ type-primary  ::=  identifier ( "." identifier )*
                    -- a type that the type a call gives declares:
                    -- list(int).node; only after a call
                |   function-type
+               |   method-type
                |   record-type
                |   variant-type
                |   interface-type
+               |   "self"
+                   -- the type that satisfies an interface; only in one
                |   "(" type ")"
 
 function-type ::=  "move"? "(" fn-type-params? ")" "->" type
@@ -293,6 +296,10 @@ function-type ::=  "move"? "(" fn-type-params? ")" "->" type
 fn-type-params
               ::=  fn-type-param ( "," fn-type-param )*
 fn-type-param ::=  ( "var" | "move" )? type
+
+method-type   ::=  "(" receiver-qual? type ")" "(" fn-type-params? ")" "->" type
+                   -- the receiver's type, then a function type's parameters and
+                   -- result: (var circle) (f64) -> void
 ```
 
 ### Type definitions
@@ -311,7 +318,10 @@ tag           ::=  identifier ( ":" type )? ( "=" expr )?
 
 interface-type
               ::=  "interface" "{" iface-member ( "," iface-member )* ","? "}"
-iface-member  ::=  identifier "(" receiver-qual? "self" ")" ":" function-type
+iface-member  ::=  identifier ":" type
+                   -- a method, by its method type, whose receiver is self:
+                   -- area: (self) () -> f64; or an associated function, by its
+                   -- function type: new: (f64) -> self
                |   type
                    -- embedded interface
 ```
@@ -439,6 +449,7 @@ primary       ::=  literal
                |   record-type | variant-type | interface-type
                |   array-type
                |   function-type
+               |   method-type
                |   "(" expr ")"
 
 literal       ::=  integer-lit
