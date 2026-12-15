@@ -13576,7 +13576,21 @@ const check_comprehension (var self: checker) = (
     parts: tree.comprehension_parts,
     wanted: expectation
 ): type_id {
-    let count = self.comprehension_count(parts)
+    let depth = self.visible.len()
+    let element = self.check_iterable(parts.iterable)
+    var keeps_every_item = parts.filter == none
+
+    if (some(written) = parts.pattern) {
+        if (not self.check_pattern(written, element, false, false)) {
+            keeps_every_item = false
+        }
+
+        if (binds_in_place(self.unit.tree, written)) {
+            self.fail(written, "a comprehension reads its items, so its pattern is not var")
+        }
+    }
+
+    let count = if (keeps_every_item) self.count_of_items(parts.iterable) else none
 
     var target = types.unknown_type
 
@@ -13591,17 +13605,6 @@ const check_comprehension (var self: checker) = (
         }
     } else if (some(expected) = self.wanted_type(wanted)) {
         target = expected
-    }
-
-    let depth = self.visible.len()
-    let element = self.check_iterable(parts.iterable)
-
-    if (some(written) = parts.pattern) {
-        self.check_pattern(written, element, false, false)
-
-        if (binds_in_place(self.unit.tree, written)) {
-            self.fail(written, "a comprehension reads its items, so its pattern is not var")
-        }
     }
 
     // Leaving a loop the comprehension is in is not something its value or filter does.
@@ -13671,62 +13674,24 @@ const check_comprehension (var self: checker) = (
 }
 
 /**
- * The number of items a comprehension has, when it is known before the program
- * runs: the length of a fixed array or of a range with known ends, with nothing
- * left out by a filter or a pattern.
+ * The number of items in what is looped over, which has been checked, when it is
+ * known before the program runs: of a fixed array, or a range with known ends.
  */
-const comprehension_count (var self: checker) = (parts: tree.comprehension_parts): ?int {
-    if (parts.filter != none) return none
-
-    if (some(written) = parts.pattern) {
-        if (not self.always_matches(written)) return none
-    }
-
-    match (self.unit.tree.nodes[parts.iterable]) {
+const count_of_items (self: checker) = (iterable: node_id): ?int {
+    match (self.unit.tree.nodes[iterable]) {
         range_expression(range) => {
             let first = self.fold(range.from?)?
             let last = self.fold(range.to?)?
             let length = if (range.is_inclusive) last - first + 1 else last - first
 
-            some(if (length < 0) 0 else $cast(length))
+            return some(if (length < 0) 0 else $cast(length))
         },
-        data_literal(literal) => {
-            let written = literal.prefix?
-
-            match (self.unit.tree.nodes[written]) {
-                array_prefix(found) => {
-                    if (found.is_dynamic) return none
-
-                    some(self.unit.tree.children(literal.items).len())
-                },
-                else => none
-            }
-        },
-        else => {
-            let iterable_type = self.resolve(self.check(parts.iterable, expectation.anything))
-
-            match (self.store.kind_of(iterable_type)) {
-                fixed_array(shape) => some($cast(shape.length)),
-                else => none
-            }
-        }
+        else => {}
     }
-}
 
-/** Whether a pattern matches any value it meets: a name, `_`, or a record of such patterns. */
-const always_matches (self: checker) = (id: node_id): bool {
-    match (self.unit.tree.nodes[id]) {
-        bind_pattern or wildcard_pattern => true,
-        as_pattern(parts) => self.always_matches(parts.left) and self.always_matches(parts.right),
-        collection_pattern(parts) => {
-            for (item in self.unit.tree.children(parts.items)) {
-                if (not self.always_matches(item)) return false
-            }
-
-            true
-        },
-        item(parts) => self.always_matches(parts.value),
-        else => false
+    match (self.store.kind_of(self.resolve(self.unit.node_types[iterable]))) {
+        fixed_array(shape) => some($cast(shape.length)),
+        else => none
     }
 }
 
@@ -14839,6 +14804,11 @@ test "a comprehension is an array of its value for each item it keeps" {
 test "the mistakes of a comprehension" {
     let source =
         |"
+        | const shape = variant \{
+        |     circle: f64,
+        |     empty
+        | \}
+        |
         | const found = (numbers: []int, count: int) \{
         |     let a: [4]int = \{x for (x in 0..count)\}
         |     let b: [4]int = \{x for (x in 0..4) if (x > 1)\}
@@ -14846,6 +14816,8 @@ test "the mistakes of a comprehension" {
         |     let d = \{x for (var x in numbers)\}
         |     let e = \{x for (x in 5)\}
         |     let f = \{x for (x in numbers) if (x)\}
+        |     let h = \{x for (x in missing)\}
+        |     let i: [2]int = \{1 for (empty in [2]shape \{empty, empty\})\}
         |
         |     for (n in numbers) \{
         |         let g = \{match (x) \{ 0 => continue, else => x \} for (x in numbers)\}
@@ -14861,6 +14833,8 @@ test "the mistakes of a comprehension" {
             "a comprehension reads its items, so its pattern is not var\n" +
             "a number cannot be looped over\n" +
             "expected a bool, found an int\n" +
+            "nothing here is named missing\n" +
+            "a comprehension is a fixed array only when the number of its items is known when the program is built\n" +
             "continue cannot leave a comprehension, whose if keeps or skips its items\n"
     )?
 }

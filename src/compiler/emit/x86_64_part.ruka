@@ -185,6 +185,7 @@ const jumped_to = (found: steps.step): ?x86.label {
         jump(target) => some(target),
         compare_jump(parts) => some(parts.to),
         checked(parts) => some(parts.otherwise),
+        adjust(parts) => parts.otherwise,
         negate(parts) => parts.otherwise,
         whole_from_float(parts) => some(parts.otherwise),
         else => none
@@ -359,6 +360,30 @@ const write_checked (var self: writer) = (
     }
 
     self.add(code.jump_if({condition = did_not_fit, target = otherwise}))
+}
+
+/** Adds a small number or takes it away, and jumps to `otherwise`, if it is given, when that does not fit. */
+const write_adjust (var self: writer) = (
+    takes_away: bool,
+    is_signed: bool,
+    target: x86.register,
+    source: x86.register,
+    amount: u16,
+    otherwise: ?x86.label
+) {
+    // Taking an address adds into another register at once, but sets no flags.
+    if (target != source and not takes_away and otherwise == none) {
+        return self.add(code.address({target, base = source, offset = amount}))
+    }
+
+    self.copy(target, source)
+    self.add(code.by_number({takes_away, target, amount}))
+
+    if (some(failed) = otherwise) {
+        let did_not_fit = if (is_signed) condition.overflowed else condition.unsigned_less
+
+        self.add(code.jump_if({condition = did_not_fit, target = failed}))
+    }
 }
 
 /** Compares a register with another, or with a small number, which sets the flags. */
@@ -576,6 +601,14 @@ const write (var self: writer) = (found: steps.step) {
             held_in(parts.target),
             held_in(parts.left),
             held_in(parts.right),
+            parts.otherwise
+        ),
+        adjust(parts) => self.write_adjust(
+            parts.takes_away,
+            parts.is_signed,
+            held_in(parts.target),
+            held_in(parts.source),
+            parts.amount,
             parts.otherwise
         ),
         remainder(parts) => {
@@ -1125,6 +1158,36 @@ test "arithmetic writes over what it reads first, so that is put in place before
             "    mov rax, r11\n" +
             "    mov r11, r10\n" +
             "    sub r11, rax"
+    )?
+}
+
+test "a small number is added to a register in place, or to another by its address when nothing tests it" {
+    let of = (takes_away: bool, target: register, otherwise: ?steps.label): steps.step {
+        steps.step.adjust({
+            takes_away,
+            is_signed = true,
+            target,
+            source = register.first,
+            amount = 8,
+            otherwise
+        })
+    }
+
+    std.check.equal(
+        print_routine(routine_of({
+            of(false, register.first, none),
+            of(false, register.second, none),
+            of(true, register.second, none),
+            of(false, register.second, some(0))
+        })),
+        "_f:\n" +
+            "    add r10, 8\n" +
+            "    lea r11, [r10 + 8]\n" +
+            "    mov r11, r10\n" +
+            "    sub r11, 8\n" +
+            "    mov r11, r10\n" +
+            "    add r11, 8\n" +
+            "    jo L0"
     )?
 }
 

@@ -1648,22 +1648,28 @@ const emit_decided (var self: emitter) = (
  * anything else from the register it is kept in or is put in.
  */
 const compared_of (var self: emitter) = (value: operand, other: register): steps.compared {
-    match (value) {
-        whole(written) => {
-            if (written.magnitude <= most_compared) {
-                let amount: int = $cast(written.magnitude)
-
-                return steps.compared.number(if (written.is_negative) 0 - amount else amount)
-            }
-        },
-        else => {}
+    match (small_number(value)) {
+        some(number) => steps.compared.number(number),
+        none => steps.compared.register(self.operand_in(value, other))
     }
-
-    steps.compared.register(self.operand_in(value, other))
 }
 
-/** The largest number a comparison is given as it is. */
-const most_compared: u64 = 4095
+/** The number an operand is, when it is written out and small enough for an instruction to hold. */
+const small_number = (value: operand): ?int {
+    match (value) {
+        whole(written) => {
+            if (written.magnitude > most_held) return none
+
+            let amount: int = $cast(written.magnitude)
+
+            some(if (written.is_negative) 0 - amount else amount)
+        },
+        else => none
+    }
+}
+
+/** The largest number an instruction that compares, adds or subtracts holds. */
+const most_held: u64 = 4095
 
 /** The condition two whole numbers compared by an operation hold by. */
 const condition_of = (what: linear.binary_operation, is_signed: bool): condition {
@@ -3087,6 +3093,25 @@ const emit_binary (var self: emitter) = (
         return
     }
 
+    if (some(sum) = small_sum(what, left, right)) {
+        let source = self.operand_in(sum.from, first)
+        let into = self.home_or(target, first)
+
+        self.add(step.adjust({
+            takes_away = sum.takes_away,
+            is_signed,
+            target = into,
+            source,
+            amount = sum.amount,
+            otherwise = if (is_checked and is_whole_register) some(self.panic_target()) else none
+        }))
+
+        self.finish(into, worked_on, is_checked)
+        self.store(into, target)
+
+        return
+    }
+
     let left_in = self.operand_in(left, first)
     let right_in = self.operand_in(right, second)
     let into = self.home_or(target, first)
@@ -3156,6 +3181,37 @@ const emit_binary (var self: emitter) = (
     }
 
     self.store(into, target)
+}
+
+/** A value with a small number added to it, or taken away. */
+const small_sum_parts = record {
+    from: operand,
+    amount: u16,
+    takes_away: bool
+}
+
+/**
+ * A sum or a difference as a value and a small number, if it is one: a number below
+ * zero is taken away where it would be added, and added where it would be taken away.
+ */
+const small_sum = (what: linear.binary_operation, left: operand, right: operand): ?small_sum_parts {
+    let is_sum = match (what) {
+        linear.binary_operation.add => true,
+        linear.binary_operation.subtract => false,
+        else => return none
+    }
+
+    var from = left
+    var number = small_number(right)
+
+    if (number == none and is_sum) {
+        from = right
+        number = small_number(left)
+    }
+
+    let amount = number?
+
+    some({from, amount = $cast(amount.abs()), takes_away = is_sum == (amount < 0)})
 }
 
 /**
@@ -3546,6 +3602,54 @@ test "checked arithmetic tests for overflow, and wrapping arithmetic does not" {
     )?
 }
 
+/** Where `wanted` starts in some text that holds it. */
+private start_of = (text: string, wanted: string): int {
+    var place = 0
+
+    while (text[place..place + wanted.len()] != wanted) {
+        place = place + 1
+    }
+
+    place
+}
+
+/** What an aarch64 function of one argument does with it, up to where it gives its result. */
+private worked_out = (printed: string): string {
+    let label = "L0:\n"
+    let start = start_of(printed, label) + label.len()
+    let end = start_of(printed, "\n    orr x0, xzr, x19")
+
+    printed[start..end].to_string()
+}
+
+test "a small number is added or taken away in one instruction, on either side of an add" {
+    let of = (given: string, body: string): string {
+        worked_out(emitted("const f = (a: {given}): {given} \{\n    {body}\n\}"))
+    }
+
+    std.check.equal(of("int", "a + 1"), "    adds x19, x19, #1\n    b.vs L1")?
+    std.check.equal(of("int", "1 + a"), "    adds x19, x19, #1\n    b.vs L1")?
+    std.check.equal(of("int", "a - 4095"), "    subs x19, x19, #4095\n    b.vs L1")?
+    std.check.equal(of("uint", "a + 1"), "    adds x19, x19, #1\n    b.hs L1")?
+    std.check.equal(of("uint", "a - 1"), "    subs x19, x19, #1\n    b.lo L1")?
+    std.check.equal(of("int", "a +% 1"), "    add x19, x19, #1")?
+
+    // A number below zero is taken away in place of added, and added in place of taken away.
+    std.check.equal(of("int", "a + -2"), "    subs x19, x19, #2\n    b.vs L1")?
+    std.check.equal(of("int", "a - -2"), "    adds x19, x19, #2\n    b.vs L1")?
+
+    // One that does not fit the instruction, or that something is taken from, is in a register.
+    std.check.equal(of("int", "a + 4096"), "    movz x10, #4096\n    adds x19, x19, x10\n    b.vs L1")?
+    std.check.equal(of("int", "1 - a"), "    movz x9, #1\n    subs x19, x9, x19\n    b.vs L1")?
+
+    // A narrow result is tested at its width.
+    std.check.equal(
+        of("u8", "a + 1"),
+        "    add x19, x19, #1\n    orr x12, xzr, x19\n    lsl x12, x12, #56\n" +
+            "    lsr x12, x12, #56\n    cmp x19, x12\n    b.ne L1"
+    )?
+}
+
 test "division stops the program on a zero divisor" {
     let source =
         |"
@@ -3758,8 +3862,7 @@ test "a loop keeps its values in registers, and a comparison before a branch is 
             "    b.ge L3\n" +
             "L2:\n" +
             "    add x20, x20, x21\n" +
-            "    movz x10, #1\n" +
-            "    add x21, x21, x10\n" +
+            "    add x21, x21, #1\n" +
             "    b L1\n" +
             "L3:\n" +
             "    orr x0, xzr, x20\n" +
@@ -3795,8 +3898,7 @@ test "a number read after a call stays in a register the function saves, given a
             "    str x19, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
-            "    movz x10, #1\n" +
-            "    add x19, x19, x10\n" +
+            "    add x19, x19, #1\n" +
             "    orr x0, xzr, x19\n" +
             "    ldr x19, [sp]\n" +
             "    add sp, sp, #16\n" +
@@ -5033,8 +5135,7 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    str x0, [sp, #8]\n" +
             "    orr x19, xzr, x1\n" +
             "L0:\n" +
-            "    movz x10, #1\n" +
-            "    adds x19, x19, x10\n" +
+            "    adds x19, x19, #1\n" +
             "    b.vs L3\n" +
             "    cmp x19, #2\n" +
             "    b.le L2\n" +
