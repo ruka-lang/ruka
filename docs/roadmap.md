@@ -27,7 +27,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | 0.3.1 | The tool's output and hovers |
 | 0.4.0 | The garbage collector, `local` and `move` |
 | 0.5.0 | Interfaces as constraints, copies and comprehensions |
-| 0.6.0 | Packages, and the rest of the language server |
+| 0.6.0 | Packages, type inference, and the rest of the language server |
 | 0.7.0 | Asynchronous code |
 | 0.8.0 | The remaining gaps |
 | 0.9.0 | A release to check that everything is there |
@@ -110,13 +110,15 @@ The reference's [Interfaces](./reference.md#interfaces) used as constraints on g
 - **Emit adds or subtracts a small number in one instruction.**
 - **`ruka run <file>`,** which builds a file's program and runs it.
 
-### 0.6.0: packages, and the rest of the language server
+### 0.6.0: packages, type inference, and the rest of the language server
 
-The [packages](./toolchain.md#packages) of the toolchain, and the server working on them.
+The [packages](./toolchain.md#packages) of the toolchain, the server working on them, and types that need not be written. The [plan](./plans/0.6.0.md) has the details.
 
 - **The manifest,** `package.ruka`, with its programs, library and dependencies.
 - **`ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in, `ruka run` with a program's name among them.
-- **The lock file** and the shared folder of fetched packages.
+- **The lock file,** and fetched packages kept in the project's `.ruka` folder.
+- **Types are inferred from use and from scope,** so that one is written only where there is a choice to settle, for style, or to pick an array or a number that is not the default. A record literal takes the one record in scope with exactly its fields, all of them public; a bare tag takes its variant; a parameter takes its type from the fields, methods and tags its function uses on it, and from what is done with it, as `x + 2` makes `x` an `int`; and a bare `self` is found the same way. A choice left open is an error that asks for an annotation. The type of a `const` parameter, and of a parameter that uses one, is always written, as in `(const t: type, x: t)`.
+- **A space inside braces on one line,** in the code, the documents and what a program prints.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
 - **Emit saves and restores the registers a function keeps values in two at a time.**
 
@@ -161,7 +163,6 @@ Work set aside, to be thought about and given a milestone once settled. What the
 - **Operators other than indexing and comparing through interfaces,** `+` and the rest, which the reference has but are not wanted for now.
 - **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
 - **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
-- **A bare `self` inferred,** as any name with no type written is: from how it is used, from the fields it is read by, or from the types in scope, with a choice left open an error. Until then a receiver at the top of a file names its type unless the file declares one record or variant. Set aside on 2026-12-14.
 
 ## After 1.0.0
 

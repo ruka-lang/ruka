@@ -31,15 +31,15 @@ The language server is part of the same binary, so it is always the same version
 | `ruka check [file]` | Reports every error and writes nothing. |
 | `ruka test [path]` | Builds and runs the tests under `src` and `tests`, or under the folder or in the file the path names, and prints the report under [Tests](#tests). |
 | `ruka new name` | Makes a package in a new folder `name`. |
-| `ruka add name` | Adds a dependency to the manifest and fetches it. |
+| `ruka add --git address` | Adds a dependency to the manifest and fetches it. `--path folder` adds one on this machine. |
 | `ruka remove name` | Takes a dependency out of the manifest. |
 | `ruka lsp` | Runs the language server, speaking to an editor over standard input and output. |
 | `ruka version` | Prints the version of the toolchain, as `ruka 0.1.0`. |
 | `ruka help` | Prints the commands. `ruka` alone does the same. |
 
 - **Command names are whole words.** There is no command to format code.
-- **With no file, a command works on the package the current folder is in:** the nearest folder, going upward, that holds a `package.ruka`.
-- **With a file, it works on that file alone:** `ruka run notes.ruka`, `ruka test notes.ruka`. A lone file may import `std` and other files by relative path, but no other package.
+- **With no file, a command works on the package of the current folder,** whose `package.ruka` is there.
+- **With a file, it works on that file:** `ruka run notes.ruka`, `ruka test src/circle.ruka`. A file in a `src` or a `tests` folder with a `package.ruka` beside it is in that package, and has its dependencies and settings. Any other file is on its own: it may import `std` and other files by relative path, but no other package.
 - **An argument of `ruka run` that does not end in `.ruka`** names one of the package's programs, when it has more than one.
 - **Everything the tool makes goes in a hidden `.ruka/` folder,** beside the manifest, or in the current folder for a lone file. `ruka build` in the package `shapes` writes `.ruka/build/shapes`; `ruka build notes.ruka` writes `.ruka/build/notes`. With `--target`, a program goes in a folder of the target's name, as `.ruka/build/aarch64-linux/notes`. Deleting `.ruka/` loses nothing that cannot be made again.
 - **While a command works, a line on standard error shows what it is doing,** and is emptied when it is done: `reading the files`, `checking 12 of 48 files`, `lowering`, `emitting`, `writing`, and for `ruka test`, `finding what can be built`. Then, as each test runs, its line shows `..` and its name, and is written over with its result. Both are shown only on a terminal; a log or a pipe gets only what it got before.
@@ -114,22 +114,25 @@ The version is in `src/version.ruka`, and nowhere else. A release is a GitHub re
 
 ## Packages
 
-A package is a folder with a manifest, `package.ruka`, at its top.
+A package is a folder with a manifest, `package.ruka`, and its code in a `src` folder beside it. Packages are for building projects and for sharing code.
 
 ### The manifest
 
-The manifest is a Ruka file of `const` declarations, each a literal: a string, a number, a bool, or a record or an array of those. It holds no calls, no imports and no arithmetic. So the tool reads a manifest without running anything, `ruka add` can rewrite it, and the manifest of a fetched package cannot run code.
+The manifest is a Ruka file of `const` declarations, each a literal: a string, a number, a bool, a tag, or a record or an array of those. It holds no calls, no imports and no arithmetic. So the tool reads a manifest without running anything, `ruka add` can rewrite it, and the manifest of a fetched package cannot run code.
 
 ```ruka
 const name = "shapes"
 const version = "0.1.0"
+const ruka = "0.6.0"
 
 const program = "src/main.ruka"
 const library = "src/shapes.ruka"
 
+const targets = { "aarch64-macos", "x86_64-linux" }
+
 const dependencies = {
-    {name = "geometry", git = "https://example.com/geometry", version = "1.2.0"},
-    {name = "units", path = "../units"}
+    git({ name = "geometry", url = "https://example.com/geometry", version = "1.2.0" }),
+    path({ name = "units", folder = "../units" })
 }
 ```
 
@@ -137,32 +140,39 @@ const dependencies = {
 | --- | --- |
 | `name` | The package's name, which is the name it is imported by and the name of its executable. Required. |
 | `version` | Three numbers, `major.minor.patch`. Required. |
+| `ruka` | The oldest version of Ruka that builds the package. Required. An older tool stops and says which version is needed; a newer one builds it. |
 | `program` | The file a program starts in, which declares `main`. |
-| `programs` | For more than one program, in place of `program`: `{{name = "shapes", file = "src/main.ruka"}, {name = "shapes_check", file = "src/check.ruka"}}`. |
+| `programs` | For more than one program, in place of `program`: `{ { name = "shapes", file = "src/main.ruka" }, { name = "shapes_check", file = "src/check.ruka" } }`. |
 | `library` | The file whose public declarations another package gets from `$import("shapes")`. |
+| `targets` | The machines `ruka build` builds for. Without it, the one it runs on. |
+| `step_limit` | How many steps compile-time code may take, in place of the tool's own limit. |
 | `dependencies` | The packages this one imports. |
 
-No file name is special: a package says where its code starts, and lays out its folders as it likes. A package has a `program`, a `library`, or both. Files within a package import each other by relative path.
+A package has a `program`, a `library`, or both, and says which file in `src` each starts in. Files within a package import each other by relative path.
+
+**What is set for a project is set in its manifest,** and not in the environment. An argument may stand in for what the manifest says, for one command: `ruka build --target aarch64-linux` builds for that machine alone, whether `targets` has it or not. `ruka run` and `ruka test` build for the machine they run on. The `targets` and the `step_limit` of a dependency are not used, only those of the package being built. How often a program collects is not the manifest's to say, since the program has no manifest when it runs: that is `RUKA_GC`, read as it starts.
 
 ### Dependencies
 
-A dependency says where it lives.
+A dependency is a tag that says where it lives.
 
-- `{name, git, version}` is a git repository. The version is exact, and is the tag `1.2.0` or `v1.2.0` of that repository.
-- `{name, path}` is a folder on this machine, relative to the manifest. It has no version: it is used as it is.
+- `git({ name, url, version })` is a git repository, with the package at its top. The version is exact, and is the tag `1.2.0` or `v1.2.0` of that repository.
+- `path({ name, folder })` is a folder on this machine, relative to the manifest. It has no version, and is used where it is, as it is.
+
+**A package names itself.** The `name` of a dependency is the one in that package's own manifest, written here so that a reader sees what `$import("geometry")` is, and it is an error when the two differ. Two different packages of one name cannot be in the same build. A package imports only what its own manifest lists, not what its dependencies do.
 
 There is no registry. One can be added later as a way to find a package's repository by name, without changing any of this.
 
-**Versions are exact.** A manifest names one version of each dependency, and moving to a newer one is changing the number. There are no ranges and nothing to solve. When two packages of a build ask for different versions of a third, the higher is used if their major versions match, and otherwise the build stops with an error that names both.
+**Versions are exact.** A manifest names one version of each dependency, and moving to a newer one is changing the number. There are no ranges and nothing to solve. When two packages of a build ask for different versions of a third, the higher is used if the two are compatible: they have the same major version, or, before 1.0.0, the same minor one. Otherwise the build stops with an error that names both.
 
-**The lock file** is `package.lock.ruka`, beside the manifest. The tool writes it and nobody edits it; it is committed with the code. It lists every package of the build, the dependencies of dependencies included, each with the version used, the git commit that version's tag pointed at, and a checksum of its files. A build that finds a different commit or checksum stops with an error, so every machine builds the same code.
+**The lock file** is `lock.ruka`, beside the manifest, and is read as the manifest is. The tool writes it and nobody edits it; it is committed with the code. It lists every fetched package of the build, the dependencies of dependencies included, each with the version used, the git commit that version's tag pointed at, and a checksum of its files. A build that finds a different commit or checksum stops with an error, so every machine builds the same code. Only the lock file of the package being built is used, not those of its dependencies.
 
-**Fetched packages are shared.** Each version of each package is fetched once, into `~/.ruka/packages/<name>/<version>/`, and used by every project on the machine. A build fetches whatever is missing, so there is no command to install.
+**Fetched packages are kept in the project,** in `.ruka/packages/<name>/` beside the manifest, where a build has one version of each. Nothing is shared between projects, so each fetches its own. A build fetches whatever is missing, so there is no command to install.
 
 ### The package commands
 
 - `ruka new shapes` makes the folder `shapes` with a manifest, `src/main.ruka` holding a `main` that prints a line, and a `.gitignore` that leaves out `.ruka/`. `ruka new shapes --library` makes `src/shapes.ruka` in place of a program.
-- `ruka add geometry --git https://example.com/geometry` adds the newest version tagged there, or the one given with `--version 1.2.0`. `ruka add units --path ../units` adds a folder. Both rewrite `dependencies` in the manifest and update the lock file.
+- `ruka add --git https://example.com/geometry` adds the newest version tagged there, or the one given with `--version 1.2.0`. `ruka add --path ../units` adds a folder. The name is read from the package. Both rewrite `dependencies` in the manifest and update the lock file.
 - `ruka remove geometry` takes it out of both.
 
 ## Language server

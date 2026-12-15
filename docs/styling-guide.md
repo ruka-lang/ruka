@@ -120,6 +120,10 @@ There are a few exceptions:
   clearer.
 - **No trailing commas.** The last item of a list, a literal, a parameter list or an
   argument list has no comma after it, whether it's on one line or several.
+- **A space inside the braces of anything on one line,** after the first and before the
+  last: `{ x = 2, y = 2 }`, not `{x = 2, y = 2}`. That goes for literals, patterns,
+  types and blocks alike. Empty braces, `{}`, have none, and neither do the braces of a
+  value inside a string, `"{name}"`.
 - **Separate the steps of a function with blank lines.** A step is one or more
   statements doing one thing. A function that reads its input, works on it, and
   reports the result has three steps, so three groups.
@@ -132,7 +136,7 @@ There are a few exceptions:
 /** Changes a member's role on a document. */
 const set_role = (request: request): response {
     let editor = request.user.id
-    let {document_id, member_id, role} = request.body
+    let { document_id, member_id, role } = request.body
 
     let found = find_document(editor, document_id)
     if (found == none) return not_found()
@@ -225,6 +229,7 @@ Before committing a change:
 - [ ] Comments say why, not what, and sit on their own lines, never after code.
 - [ ] Names are whole words: no single letters, no abbreviations (examples excepted).
 - [ ] No trailing commas.
+- [ ] Braces on one line have a space inside each end.
 - [ ] Steps are separated by blank lines, with one before each `return` and after each
       one-line early exit.
 - [ ] The language's own rules in section 6 are met, and its formatter has been run
