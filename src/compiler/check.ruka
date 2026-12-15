@@ -7216,15 +7216,75 @@ const check_cast (var self: checker) = (
     // A copy holds its original's data, as another copy of the same original does.
     if (self.store.first_original(from) == self.store.first_original(to)) return target
 
-    // The casts between records are not handled.
-    match (self.store.kind_of(from)) {
-        record_of(place) => return self.not_handled(id),
-        else => {}
+    if (self.is_record(from) and self.is_record(to)) {
+        let problem = self.record_cast_problem(from, to) or return target
+
+        self.fail(id, "{self.describe(from)} cannot be converted to {self.describe(to)}: {problem}")
+
+        return types.unknown_type
     }
 
     self.fail(id, "{self.describe(from)} cannot be converted to {self.describe(to)}")
 
     types.unknown_type
+}
+
+/** Whether a type is a record, or a copy of one. */
+const is_record (self: checker) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        record_of(place) => true,
+        else => false
+    }
+}
+
+/**
+ * What keeps one record from being cast to another, if anything. Two records cast to
+ * each other when they have the same fields, by name and type, in any order, and none
+ * of them private: a record with a private field is made only as its file allows.
+ */
+const record_cast_problem (var self: checker) = (from: type_id, to: type_id): ?string {
+    let source_fields = self.store.fields_of(from)
+    let target_fields = self.store.fields_of(to)
+
+    for (owner in {from, to}) {
+        for (part in self.store.fields_of(owner)) {
+            if (part.is_private) {
+                let name = self.store.tables.names.text(part.name)
+
+                return some("{self.store.print(owner)} has a private field, {name}")
+            }
+        }
+    }
+
+    for (part in source_fields) {
+        let name = self.store.tables.names.text(part.name)
+
+        let other = match (self.store.find_field(to, part.name)) {
+            some(found) => found,
+            none => return some("{self.store.print(to)} has no field {name}")
+        }
+
+        let has = self.resolve(part.field_type)
+        let wants = self.resolve(other.field_type)
+
+        if (has != wants) {
+            let target = self.store.print(to)
+            let given = self.describe(has)
+            let wanted = self.describe(wants)
+
+            return some("its {name} is {given}, and the {name} of {target} is {wanted}")
+        }
+    }
+
+    for (part in target_fields) {
+        if (self.store.find_field(from, part.name) == none) {
+            let name = self.store.tables.names.text(part.name)
+
+            return some("{self.store.print(from)} has no field {name}")
+        }
+    }
+
+    none
 }
 
 /** Whether `backing` is the integer type that the variant `made` stores its tags as. */
@@ -14470,6 +14530,98 @@ test "a cast names its type or takes it from where it goes" {
     std.check.equal(
         messages("const f = (big: int) \{\n    let small: u8 = big\n\}"),
         "expected a u8, found an int\n"
+    )?
+}
+
+test "a record casts to another with the same fields, in any order" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: f64,
+        |     y: f64
+        | \}
+        |
+        | const pair = record \{
+        |     y: f64,
+        |     x: f64
+        | \}
+        |
+        | const found = (here: point): f64 \{
+        |     let there: pair = $cast(here)
+        |     let back = $cast(point, there)
+        |     let inline: record \{x: f64, y: f64\} = $cast(back)
+        |
+        |     inline.x + there.y
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "point: type\npair: type\nfound: (point) -> f64\nhere: point\nthere: pair\nback: point\n" +
+        "inline: record \{x: f64, y: f64\}"
+    )?
+}
+
+test "the records that do not cast to each other" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: f64,
+        |     y: f64
+        | \}
+        |
+        | const flat = record \{
+        |     x: f64
+        | \}
+        |
+        | const whole = record \{
+        |     x: int,
+        |     y: f64
+        | \}
+        |
+        | const named = record \{
+        |     x: f64,
+        |     z: f64
+        | \}
+        |
+        | const hidden = record \{
+        |     x: f64,
+        |     private y: f64
+        | \}
+        |
+        | const place = point
+        |
+        | const label (self: place) = (): string \{
+        |     "place"
+        | \}
+        |
+        | const line = record \{
+        |     start: point
+        | \}
+        |
+        | const segment = record \{
+        |     start: place
+        | \}
+        |
+        | const found = (here: point, kept: hidden, along: line) \{
+        |     let a: flat = $cast(here)
+        |     let b: whole = $cast(here)
+        |     let c: named = $cast(here)
+        |     let d: point = $cast(kept)
+        |     let e: segment = $cast(along)
+        |     let f: place = $cast(here)
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "a point cannot be converted to a flat: flat has no field y\n" +
+            "a point cannot be converted to a whole: its x is an f64, and the x of whole is an int\n" +
+            "a point cannot be converted to a named: named has no field y\n" +
+            "a hidden cannot be converted to a point: hidden has a private field, y\n" +
+            "a line cannot be converted to a segment: its start is a point, and the start of segment is a place\n"
     )?
 }
 

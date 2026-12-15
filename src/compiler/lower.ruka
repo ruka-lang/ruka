@@ -6024,6 +6024,8 @@ const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): ope
     // A copy holds its original's data, so between them nothing changes.
     if (self.store.first_original(from) == self.store.first_original(to)) return self.lower(value)
 
+    if (self.is_record(from) and self.is_record(to)) return self.lower_record_cast(value, from, to)
+
     if (self.is_backed(from)) return self.lower_tag_number(value, from, to)
     if (self.is_backed(to)) return self.lower_number_tag(value, to)
 
@@ -6055,6 +6057,40 @@ const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): ope
     let target = self.new_temporary(to)
 
     self.add(instruction.convert({target, operation, source}))
+
+    operand.held(target)
+}
+
+/** Whether a type is a record, or a copy of one. */
+const is_record (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        record_of(place) => true,
+        else => false
+    }
+}
+
+/**
+ * Lowers a cast between two records with the same fields, which may be in another
+ * order, and so laid out apart: each field is read from one and put in the other.
+ */
+const lower_record_cast (var self: lowerer) = (value: node_id, from: type_id, to: type_id): operand {
+    let source = self.lower(value)
+    let target = self.new_temporary(to)
+    let source_fields = self.store.fields_of(from)
+    let target_fields = self.store.fields_of(to)
+
+    for (target_place in 0..target_fields.len()) {
+        let wanted = target_fields[target_place]
+
+        for (source_place in 0..source_fields.len()) {
+            if (source_fields[source_place].name != wanted.name) continue
+
+            let part = self.new_temporary(wanted.field_type)
+
+            self.read_field(part, source, from, $cast(source_place))
+            self.write_field(target, to, $cast(target_place), operand.held(part))
+        }
+    }
 
     operand.held(target)
 }
