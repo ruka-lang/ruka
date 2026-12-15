@@ -161,6 +161,7 @@ Work set aside, to be thought about and given a milestone once settled. What the
 - **Operators other than indexing and comparing through interfaces,** `+` and the rest, which the reference has but are not wanted for now.
 - **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
 - **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
+- **A bare `self` inferred,** as any name with no type written is: from how it is used, from the fields it is read by, or from the types in scope, with a choice left open an error. Until then a receiver at the top of a file names its type unless the file declares one record or variant. Set aside on 2026-12-14.
 
 ## After 1.0.0
 

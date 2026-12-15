@@ -134,6 +134,12 @@ const kind = variant {
     range_of: type_id,
     /** An interface, by its place in the table of interfaces. */
     interface_of: u32,
+    /**
+     * A copy of a type, by its place in the table of copies: a type of its own with
+     * its original's data. `kind_of` gives its original's kind, so that it is held,
+     * built and read as its original is; only its name and its members are its own.
+     */
+    copy_of: u32,
     /** `self` where a type goes in an interface: the type that satisfies it. */
     interface_self,
     /**
@@ -238,6 +244,12 @@ const interface_definition = record {
     is_defined: bool
 }
 
+/** What a copy is: its name, and the type it is a copy of, which may be a copy too. */
+const copy_definition = record {
+    name: name_id,
+    original: type_id
+}
+
 /** The names of the parts of a range, which only the compiler reads. */
 const range_names = record {
     first: name_id,
@@ -261,7 +273,8 @@ const tables = record {
     range_parts: range_names,
     records: []record_definition,
     variants: []variant_definition,
-    interfaces: []interface_definition
+    interfaces: []interface_definition,
+    copies: []copy_definition
 }
 
 /** A table of types, which every copy of it shares, so a type one adds is the others' too. */
@@ -301,7 +314,8 @@ const new (t) = (): t {
             range_parts,
             records = {},
             variants = {},
-            interfaces = {}
+            interfaces = {},
+            copies = {}
         })
     }
 
@@ -361,6 +375,7 @@ const key_of (self: t) = (made: kind): string {
         variant_of(place) => "variant#{place}",
         range_of(element) => "[..]{element}",
         interface_of(place) => "interface#{place}",
+        copy_of(place) => "copy#{place}",
         kind.interface_self => "self",
         constrained(parts) => "constrained {parts.name} {parts.constraint}",
         module(place) => "module {place}",
@@ -405,7 +420,46 @@ const is_text (self: t) = (id: type_id): bool {
 }
 
 const kind_of (self: t) = (id: type_id): kind {
-    self.tables.kinds[id]
+    match (self.tables.kinds[id]) {
+        copy_of(place) => self.kind_of(self.tables.copies[place].original),
+        else => self.tables.kinds[id]
+    }
+}
+
+/** A new copy of `original`, named `name`. Each copy is its own type. */
+const new_copy (var self: t) = (name: name_id, original: type_id): type_id {
+    self.tables.copies.push({name, original})
+
+    self.add(kind.copy_of($cast(self.tables.copies.len() - 1)))
+}
+
+/** What a type is a copy of, if it is a copy. */
+const original_of (self: t) = (id: type_id): ?type_id {
+    match (self.tables.kinds[id]) {
+        copy_of(place) => some(self.tables.copies[place].original),
+        else => none
+    }
+}
+
+/** The name of a copy, which is its own and not its original's. */
+const copy_name (self: t) = (id: type_id): ?name_id {
+    match (self.tables.kinds[id]) {
+        copy_of(place) => some(self.tables.copies[place].name),
+        else => none
+    }
+}
+
+/** Whether a type is a copy of another. */
+const is_copy (self: t) = (id: type_id): bool {
+    self.original_of(id) != none
+}
+
+/** The type a copy is made from in the end, through any copies between; itself for any other. */
+const first_original (self: t) = (id: type_id): type_id {
+    match (self.original_of(id)) {
+        some(found) => self.first_original(found),
+        none => id
+    }
 }
 
 /** The integer type of this width. */
@@ -863,7 +917,7 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
 const fields_of (self: t) = (id: type_id): []field {
     let nothing: []field = {}
 
-    match (self.tables.kinds[id]) {
+    match (self.kind_of(id)) {
         record_of(place) => self.tables.records[place].fields,
         range_of(element) => {
             let names = self.tables.range_parts
@@ -951,7 +1005,7 @@ const find_field (self: t) = (id: type_id, name: name_id): ?field {
 const tags_of (self: t) = (id: type_id): []tag {
     let nothing: []tag = {}
 
-    match (self.tables.kinds[id]) {
+    match (self.kind_of(id)) {
         variant_of(place) => self.tables.variants[place].tags,
         else => nothing
     }
@@ -1096,6 +1150,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
         range_of(element) => "[..]" + self.print_with(element, is_brief),
+        copy_of(place) => self.tables.names.text(self.tables.copies[place].name),
         interface_of(place) => match (self.tables.interfaces[place].name) {
             some(name) => self.tables.names.text(name),
             none => {
@@ -1242,7 +1297,10 @@ const with_article = (word: string): string {
 const describe (self: t) = (id: type_id): string {
     let printed = self.print(id)
 
-    match (self.tables.kinds[id]) {
+    // A copy is named by its own name, whatever its original is.
+    if (self.is_copy(id)) return with_article(printed)
+
+    match (self.kind_of(id)) {
         kind.unknown => "a value of unknown type",
         variable(number) => "a value of unknown type",
         integer(parts) => if (parts.is_signed) "an " + printed else "a " + printed,

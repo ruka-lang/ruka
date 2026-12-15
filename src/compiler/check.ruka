@@ -4042,6 +4042,9 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         else => {}
     }
 
+    // A copy is a type of its own, though it is held as its original is.
+    if (self.store.is_copy(left) or self.store.is_copy(right)) return false
+
     match (left_kind) {
         option(inner) => match (right_kind) {
             option(other) => self.unify(inner, other),
@@ -4146,6 +4149,9 @@ const converts (var self: checker) = (found: type_id, wanted: type_id): bool {
         type_kind.anything => return true,
         else => {}
     }
+
+    // A copy goes where its original does only through `$cast`.
+    if (self.store.is_copy(from) or self.store.is_copy(to)) return false
 
     // Any type is a value of `type`.
     if (to == types.type_type) {
@@ -5007,6 +5013,21 @@ const check_declaration (var self: checker) = (id: declaration_id) {
         self.unify(declared, made_type)
         self.define(parts.value, made)
         self.unit.node_types[parts.value] = made_type
+    } else if (self.gains_members(id)) {
+        // An alias that its file attaches a member to is a copy of the type it names.
+        let named = self.check(parts.value, expectation.anything)
+
+        match (self.store.kind_of(self.resolve(named))) {
+            meta(inner) => {
+                let made = self.copy_for(id, name, self.resolve(inner))
+
+                self.add_home(made)
+                self.unify(declared, self.store.add(type_kind.meta(made)))
+            },
+            else => {
+                self.unify(declared, named)
+            }
+        }
     } else if (self.may_be_second_name(id)) {
         // A function with a `const` parameter is not a value, but may be given
         // another name as any function may.
@@ -5039,6 +5060,7 @@ const check_declaration (var self: checker) = (id: declaration_id) {
 
     if (self.unit.errors.len() == errors_before) {
         self.work_out(id, parts.value)
+        self.check_override(id)
     }
 
     self.visible = outer_visible
@@ -7191,7 +7213,10 @@ const check_cast (var self: checker) = (
         else => {}
     }
 
-    // The casts between records, and between a type and its copies, are not handled.
+    // A copy holds its original's data, as another copy of the same original does.
+    if (self.store.first_original(from) == self.store.first_original(to)) return target
+
+    // The casts between records are not handled.
     match (self.store.kind_of(from)) {
         record_of(place) => return self.not_handled(id),
         else => {}
@@ -9867,7 +9892,7 @@ const member_problem (var self: checker) = (
 
     if (self.local_generic_of(found.declaration) != none) return some("its {name} has a const parameter")
 
-    let actual = self.resolve(self.type_of_declaration(blame, found.declaration))
+    let actual = self.resolve(self.member_type_of(blame, found))
 
     if (actual == wanted_signature) return none
 
@@ -12118,7 +12143,12 @@ const member = record {
     /** Whether it is declared with `(var self)`, and so changes what it is called on. */
     changes_self: bool,
     /** Whether it is declared with `(move self)`, and so takes what it is called on. */
-    takes_by_move: bool = false
+    takes_by_move: bool = false,
+    /**
+     * The type that declares it, when `owner` is a copy that inherits it: in its type
+     * that type is made the copy.
+     */
+    inherited_from: ?type_id = none
 }
 
 /** What a member of a type is found by: the type and its name. */
@@ -12142,11 +12172,164 @@ const add_member (var self: checker) = (made: member) {
     if (not self.declared_members.has(made.declaration)) self.declared_members.set(made.declaration, place)
 }
 
-/** The member of a type with this name. */
+/** The member of a type with this name: its own, or one a copy inherits from its original. */
 const find_member (self: checker) = (owner: type_id, name: name_id): ?member {
+    if (some(found) = self.own_member(owner, name)) return some(found)
+
+    let original = self.store.original_of(owner)?
+
+    var found = self.find_member(original, name)?
+
+    if (found.inherited_from == none) {
+        found.inherited_from = some(found.owner)
+    }
+
+    found.owner = owner
+
+    some(found)
+}
+
+/** The member of a type with this name that is declared on the type itself. */
+const own_member (self: checker) = (owner: type_id, name: name_id): ?member {
     let place = self.member_places.get({owner, name})?
 
     some(self.program.members[place])
+}
+
+/** The type of a member, with the type that declares it made the copy that inherits it. */
+const member_type_of (var self: checker) = (id: node_id, found: member): type_id {
+    let declared = self.type_of_declaration(id, found.declaration)
+
+    match (found.inherited_from) {
+        some(original) => {
+            let from: []type_id = {original}
+            let to: []type_id = {found.owner}
+
+            self.store.replaced(self.resolve(declared), from, to)
+        },
+        none => declared
+    }
+}
+
+/**
+ * The type a member is shown with: a method's is its method type, which has the type
+ * it is declared on as its receiver.
+ */
+const shown_member_type (var self: checker) = (found: member, declared: type_id): type_id {
+    if (not found.takes_self) return declared
+
+    let receiver =
+        if (found.changes_self) self.store.add(type_kind.var_parameter(found.owner))
+        else if (found.takes_by_move) self.store.add(type_kind.move_parameter(found.owner))
+        else found.owner
+
+    match (self.store.kind_of(self.resolve(declared))) {
+        function(parts) => {
+            let parameters = self.store.parameters_of(parts.parameters)
+
+            self.store.method(receiver, parameters, parts.result)
+        },
+        else => declared
+    }
+}
+
+/**
+ * Checks that an `override` has the type of what it replaces, with the type that
+ * declares that made the copy, so that a copy satisfies what its original does.
+ */
+const check_override (var self: checker) = (id: declaration_id) {
+    let own = self.member_for(id) or return
+    let original = self.store.original_of(own.owner) or return
+
+    var replaced = self.find_member(original, own.name) or return
+
+    if (replaced.inherited_from == none) {
+        replaced.inherited_from = some(replaced.owner)
+    }
+
+    replaced.owner = own.owner
+
+    let blame = self.program.declarations[id].name_node
+    let wanted = self.shown_member_type(replaced, self.member_type_of(blame, replaced))
+    let given = self.shown_member_type(own, self.type_of_declaration(blame, id))
+
+    if (self.resolve(wanted) == self.resolve(given)) return
+
+    let name = self.store.tables.names.text(own.name)
+    let owner = self.store.print(own.owner)
+    let shown_wanted = self.store.print(wanted)
+    let shown_given = self.store.print(given)
+
+    self.fail(blame, "{name} is {shown_wanted} in what {owner} inherits, and the override is {shown_given}")
+}
+
+/**
+ * Whether a declaration at the top of a file is an alias, naming a type, that the file
+ * attaches a member to, which makes it a copy of the type it names.
+ */
+const gains_members (var self: checker) = (id: declaration_id): bool {
+    let declared = self.program.declarations[id]
+
+    if (not declared.is_file_level or declared.is_mutable or declared.whole != none) return false
+
+    let parts = match (self.unit.tree.nodes[declared.node]) {
+        declaration(found) => found,
+        else => return false
+    }
+
+    if (parts.receiver != none or parts.declared_type != none) return false
+
+    match (self.unit.tree.nodes[parts.value]) {
+        name or field => {},
+        else => return false
+    }
+
+    for (member in self.unit.unattached) {
+        if (self.receiver_names(member, declared.name)) return true
+    }
+
+    false
+}
+
+/** Whether the type a declaration with a receiver is declared on is written as a name. */
+const receiver_names (var self: checker) = (id: declaration_id, name: name_id): bool {
+    let parts = match (self.unit.tree.nodes[self.program.declarations[id].node]) {
+        declaration(found) => found,
+        else => return false
+    }
+
+    let receiver = parts.receiver or return false
+
+    let written = match (self.unit.tree.nodes[receiver]) {
+        self_receiver(found) => found.declared_type or return false,
+        type_receiver(found) => found,
+        else => return false
+    }
+
+    let path = match (self.unit.tree.nodes[written]) {
+        named_type(found) => found,
+        else => return false
+    }
+
+    path.names == 1 and self.store.tables.names.intern(self.text_of(path.first)) == name
+}
+
+/** The copy an alias makes: the one it made before, if it is checked again and names the same type. */
+const copy_for (var self: checker) = (id: declaration_id, name: name_id, original: type_id): type_id {
+    if (some(earlier) = self.made_types.get(id)) {
+        match (self.store.original_of(earlier)) {
+            some(found) => {
+                if (found == original) return earlier
+            },
+            none => {}
+        }
+    }
+
+    let made = self.store.new_copy(name, original)
+
+    if (self.is_kept) self.made_types.set(id, made)
+
+    made
 }
 
 /** The member a declaration declares, if it has a receiver. */
@@ -12243,13 +12426,42 @@ const attach_member (var self: checker) = (id: declaration_id) {
 
     let name = self.program.declarations[id].name
 
-    if (self.find_member(owner, name) != none and owner != types.unknown_type) {
-        self.fail(
-            parts.pattern,
-            "{self.store.print(owner)} already has something named {self.store.tables.names.text(name)}"
-        )
+    if (owner != types.unknown_type) {
+        let shown = self.store.print(owner)
+        let text = self.store.tables.names.text(name)
 
-        return
+        if (self.own_member(owner, name) != none) {
+            self.fail(parts.pattern, "{shown} already has something named {text}")
+
+            return
+        }
+
+        // Only a type's own file attaches to it; another makes a copy of it to attach to.
+        if (self.homes.get(owner) != some(self.current)) {
+            let help = "a member is attached to an alias of it, which makes a copy"
+
+            self.fail(parts.pattern, "{shown} is not declared in this file, so {help}")
+        }
+
+        let is_override = self.text_of(parts.keyword) == "override"
+
+        match (self.find_member(owner, name)) {
+            some(inherited) => {
+                if (not is_override) {
+                    let original = self.store.print(inherited.inherited_from or owner)
+                    let message = "{shown} inherits {text} from {original}, so it is redefined with override"
+
+                    self.fail(parts.pattern, message)
+                }
+            },
+            none => {
+                if (is_override) {
+                    let message = "{shown} inherits nothing named {text}, so it is declared with const"
+
+                    self.fail(parts.pattern, message)
+                }
+            }
+        }
     }
 
     self.add_member({owner, name, declaration = id, takes_self, changes_self, takes_by_move})
@@ -12719,7 +12931,7 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
 
     self.unit.references[id] = some(found.declaration)
 
-    self.type_of_declaration(id, found.declaration)
+    self.member_type_of(id, found)
 }
 
 /**
@@ -12749,7 +12961,7 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
         // One with a `const` parameter is made an instance of by the call it is in.
         if (self.local_generic_of(found.declaration) != none) return types.unknown_type
 
-        let declared = self.type_of_declaration(id, found.declaration)
+        let declared = self.member_type_of(id, found)
 
         if (not found.takes_self) return declared
 
@@ -14891,6 +15103,136 @@ test "an edit of an interface checks again the bodies it constrains, and where i
     let fourth = edit_kept(var kept, var texts, 0, "    area: (self) () -> int,", "    area: (self) () -> f64,")
 
     std.check.equal(fourth.differences, "")?
+}
+
+test "a file that attaches a member to an alias makes a copy, with its original's data and members" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: f64,
+        |     y: f64
+        | \}
+        |
+        | const sum (self: point) = (): f64 \{
+        |     self.x + self.y
+        | \}
+        |
+        | const plus (self: point) = (other: point): point \{
+        |     \{x = self.x + other.x, y = self.y + other.y\}
+        | \}
+        |
+        | const new (point) = (x: f64, y: f64): point \{
+        |     \{x, y\}
+        | \}
+        |
+        | const place = point
+        |
+        | const label (self: place) = (): string \{
+        |     "place"
+        | \}
+        |
+        | const meters = f64
+        |
+        | const to_feet (self: meters) = (): f64 \{
+        |     $cast(f64, self) * 3.28
+        | \}
+        |
+        | const feet = f64
+        |
+        | const to_meters (self: feet) = (): f64 \{
+        |     $cast(f64, self) / 3.28
+        | \}
+        |
+        | const found = (): f64 \{
+        |     let here = place.new(1.0, 2.0)
+        |     let there: place = \{x = 3.0, y = 4.0\}
+        |     let both = here.plus(there)
+        |     let back: point = $cast(both)
+        |     let again: place = $cast(back)
+        |     let text = both.label()
+        |     let length: meters = 3.0
+        |     let longer = length + 1.0
+        |     let plain: f64 = $cast(longer)
+        |     let made: meters = $cast(plain)
+        |     let other: feet = $cast(made)
+        |
+        |     both.sum() + again.x + longer.to_feet() + other.to_meters()
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "point: type\nsum: () -> f64\nplus: (point) -> point\nother: point\nnew: (f64, f64) -> point\nx: f64\n" +
+        "y: f64\nplace: type\nlabel: () -> string\nmeters: type\nto_feet: () -> f64\nfeet: type\n" +
+        "to_meters: () -> f64\nfound: () -> f64\nhere: place\nthere: place\nboth: place\nback: point\n" +
+        "again: place\ntext: string\nlength: meters\nlonger: meters\nplain: f64\nmade: meters\nother: feet"
+    )?
+}
+
+test "the mistakes of a copy" {
+    let source =
+        |"
+        | const point = record \{
+        |     x: f64
+        | \}
+        |
+        | const sum (self: point) = (): f64 \{
+        |     self.x
+        | \}
+        |
+        | const twice (self: point) = (): f64 \{
+        |     self.x * 2.0
+        | \}
+        |
+        | override width (self: point) = (): f64 \{
+        |     1.0
+        | \}
+        |
+        | const place = point
+        |
+        | const sum (self: place) = (): f64 \{
+        |     1.0
+        | \}
+        |
+        | override height (self: place) = (): f64 \{
+        |     1.0
+        | \}
+        |
+        | override twice (self: place) = (): int \{
+        |     1
+        | \}
+        |
+        | const half (self: f64) = (): f64 \{
+        |     1.0
+        | \}
+        |
+        | const meters = f64
+        |
+        | const to_feet (self: meters) = (): f64 \{
+        |     1.0
+        | \}
+        |
+        | const add = (given: meters, other: f64): meters \{
+        |     given + other
+        | \}
+        |
+        | const mixed = (here: place): point \{
+        |     here
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "point inherits nothing named width, so it is declared with const\n" +
+            "place inherits sum from point, so it is redefined with override\n" +
+            "place inherits nothing named height, so it is declared with const\n" +
+            "f64 is not declared in this file, so a member is attached to an alias of it, which makes a copy\n" +
+            "expected a meters, found an f64\n" +
+            "expected a point, found a place\n" +
+            "twice is (place) () -> f64 in what place inherits, and the override is (place) () -> int\n"
+    )?
 }
 
 test "a record is built from its fields and read by them" {
