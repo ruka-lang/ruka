@@ -575,7 +575,7 @@ const checker = record {
     open_names: []open_name = {},
     /** The fields and methods used on values of no known type, innermost function last. */
     open_uses: []open_use = {},
-    /** The record literals of the pass whose types nothing has decided. */
+    /** The record literals and the bare tags of the pass whose types nothing has decided. */
     open_literals: []open_literal = {},
     /** The types found for names by a pass over the function they are in, for the next one. */
     found_names: []found_name = {},
@@ -625,7 +625,7 @@ const name_key = record {
     place: u32,
     made_in: name_id,
     count: int,
-    /** How many arrays it is in: none for the name itself, one for what it holds as an array. */
+    /** How many arrays and options it is in: none for the name itself, one for what it holds. */
     depth: int = 0
 }
 
@@ -652,11 +652,21 @@ const use_of_open = variant {
     member: name_id,
     indexed,
     looped,
-    /** It is a record literal, whose type is to be found. */
+    /** A pattern it was matched with names this tag. */
+    matched: matched_tag,
+    /** It is a record literal or a bare tag, whose type is to be found. */
     filled
 }
 
-/** A record literal whose type nothing said where it is written. */
+/** A tag that a value of no known type was matched with. */
+const matched_tag = record {
+    name: name_id,
+    holds_value: bool,
+    /** Whether it can only be a tag. A bare name at the end of a match may name the value instead. */
+    is_sure: bool
+}
+
+/** A record literal, or a bare tag with what it holds, whose type nothing said where it is written. */
 const open_literal = record {
     node: node_id,
     /** Its type, which is a variable until something decides it. */
@@ -4297,7 +4307,9 @@ const describe (var self: checker) = (id: type_id): string {
         else => {
             let found = self.settled(top)
 
-            if (self.is_array_of_unknown(found)) "an array" else self.store.describe(found)
+            if (not self.holds_only_unknown(found)) self.store.describe(found)
+            else if (self.is_option(found)) "an option"
+            else "an array"
         }
     }
 }
@@ -5869,9 +5881,12 @@ const settle (var self: checker) = (variables_before: int, literals_before: int,
                 else => text.to_string()
             }
 
+            let part = self.part_of_name(name, shown)
+            let word = if (part.is_plural) "they are" else "it is"
+
             self.fail_with_help(
                 origin,
-                "the type of {self.part_of_name(name, shown)} cannot be told from how they are used",
+                "the type of {part.text} cannot be told from how {word} used",
                 "write its type after the name, as in {text}: {self.written_type(name, "int")}"
             )
 
@@ -6078,6 +6093,7 @@ const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open)
         member(name) => "its fields are used",
         indexed => "it is indexed",
         looped => "it is looped over",
+        matched(tag) => "it is matched",
         filled => "it is made"
     }
 
@@ -6152,7 +6168,7 @@ const type_to_find (var self: checker) = (id: node_id, origin: ?node_id, is_para
 
 /**
  * The type of the name `key` stands for, as `type_to_find` gives it. One found to be an
- * array has what it holds to be found the same way.
+ * array or an option has what it holds to be found the same way.
  */
 const open_name_type (var self: checker) = (
     key: name_key,
@@ -6163,7 +6179,7 @@ const open_name_type (var self: checker) = (
 ): type_id {
     var held_as = self.found_type(key) or self.fresh(binding.free, origin)
 
-    if (self.is_array_of_unknown(held_as)) {
+    if (self.holds_only_unknown(held_as)) {
         var inner = key
 
         inner.depth = key.depth + 1
@@ -6172,6 +6188,7 @@ const open_name_type (var self: checker) = (
 
         held_as = match (self.store.kind_of(held_as)) {
             view(found) => self.store.add(type_kind.view(element)),
+            option(found) => self.store.add(type_kind.option(element)),
             else => self.store.add(type_kind.dynamic_array(element))
         }
     }
@@ -6181,10 +6198,18 @@ const open_name_type (var self: checker) = (
     held_as
 }
 
-/** Whether a type is that of a name found to be an array, of which nothing more is known yet. */
-const is_array_of_unknown (self: checker) = (id: type_id): bool {
+/** Whether a type is that of a name found to be an array or an option, of which nothing more is known yet. */
+const holds_only_unknown (self: checker) = (id: type_id): bool {
     match (self.store.kind_of(id)) {
-        dynamic_array(element) or view(element) => element == types.unknown_type,
+        dynamic_array(element) or view(element) or option(element) => element == types.unknown_type,
+        else => false
+    }
+}
+
+/** Whether a type is an option. */
+const is_option (self: checker) = (id: type_id): bool {
+    match (self.store.kind_of(id)) {
+        option(inner) => true,
         else => false
     }
 }
@@ -6468,11 +6493,20 @@ const names_in_scope (var self: checker) = (var checking: attempt): []found_name
             continue
         }
 
+        let tags = self.tags_matched_with(checking, name.held_as)
+
+        // Only an option has these two, which are names of the prelude.
+        if (self.has_tag_named(tags, "some") or self.has_tag_named(tags, "none")) {
+            found.push({ key = name.key, held_as = self.store.add(type_kind.option(types.unknown_type)) })
+
+            continue
+        }
+
         let used = self.names_used_on(checking, name.held_as)
 
-        if (used.len() == 0) continue
+        if (used.len() == 0 and tags.len() == 0) continue
 
-        let fitting = self.types_that_fit(var checking, name, used)
+        let fitting = self.types_that_fit(var checking, name, used, tags)
 
         if (fitting.fits.len() == 0 and fitting.fits_array) {
             found.push({ key = name.key, held_as = self.array_for(name) })
@@ -6498,6 +6532,7 @@ const is_used_as_array (self: checker) = (checking: attempt, held_as: type_id): 
         match (one.used) {
             member(name) => {},
             indexed or looped => return true,
+            matched(tag) => {},
             filled => {}
         }
     }
@@ -6584,28 +6619,106 @@ const names_used_on (self: checker) = (checking: attempt, held_as: type_id): []n
 }
 
 /**
- * The types in scope that have every one of these fields and methods: the records and
+ * The types in scope that have every one of these fields, methods and tags: the records and
  * variants declared in the functions around the parameter, those the file names, and
  * the prelude's types that have methods.
  */
 const types_that_fit (var self: checker) = (
     var checking: attempt,
     name: open_name,
-    used: [&]name_id
+    used: [&]name_id,
+    tags: [&]matched_tag
 ): fitting_types {
     var candidates = self.types_in_scope(var checking, name.types_around)
 
     for (one in self.store.method_types()) candidates.push(one)
 
     var fits: []type_id = {}
+    var fits_all: []type_id = {}
 
     for (candidate in candidates) {
-        if (not holds_type(fits, candidate) and self.has_every(candidate, used)) fits.push(candidate)
+        if (holds_type(fits, candidate) or holds_type(fits_all, candidate)) continue
+        if (not self.has_every(candidate, used)) continue
+
+        if (self.has_tags(candidate, tags, true)) fits_all.push(candidate)
+        else if (self.has_tags(candidate, tags, false)) fits.push(candidate)
     }
 
-    let any_array = self.store.add(type_kind.dynamic_array(types.unknown_type))
+    // A bare name at the end of a match is a tag if it can be one.
+    if (fits_all.len() > 0) return { fits = fits_all, fits_array = tags.len() == 0 and self.array_has_every(used) }
 
-    { fits, fits_array = self.has_every(any_array, used) }
+    // With nothing but such a name, nothing says what the value is.
+    if (used.len() == 0 and not holds_sure_tag(tags)) return { fits = {}, fits_array = false }
+
+    { fits, fits_array = tags.len() == 0 and self.array_has_every(used) }
+}
+
+/** Whether an array has every one of these fields and methods. */
+const array_has_every (var self: checker) = (used: [&]name_id): bool {
+    self.has_every(self.store.add(type_kind.dynamic_array(types.unknown_type)), used)
+}
+
+/** Whether one of these can only be a tag. */
+private holds_sure_tag = (tags: [&]matched_tag): bool {
+    for (tag in tags) {
+        if (tag.is_sure) return true
+    }
+
+    false
+}
+
+/**
+ * Whether a type has the tags a value was matched with. One that may be no tag counts only
+ * when `with_unsure`.
+ */
+const has_tags (self: checker) = (held_as: type_id, tags: [&]matched_tag, with_unsure: bool): bool {
+    for (tag in tags) {
+        if (not tag.is_sure and not with_unsure) continue
+
+        let found = self.store.find_tag(held_as, tag.name) or return false
+
+        if (tag.holds_value and found.payload == types.void_type) return false
+    }
+
+    true
+}
+
+/** The tags a pass matched values of a type that was not known with, each once. */
+const tags_matched_with (self: checker) = (checking: attempt, held_as: type_id): []matched_tag {
+    let top = self.resolve(held_as)
+    var tags: []matched_tag = {}
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        if (self.resolve(one.held_as) != top) continue
+
+        match (one.used) {
+            matched(tag) => {
+                var is_listed = false
+
+                for (other in tags) {
+                    if (other == tag) {
+                        is_listed = true
+                    }
+                }
+
+                if (not is_listed) tags.push(tag)
+            },
+            else => {}
+        }
+    }
+
+    tags
+}
+
+/** Whether a tag of this name is among these. */
+const has_tag_named (self: checker) = (tags: [&]matched_tag, text: string): bool {
+    for (tag in tags) {
+        if (self.store.tables.names.text(tag.name) == text) return true
+    }
+
+    false
 }
 
 /** Whether a type is among these. */
@@ -6784,10 +6897,12 @@ const literals_of (self: checker) = (
 }
 
 /**
- * The records in scope that every one of these literals fits, which are all to be of one
- * type: those with exactly the fields each names, all public, that take the values given.
- * Of several, it is those with every field and method they are used for; when none has
- * them, what is wrong is the use, which is reported there once the type is known.
+ * The types in scope that every one of these literals and tags fits, which are all to be of
+ * one type. For a literal those are the records with exactly the fields it names, all
+ * public, that take the values given, and for a tag the variants that have it and take what
+ * it holds. Of several, it is those with everything they are used for; when none has that,
+ * what is wrong is the use, which is reported there once the type is known. So is what a
+ * tag holds when one variant alone has the tag.
  */
 const records_that_fit (var self: checker) = (
     var checking: attempt,
@@ -6795,30 +6910,89 @@ const records_that_fit (var self: checker) = (
     literals: [&]open_literal
 ): []type_id {
     let used = self.names_used_on(checking, literals[0].held_as)
+    let tags = self.tags_matched_with(checking, literals[0].held_as)
     var fits: []type_id = {}
     var has_uses: []type_id = {}
+    var has_names: []type_id = {}
 
     for (candidate in self.types_in_scope(var checking, literals[0].types_around)) {
-        if (holds_type(fits, candidate)) continue
+        if (holds_type(fits, candidate) or holds_type(has_names, candidate)) continue
 
         var is_named = true
 
         for (one in literals) {
-            if (not self.has_fields_of(candidate, one)) {
+            let is_had = match (self.tag_written(one.node)) {
+                some(tag) => self.store.find_tag(candidate, tag.name) != none,
+                none => self.has_fields_of(candidate, one)
+            }
+
+            if (not is_had) {
                 is_named = false
 
                 break
             }
         }
 
-        if (not is_named or not self.takes_values(checking, undecided, candidate, literals)) continue
+        if (not is_named) continue
+
+        if (not self.takes_values(checking, undecided, candidate, literals)) {
+            has_names.push(candidate)
+
+            continue
+        }
 
         fits.push(candidate)
 
-        if (self.has_every(candidate, used)) has_uses.push(candidate)
+        if (self.has_every(candidate, used) and self.has_tags(candidate, tags, false)) has_uses.push(candidate)
     }
 
-    if (has_uses.len() > 0) has_uses else fits
+    if (has_uses.len() > 0) return has_uses
+
+    let is_tag = self.tag_written(literals[0].node) != none
+
+    if (fits.len() == 0 and is_tag and has_names.len() == 1) has_names else fits
+}
+
+/** A bare tag as it is written: its name, and the node of what it holds. */
+const written_tag = record {
+    name: name_id,
+    value: ?node_id
+}
+
+/** The bare tag a node is written as, if it is a name, or a call of a name with one value. */
+const tag_written (var self: checker) = (id: node_id): ?written_tag {
+    match (self.unit.tree.nodes[id]) {
+        name(literal) => some({ name = self.store.tables.names.intern(self.text_of(literal)), value = none }),
+        call(parts) => {
+            let given = self.unit.tree.children(parts.arguments)
+
+            if (given.len() != 1 or parts.trailing != none) return none
+
+            match (self.unit.tree.nodes[parts.callee]) {
+                name(literal) => some({
+                    name = self.store.tables.names.intern(self.text_of(literal)),
+                    value = some(self.argument_value(given[0]))
+                }),
+                else => none
+            }
+        },
+        else => none
+    }
+}
+
+/** The nodes of the values a record literal gives its fields, or of what a tag holds. */
+const values_given (var self: checker) = (id: node_id): []node_id {
+    var values: []node_id = {}
+
+    if (some(tag) = self.tag_written(id)) {
+        if (some(value) = tag.value) values.push(value)
+
+        return values
+    }
+
+    for (one in self.fields_given(id)) values.push(one.value)
+
+    values
 }
 
 /** Whether a type is a record whose fields are exactly those a literal names, all of them public. */
@@ -6890,6 +7064,14 @@ const takes_values (var self: checker) = (
     self.is_trying = true
 
     for (one in literals) {
+        if (some(tag) = self.tag_written(one.node)) {
+            takes_all = self.tag_goes(tag, candidate)
+
+            if (not takes_all) break
+
+            continue
+        }
+
         for (given in self.fields_given(one.node)) {
             let field = self.store.find_field(candidate, given.name) or continue
 
@@ -6940,7 +7122,14 @@ const still_fit (var self: checker) = (checking: attempt, undecided: undecided_p
             let one = self.open_literals[checking.open_literals + index]
             let top = self.resolve(one.held_as)
 
-            if (self.is_decided(top) and not self.value_goes(one.node, top)) return false
+            if (not self.is_decided(top)) continue
+
+            let goes = match (self.tag_written(one.node)) {
+                some(tag) => self.tag_goes(tag, top),
+                none => self.value_goes(one.node, top)
+            }
+
+            if (not goes) return false
         }
     }
 
@@ -6964,12 +7153,10 @@ const value_goes (var self: checker) = (value: node_id, wanted: type_id): bool {
             if (parts.prefix == none) return self.literal_goes(value, self.unit.tree.children(parts.items), inner)
         },
         rune_literal(literal) => if (self.check_rune(literal, expectation.exactly(inner)) == inner) return true,
-        name(literal) => if (self.is_bare_tag(value)) return self.has_tag(inner, literal),
-        call(parts) => if (self.is_bare_tag(parts.callee)) {
-            match (self.unit.tree.nodes[parts.callee]) {
-                name(literal) => return self.has_tag(inner, literal),
-                else => {}
-            }
+        name or call => if (self.is_open_tag(value)) {
+            let tag = self.tag_written(value) or return false
+
+            return self.tag_goes(tag, inner)
         },
         else => {}
     }
@@ -6982,23 +7169,52 @@ const value_goes (var self: checker) = (value: node_id, wanted: type_id): bool {
     }
 }
 
-/** Whether a node is a name that stands for nothing, which may be a tag of the variant wanted. */
-const is_bare_tag (self: checker) = (id: node_id): bool {
-    match (self.unit.tree.nodes[id]) {
-        name(literal) =>
-            self.unit.references[id] == none and self.resolve(self.unit.node_types[id]) == types.unknown_type,
+/** Whether a node is a name that stands for nothing, or a call of one, whose type is not known. */
+const is_open_tag (self: checker) = (id: node_id): bool {
+    let name_node = match (self.unit.tree.nodes[id]) {
+        call(parts) => parts.callee,
+        else => id
+    }
+
+    let is_name = match (self.unit.tree.nodes[name_node]) {
+        name(literal) => true,
         else => false
+    }
+
+    if (not is_name or self.unit.references[name_node] != none) return false
+
+    let found = self.resolve(self.unit.node_types[id])
+
+    found == types.unknown_type or self.is_undecided(found)
+}
+
+/** Whether a bare tag, with what it holds, goes where a value of type `wanted` is wanted. */
+const tag_goes (var self: checker) = (tag: written_tag, wanted: type_id): bool {
+    let owner = self.tag_owner(tag.name, wanted) or return false
+    let found = self.store.find_tag(owner, tag.name) or return false
+
+    match (tag.value) {
+        some(value) => found.payload != types.void_type and self.value_goes(value, found.payload),
+        none => found.payload == types.void_type
     }
 }
 
-/** Whether a type, or what an option of it holds, is a variant with the tag written. */
-const has_tag (var self: checker) = (wanted: type_id, literal: token_id): bool {
-    let inner = match (self.store.kind_of(wanted)) {
-        option(held) => self.resolve(held),
-        else => wanted
-    }
+/**
+ * The variant with a tag of this name that a value of type `wanted` is, or that an option
+ * or a result of that type holds. The value of a result comes before its error.
+ */
+const tag_owner (self: checker) = (name: name_id, wanted: type_id): ?type_id {
+    let top = self.resolve(wanted)
 
-    self.store.find_tag(inner, self.store.tables.names.intern(self.text_of(literal))) != none
+    match (self.store.kind_of(top)) {
+        variant_of(place) => if (self.store.find_tag(top, name) != none) some(top) else none,
+        option(inner) => self.tag_owner(name, inner),
+        result(parts) => match (self.tag_owner(name, parts.value)) {
+            some(owner) => some(owner),
+            none => self.tag_owner(name, parts.error)
+        },
+        else => none
+    }
 }
 
 /** Whether a literal with no type in front of it goes where a value of type `wanted` is wanted. */
@@ -7075,7 +7291,7 @@ const refuse_open_literals (var self: checker) = (var checking: attempt, top: ty
     self.say_unfit(var checking, undecided, literals, fits)
 
     for (literal in literals) {
-        for (given in self.fields_given(literal.node)) self.give_up_open(self.unit.node_types[given.value])
+        for (value in self.values_given(literal.node)) self.give_up_open(self.unit.node_types[value])
     }
 
     self.give_up(top)
@@ -7101,6 +7317,16 @@ const say_unfit (var self: checker) = (
             choices.push(self.store.print(one))
         }
 
+        if (some(tag) = self.tag_written(literals[0].node)) {
+            let text = self.store.tables.names.text(tag.name)
+
+            return self.fail_with_help(
+                literals[0].node,
+                "{text} could be a tag of {listed_with(choices, "or")}",
+                "write the one it is in front, as in {choices[0]}.{text}, or give what it is assigned to a type"
+            )
+        }
+
         return self.fail_with_help(
             literals[0].node,
             "this record could be {listed_with(choices, "or")}",
@@ -7122,6 +7348,8 @@ const say_unfit (var self: checker) = (
 
         nearest = still_fits
     }
+
+    if (some(tag) = self.tag_written(blamed.node)) return self.say_unfit_tag(var checking, blamed, tag, nearest)
 
     let given = self.fields_given(blamed.node)
     var names: []string = {}
@@ -7157,6 +7385,98 @@ const say_unfit (var self: checker) = (
         "no record this file names fits the {word} {listed(names)}",
         shown or "write its type in front, as in point \{…\}, or take a record with these fields out of its file by name"
     )
+}
+
+/**
+ * Reports a record literal or a tag that must be of one type with a number, `number`. A name
+ * that is no tag of a variant in scope is a name that nothing has.
+ */
+const refuse_beside_number (var self: checker) = (var checking: attempt, id: node_id, number: type_id) {
+    let tag = match (self.tag_written(id)) {
+        some(found) => found,
+        none => return self.fail(id, "a record literal and {self.describe(number)} cannot be of one type")
+    }
+
+    for (candidate in self.types_in_scope(var checking, {})) {
+        if (self.store.find_tag(candidate, tag.name) == none) continue
+
+        let text = self.store.tables.names.text(tag.name)
+
+        return self.fail(id, "{text} is a tag of {self.store.print(candidate)}, which {self.describe(number)} is not")
+    }
+
+    self.refuse_name(id)
+}
+
+/** Reports a name, or the name a call is of, that nothing in scope has. */
+const refuse_name (var self: checker) = (id: node_id) {
+    let name_node = match (self.unit.tree.nodes[id]) {
+        call(parts) => parts.callee,
+        else => id
+    }
+
+    self.fail(name_node, "nothing here is named {self.source_of(name_node)}")
+}
+
+/**
+ * Says why no variant is the type of a tag. `nearest` has the types of what is to be of
+ * the same type and comes before it, if there are any.
+ */
+const say_unfit_tag (var self: checker) = (
+    var checking: attempt,
+    literal: open_literal,
+    tag: written_tag,
+    nearest: [&]type_id
+) {
+    let text = self.store.tables.names.text(tag.name)
+
+    let name_node = match (self.unit.tree.nodes[literal.node]) {
+        call(parts) => parts.callee,
+        else => literal.node
+    }
+
+    if (nearest.len() > 0) {
+        if (self.store.find_tag(nearest[0], tag.name) == none) {
+            return self.fail(name_node, "{self.store.print(nearest[0])} has no tag named {text}")
+        }
+    }
+
+    var holders: []type_id = {}
+    var held: []string = {}
+
+    for (candidate in self.types_in_scope(var checking, literal.types_around)) {
+        let found = self.store.find_tag(candidate, tag.name) or continue
+
+        if (holds_type(holders, candidate)) continue
+
+        holders.push(candidate)
+
+        let what = if (found.payload == types.void_type) "nothing" else self.describe(found.payload)
+
+        held.push("that of {self.store.print(candidate)} holds {what}")
+    }
+
+    if (holders.len() == 0) return self.refuse_name(literal.node)
+
+    match (tag.value) {
+        some(value) => {
+            let found = self.resolve(self.unit.node_types[value])
+
+            // What is wrong with the value has been reported.
+            if (found == types.unknown_type) return
+
+            self.fail_with_help(
+                value,
+                "no tag here named {text} takes {self.shown_value(value)}",
+                listed(held)
+            )
+        },
+        none => self.fail_with_help(
+            literal.node,
+            "every tag here named {text} holds a value",
+            "give it its value, as in {text}(value)"
+        )
+    }
 }
 
 /**
@@ -7501,7 +7821,7 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
 
         // It must be of one type with a number that was written, as another item of an array is.
         if (one.used == use_of_open.filled) {
-            self.fail(one.target, "a record literal and {self.describe(top)} cannot be of one type")
+            self.refuse_beside_number(var checking, one.target, top)
 
             continue
         }
@@ -7529,6 +7849,12 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
         }
 
         if (some(name) = parameter) {
+            let tags = self.tags_matched_with(checking, top)
+            let is_used = self.names_used_on(checking, top).len() > 0 or holds_sure_tag(tags)
+
+            // A bare name alone in a match says nothing, and `settle` reports the parameter.
+            if (not is_used) continue
+
             self.refuse_open_parameter(var checking, name)
             self.give_up(top)
         } else if (not is_reported_later) {
@@ -7558,36 +7884,90 @@ const give_up_open (var self: checker) = (found: type_id) {
 
 /**
  * The type to write for a name when `type_of_it` is that of the part of it a key stands
- * for: the name's own, or what it holds as an array.
+ * for: the name's own, or what it holds as an array or an option.
  */
 const written_type (self: checker) = (name: open_name, type_of_it: string): string {
-    if (name.key.depth == 0) return type_of_it
+    var key = name.key
+    var written = ""
 
-    let is_own = self.is_var_parameter(name.node) or self.is_move_parameter(name.node)
-    var written = if (is_own) "[]" else "[&]"
+    for (depth in 0..name.key.depth) {
+        key.depth = depth
 
-    for (1..name.key.depth) {
-        written = written + "[]"
+        let around = self.found_type(key) or continue
+
+        written = written + match (self.store.kind_of(around)) {
+            view(element) => "[&]",
+            option(inner) => "?",
+            else => "[]"
+        }
     }
 
     written + type_of_it
 }
 
-/** The name an open type is of, for an error: itself, or what it holds as an array. */
-const part_of_name (self: checker) = (name: open_name, text: string): string {
-    if (name.key.depth == 0) text else "the items of {text}"
+/** What an error calls the part of a name a key stands for, and whether it is several things. */
+const named_part = record {
+    text: string,
+    is_plural: bool
+}
+
+/** The part of a name an open type is of, for an error: itself, or what it holds. */
+const part_of_name (self: checker) = (name: open_name, text: string): named_part {
+    var key = name.key
+    var part: named_part = { text, is_plural = false }
+
+    for (depth in 0..name.key.depth) {
+        key.depth = depth
+
+        let around = self.found_type(key) or continue
+
+        if (self.is_option(around)) {
+            part.text = if (part.is_plural) "what {part.text} hold" else "what {part.text} holds"
+            part.is_plural = false
+        } else {
+            part.text = "the items of {part.text}"
+            part.is_plural = true
+        }
+    }
+
+    part
 }
 
 /** Reports a parameter whose type neither its use nor the types in scope say, with the types that fit. */
 const refuse_open_parameter (var self: checker) = (var checking: attempt, name: open_name) {
     let used = self.names_used_on(checking, name.held_as)
-    let fitting = self.types_that_fit(var checking, name, used)
+    let tags = self.tags_matched_with(checking, name.held_as)
+    let fitting = self.types_that_fit(var checking, name, used, tags)
     let place = self.unit.tree.spans[name.node]
     let written = self.unit.tree.source[place.start..place.end]
 
     let text = match (self.unit.tree.nodes[name.node]) {
-        parameter(parts) => self.part_of_name(name, self.text_of(parts.name).to_string()),
+        parameter(parts) => self.part_of_name(name, self.text_of(parts.name).to_string()).text,
         else => written.to_string()
+    }
+
+    if (self.has_tag_named(tags, "ok") or self.has_tag_named(tags, "err")) {
+        return self.fail_with_help(
+            name.node,
+            "{text} is a result, but how it is used does not say of what types",
+            "write its type after the name, as in {written}: {self.written_type(name, "int!string")}"
+        )
+    }
+
+    if (fitting.fits.len() == 0 and tags.len() > 0) {
+        var names: []string = {}
+
+        for (tag in tags) {
+            if (tag.is_sure) names.push(self.store.tables.names.text(tag.name))
+        }
+
+        let word = if (names.len() == 1) "tag" else "tags"
+
+        return self.fail_with_help(
+            name.node,
+            "no variant this file names has the {word} {listed(names)}, which {text} is matched with",
+            "write its type after the name, or take that type out of its file by name"
+        )
     }
 
     if (fitting.fits.len() == 0) {
@@ -8288,6 +8668,10 @@ const check_name (var self: checker) = (
 
     if (some(found) = self.check_bare_tag(id, text, wanted)) return found
 
+    if (self.called != some(id)) {
+        if (some(found) = self.check_open_tag(id, text, none, wanted)) return found
+    }
+
     self.fail(id, "nothing here is named {text}")
 
     types.unknown_type
@@ -8381,14 +8765,18 @@ const check_bare_tag (var self: checker) = (
     text: strand,
     wanted: expectation
 ): ?type_id {
-    let target = match (self.wanted_type(wanted)) {
-        some(found) => found,
-        none => return none
-    }
+    let name = self.store.tables.names.intern(text)
+    let target = self.tag_owner(name, self.wanted_type(wanted) or return none) or return none
+    let found = self.store.find_tag(target, name) or return none
 
-    let found = match (self.store.find_tag(target, self.store.tables.names.intern(text))) {
-        some(tag) => tag,
-        none => return none
+    if (self.is_tag_of_both(name, wanted)) {
+        self.fail_with_help(
+            id,
+            "{text} is a tag of both the value and the error of {self.describe(self.wanted_type(wanted) or target)}",
+            "write ok(…) or err(…) to say which"
+        )
+
+        return some(types.unknown_type)
     }
 
     if (found.payload != types.void_type) {
@@ -8400,6 +8788,85 @@ const check_bare_tag (var self: checker) = (
     }
 
     some(target)
+}
+
+/** Whether a result is wanted whose value and whose error are two variants that both have this tag. */
+const is_tag_of_both (self: checker) = (name: name_id, wanted: expectation): bool {
+    let expected = self.wanted_type(wanted) or return false
+
+    match (self.store.kind_of(expected)) {
+        result(parts) => {
+            let of_value = self.tag_owner(name, parts.value) or return false
+            let of_error = self.tag_owner(name, parts.error) or return false
+
+            of_value != of_error
+        },
+        else => false
+    }
+}
+
+/**
+ * Checks a name that nothing in scope has, or a call of one with `value`, where nothing
+ * says what is wanted: it may be a tag, whose variant is found from how it is used, or is
+ * the one in scope that fits. Gives `none` when it can be no such tag.
+ */
+const check_open_tag (var self: checker) = (
+    id: node_id,
+    text: strand,
+    value: ?node_id,
+    wanted: expectation
+): ?type_id {
+    if (self.attempt_depth == 0) return none
+
+    match (wanted) {
+        exactly(expected) => if (not self.is_undecided(expected)) return none,
+        expectation.discarded => return none,
+        expectation.anything => {}
+    }
+
+    let held_as = self.type_to_find(id, none, false)
+
+    if (self.is_decided(held_as)) return self.check_found_tag(id, text, value, held_as)
+
+    if (some(given) = value) self.check(given, expectation.anything)
+
+    self.open_literals.push({ node = id, held_as, types_around = self.types_in_functions() })
+    self.note_open_use(held_as, id, use_of_open.filled)
+
+    some(held_as)
+}
+
+/**
+ * Checks a tag whose type an earlier pass found. Gives `none` when the type has no tags, so
+ * that the name is no tag either.
+ */
+const check_found_tag (var self: checker) = (
+    id: node_id,
+    text: strand,
+    value: ?node_id,
+    held_as: type_id
+): ?type_id {
+    let wanted = expectation.exactly(held_as)
+
+    let made = match (self.unit.tree.nodes[id]) {
+        call(parts) => self.check_tag_call(id, text, self.unit.tree.children(parts.arguments), wanted),
+        else => self.check_bare_tag(id, text, wanted)
+    }
+
+    if (made != none) return made
+
+    let is_variant = match (self.store.kind_of(held_as)) {
+        variant_of(place) => true,
+        else => false
+    }
+
+    if (not is_variant) return none
+
+    if (some(given) = value) self.check(given, expectation.anything)
+
+    self.fail(id, "{self.store.print(held_as)} has no tag named {text}")
+
+    some(types.unknown_type)
 }
 
 /** Whether a type is one that numbers have, or may still turn out to be. */
@@ -8798,6 +9265,12 @@ const check_call (var self: checker) = (
                 }
 
                 if (some(made) = self.check_tag_call(id, text, given, wanted)) return made
+
+                if (given.len() == 1 and trailing == none) {
+                    let value = self.argument_value(given[0])
+
+                    if (some(made) = self.check_open_tag(id, text, some(value), wanted)) return made
+                }
             }
         },
         else => {}
@@ -9204,14 +9677,18 @@ const check_tag_call (var self: checker) = (
     given: [&]node_id,
     wanted: expectation
 ): ?type_id {
-    let target = match (self.wanted_type(wanted)) {
-        some(found) => found,
-        none => return none
-    }
+    let name = self.store.tables.names.intern(text)
+    let target = self.tag_owner(name, self.wanted_type(wanted) or return none) or return none
+    let found = self.store.find_tag(target, name) or return none
 
-    let found = match (self.store.find_tag(target, self.store.tables.names.intern(text))) {
-        some(tag) => tag,
-        none => return none
+    if (self.is_tag_of_both(name, wanted)) {
+        self.fail_with_help(
+            id,
+            "{text} is a tag of both the value and the error of {self.describe(self.wanted_type(wanted) or target)}",
+            "write ok(…) or err(…) to say which"
+        )
+
+        return some(types.unknown_type)
     }
 
     if (found.payload == types.void_type) {
@@ -11189,6 +11666,14 @@ const argument_at_compile_time (var self: checker) = (
             },
             type_kind.unknown => none,
             else => {
+                // No tag is a type, so a name that nothing in scope has is a mistake here.
+                if (self.is_open_tag(value)) {
+                    self.give_up(self.resolve(self.unit.node_types[value]))
+                    self.refuse_name(value)
+
+                    return none
+                }
+
                 // With no type written, the parameter is what is wrong, and was reported.
                 if (parts.declared_type != none) {
                     self.fail(value, "the argument for {name} must be a type")
@@ -11966,7 +12451,9 @@ const check_condition (var self: checker) = (id: node_id) {
     if (some(pattern) = parts.pattern) {
         let value_type = self.check(parts.value, expectation.anything)
 
-        self.check_pattern(pattern, value_type, false, false)
+        if (self.is_undecided(value_type)) self.check_open_pattern(pattern, value_type, false)
+        else self.check_pattern(pattern, value_type, false, false)
+
         self.unit.node_types[id] = types.bool_type
 
         if (binds_in_place(self.unit.tree, pattern)) self.require_matched_holder(parts.value)
@@ -14293,19 +14780,25 @@ const check_match (var self: checker) = (
     // The subject is reported once, however many arms bind a `var` in it.
     var holder_required = false
 
-    for (arm_id in self.unit.tree.children(arms)) {
+    let written_arms = self.unit.tree.children(arms)
+
+    for (arm_id in written_arms) {
         let parts = match (self.unit.tree.nodes[arm_id]) {
             arm(written) => written,
             else => continue
         }
 
+        let is_last = arm_id == written_arms[written_arms.len() - 1]
         let depth = self.visible.len()
         let covered_at = self.covered.len()
         let spans_at = self.spans.len()
         var always_matches = true
 
         if (some(pattern) = parts.pattern) {
-            always_matches = self.check_pattern(pattern, subject_type, false, true)
+            always_matches =
+                if (self.is_undecided(subject_type)) {
+                    self.check_open_pattern(pattern, subject_type, not is_last and parts.guard == none)
+                } else self.check_pattern(pattern, subject_type, false, true)
 
             if (binds_in_place(self.unit.tree, pattern) and not holder_required) {
                 holder_required = true
@@ -14353,6 +14846,69 @@ const check_match (var self: checker) = (
     found
 }
 
+/**
+ * Checks a pattern against a value whose type is not known yet, noting the tags it names. A
+ * bare name is a tag when `is_sure`, as before the last arm of a match, where one that named
+ * the value would leave the arms after it nothing. Gives whether it matches every value.
+ */
+const check_open_pattern (var self: checker) = (id: node_id, subject: type_id, is_sure: bool): bool {
+    match (self.unit.tree.nodes[id]) {
+        bind_pattern(parts) => {
+            let text = self.text_of(parts.name)
+            let is_tag = is_sure or text == "none"
+
+            self.note_matched_tag(id, subject, text, false, is_tag)
+
+            if (is_tag) {
+                self.unit.node_types[id] = self.resolve(subject)
+
+                return false
+            }
+        },
+        as_pattern(parts) => match (self.unit.tree.nodes[parts.left]) {
+            bind_pattern(left) => self.note_matched_tag(parts.left, subject, self.text_of(left.name), false, false),
+            else => {}
+        },
+        alternatives_pattern(choices) => {
+            var names_tag = false
+
+            for (choice in self.unit.tree.children(choices)) {
+                match (self.unit.tree.nodes[choice]) {
+                    bind_pattern(parts) => {
+                        names_tag = true
+                    },
+                    else => {}
+                }
+            }
+
+            // Every alternative binds the same names, so with a bare tag none binds any.
+            if (names_tag) {
+                for (choice in self.unit.tree.children(choices)) self.check_open_pattern(choice, subject, true)
+
+                self.unit.node_types[id] = self.resolve(subject)
+
+                return false
+            }
+        },
+        else => {}
+    }
+
+    self.check_pattern(id, subject, false, true)
+}
+
+/** Notes that a value of a type that is not known yet was matched with a tag. */
+const note_matched_tag (var self: checker) = (
+    id: node_id,
+    held_as: type_id,
+    text: strand,
+    holds_value: bool,
+    is_sure: bool
+) {
+    let name = self.store.tables.names.intern(text)
+
+    self.note_open_use(self.resolve(held_as), id, use_of_open.matched({ name, holds_value, is_sure }))
+}
+
 /** Reports the values of a type that the arms of a match have not handled. */
 const check_exhaustive (var self: checker) = (
     subject: node_id,
@@ -14376,6 +14932,9 @@ const check_exhaustive (var self: checker) = (
         },
         type_kind.unknown => return,
         else => {
+            // Its type is found, or reported, once the whole function has been checked.
+            if (self.is_undecided(subject_type)) return
+
             self.fail_with_help(
                 subject,
                 "this match does not handle every {self.store.print(subject_type)}",
@@ -14736,6 +15295,16 @@ const check_tag_pattern (var self: checker) = (
 
     let text = self.text_of(first + (count - 1) * 2)
 
+    if (self.is_undecided(target)) {
+        self.note_matched_tag(id, target, text, payload != none, true)
+
+        if (some(inner) = payload) {
+            self.check_pattern(inner, types.unknown_type, is_mutable, false)
+        }
+
+        return false
+    }
+
     let held = match (self.tag_payload(target, text)) {
         some(found) => found,
         none => {
@@ -14774,8 +15343,12 @@ const check_record_pattern (var self: checker) = (
     target: type_id,
     is_mutable: bool
 ): bool {
+    var is_record = false
+
     match (self.store.kind_of(target)) {
-        record_of(place) => {},
+        record_of(place) => {
+            is_record = true
+        },
         fixed_array(parts) => {
             let length = some(parts.length)
 
@@ -14785,11 +15358,9 @@ const check_record_pattern (var self: checker) = (
             return self.check_array_pattern(id, qualifier, items, element, none, is_mutable)
         },
         else => {
-            if (target != types.unknown_type) {
-                self.not_handled(id)
+            if (target != types.unknown_type and not self.is_undecided(target)) {
+                self.fail(id, "this pattern takes a record or an array apart, but the value is {self.describe(target)}")
             }
-
-            return true
         }
     }
 
@@ -14828,6 +15399,13 @@ const check_record_pattern (var self: checker) = (
         let literal = match (field_token) {
             some(found) => found,
             none => {
+                // It may be an array's, whose items have no names.
+                if (not is_record) {
+                    self.check_pattern(one, types.unknown_type, makes_var, false)
+
+                    continue
+                }
+
                 self.fail_with_help(
                     one,
                     "a record pattern names the fields it takes",
@@ -14839,10 +15417,14 @@ const check_record_pattern (var self: checker) = (
         }
 
         let text = self.text_of(literal)
+        let name = self.store.tables.names.intern(text)
 
-        let field_type = match (self.store.find_field(target, self.store.tables.names.intern(text))) {
+        // The names are declared whatever the value is, so that their uses are not errors too.
+        if (self.is_undecided(target)) self.note_open_use(target, id, use_of_open.member(name))
+
+        let field_type = match (self.store.find_field(target, name)) {
             some(found) => found.field_type,
-            none => {
+            none => if (not is_record) types.unknown_type else {
                 self.fail_with_help(
                     one,
                     "{self.describe(target)} has no field named {text}",
@@ -18580,6 +19162,220 @@ test "a record literal inside one given to a const parameter is found in scope" 
     )?
 }
 
+test "a bare tag with nothing that says its type is of the one variant in scope that fits" {
+    let added =
+        |"
+        | const paint = variant \{ red, mixed: record \{ r: u8, g: u8 \} \}
+        |
+        | const size = variant \{ small, wide: f64, named: string \}
+        |
+        | const label = variant \{ named: int \}
+        |
+        | const car = record \{ color: paint, size: ?size \}
+        |
+        | const a = () \{ red \}
+        |
+        | const b = () \{ wide(2) \}
+        |
+        | const c = () \{ \{ wide(1), small \} \}
+        |
+        | const d = () \{ mixed(\{ r = 1, g = 2 \}) \}
+        |
+        | const e = () \{ named("a") \}
+        |
+        | const f = () \{ named(1) \}
+        |
+        | const g = () \{ \{ color = red, size = wide(3) \} \}
+        |
+        | const h = (is_on: bool) \{ if (is_on) small else named("b") \}
+        |
+        | const i = (s: size) \{
+        |     var kept = small
+        |
+        |     kept = s
+        |     kept
+        | \}
+        |"
+
+    std.check.equal(messages(added), "")?
+    std.check.equal(
+        signatures(added),
+        "a: () -> paint\nb: () -> size\nc: () -> []size\nd: () -> paint\ne: () -> size\nf: () -> label\n" +
+            "g: () -> car\nh: (bool) -> size\ni: (size) -> size"
+    )?
+}
+
+test "a name in scope comes before a tag" {
+    std.check.equal(
+        signatures(shape_source + "const f = (empty: int) \{ empty \}"),
+        "f: (int) -> int"
+    )?
+}
+
+test "a parameter that is matched is of the one variant that has every tag named" {
+    let added =
+        |"
+        | const other = variant \{ circle: f64, line \}
+        |
+        | const light = variant \{ off, on, rest \}
+        |
+        | const a = (s) \{
+        |     match (s) \{
+        |         circle(r) => r,
+        |         rect => 1.0,
+        |         empty => 0.0
+        |     \}
+        | \}
+        |
+        | const b = (s) \{
+        |     match (s) \{
+        |         off => 1,
+        |         whatever => 2
+        |     \}
+        | \}
+        |
+        | const c = (s) \{
+        |     if (line = s) return true
+        |
+        |     s == line
+        | \}
+        |
+        | const d = (s) \{ s == off or s == on \}
+        |
+        | const e = (all) \{
+        |     for (one in all) \{
+        |         match (one) \{
+        |             off or on => $println(1),
+        |             rest => \{\}
+        |         \}
+        |     \}
+        | \}
+        |
+        | const f = (s) \{
+        |     match (s) \{
+        |         some(found) => found + 1,
+        |         none => 0
+        |     \}
+        | \}
+        |
+        | const g = (s) \{
+        |     if (some(found) = s) \{
+        |         if (circle(r) = found) return r
+        |         if (line = found) return 1.0
+        |     \}
+        |
+        |     0.0
+        | \}
+        |"
+
+    std.check.equal(messages(shape_source + added), "")?
+    std.check.equal(
+        signatures(shape_source + added),
+        "a: (shape) -> f64\nb: (light) -> int\nc: (other) -> bool\nd: (light) -> bool\n" +
+            "e: ([&]light) -> void\nf: (?int) -> int\ng: (?other) -> f64"
+    )?
+}
+
+test "a parameter taken apart by a pattern is of the one record with those fields" {
+    let added =
+        |"
+        | const f = (p) \{
+        |     let \{ x, y \} = p
+        |
+        |     x + y
+        | \}
+        |
+        | const g = (c) \{
+        |     match (c) \{
+        |         \{ center as \{ x \}, radius \} => x * radius
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(messages(record_source + added), "")?
+    std.check.equal(
+        signatures(record_source + added),
+        "takes: (point) -> f64\nf: (point) -> f64\ng: (circle) -> f64"
+    )?
+    std.check.equal(
+        messages("const f = (n: int) \{\n    let \{ x \} = n\n\n    x\n\}"),
+        "this pattern takes a record or an array apart, but the value is an int\n"
+    )?
+}
+
+test "a tag wanted where an option or a result goes is of what that holds" {
+    let added =
+        |"
+        | const failure = variant \{ empty, missing: string \}
+        |
+        | const a = (): ?shape \{ empty \}
+        |
+        | const b = (): ?shape \{ circle(2) \}
+        |
+        | const c = (): int!failure \{ empty \}
+        |
+        | const d = (): int!failure \{ return missing("a") \}
+        |"
+
+    std.check.equal(messages(shape_source + added), "")?
+    std.check.equal(
+        messages(
+            shape_source +
+                "const failure = variant \{ empty \}\n\nconst f = (): shape!failure \{ empty \}"
+        ),
+        "empty is a tag of both the value and the error of shape!failure\n"
+    )?
+}
+
+test "the mistakes of tags and matches whose types are to be found" {
+    let two = "const a = variant \{ red, dark: int \}\n\nconst b = variant \{ red, dark: bool \}\n\n"
+
+    std.check.equal(
+        messages_with_help(two + "const f = () \{ red \}"),
+        "red could be a tag of a or b\n" +
+            "help: write the one it is in front, as in a.red, or give what it is assigned to a type\n"
+    )?
+    std.check.equal(
+        messages_with_help(two + "const f = () \{ dark(\"x\") \}"),
+        "no tag here named dark takes \"x\"\nhelp: that of a holds an int and that of b holds a bool\n"
+    )?
+    std.check.equal(
+        messages_with_help(two + "const f = () \{ dark \}"),
+        "every tag here named dark holds a value\nhelp: give it its value, as in dark(value)\n"
+    )?
+    std.check.equal(
+        messages_with_help(two + "const f = (s) \{\n    match (s) \{\n        red => 1,\n        else => 2\n    \}\n\}"),
+        "the type of s could be a or b\nhelp: write the one it is after the name, as in s: a\n"
+    )?
+    std.check.equal(
+        messages(two + "const f = (s) \{\n    match (s) \{\n        blue => 1,\n        else => 2\n    \}\n\}"),
+        "no variant this file names has the tag blue, which s is matched with\n"
+    )?
+    std.check.equal(
+        messages_with_help("const f = (s) \{\n    match (s) \{\n        ok(n) => 1,\n        err(e) => 2\n    \}\n\}"),
+        "s is a result, but how it is used does not say of what types\n" +
+            "help: write its type after the name, as in s: int!string\n"
+    )?
+    std.check.equal(
+        messages(shape_source + "const f = () \{ \{ circle(1.0), square \} \}"),
+        "shape has no tag named square\n"
+    )?
+    std.check.equal(
+        messages(shape_source + "const f = () \{ circle(\"wide\") \}"),
+        "expected an f64, found a string\n"
+    )?
+    std.check.equal(
+        messages(shape_source + "const g = (s: shape) \{\}\n\nconst f = () \{\n    let s = square\n\n    g(s)\n\}"),
+        "shape has no tag named square\n"
+    )?
+    std.check.equal(messages("const f = () \{\n    let a = missing\n\n    a.x + 1\n\}"), "nothing here is named missing\n")?
+    std.check.equal(messages("const f = () \{ missing + 1 \}"), "nothing here is named missing\n")?
+    std.check.equal(
+        messages(shape_source + "const f = () \{ empty + 1 \}"),
+        "empty is a tag of shape, which a number is not\n"
+    )?
+}
+
 test "a name with a $ that the prelude does not have is an error that says so" {
     std.check.equal(
         messages("const f = () \{\n    let a = $nothing(3)\n    let b = $all(a)\n\}"),
@@ -18629,9 +19425,9 @@ test "the mistakes of a comprehension" {
             "a comprehension reads its items, so its pattern is not var\n" +
             "a number cannot be looped over\n" +
             "expected a bool, found an int\n" +
-            "nothing here is named missing\n" +
             "a comprehension is a fixed array only when the number of its items is known when the program is built\n" +
-            "continue cannot leave a comprehension, whose if keeps or skips its items\n"
+            "continue cannot leave a comprehension, whose if keeps or skips its items\n" +
+            "nothing here is named missing\n"
     )?
 }
 
@@ -19646,7 +20442,7 @@ test "the mistakes of tags" {
     )?
     std.check.equal(
         messages(shape_source + "const a = circle(1.0)"),
-        "nothing here is named circle\n"
+        ""
     )?
     std.check.equal(
         messages(shape_source + "const a: shape = circle(\"wide\")"),
@@ -22385,7 +23181,7 @@ test "a const argument worked out from a mistake makes no instance" {
         }
     }
 
-    std.check.equal(messages_of(found), "nothing here is named missing\nnothing here is named absent\n")?
+    std.check.equal(messages_of(found), "nothing here is named absent\nnothing here is named missing\n")?
     std.check.equal(made, 0)?
 }
 
@@ -24391,6 +25187,17 @@ private scope_main =
     |
     | const start = \{ x = 1, y = 2 \}
     |
+    | const light = variant \{ off, on: f64 \}
+    |
+    | const lit = () \{ \{ on(2), off \} \}
+    |
+    | const is_lit = (l) \{
+    |     match (l) \{
+    |         on(power) => true,
+    |         else => false
+    |     \}
+    | \}
+    |
     | const rings = () \{
     |     \{ \{ inside = 1, outside = 2 \}, \{ inside = start.x, outside = 3 \} \}
     | \}
@@ -24425,7 +25232,7 @@ private scope_files = (main: string, shapes: string): []load.source_file {
 test "an edit of what is in scope checks again what was found there, as a whole check does" {
     std.check.equal(program(scope_files(scope_main, scope_shapes))[0].unit.errors.len(), 0)?
 
-    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0 }
+    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0 }
 
     let olds: []string = {
         "const point = record",
@@ -24440,7 +25247,9 @@ test "an edit of what is in scope checks again what was found there, as a whole 
         "    p.x\n",
         "p.length()",
         "const shapes = $import(\"shapes.ruka\")",
-        "const start = \{ x = 1, y = 2 \}"
+        "const start = \{ x = 1, y = 2 \}",
+        "on: f64 \}",
+        "const light = variant"
     }
 
     let news: []string = {
@@ -24458,7 +25267,10 @@ test "an edit of what is in scope checks again what was found there, as a whole 
         "p.x",
         // Another record a literal fits, and a literal that fits none.
         "const shapes = $import(\"shapes.ruka\")\nconst spot = record \{ y: int, x: int \}",
-        "const start = \{ x = 1, w = 2 \}"
+        "const start = \{ x = 1, w = 2 \}",
+        // A variant that has lost a tag, and another with the same tags.
+        "dim: f64 \}",
+        "const lamp = variant \{ off, on: int \}\n\nconst light = variant"
     }
 
     for (place in 0..olds.len()) {

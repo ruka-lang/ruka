@@ -481,11 +481,34 @@ const print_errors = (path: string, source: string, errors: [&]error.t): int {
 
     let lines = position.of(source)
 
-    for (found in errors) {
+    for (found in in_order(errors)) {
         std.console.error.println(found.show(path, lines))
     }
 
     errors.len()
+}
+
+/**
+ * Errors in the order of what they point at. One found only once a whole function was
+ * checked comes after those found on the way.
+ */
+private in_order = (errors: [&]error.t): []error.t {
+    var found: []error.t = {}
+
+    for (one in errors) {
+        found.push(one)
+
+        var place = found.len() - 1
+
+        while (place > 0 and found[place - 1].start > one.start) {
+            found[place] = found[place - 1]
+            place = place - 1
+        }
+
+        found[place] = one
+    }
+
+    found
 }
 
 /** Prints the errors found in a file, and ends the program if there were any. */
@@ -493,6 +516,22 @@ const report = (path: string, source: string, errors: []error.t) {
     if (print_errors(path, source, errors) > 0) {
         std.process.exit(1)
     }
+}
+
+/** An error that starts at a place, for the test of their order. */
+private error_at = (start: u32, message: string): error.t {
+    { message, start, length = 1, help = none }
+}
+
+test "errors are printed in the order of what they point at" {
+    let errors = { error_at(5, "a"), error_at(9, "b"), error_at(2, "c"), error_at(5, "d") }
+    var shown = ""
+
+    for (one in in_order(errors)) {
+        shown = shown + one.message
+    }
+
+    std.check.equal(shown, "cadb")?
 }
 
 /** The order that is read from the words after `ruka build`, as text, or what is wrong with them. */

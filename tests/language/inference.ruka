@@ -231,3 +231,83 @@ test "a constant that is a record literal is one too" {
     std.check.equal(origin.x, 0.0)?
     std.check.equal(farthest[1].to.y, 6.0)?
 }
+
+const signal = variant { stop, wait: int, go: record { speed: f64, name: string } }
+
+const trip = record { first: signal, last: ?signal }
+
+/** Each tag is of the variant in scope that has it, and the parameter of the one matched. */
+const pace = (s) {
+    match (s) {
+        stop => 0.0,
+        wait(count) if count > 3 => 0.5,
+        wait => 1.0,
+        go({ speed }) => speed
+    }
+}
+
+const is_still = (s) { s == stop or s == wait(0) }
+
+const total_pace = (all) {
+    var total = 0.0
+
+    for (one in all) {
+        match (one) {
+            stop or wait => continue,
+            go({ speed, name }) => {
+                total = total + speed
+            }
+        }
+    }
+
+    total
+}
+
+test "a bare tag is of the one variant in scope that fits, and so is a parameter that is matched" {
+    let first = wait(5)
+    let planned = { first = stop, last = go({ speed = 2, name = "a" }) }
+
+    std.check.equal(pace(first), 0.5)?
+    std.check.equal(pace(stop), 0.0)?
+    std.check.equal(is_still(planned.first), true)?
+    std.check.equal(is_still(wait(1)), false)?
+    std.check.equal(total_pace({ stop, go({ speed = 2, name = "a" }), go({ speed = 3, name = "b" }) }), 5.0)?
+    std.check.equal(planned.last, some(signal.go({ speed = 2.0, name = "a" })))?
+}
+
+const speed_of = (held) {
+    match (held) {
+        some(found) => pace(found),
+        none => -1.0
+    }
+}
+
+const gap = (p) {
+    let { x, y } = p
+
+    y - x
+}
+
+test "a parameter matched with some or none is an option, and one taken apart the record with those fields" {
+    std.check.equal(speed_of(some(wait(1))), 1.0)?
+    std.check.equal(speed_of(none), -1.0)?
+    std.check.equal(gap({ x = 1, y = 4 }), 3.0)?
+}
+
+const halt = variant { broken, lost: string }
+
+const search = (count: int): signal!halt {
+    if (count == 0) return lost("way")
+    if (count == 1) return broken
+
+    wait(count)
+}
+
+test "a tag goes where an option or a result of its variant is wanted" {
+    let found: ?signal = stop
+
+    std.check.equal(found, some(signal.stop))?
+    std.check.equal(search(2), ok(signal.wait(2)))?
+    std.check.equal(search(1), err(halt.broken))?
+    std.check.equal(search(0), err(halt.lost("way")))?
+}
