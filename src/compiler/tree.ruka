@@ -822,6 +822,13 @@ const print_run (self: t) = (run: node_range, before: string, between: string): 
     printed
 }
 
+/** The nodes of a run in braces, with `between` between two of them. */
+const print_braced (self: t) = (run: node_range, between: string): string {
+    let printed = self.print_run(run, "", between)
+
+    if (printed.len() == 0) "\{\}" else "\{ {printed} \}"
+}
+
 /** A node that may be missing: nothing, or the node between `before` and `after`. */
 const print_optional (self: t) = (before: string, id: ?node_id, after: string): string {
     match (id) {
@@ -1155,7 +1162,7 @@ const print_node (self: t) = (id: node_id): string {
         },
         var_parameter_type(inner) => "var " + self.print_node(inner),
         move_parameter_type(inner) => "move " + self.print_node(inner),
-        record_type(fields) => "record \{{self.print_run(fields, "", ", ")}\}",
+        record_type(fields) => "record " + self.print_braced(fields, ", "),
         field_definition(parts) => {
             let visibility = if (parts.is_private) "private " else ""
             let declared_type = self.print_node(parts.declared_type)
@@ -1166,7 +1173,7 @@ const print_node (self: t) = (id: node_id): string {
         variant_type(parts) => {
             let backing = self.print_optional("(", parts.backing, ")")
 
-            "variant{backing} \{{self.print_run(parts.tags, "", ", ")}\}"
+            "variant{backing} " + self.print_braced(parts.tags, ", ")
         },
         tag_definition(parts) => {
             let declared_type = self.print_optional(": ", parts.declared_type, "")
@@ -1174,7 +1181,7 @@ const print_node (self: t) = (id: node_id): string {
 
             self.token_text(parts.name) + declared_type + value
         },
-        interface_type(members) => "interface \{{self.print_run(members, "", ", ")}\}",
+        interface_type(members) => "interface " + self.print_braced(members, ", "),
         interface_member(parts) => "{self.token_text(parts.name)}: {self.print_node(parts.signature)}",
         joined_type(parts) => "{self.print_node(parts.left)} and {self.print_node(parts.right)}",
         node.self_type => "self",
@@ -1193,7 +1200,7 @@ const print_node (self: t) = (id: node_id): string {
                 none => ""
             }
 
-            "{qualifier}\{{self.print_run(parts.items, "", " ")}\}"
+            qualifier + self.print_braced(parts.items, " ")
         },
         tag_pattern(parts) => {
             let payload = self.print_optional("(", parts.payload, ")")

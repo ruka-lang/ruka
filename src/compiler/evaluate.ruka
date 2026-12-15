@@ -511,8 +511,8 @@ const from_whole = (store: types.t, held_as: type_id, number: i64): value {
 }
 
 /**
- * A value as it is written in source: `9`, `'a'`, `"text"`, `\{1, 2\}`,
- * `\{x = 1, y = 2\}` or `some(3)`.
+ * A value as it is written in source: `9`, `'a'`, `"text"`, `\{ 1, 2 \}`,
+ * `\{ x = 1, y = 2 \}` or `some(3)`.
  */
 const print_value = (store: types.t, found: value): string {
     var layouts = layout.new(store)
@@ -929,7 +929,10 @@ const print_part = (
         fixed_array(parts) => print_items(store, var layouts, bytes, parts.element, place, parts.length),
         record_of(number) or range_of(number) => {
             let fields = store.fields_of(held_as)
-            var printed = "\{"
+
+            if (fields.len() == 0) return "\{\}"
+
+            var printed = "\{ "
 
             for (index in 0..fields.len()) {
                 let part = layouts.field_at(held_as, $cast(index))
@@ -943,7 +946,7 @@ const print_part = (
                 printed = printed + "{name} = {shown}"
             }
 
-            printed + "\}"
+            printed + " \}"
         },
         option(inner) => {
             let shape = layouts.tagged_layout(held_as)
@@ -978,7 +981,7 @@ const print_part = (
     }
 }
 
-/** The items of an array at `items` in the bytes of a value, as `\{1, 2\}`. */
+/** The items of an array at `items` in the bytes of a value, as `\{ 1, 2 \}`. */
 const print_items = (
     store: types.t,
     var layouts: layout.t,
@@ -987,8 +990,10 @@ const print_items = (
     items: u64,
     length: u64
 ): string {
+    if (length == 0) return "\{\}"
+
     let size = layouts.of(element).size
-    var printed = "\{"
+    var printed = "\{ "
 
     for (index in 0..length) {
         if (index > 0) {
@@ -998,7 +1003,7 @@ const print_items = (
         printed = printed + print_part(store, var layouts, bytes, element, items + index * size)
     }
 
-    printed + "\}"
+    printed + " \}"
 }
 
 /** What a value of a variant, an option or a result holds under the tag at `tag`. */
@@ -3284,7 +3289,7 @@ test "strings, records, fixed arrays and options are worked out with what they r
         | \}
         |
         | const make = (n: int): point \{
-        |     \{x = n * 2, label = "abcdef"[1..n].to_string()\}
+        |     \{ x = n * 2, label = "abcdef"[1..n].to_string() \}
         | \}
         |
         | const squares = (): [3]int \{
@@ -3310,9 +3315,9 @@ test "strings, records, fixed arrays and options are worked out with what they r
 
     std.check.equal(
         worked_out(source),
-        "made = \{x = 6, label = \"bc\"\}\n" +
+        "made = \{ x = 6, label = \"bc\" \}\n" +
             "word = \"world\"\n" +
-            "table = \{0, 1, 4\}\n" +
+            "table = \{ 0, 1, 4 \}\n" +
             "picked = some(\"ye\")\n" +
             "missing = none\n"
     )?

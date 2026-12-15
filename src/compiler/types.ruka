@@ -1078,7 +1078,7 @@ const print (self: t) = (id: type_id): string {
 
 /**
  * A type as it is written in source, but for a record without a name, which is
- * `record {...}` wherever it is, where its fields would make it long.
+ * `record { ... }` wherever it is, where its fields would make it long.
  */
 const print_brief (self: t) = (id: type_id): string {
     self.print_with(id, true)
@@ -1140,7 +1140,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         record_of(place) => match (self.tables.records[place].name) {
             some(name) => self.tables.names.text(name),
             none => {
-                if (is_brief) return "record \{...\}"
+                if (is_brief) return "record \{ ... \}"
 
                 self.print_inline_record(self.tables.records[place].fields)
             }
@@ -1154,7 +1154,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         interface_of(place) => match (self.tables.interfaces[place].name) {
             some(name) => self.tables.names.text(name),
             none => {
-                if (is_brief) return "interface \{...\}"
+                if (is_brief) return "interface \{ ... \}"
 
                 self.print_inline_interface(self.tables.interfaces[place].members)
             }
@@ -1178,7 +1178,9 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
 
 /** A record type that was written inline. */
 const print_inline_record (self: t) = (fields: []field): string {
-    var printed = "record \{"
+    if (fields.len() == 0) return "record \{\}"
+
+    var printed = "record \{ "
 
     for (place in 0..fields.len()) {
         if (place > 0) {
@@ -1189,12 +1191,14 @@ const print_inline_record (self: t) = (fields: []field): string {
             self.print(fields[place].field_type)
     }
 
-    printed + "\}"
+    printed + " \}"
 }
 
 /** An interface that was written inline, or made by joining two with `and`. */
 const print_inline_interface (self: t) = (members: []interface_member): string {
-    var printed = "interface \{"
+    if (members.len() == 0) return "interface \{\}"
+
+    var printed = "interface \{ "
 
     for (place in 0..members.len()) {
         if (place > 0) {
@@ -1204,7 +1208,7 @@ const print_inline_interface (self: t) = (members: []interface_member): string {
         printed = printed + self.print_member(members[place])
     }
 
-    printed + "\}"
+    printed + " \}"
 }
 
 /** A member of an interface, as it is written in one. */
@@ -1261,7 +1265,9 @@ const holds_interface_self (self: t) = (id: type_id): bool {
 
 /** A variant type that was written inline. */
 const print_inline_variant (self: t) = (tags: []tag, is_brief: bool): string {
-    var printed = "variant \{"
+    if (tags.len() == 0) return "variant \{\}"
+
+    var printed = "variant \{ "
 
     for (place in 0..tags.len()) {
         if (place > 0) {
@@ -1275,7 +1281,7 @@ const print_inline_variant (self: t) = (tags: []tag, is_brief: bool): string {
         }
     }
 
-    printed + "\}"
+    printed + " \}"
 }
 
 /** A word with `a` or `an` in front of it, by its first letter. */
@@ -1415,7 +1421,7 @@ test "types print as they are written" {
     std.check.equal(table.print(float_type), "f64")?
 }
 
-test "a type printed briefly shows an unnamed record as record \{...\}, wherever it is" {
+test "a type printed briefly shows an unnamed record as record \{ ... \}, wherever it is" {
     var table = t.new()
 
     let fields: []field = {{
@@ -1428,8 +1434,8 @@ test "a type printed briefly shows an unnamed record as record \{...\}, wherever
     let unnamed = table.inline_record(fields)
     let many = table.add(kind.dynamic_array(unnamed))
 
-    std.check.equal(table.print(many), "[]record \{x: int\}")?
-    std.check.equal(table.print_brief(many), "[]record \{...\}")?
+    std.check.equal(table.print(many), "[]record \{ x: int \}")?
+    std.check.equal(table.print_brief(many), "[]record \{ ... \}")?
     std.check.equal(table.print_brief(table.add(kind.option(int_type))), "?int")?
 }
 
@@ -1468,7 +1474,7 @@ test "a named record is its own type and an inline one is its fields" {
     std.check.equal(inline, again)?
     std.check.equal(table.print(point), "point")?
     std.check.equal(table.describe(point), "a point")?
-    std.check.equal(table.print(inline), "record \{x: int\}")?
+    std.check.equal(table.print(inline), "record \{ x: int \}")?
     std.check.equal(table.find_field(point, x)!.field_type, int_type)?
     std.check.equal(table.find_field(other, x), none)?
 }
@@ -1492,7 +1498,7 @@ test "a variant has its tags" {
     std.check.equal(table.find_tag(shape, circle)!.payload, float_type)?
     std.check.equal(table.find_tag(shape, x_of(table)), none)?
     std.check.equal(table.describe(shape), "a shape")?
-    std.check.equal(table.print(inline), "variant \{circle: f64, empty\}")?
+    std.check.equal(table.print(inline), "variant \{ circle: f64, empty \}")?
 }
 
 /** A field that is not private and has no value of its own, for these tests. */

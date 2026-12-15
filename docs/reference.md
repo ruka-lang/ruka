@@ -470,7 +470,7 @@ b.x = 9.0
 var xs = { 1, 2 }
 var ys = xs
 
-// xs is still {1, 2}
+// xs is still { 1, 2 }
 ys.push(3)
 ```
 
@@ -1229,7 +1229,7 @@ const height: meters = 1.8
 
 A copy has every method, associated function and operator of its original, with the copy in place of the original wherever their types have it, and adds its own. When `place` is a copy of `point`, whose `plus` is a `(point) (point) -> point`, the `plus` of `place` is a `(place) (place) -> place`. So a copy satisfies every [interface](#interfaces) its original does.
 
-A number written out takes the type of a copy, as in `height + 1.0`. A value typed as the original does not: converting between a copy and its original, or between two copies of one original, uses `$cast`, and costs nothing at runtime. A copy of a record prints with its own name, as `place {x = 1.0, y = 2.0}`, and a copy of a number prints as the number does.
+A number written out takes the type of a copy, as in `height + 1.0`. A value typed as the original does not: converting between a copy and its original, or between two copies of one original, uses `$cast`, and costs nothing at runtime. A copy of a record prints with its own name, as `place { x = 1.0, y = 2.0 }`, and a copy of a number prints as the number does.
 
 Redefining something a copy inherited requires `override`, which stands in for `const`. What it defines has the same type as what it replaces, with the copy in place of the original. Using `override` when nothing is inherited is an error, and `private override` is not allowed.
 
@@ -1389,7 +1389,7 @@ Each operator method belongs to its own interface, named as an adjective: `addab
 When a type's file does not define `eq` or `format`, the compiler derives them from the type's data:
 
 - Derived `eq` compares field by field; arrays compare element-wise and `ref` fields compare by identity. A type with function fields gets no derived `eq`, and using `==` on it is an error asking you to write one.
-- Derived `format` prints the runtime data, such as `point {x = 1.0, y = 2.0}`, `circle(2.0)`, or `{1, 2, 3}`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
+- Derived `format` prints the runtime data, such as `point { x = 1.0, y = 2.0 }`, `circle(2.0)`, or `{ 1, 2, 3 }`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
 
 `compare` is never derived. Type copies keep their original's derived methods.
 

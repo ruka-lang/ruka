@@ -312,7 +312,7 @@ test "a ref is passed as a handle, and is shown as what it holds" {
     std.check.equal(shared.x, 3.0)?
     std.check.equal(typed.y, 4.0)?
     std.check.equal(named.x, 5.0)?
-    std.check.equal("{shared}", "&point \{x = 3.0, y = 2.0\}")?
+    std.check.equal("{shared}", "&point \{ x = 3.0, y = 2.0 \}")?
 }
 
 
@@ -349,4 +349,54 @@ test "a large value is passed by its address, and a call that may change it is g
     std.check.equal(made.sum(), 6)?
     std.check.equal(summed(), 6)?
     std.check.equal(first_of(made), 3)?
+}
+
+/** A value of everything that is shown with braces, for the tests of how one is shown. */
+const shown_parts = record {
+    place: point,
+    numbers: []int,
+    nested: [][]int,
+    fixed: [2]u8,
+    found: ?point,
+    words: []string
+}
+
+/** The value, which a function makes so that it can be made in the program or while it is built. */
+const parts_to_show = (): shown_parts {
+    {
+        place = { x = 1.0, y = 2.0 },
+        numbers = { 1, 2, 3 },
+        nested = { { 1 }, {} },
+        fixed = { 4, 5 },
+        found = some({ x = 3.0, y = 4.0 }),
+        words = { "a\}", "\{\}" }
+    }
+}
+
+/** How it is shown: as it is written, with a space inside braces that hold something. */
+const parts_as_shown =
+    "shown_parts \{ place = point \{ x = 1.0, y = 2.0 \}, numbers = \{ 1, 2, 3 \}, " +
+    "nested = \{ \{ 1 \}, \{\} \}, fixed = \{ 4, 5 \}, found = some(point \{ x = 3.0, y = 4.0 \}), " +
+    "words = \{ \"a\}\", \"\{\}\" \} \}"
+
+/** The same, worked out while the program is built. */
+const parts_shown_when_built = "{parts_to_show()}"
+
+test "a value is shown as it is written, with a space inside its braces" {
+    std.check.equal("{parts_to_show()}", parts_as_shown)?
+    std.check.equal(parts_shown_when_built, parts_as_shown)?
+    std.check.equal("{parts_to_show().numbers[1..]}", "\{ 2, 3 \}")?
+}
+
+test "an array that holds nothing is shown with no space in its braces" {
+    var emptied = { 1 }
+    let untouched: []int = {}
+    let view = emptied[0..0]
+
+    std.check.equal("{view}", "\{\}")?
+
+    emptied.pop()
+
+    std.check.equal("{emptied}", "\{\}")?
+    std.check.equal("{untouched}", "\{\}")?
 }
