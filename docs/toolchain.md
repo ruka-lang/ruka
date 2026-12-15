@@ -200,7 +200,7 @@ Formatting is not a feature, since the tool has no formatter.
 - **Places are lines and UTF-16 columns** on the wire, which is what editors send, and bytes everywhere inside.
 - **A doc comment is read from the source text** above the declaration, since the scanner drops comments before the tree is made.
 
-JSON is read and written with `std.json`: `decode(text)` gives a `value` or an `error` with a message and the byte it is at, `encode(found)` gives the text, and `found.get(name)` finds a member of an object. A `value` is a variant of `null`, `boolean`, `number` (a `float`), `text`, `list` and `object`; an object is an array of `member {name, value}` in the order written, as there is no `std.map` yet.
+JSON is read and written with `std.json`: `decode(text)` gives a `value` or an `error` with a message and the byte it is at, `encode(found)` gives the text, and `found.get(name)` finds a member of an object. A `value` is a variant of `null`, `boolean`, `number` (a `float`), `text`, `list` and `object`; an object is an array of `member { name, value }` in the order written, as there is no `std.map` yet.
 
 A byte in a file is turned into a line and a column, and back, by `src/compiler/position.ruka`, which printing an error uses too. A place on the wire counts UTF-16 units; one outside the text is taken as the nearest place inside it, and one inside a character as the start of the character.
 
@@ -723,7 +723,7 @@ How each kind of value is stored. Lower, Emit and the runtime all rely on this.
 
 **A structure from outside the program is not a record.** The C library reads and fills memory at offsets fixed by its C definitions. The few functions that call it read and write values at those offsets through a pointer, and convert to and from ordinary records. A record is only ever laid over memory that Ruka code itself wrote.
 
-**A recursive type is stored behind a pointer.** A type that contains itself cannot be inline, so the compiler puts the recursive part in a heap block. The part is a whole field of a record, or the whole of what a tag holds: when a value of the field's type holds a value of the record inside itself, the record stores a pointer to a heap block with the field in it. In `record {value: u8, next: ?node}` the `next` field is a pointer to a block that holds the `?node`. Deciding by the field, not by the place inside it where the type comes round again, keeps one layout for each type wherever it is used. This is not visible in the language.
+**A recursive type is stored behind a pointer.** A type that contains itself cannot be inline, so the compiler puts the recursive part in a heap block. The part is a whole field of a record, or the whole of what a tag holds: when a value of the field's type holds a value of the record inside itself, the record stores a pointer to a heap block with the field in it. In `record { value: u8, next: ?node }` the `next` field is a pointer to a block that holds the `?node`. Deciding by the field, not by the place inside it where the type comes round again, keeps one layout for each type wherever it is used. This is not visible in the language.
 
 **A variant's tag is first,** in one byte for up to 256 tags, and what a tag holds starts at the first offset after it that suits every tag's payload. An option numbers `none` 0 and `some` 1, and a result `ok` 0 and `err` 1.
 

@@ -176,11 +176,11 @@ const outside_function = record {
 const outside_of = (parsed: tree.t, arguments: node_range, is_varying: bool): ?outside_function {
     let given = parsed.children(arguments)
 
-    if (not is_varying) return some({name = import_path(parsed, arguments)?, fixed = none})
+    if (not is_varying) return some({ name = import_path(parsed, arguments)?, fixed = none })
 
     if (given.len() != 2) return none
 
-    some({name = text_argument(parsed, given[0])?, fixed = some(count_argument(parsed, given[1])?)})
+    some({ name = text_argument(parsed, given[0])?, fixed = some(count_argument(parsed, given[1])?) })
 }
 
 /** Every path a file imports, as it is written, in the order they are written. */
@@ -247,7 +247,7 @@ const program_keeping = (
     var kept: kept_trees
 ): []source_file {
     var files: []source_file = {}
-    var paths: []string = {entry}
+    var paths: []string = { entry }
 
     for (extra in also) paths.push(extra)
 
@@ -280,9 +280,9 @@ const program_keeping = (
             none => parse.file(found.source)
         }
 
-        kept.set(found.place, {source = found.source, tree = parsed})
+        kept.set(found.place, { source = found.source, tree = parsed })
 
-        var names: []string = {path}
+        var names: []string = { path }
 
         if (found.name != path) {
             names.push(found.name)
@@ -290,7 +290,7 @@ const program_keeping = (
         }
 
         by_place.set(found.place, files.len())
-        files.push({path = found.name, tree = parsed, names})
+        files.push({ path = found.name, tree = parsed, names })
 
         for (written in imports_of(parsed)) {
             let target = resolve(found.name, written)
@@ -313,7 +313,7 @@ const read_by_name = (read: (string) -> ?string): (string) -> ?found_source {
     (path: string): ?found_source {
         let source = read(path)?
 
-        some({source, place = path, name = path})
+        some({ source, place = path, name = path })
     }
 }
 
@@ -338,7 +338,7 @@ test "the imports of a file are the plain strings given to $import" {
             "const c = $import(name)\nconst d = $println(\"d.ruka\")"
     )
 
-    let expected: []string = {"a.ruka", "lib/b.ruka"}
+    let expected: []string = { "a.ruka", "lib/b.ruka" }
 
     std.check.equal(imports_of(parsed), expected)?
 }
@@ -349,16 +349,16 @@ test "a program is every file its imports reach, each once" {
         if (path == "src/main.ruka") {
             let source = "const a = $import(\"lib/a.ruka\")\nconst m = $import(\"missing.ruka\")"
 
-            return some({source, place = path, name = path})
+            return some({ source, place = path, name = path })
         }
 
         if (path == "src/lib/a.ruka") {
             let source = "const main = $import(\"../main.ruka\")\nconst std = $import(\"std\")"
 
-            return some({source, place = path, name = path})
+            return some({ source, place = path, name = path })
         }
 
-        if (path == "std:root.ruka") return some({source = "const one = 1", place = path, name = path})
+        if (path == "std:root.ruka") return some({ source = "const one = 1", place = path, name = path })
 
         none
     }
@@ -367,18 +367,18 @@ test "a program is every file its imports reach, each once" {
 
     for (found in program("src/main.ruka", {}, read)) paths.push(found.path)
 
-    let expected: []string = {"src/main.ruka", "src/lib/a.ruka", "std:root.ruka"}
+    let expected: []string = { "src/main.ruka", "src/lib/a.ruka", "std:root.ruka" }
 
     std.check.equal(paths, expected)?
 
     // A file the program is given besides comes after the first, and is read once.
     var with_more: []string = {}
 
-    for (found in program("src/main.ruka", {"std:root.ruka"}, read)) {
+    for (found in program("src/main.ruka", { "std:root.ruka" }, read)) {
         with_more.push(found.path)
     }
 
-    let reordered: []string = {"src/main.ruka", "std:root.ruka", "src/lib/a.ruka"}
+    let reordered: []string = { "src/main.ruka", "std:root.ruka", "src/lib/a.ruka" }
 
     std.check.equal(with_more, reordered)?
 }
@@ -390,15 +390,15 @@ test "a kept file is parsed again only when its text has changed" {
         let main_text = texts[0]
 
         (path: string): ?found_source {
-            if (path == "main.ruka") return some({source = main_text, place = path, name = path})
-            if (path == "a.ruka") return some({source = "const two = 2", place = path, name = path})
+            if (path == "main.ruka") return some({ source = main_text, place = path, name = path })
+            if (path == "a.ruka") return some({ source = "const two = 2", place = path, name = path })
 
             none
         }
     }
 
     var kept = kept_trees.empty()
-    let first = program_keeping("main.ruka", {}, reads({main_source}), var kept)
+    let first = program_keeping("main.ruka", {}, reads({ main_source }), var kept)
 
     std.check.equal(kept.len(), 2)?
     std.check.equal(first[0].tree.source, main_source)?
@@ -406,7 +406,7 @@ test "a kept file is parsed again only when its text has changed" {
     // The changed file is read anew, and the other is the tree kept for it.
     main_source = "const a = $import(\"a.ruka\")\nconst b = 3"
 
-    let second = program_keeping("main.ruka", {}, reads({main_source}), var kept)
+    let second = program_keeping("main.ruka", {}, reads({ main_source }), var kept)
 
     std.check.equal(second[0].tree.source, main_source)?
     std.check.equal(second[0].tree.print(), "(const a (call $import \"a.ruka\"))\n(const b 3)")?
@@ -417,18 +417,18 @@ test "a kept file is parsed again only when its text has changed" {
 test "a file reached by two names is one file, known by the first name it was read by" {
     let read = (path: string): ?found_source {
         if (path == "main.ruka") {
-            return some({source = "const other = $import(\"link.ruka\")", place = "/work/main.ruka", name = path})
+            return some({ source = "const other = $import(\"link.ruka\")", place = "/work/main.ruka", name = path })
         }
 
         if (path == "link.ruka") {
-            return some({source = "const main = $import(\"main.ruka\")", place = "/work/main.ruka", name = path})
+            return some({ source = "const main = $import(\"main.ruka\")", place = "/work/main.ruka", name = path })
         }
 
         none
     }
 
     let files = program("main.ruka", {}, read)
-    let names: []string = {"main.ruka", "link.ruka"}
+    let names: []string = { "main.ruka", "link.ruka" }
 
     std.check.equal(files.len(), 1)?
     std.check.equal(files[0].path, "main.ruka")?
@@ -442,11 +442,11 @@ test "a file is known by the name read gives it, as the toolchain names its own 
         let text = "const std = $import(\"std\")"
 
         if (path == "lib/text.ruka" or path == "std:text.ruka") {
-            return some({source = text, place = "/lib/text.ruka", name = "std:text.ruka"})
+            return some({ source = text, place = "/lib/text.ruka", name = "std:text.ruka" })
         }
 
         if (path == "std:root.ruka") {
-            return some({source = "const text = $import(\"text.ruka\")", place = "/lib/root.ruka", name = path})
+            return some({ source = "const text = $import(\"text.ruka\")", place = "/lib/root.ruka", name = path })
         }
 
         none
@@ -456,7 +456,7 @@ test "a file is known by the name read gives it, as the toolchain names its own 
 
     for (found in program("lib/text.ruka", {}, read)) paths.push(found.path)
 
-    let expected: []string = {"std:text.ruka", "std:root.ruka"}
+    let expected: []string = { "std:text.ruka", "std:root.ruka" }
 
     std.check.equal(paths, expected)?
 }

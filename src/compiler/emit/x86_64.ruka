@@ -675,7 +675,7 @@ const one_byte = (opcode: u8, named: register): []u8 {
 /** An instruction of a register and another, or a number that picks the instruction. */
 const on_register = (is_wide: bool, field: u8, target: register, opcode: [&]u8): []u8 {
     instruction(
-        {prefix = 0, is_wide, has_byte_register = false, field, operand = operand.held(target)},
+        { prefix = 0, is_wide, has_byte_register = false, field, operand = operand.held(target) },
         opcode
     )
 }
@@ -690,15 +690,15 @@ const on_memory = (
     offset: u64,
     opcode: [&]u8
 ): []u8 {
-    let place = operand.memory({base, offset})
+    let place = operand.memory({ base, offset })
 
-    instruction({prefix, is_wide, has_byte_register, field, operand = place}, opcode)
+    instruction({ prefix, is_wide, has_byte_register, field, operand = place }, opcode)
 }
 
 /** An instruction of two registers for numbers with a fraction, after its size's prefix. */
 const on_floats = (prefix: u8, is_wide: bool, field: u8, other: u8, opcode: [&]u8): []u8 {
     instruction(
-        {prefix, is_wide, has_byte_register = false, field, operand = operand.held(other)},
+        { prefix, is_wide, has_byte_register = false, field, operand = operand.held(other) },
         opcode
     )
 }
@@ -784,14 +784,14 @@ const size_prefix = (is_double: bool): u8 {
  */
 const encode = (found: code, distance: int): []u8 {
     match (found) {
-        code.push_frame => only({0x55}),
-        code.pop_frame => only({0x5D}),
-        code.frame_pointer => only({0x48, 0x89, 0xE5}),
+        code.push_frame => only({ 0x55 }),
+        code.pop_frame => only({ 0x5D }),
+        code.frame_pointer => only({ 0x48, 0x89, 0xE5 }),
         push(source) => one_byte(0x50, source),
         pop(target) => one_byte(0x58, target),
-        code.align_stack => only({0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF}),
+        code.align_stack => only({ 0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF }),
         adjust_stack(parts) => {
-            var bytes = on_register(true, if (parts.makes_room) 5 else 0, rsp, {0x81})
+            var bytes = on_register(true, if (parts.makes_room) 5 else 0, rsp, { 0x81 })
 
             put_32(var bytes, parts.amount)
 
@@ -807,46 +807,46 @@ const encode = (found: code, distance: int): []u8 {
 
             bytes
         },
-        copy(parts) => on_register(true, parts.source, parts.target, {0x89}),
+        copy(parts) => on_register(true, parts.source, parts.target, { 0x89 }),
         two(parts) => {
             // A product is written into the register field's register, the others into the operand's.
             if (parts.operation == operation.multiply) {
-                return on_register(true, parts.target, parts.source, {0x0F, 0xAF})
+                return on_register(true, parts.target, parts.source, { 0x0F, 0xAF })
             }
 
-            on_register(true, parts.source, parts.target, {operation_opcode(parts.operation)})
+            on_register(true, parts.source, parts.target, { operation_opcode(parts.operation) })
         },
-        one(parts) => on_register(true, single_field(parts.operation), parts.operand, {0xF7}),
-        code.extend_sign => only({0x48, 0x99}),
-        shift(parts) => on_register(true, shift_field(parts.kind), parts.target, {0xD3}),
+        one(parts) => on_register(true, single_field(parts.operation), parts.operand, { 0xF7 }),
+        code.extend_sign => only({ 0x48, 0x99 }),
+        shift(parts) => on_register(true, shift_field(parts.kind), parts.target, { 0xD3 }),
         shift_by(parts) => {
-            var bytes = on_register(true, shift_field(parts.kind), parts.target, {0xC1})
+            var bytes = on_register(true, shift_field(parts.kind), parts.target, { 0xC1 })
 
             bytes.push(parts.amount)
 
             bytes
         },
-        compare(parts) => on_register(true, parts.right, parts.left, {0x39}),
+        compare(parts) => on_register(true, parts.right, parts.left, { 0x39 }),
         // A number that fits a signed byte is written as one.
         by_number(parts) => {
             let field: u8 = if (parts.takes_away) 5 else 0
 
             if (parts.amount <= 127) {
-                var bytes = on_register(true, field, parts.target, {0x83})
+                var bytes = on_register(true, field, parts.target, { 0x83 })
 
                 bytes.push($cast(parts.amount))
 
                 return bytes
             }
 
-            var bytes = on_register(true, field, parts.target, {0x81})
+            var bytes = on_register(true, field, parts.target, { 0x81 })
 
             put_32(var bytes, parts.amount)
 
             bytes
         },
         compare_number(parts) => {
-            var bytes = on_register(true, 7, parts.left, {0x81})
+            var bytes = on_register(true, 7, parts.left, { 0x81 })
             let amount: int = parts.amount
 
             put_32(var bytes, distance_bits(amount))
@@ -854,7 +854,7 @@ const encode = (found: code, distance: int): []u8 {
             bytes
         },
         flip_bit(parts) => {
-            var bytes = on_register(true, 7, parts.target, {0x0F, 0xBA})
+            var bytes = on_register(true, 7, parts.target, { 0x0F, 0xBA })
 
             bytes.push(parts.bit)
 
@@ -868,7 +868,7 @@ const encode = (found: code, distance: int): []u8 {
                 field = 0,
                 operand = operand.held(parts.target)
             },
-            {0x0F, 0x90 | condition_bits(parts.condition)}
+            { 0x0F, 0x90 | condition_bits(parts.condition) }
         ),
         widen_byte(parts) => instruction(
             {
@@ -878,35 +878,35 @@ const encode = (found: code, distance: int): []u8 {
                 field = parts.target,
                 operand = operand.held(parts.source)
             },
-            {0x0F, 0xB6}
+            { 0x0F, 0xB6 }
         ),
         load(parts) => {
             let target = parts.target
             let base = parts.base
             let offset = parts.offset
 
-            if (parts.size == 8) return on_memory(0, true, false, target, base, offset, {0x8B})
+            if (parts.size == 8) return on_memory(0, true, false, target, base, offset, { 0x8B })
 
             if (parts.size == 4) {
-                if (parts.is_signed) return on_memory(0, true, false, target, base, offset, {0x63})
+                if (parts.is_signed) return on_memory(0, true, false, target, base, offset, { 0x63 })
 
-                return on_memory(0, false, false, target, base, offset, {0x8B})
+                return on_memory(0, false, false, target, base, offset, { 0x8B })
             }
 
             let narrow: u8 = if (parts.size == 1) 0xB6 else 0xB7
             let second = if (parts.is_signed) narrow + 8 else narrow
 
-            on_memory(0, true, false, target, base, offset, {0x0F, second})
+            on_memory(0, true, false, target, base, offset, { 0x0F, second })
         },
         store(parts) => {
             let source = parts.source
             let base = parts.base
             let offset = parts.offset
 
-            if (parts.size == 1) return on_memory(0, false, true, source, base, offset, {0x88})
-            if (parts.size == 2) return on_memory(narrow_prefix, false, false, source, base, offset, {0x89})
+            if (parts.size == 1) return on_memory(0, false, true, source, base, offset, { 0x88 })
+            if (parts.size == 2) return on_memory(narrow_prefix, false, false, source, base, offset, { 0x89 })
 
-            on_memory(0, parts.size == 8, false, source, base, offset, {0x89})
+            on_memory(0, parts.size == 8, false, source, base, offset, { 0x89 })
         },
         store_zero(parts) => {
             let base = parts.base
@@ -915,7 +915,7 @@ const encode = (found: code, distance: int): []u8 {
             // The number written after the place is as wide as what it is written to, but
             // for 8 bytes, which take 4 that are made up to 8 by their sign.
             if (parts.size == 1) {
-                var bytes = on_memory(0, false, false, 0, base, offset, {0xC6})
+                var bytes = on_memory(0, false, false, 0, base, offset, { 0xC6 })
 
                 bytes.push(0)
 
@@ -923,7 +923,7 @@ const encode = (found: code, distance: int): []u8 {
             }
 
             if (parts.size == 2) {
-                var bytes = on_memory(narrow_prefix, false, false, 0, base, offset, {0xC7})
+                var bytes = on_memory(narrow_prefix, false, false, 0, base, offset, { 0xC7 })
 
                 bytes.push(0)
                 bytes.push(0)
@@ -931,59 +931,59 @@ const encode = (found: code, distance: int): []u8 {
                 return bytes
             }
 
-            var bytes = on_memory(0, parts.size == 8, false, 0, base, offset, {0xC7})
+            var bytes = on_memory(0, parts.size == 8, false, 0, base, offset, { 0xC7 })
 
             put_32(var bytes, 0)
 
             bytes
         },
-        address(parts) => on_memory(0, true, false, parts.target, parts.base, parts.offset, {0x8D}),
+        address(parts) => on_memory(0, true, false, parts.target, parts.base, parts.offset, { 0x8D }),
         function_address(parts) => address_relative(parts.target, distance),
         text_address(parts) => address_relative(parts.target, distance),
         data_address(parts) => address_relative(parts.target, distance),
         constant_address(parts) => address_relative(parts.target, distance),
-        call(symbol) => relative({0xE8}, distance),
-        call_outside(symbol) => relative({0xFF, 0x15}, distance),
-        call_register(target) => on_register(false, 2, target, {0xFF}),
+        call(symbol) => relative({ 0xE8 }, distance),
+        call_outside(symbol) => relative({ 0xFF, 0x15 }, distance),
+        call_register(target) => on_register(false, 2, target, { 0xFF }),
         float_move(parts) => {
             let opcode: u8 = if (parts.to_float) 0x6E else 0x7E
             let general = if (parts.to_float) parts.source else parts.target
             let fraction = if (parts.to_float) parts.target else parts.source
 
-            on_floats(narrow_prefix, parts.is_double, fraction, general, {0x0F, opcode})
+            on_floats(narrow_prefix, parts.is_double, fraction, general, { 0x0F, opcode })
         },
-        float_copy(parts) => on_floats(0, false, parts.target, parts.source, {0x0F, 0x28}),
+        float_copy(parts) => on_floats(0, false, parts.target, parts.source, { 0x0F, 0x28 }),
         float_two(parts) => on_floats(
             size_prefix(parts.is_double),
             false,
             parts.target,
             parts.source,
-            {0x0F, float_opcode(parts.operation)}
+            { 0x0F, float_opcode(parts.operation) }
         ),
         float_compare(parts) => {
             let prefix: u8 = if (parts.is_double) narrow_prefix else 0
 
-            on_floats(prefix, false, parts.left, parts.right, {0x0F, 0x2E})
+            on_floats(prefix, false, parts.left, parts.right, { 0x0F, 0x2E })
         },
         float_resize(parts) => {
             let prefix = size_prefix(not parts.to_double)
 
-            on_floats(prefix, false, parts.target, parts.source, {0x0F, 0x5A})
+            on_floats(prefix, false, parts.target, parts.source, { 0x0F, 0x5A })
         },
         float_from_whole(parts) => {
             let prefix = size_prefix(parts.is_double)
 
-            on_floats(prefix, true, parts.target, parts.source, {0x0F, 0x2A})
+            on_floats(prefix, true, parts.target, parts.source, { 0x0F, 0x2A })
         },
         whole_from_float(parts) => {
             let prefix = size_prefix(parts.is_double)
 
-            on_floats(prefix, true, parts.target, parts.source, {0x0F, 0x2C})
+            on_floats(prefix, true, parts.target, parts.source, { 0x0F, 0x2C })
         },
-        jump(target) => relative({0xE9}, distance),
-        jump_if(parts) => relative({0x0F, 0x80 | condition_bits(parts.condition)}, distance),
-        code.give => only({0xC3}),
-        code.trap => only({0x0F, 0x0B})
+        jump(target) => relative({ 0xE9 }, distance),
+        jump_if(parts) => relative({ 0x0F, 0x80 | condition_bits(parts.condition) }, distance),
+        code.give => only({ 0xC3 }),
+        code.trap => only({ 0x0F, 0x0B })
     }
 }
 
@@ -998,381 +998,381 @@ private encoded_as = (found: code, distance: int, bytes: [&]u8, text: string): v
 }
 
 test "the frame's instructions are encoded" {
-    encoded_as(code.push_frame, 0, {0x55}, "push rbp")?
-    encoded_as(code.pop_frame, 0, {0x5D}, "pop rbp")?
-    encoded_as(code.frame_pointer, 0, {0x48, 0x89, 0xE5}, "mov rbp, rsp")?
-    encoded_as(code.give, 0, {0xC3}, "ret")?
-    encoded_as(code.trap, 0, {0x0F, 0x0B}, "ud2")?
+    encoded_as(code.push_frame, 0, { 0x55 }, "push rbp")?
+    encoded_as(code.pop_frame, 0, { 0x5D }, "pop rbp")?
+    encoded_as(code.frame_pointer, 0, { 0x48, 0x89, 0xE5 }, "mov rbp, rsp")?
+    encoded_as(code.give, 0, { 0xC3 }, "ret")?
+    encoded_as(code.trap, 0, { 0x0F, 0x0B }, "ud2")?
 
     encoded_as(
-        code.adjust_stack({amount = 48, makes_room = true}),
+        code.adjust_stack({ amount = 48, makes_room = true }),
         0,
-        {0x48, 0x81, 0xEC, 0x30, 0x00, 0x00, 0x00},
+        { 0x48, 0x81, 0xEC, 0x30, 0x00, 0x00, 0x00 },
         "sub rsp, 48"
     )?
 
     encoded_as(
-        code.adjust_stack({amount = 70000, makes_room = false}),
+        code.adjust_stack({ amount = 70000, makes_room = false }),
         0,
-        {0x48, 0x81, 0xC4, 0x70, 0x11, 0x01, 0x00},
+        { 0x48, 0x81, 0xC4, 0x70, 0x11, 0x01, 0x00 },
         "add rsp, 70000"
     )?
 }
 
 test "registers are put on the stack and taken back, and the stack is aligned" {
-    encoded_as(code.push(3), 0, {0x53}, "push rbx")?
-    encoded_as(code.push(12), 0, {0x41, 0x54}, "push r12")?
-    encoded_as(code.pop(15), 0, {0x41, 0x5F}, "pop r15")?
-    encoded_as(code.pop(6), 0, {0x5E}, "pop rsi")?
-    encoded_as(code.align_stack, 0, {0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF}, "and rsp, -16")?
+    encoded_as(code.push(3), 0, { 0x53 }, "push rbx")?
+    encoded_as(code.push(12), 0, { 0x41, 0x54 }, "push r12")?
+    encoded_as(code.pop(15), 0, { 0x41, 0x5F }, "pop r15")?
+    encoded_as(code.pop(6), 0, { 0x5E }, "pop rsi")?
+    encoded_as(code.align_stack, 0, { 0x48, 0x81, 0xE4, 0xF0, 0xFF, 0xFF, 0xFF }, "and rsp, -16")?
 }
 
 test "zero is written to memory by its size, and a bit is turned round" {
     let of_zero = (base: register, offset: u64, size: u64): code {
-        code.store_zero({base, offset, size})
+        code.store_zero({ base, offset, size })
     }
 
     encoded_as(
         of_zero(rsp, 8, 8),
         0,
-        {0x48, 0xC7, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        { 0x48, 0xC7, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
         "mov qword ptr [rsp + 8], 0"
     )?
 
     encoded_as(
         of_zero(10, 4, 4),
         0,
-        {0x41, 0xC7, 0x82, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        { 0x41, 0xC7, 0x82, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
         "mov dword ptr [r10 + 4], 0"
     )?
 
     encoded_as(
         of_zero(rax, 2, 2),
         0,
-        {0x66, 0xC7, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00},
+        { 0x66, 0xC7, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 },
         "mov word ptr [rax + 2], 0"
     )?
 
     encoded_as(
         of_zero(rsp, 0, 1),
         0,
-        {0xC6, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00},
+        { 0xC6, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00 },
         "mov byte ptr [rsp], 0"
     )?
 
-    encoded_as(code.flip_bit({target = rax, bit = 63}), 0, {0x48, 0x0F, 0xBA, 0xF8, 0x3F}, "btc rax, 63")?
-    encoded_as(code.flip_bit({target = 10, bit = 31}), 0, {0x49, 0x0F, 0xBA, 0xFA, 0x1F}, "btc r10, 31")?
+    encoded_as(code.flip_bit({ target = rax, bit = 63 }), 0, { 0x48, 0x0F, 0xBA, 0xF8, 0x3F }, "btc rax, 63")?
+    encoded_as(code.flip_bit({ target = 10, bit = 31 }), 0, { 0x49, 0x0F, 0xBA, 0xFA, 0x1F }, "btc r10, 31")?
 
-    encoded_as(code.float_copy({target = 1, source = 2}), 0, {0x0F, 0x28, 0xCA}, "movaps xmm1, xmm2")?
-    encoded_as(code.float_copy({target = 14, source = 8}), 0, {0x45, 0x0F, 0x28, 0xF0}, "movaps xmm14, xmm8")?
+    encoded_as(code.float_copy({ target = 1, source = 2 }), 0, { 0x0F, 0x28, 0xCA }, "movaps xmm1, xmm2")?
+    encoded_as(code.float_copy({ target = 14, source = 8 }), 0, { 0x45, 0x0F, 0x28, 0xF0 }, "movaps xmm14, xmm8")?
 }
 
 test "a number is put in a register with all 64 of its bits" {
     encoded_as(
-        code.move_number({target = rax, value = 0x1122334455667788}),
+        code.move_number({ target = rax, value = 0x1122334455667788 }),
         0,
-        {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11},
+        { 0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 },
         "movabs rax, 1234605616436508552"
     )?
 
     encoded_as(
-        code.move_number({target = 11, value = 7}),
+        code.move_number({ target = 11, value = 7 }),
         0,
-        {0x49, 0xBB, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+        { 0x49, 0xBB, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
         "movabs r11, 7"
     )?
 }
 
 test "each instruction of two registers is encoded, the high ones with the prefix that names them" {
-    encoded_as(code.copy({target = rax, source = rcx}), 0, {0x48, 0x89, 0xC8}, "mov rax, rcx")?
-    encoded_as(code.copy({target = 10, source = 7}), 0, {0x49, 0x89, 0xFA}, "mov r10, rdi")?
-    encoded_as(code.copy({target = 6, source = 9}), 0, {0x4C, 0x89, 0xCE}, "mov rsi, r9")?
+    encoded_as(code.copy({ target = rax, source = rcx }), 0, { 0x48, 0x89, 0xC8 }, "mov rax, rcx")?
+    encoded_as(code.copy({ target = 10, source = 7 }), 0, { 0x49, 0x89, 0xFA }, "mov r10, rdi")?
+    encoded_as(code.copy({ target = 6, source = 9 }), 0, { 0x4C, 0x89, 0xCE }, "mov rsi, r9")?
 
     let of = (what: operation, target: register, source: register): code {
-        code.two({operation = what, target, source})
+        code.two({ operation = what, target, source })
     }
 
-    encoded_as(of(operation.add, rax, rcx), 0, {0x48, 0x01, 0xC8}, "add rax, rcx")?
-    encoded_as(of(operation.subtract, 10, 11), 0, {0x4D, 0x29, 0xDA}, "sub r10, r11")?
-    encoded_as(of(operation.bit_and, rdx, 8), 0, {0x4C, 0x21, 0xC2}, "and rdx, r8")?
-    encoded_as(of(operation.bit_or, 9, rax), 0, {0x49, 0x09, 0xC1}, "or r9, rax")?
-    encoded_as(of(operation.bit_xor, rdx, rdx), 0, {0x48, 0x31, 0xD2}, "xor rdx, rdx")?
-    encoded_as(of(operation.multiply, rax, rcx), 0, {0x48, 0x0F, 0xAF, 0xC1}, "imul rax, rcx")?
-    encoded_as(of(operation.multiply, 10, 3), 0, {0x4C, 0x0F, 0xAF, 0xD3}, "imul r10, rbx")?
+    encoded_as(of(operation.add, rax, rcx), 0, { 0x48, 0x01, 0xC8 }, "add rax, rcx")?
+    encoded_as(of(operation.subtract, 10, 11), 0, { 0x4D, 0x29, 0xDA }, "sub r10, r11")?
+    encoded_as(of(operation.bit_and, rdx, 8), 0, { 0x4C, 0x21, 0xC2 }, "and rdx, r8")?
+    encoded_as(of(operation.bit_or, 9, rax), 0, { 0x49, 0x09, 0xC1 }, "or r9, rax")?
+    encoded_as(of(operation.bit_xor, rdx, rdx), 0, { 0x48, 0x31, 0xD2 }, "xor rdx, rdx")?
+    encoded_as(of(operation.multiply, rax, rcx), 0, { 0x48, 0x0F, 0xAF, 0xC1 }, "imul rax, rcx")?
+    encoded_as(of(operation.multiply, 10, 3), 0, { 0x4C, 0x0F, 0xAF, 0xD3 }, "imul r10, rbx")?
 }
 
 test "an instruction of one register is encoded, with what it works on beside it" {
     let of = (what: single, operand: register): code {
-        code.one({operation = what, operand})
+        code.one({ operation = what, operand })
     }
 
-    encoded_as(of(single.negate, rax), 0, {0x48, 0xF7, 0xD8}, "neg rax")?
-    encoded_as(of(single.invert, 10), 0, {0x49, 0xF7, 0xD2}, "not r10")?
-    encoded_as(of(single.multiply_wide, rcx), 0, {0x48, 0xF7, 0xE1}, "mul rcx")?
-    encoded_as(of(single.signed_multiply_wide, 11), 0, {0x49, 0xF7, 0xEB}, "imul r11")?
-    encoded_as(of(single.divide, rcx), 0, {0x48, 0xF7, 0xF1}, "div rcx")?
-    encoded_as(of(single.signed_divide, 9), 0, {0x49, 0xF7, 0xF9}, "idiv r9")?
-    encoded_as(code.extend_sign, 0, {0x48, 0x99}, "cqo")?
+    encoded_as(of(single.negate, rax), 0, { 0x48, 0xF7, 0xD8 }, "neg rax")?
+    encoded_as(of(single.invert, 10), 0, { 0x49, 0xF7, 0xD2 }, "not r10")?
+    encoded_as(of(single.multiply_wide, rcx), 0, { 0x48, 0xF7, 0xE1 }, "mul rcx")?
+    encoded_as(of(single.signed_multiply_wide, 11), 0, { 0x49, 0xF7, 0xEB }, "imul r11")?
+    encoded_as(of(single.divide, rcx), 0, { 0x48, 0xF7, 0xF1 }, "div rcx")?
+    encoded_as(of(single.signed_divide, 9), 0, { 0x49, 0xF7, 0xF9 }, "idiv r9")?
+    encoded_as(code.extend_sign, 0, { 0x48, 0x99 }, "cqo")?
 }
 
 test "a shift is by the count in cl, or by a fixed number of bits" {
     let by_count = (kind: shift_kind, target: register): code {
-        code.shift({kind, target})
+        code.shift({ kind, target })
     }
 
-    encoded_as(by_count(shift_kind.left, rax), 0, {0x48, 0xD3, 0xE0}, "shl rax, cl")?
-    encoded_as(by_count(shift_kind.right, 10), 0, {0x49, 0xD3, 0xEA}, "shr r10, cl")?
-    encoded_as(by_count(shift_kind.right_signed, rdx), 0, {0x48, 0xD3, 0xFA}, "sar rdx, cl")?
+    encoded_as(by_count(shift_kind.left, rax), 0, { 0x48, 0xD3, 0xE0 }, "shl rax, cl")?
+    encoded_as(by_count(shift_kind.right, 10), 0, { 0x49, 0xD3, 0xEA }, "shr r10, cl")?
+    encoded_as(by_count(shift_kind.right_signed, rdx), 0, { 0x48, 0xD3, 0xFA }, "sar rdx, cl")?
 
     encoded_as(
-        code.shift_by({kind = shift_kind.left, target = rax, amount = 56}),
+        code.shift_by({ kind = shift_kind.left, target = rax, amount = 56 }),
         0,
-        {0x48, 0xC1, 0xE0, 0x38},
+        { 0x48, 0xC1, 0xE0, 0x38 },
         "shl rax, 56"
     )?
 
     encoded_as(
-        code.shift_by({kind = shift_kind.right_signed, target = 11, amount = 63}),
+        code.shift_by({ kind = shift_kind.right_signed, target = 11, amount = 63 }),
         0,
-        {0x49, 0xC1, 0xFB, 0x3F},
+        { 0x49, 0xC1, 0xFB, 0x3F },
         "sar r11, 63"
     )?
 }
 
 test "a small number is added or taken away in a byte when it fits one, and in four when not" {
     let of = (takes_away: bool, target: register, amount: u16): code {
-        code.by_number({takes_away, target, amount})
+        code.by_number({ takes_away, target, amount })
     }
 
-    encoded_as(of(false, rax, 1), 0, {0x48, 0x83, 0xC0, 0x01}, "add rax, 1")?
-    encoded_as(of(true, 10, 127), 0, {0x49, 0x83, 0xEA, 0x7F}, "sub r10, 127")?
-    encoded_as(of(false, rcx, 128), 0, {0x48, 0x81, 0xC1, 0x80, 0x00, 0x00, 0x00}, "add rcx, 128")?
-    encoded_as(of(true, rax, 4095), 0, {0x48, 0x81, 0xE8, 0xFF, 0x0F, 0x00, 0x00}, "sub rax, 4095")?
+    encoded_as(of(false, rax, 1), 0, { 0x48, 0x83, 0xC0, 0x01 }, "add rax, 1")?
+    encoded_as(of(true, 10, 127), 0, { 0x49, 0x83, 0xEA, 0x7F }, "sub r10, 127")?
+    encoded_as(of(false, rcx, 128), 0, { 0x48, 0x81, 0xC1, 0x80, 0x00, 0x00, 0x00 }, "add rcx, 128")?
+    encoded_as(of(true, rax, 4095), 0, { 0x48, 0x81, 0xE8, 0xFF, 0x0F, 0x00, 0x00 }, "sub rax, 4095")?
 }
 
 test "a comparison sets the flags, and a condition of them is put in a register" {
-    encoded_as(code.compare({left = rax, right = rcx}), 0, {0x48, 0x39, 0xC8}, "cmp rax, rcx")?
-    encoded_as(code.compare({left = 10, right = rdx}), 0, {0x49, 0x39, 0xD2}, "cmp r10, rdx")?
+    encoded_as(code.compare({ left = rax, right = rcx }), 0, { 0x48, 0x39, 0xC8 }, "cmp rax, rcx")?
+    encoded_as(code.compare({ left = 10, right = rdx }), 0, { 0x49, 0x39, 0xD2 }, "cmp r10, rdx")?
 
     encoded_as(
-        code.compare_number({left = rax, amount = 64}),
+        code.compare_number({ left = rax, amount = 64 }),
         0,
-        {0x48, 0x81, 0xF8, 0x40, 0x00, 0x00, 0x00},
+        { 0x48, 0x81, 0xF8, 0x40, 0x00, 0x00, 0x00 },
         "cmp rax, 64"
     )?
 
     encoded_as(
-        code.compare_number({left = 9, amount = -1}),
+        code.compare_number({ left = 9, amount = -1 }),
         0,
-        {0x49, 0x81, 0xF9, 0xFF, 0xFF, 0xFF, 0xFF},
+        { 0x49, 0x81, 0xF9, 0xFF, 0xFF, 0xFF, 0xFF },
         "cmp r9, -1"
     )?
 
     let set_on = (target: register, found: condition): code {
-        code.set({target, condition = found})
+        code.set({ target, condition = found })
     }
 
-    encoded_as(set_on(rax, condition.signed_less), 0, {0x0F, 0x9C, 0xC0}, "setl al")?
-    encoded_as(set_on(rcx, condition.unsigned_greater), 0, {0x0F, 0x97, 0xC1}, "seta cl")?
-    encoded_as(set_on(6, condition.equal), 0, {0x40, 0x0F, 0x94, 0xC6}, "sete sil")?
-    encoded_as(set_on(10, condition.ordered), 0, {0x41, 0x0F, 0x9B, 0xC2}, "setnp r10b")?
+    encoded_as(set_on(rax, condition.signed_less), 0, { 0x0F, 0x9C, 0xC0 }, "setl al")?
+    encoded_as(set_on(rcx, condition.unsigned_greater), 0, { 0x0F, 0x97, 0xC1 }, "seta cl")?
+    encoded_as(set_on(6, condition.equal), 0, { 0x40, 0x0F, 0x94, 0xC6 }, "sete sil")?
+    encoded_as(set_on(10, condition.ordered), 0, { 0x41, 0x0F, 0x9B, 0xC2 }, "setnp r10b")?
 
     encoded_as(
-        code.widen_byte({target = rax, source = rax}),
+        code.widen_byte({ target = rax, source = rax }),
         0,
-        {0x48, 0x0F, 0xB6, 0xC0},
+        { 0x48, 0x0F, 0xB6, 0xC0 },
         "movzx rax, al"
     )?
 
     encoded_as(
-        code.widen_byte({target = 9, source = 7}),
+        code.widen_byte({ target = 9, source = 7 }),
         0,
-        {0x4C, 0x0F, 0xB6, 0xCF},
+        { 0x4C, 0x0F, 0xB6, 0xCF },
         "movzx r9, dil"
     )?
 }
 
 test "a value is loaded by its size and its sign, from an offset of 32 bits" {
     let of_load = (target: register, base: register, offset: u64, size: u64, is_signed: bool): code {
-        code.load({target, base, offset, size, is_signed})
+        code.load({ target, base, offset, size, is_signed })
     }
 
     encoded_as(
         of_load(rax, rsp, 8, 8, false),
         0,
-        {0x48, 0x8B, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00},
+        { 0x48, 0x8B, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00 },
         "mov rax, qword ptr [rsp + 8]"
     )?
 
     encoded_as(
         of_load(10, rbp, 16, 8, true),
         0,
-        {0x4C, 0x8B, 0x95, 0x10, 0x00, 0x00, 0x00},
+        { 0x4C, 0x8B, 0x95, 0x10, 0x00, 0x00, 0x00 },
         "mov r10, qword ptr [rbp + 16]"
     )?
 
     encoded_as(
         of_load(rcx, 12, 0, 8, false),
         0,
-        {0x49, 0x8B, 0x8C, 0x24, 0x00, 0x00, 0x00, 0x00},
+        { 0x49, 0x8B, 0x8C, 0x24, 0x00, 0x00, 0x00, 0x00 },
         "mov rcx, qword ptr [r12]"
     )?
 
     encoded_as(
         of_load(rax, rcx, 4, 4, false),
         0,
-        {0x8B, 0x81, 0x04, 0x00, 0x00, 0x00},
+        { 0x8B, 0x81, 0x04, 0x00, 0x00, 0x00 },
         "mov eax, dword ptr [rcx + 4]"
     )?
 
     encoded_as(
         of_load(rax, rcx, 4, 4, true),
         0,
-        {0x48, 0x63, 0x81, 0x04, 0x00, 0x00, 0x00},
+        { 0x48, 0x63, 0x81, 0x04, 0x00, 0x00, 0x00 },
         "movsxd rax, dword ptr [rcx + 4]"
     )?
 
     encoded_as(
         of_load(rdx, rsp, 25, 1, false),
         0,
-        {0x48, 0x0F, 0xB6, 0x94, 0x24, 0x19, 0x00, 0x00, 0x00},
+        { 0x48, 0x0F, 0xB6, 0x94, 0x24, 0x19, 0x00, 0x00, 0x00 },
         "movzx rdx, byte ptr [rsp + 25]"
     )?
 
     encoded_as(
         of_load(rdx, rsp, 25, 1, true),
         0,
-        {0x48, 0x0F, 0xBE, 0x94, 0x24, 0x19, 0x00, 0x00, 0x00},
+        { 0x48, 0x0F, 0xBE, 0x94, 0x24, 0x19, 0x00, 0x00, 0x00 },
         "movsx rdx, byte ptr [rsp + 25]"
     )?
 
     encoded_as(
         of_load(11, 13, 2, 2, false),
         0,
-        {0x4D, 0x0F, 0xB7, 0x9D, 0x02, 0x00, 0x00, 0x00},
+        { 0x4D, 0x0F, 0xB7, 0x9D, 0x02, 0x00, 0x00, 0x00 },
         "movzx r11, word ptr [r13 + 2]"
     )?
 
     encoded_as(
         of_load(rax, rdx, 70000, 2, true),
         0,
-        {0x48, 0x0F, 0xBF, 0x82, 0x70, 0x11, 0x01, 0x00},
+        { 0x48, 0x0F, 0xBF, 0x82, 0x70, 0x11, 0x01, 0x00 },
         "movsx rax, word ptr [rdx + 70000]"
     )?
 }
 
 test "a value is stored by its size, and a low byte of any register can be" {
     let of_store = (source: register, base: register, offset: u64, size: u64): code {
-        code.store({source, base, offset, size})
+        code.store({ source, base, offset, size })
     }
 
     encoded_as(
         of_store(rax, rsp, 16, 8),
         0,
-        {0x48, 0x89, 0x84, 0x24, 0x10, 0x00, 0x00, 0x00},
+        { 0x48, 0x89, 0x84, 0x24, 0x10, 0x00, 0x00, 0x00 },
         "mov qword ptr [rsp + 16], rax"
     )?
 
     encoded_as(
         of_store(9, rdx, 0, 4),
         0,
-        {0x44, 0x89, 0x8A, 0x00, 0x00, 0x00, 0x00},
+        { 0x44, 0x89, 0x8A, 0x00, 0x00, 0x00, 0x00 },
         "mov dword ptr [rdx], r9d"
     )?
 
     encoded_as(
         of_store(rcx, 10, 6, 2),
         0,
-        {0x66, 0x41, 0x89, 0x8A, 0x06, 0x00, 0x00, 0x00},
+        { 0x66, 0x41, 0x89, 0x8A, 0x06, 0x00, 0x00, 0x00 },
         "mov word ptr [r10 + 6], cx"
     )?
 
     encoded_as(
         of_store(rax, rsp, 3, 1),
         0,
-        {0x88, 0x84, 0x24, 0x03, 0x00, 0x00, 0x00},
+        { 0x88, 0x84, 0x24, 0x03, 0x00, 0x00, 0x00 },
         "mov byte ptr [rsp + 3], al"
     )?
 
     encoded_as(
         of_store(6, rax, 1, 1),
         0,
-        {0x40, 0x88, 0xB0, 0x01, 0x00, 0x00, 0x00},
+        { 0x40, 0x88, 0xB0, 0x01, 0x00, 0x00, 0x00 },
         "mov byte ptr [rax + 1], sil"
     )?
 
     encoded_as(
         of_store(11, 15, 0, 1),
         0,
-        {0x45, 0x88, 0x9F, 0x00, 0x00, 0x00, 0x00},
+        { 0x45, 0x88, 0x9F, 0x00, 0x00, 0x00, 0x00 },
         "mov byte ptr [r15], r11b"
     )?
 }
 
 test "an address is a register and an offset, or how far on from the instruction a thing is" {
     encoded_as(
-        code.address({target = rax, base = rsp, offset = 24}),
+        code.address({ target = rax, base = rsp, offset = 24 }),
         0,
-        {0x48, 0x8D, 0x84, 0x24, 0x18, 0x00, 0x00, 0x00},
+        { 0x48, 0x8D, 0x84, 0x24, 0x18, 0x00, 0x00, 0x00 },
         "lea rax, [rsp + 24]"
     )?
 
     encoded_as(
-        code.address({target = 10, base = rbp, offset = 16}),
+        code.address({ target = 10, base = rbp, offset = 16 }),
         0,
-        {0x4C, 0x8D, 0x95, 0x10, 0x00, 0x00, 0x00},
+        { 0x4C, 0x8D, 0x95, 0x10, 0x00, 0x00, 0x00 },
         "lea r10, [rbp + 16]"
     )?
 
     encoded_as(
-        code.function_address({target = rax, name = "double"}),
+        code.function_address({ target = rax, name = "double" }),
         -32,
-        {0x48, 0x8D, 0x05, 0xE0, 0xFF, 0xFF, 0xFF},
+        { 0x48, 0x8D, 0x05, 0xE0, 0xFF, 0xFF, 0xFF },
         "lea rax, [rip + double]"
     )?
 
     encoded_as(
-        code.text_address({target = 9, text = 3}),
+        code.text_address({ target = 9, text = 3 }),
         0x1234,
-        {0x4C, 0x8D, 0x0D, 0x34, 0x12, 0x00, 0x00},
+        { 0x4C, 0x8D, 0x0D, 0x34, 0x12, 0x00, 0x00 },
         "lea r9, [rip + text3]"
     )?
 
     encoded_as(
-        code.data_address({target = rcx, offset = 16}),
+        code.data_address({ target = rcx, offset = 16 }),
         256,
-        {0x48, 0x8D, 0x0D, 0x00, 0x01, 0x00, 0x00},
+        { 0x48, 0x8D, 0x0D, 0x00, 0x01, 0x00, 0x00 },
         "lea rcx, [rip + data+16]"
     )?
 
     encoded_as(
-        code.constant_address({target = 15, offset = 8}),
+        code.constant_address({ target = 15, offset = 8 }),
         8,
-        {0x4C, 0x8D, 0x3D, 0x08, 0x00, 0x00, 0x00},
+        { 0x4C, 0x8D, 0x3D, 0x08, 0x00, 0x00, 0x00 },
         "lea r15, [rip + constant+8]"
     )?
 }
 
 test "a call or a jump is encoded with how far on from its end its target is" {
-    encoded_as(code.call("main"), 0x100, {0xE8, 0x00, 0x01, 0x00, 0x00}, "call main")?
-    encoded_as(code.call("main"), -5, {0xE8, 0xFB, 0xFF, 0xFF, 0xFF}, "call main")?
+    encoded_as(code.call("main"), 0x100, { 0xE8, 0x00, 0x01, 0x00, 0x00 }, "call main")?
+    encoded_as(code.call("main"), -5, { 0xE8, 0xFB, 0xFF, 0xFF, 0xFF }, "call main")?
 
     encoded_as(
         code.call_outside("putchar"),
         0x2000,
-        {0xFF, 0x15, 0x00, 0x20, 0x00, 0x00},
+        { 0xFF, 0x15, 0x00, 0x20, 0x00, 0x00 },
         "call qword ptr [rip + putchar@GOTPCREL]"
     )?
 
-    encoded_as(code.call_register(rax), 0, {0xFF, 0xD0}, "call rax")?
-    encoded_as(code.call_register(11), 0, {0x41, 0xFF, 0xD3}, "call r11")?
-    encoded_as(code.jump(3), 16, {0xE9, 0x10, 0x00, 0x00, 0x00}, "jmp L3")?
-    encoded_as(code.jump(0), -21, {0xE9, 0xEB, 0xFF, 0xFF, 0xFF}, "jmp L0")?
+    encoded_as(code.call_register(rax), 0, { 0xFF, 0xD0 }, "call rax")?
+    encoded_as(code.call_register(11), 0, { 0x41, 0xFF, 0xD3 }, "call r11")?
+    encoded_as(code.jump(3), 16, { 0xE9, 0x10, 0x00, 0x00, 0x00 }, "jmp L3")?
+    encoded_as(code.jump(0), -21, { 0xE9, 0xEB, 0xFF, 0xFF, 0xFF }, "jmp L0")?
 
     let when = (found: condition, distance: int, last: u8, text: string): void!string {
-        let jumps = code.jump_if({condition = found, target = 2})
+        let jumps = code.jump_if({ condition = found, target = 2 })
 
-        encoded_as(jumps, distance, {0x0F, last, distance_byte(distance), 0, 0, 0}, text)
+        encoded_as(jumps, distance, { 0x0F, last, distance_byte(distance), 0, 0, 0 }, text)
     }
 
     when(condition.overflowed, 4, 0x80, "jo L2")?
@@ -1397,19 +1397,19 @@ private distance_byte = (distance: int): u8 {
 
 test "numbers with a fraction move between the two kinds of register" {
     let moved = (target: register, source: register, to_float: bool, is_double: bool): code {
-        code.float_move({target, source, to_float, is_double})
+        code.float_move({ target, source, to_float, is_double })
     }
 
-    encoded_as(moved(0, rax, true, true), 0, {0x66, 0x48, 0x0F, 0x6E, 0xC0}, "movq xmm0, rax")?
-    encoded_as(moved(rcx, 1, false, true), 0, {0x66, 0x48, 0x0F, 0x7E, 0xC9}, "movq rcx, xmm1")?
-    encoded_as(moved(9, 10, true, true), 0, {0x66, 0x4D, 0x0F, 0x6E, 0xCA}, "movq xmm9, r10")?
-    encoded_as(moved(2, rdx, true, false), 0, {0x66, 0x0F, 0x6E, 0xD2}, "movd xmm2, edx")?
-    encoded_as(moved(11, 3, false, false), 0, {0x66, 0x41, 0x0F, 0x7E, 0xDB}, "movd r11d, xmm3")?
+    encoded_as(moved(0, rax, true, true), 0, { 0x66, 0x48, 0x0F, 0x6E, 0xC0 }, "movq xmm0, rax")?
+    encoded_as(moved(rcx, 1, false, true), 0, { 0x66, 0x48, 0x0F, 0x7E, 0xC9 }, "movq rcx, xmm1")?
+    encoded_as(moved(9, 10, true, true), 0, { 0x66, 0x4D, 0x0F, 0x6E, 0xCA }, "movq xmm9, r10")?
+    encoded_as(moved(2, rdx, true, false), 0, { 0x66, 0x0F, 0x6E, 0xD2 }, "movd xmm2, edx")?
+    encoded_as(moved(11, 3, false, false), 0, { 0x66, 0x41, 0x0F, 0x7E, 0xDB }, "movd r11d, xmm3")?
 }
 
 test "numbers with a fraction are worked out, compared and changed" {
     let worked = (what: float_operation, target: u8, source: u8, is_double: bool): code {
-        code.float_two({operation = what, target, source, is_double})
+        code.float_two({ operation = what, target, source, is_double })
     }
 
     let add = worked(float_operation.add, 0, 1, true)
@@ -1417,33 +1417,33 @@ test "numbers with a fraction are worked out, compared and changed" {
     let multiply = worked(float_operation.multiply, 2, 3, false)
     let divide = worked(float_operation.divide, 8, 1, true)
 
-    encoded_as(add, 0, {0xF2, 0x0F, 0x58, 0xC1}, "addsd xmm0, xmm1")?
-    encoded_as(subtract, 0, {0xF2, 0x0F, 0x5C, 0xC1}, "subsd xmm0, xmm1")?
-    encoded_as(multiply, 0, {0xF3, 0x0F, 0x59, 0xD3}, "mulss xmm2, xmm3")?
-    encoded_as(divide, 0, {0xF2, 0x44, 0x0F, 0x5E, 0xC1}, "divsd xmm8, xmm1")?
+    encoded_as(add, 0, { 0xF2, 0x0F, 0x58, 0xC1 }, "addsd xmm0, xmm1")?
+    encoded_as(subtract, 0, { 0xF2, 0x0F, 0x5C, 0xC1 }, "subsd xmm0, xmm1")?
+    encoded_as(multiply, 0, { 0xF3, 0x0F, 0x59, 0xD3 }, "mulss xmm2, xmm3")?
+    encoded_as(divide, 0, { 0xF2, 0x44, 0x0F, 0x5E, 0xC1 }, "divsd xmm8, xmm1")?
 
     let compared = (left: u8, right: u8, is_double: bool): code {
-        code.float_compare({left, right, is_double})
+        code.float_compare({ left, right, is_double })
     }
 
-    encoded_as(compared(0, 1, true), 0, {0x66, 0x0F, 0x2E, 0xC1}, "ucomisd xmm0, xmm1")?
-    encoded_as(compared(1, 0, false), 0, {0x0F, 0x2E, 0xC8}, "ucomiss xmm1, xmm0")?
+    encoded_as(compared(0, 1, true), 0, { 0x66, 0x0F, 0x2E, 0xC1 }, "ucomisd xmm0, xmm1")?
+    encoded_as(compared(1, 0, false), 0, { 0x0F, 0x2E, 0xC8 }, "ucomiss xmm1, xmm0")?
 
-    let widen = code.float_resize({target = 0, source = 1, to_double = true})
-    let shorten = code.float_resize({target = 2, source = 3, to_double = false})
+    let widen = code.float_resize({ target = 0, source = 1, to_double = true })
+    let shorten = code.float_resize({ target = 2, source = 3, to_double = false })
 
-    encoded_as(widen, 0, {0xF3, 0x0F, 0x5A, 0xC1}, "cvtss2sd xmm0, xmm1")?
-    encoded_as(shorten, 0, {0xF2, 0x0F, 0x5A, 0xD3}, "cvtsd2ss xmm2, xmm3")?
+    encoded_as(widen, 0, { 0xF3, 0x0F, 0x5A, 0xC1 }, "cvtss2sd xmm0, xmm1")?
+    encoded_as(shorten, 0, { 0xF2, 0x0F, 0x5A, 0xD3 }, "cvtsd2ss xmm2, xmm3")?
 
-    let from_whole = code.float_from_whole({target = 0, source = rax, is_double = true})
-    let narrow_from_whole = code.float_from_whole({target = 1, source = 9, is_double = false})
+    let from_whole = code.float_from_whole({ target = 0, source = rax, is_double = true })
+    let narrow_from_whole = code.float_from_whole({ target = 1, source = 9, is_double = false })
 
-    encoded_as(from_whole, 0, {0xF2, 0x48, 0x0F, 0x2A, 0xC0}, "cvtsi2sd xmm0, rax")?
-    encoded_as(narrow_from_whole, 0, {0xF3, 0x49, 0x0F, 0x2A, 0xC9}, "cvtsi2ss xmm1, r9")?
+    encoded_as(from_whole, 0, { 0xF2, 0x48, 0x0F, 0x2A, 0xC0 }, "cvtsi2sd xmm0, rax")?
+    encoded_as(narrow_from_whole, 0, { 0xF3, 0x49, 0x0F, 0x2A, 0xC9 }, "cvtsi2ss xmm1, r9")?
 
-    let to_whole = code.whole_from_float({target = rax, source = 0, is_double = true})
-    let narrow_to_whole = code.whole_from_float({target = 10, source = 1, is_double = false})
+    let to_whole = code.whole_from_float({ target = rax, source = 0, is_double = true })
+    let narrow_to_whole = code.whole_from_float({ target = 10, source = 1, is_double = false })
 
-    encoded_as(to_whole, 0, {0xF2, 0x48, 0x0F, 0x2C, 0xC0}, "cvttsd2si rax, xmm0")?
-    encoded_as(narrow_to_whole, 0, {0xF3, 0x4C, 0x0F, 0x2C, 0xD1}, "cvttss2si r10, xmm1")?
+    encoded_as(to_whole, 0, { 0xF2, 0x48, 0x0F, 0x2C, 0xC0 }, "cvttsd2si rax, xmm0")?
+    encoded_as(narrow_to_whole, 0, { 0xF3, 0x4C, 0x0F, 0x2C, 0xD1 }, "cvttss2si r10, xmm1")?
 }

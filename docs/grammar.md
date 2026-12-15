@@ -491,7 +491,7 @@ type-prefix-lit
                    -- number of items
 ```
 
-A record type prefix is a postfix `data-lit` on a type expression: `point {x = 1.0}`, `list(int) {…}`. Spaces may separate the prefix from its literal, but the `{` must be on the same line: a `{` on a new line starts a new statement.
+A record type prefix is a postfix `data-lit` on a type expression: `point { x = 1.0 }`, `list(int) { … }`. Spaces may separate the prefix from its literal, but the `{` must be on the same line: a `{` on a new line starts a new statement.
 
 ### Function expressions
 

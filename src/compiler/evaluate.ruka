@@ -170,7 +170,7 @@ const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64): outcome {
     var running = new_machine(lowered.program, limit, lowering.runtime_functions)
     let size = running.size_of(result)
     let target = running.allocate(size)
-    let outside: frame = {function = entry, places = {}}
+    let outside: frame = { function = entry, places = {} }
 
     running.call(outside, entry, {}, some(target))
 
@@ -242,7 +242,7 @@ const capture (var self: machine) = (held_as: type_id, address: u64): ?value {
         bytes.push(self.memory[address + place])
     }
 
-    var captured: value = {held_as, bytes, pointers = {}}
+    var captured: value = { held_as, bytes, pointers = {} }
 
     self.capture_parts(var captured, held_as, 0, address)
 
@@ -507,7 +507,7 @@ const from_whole = (store: types.t, held_as: type_id, number: i64): value {
         bytes.push((word >> (8 * place)).truncate(u8))
     }
 
-    {held_as, bytes}
+    { held_as, bytes }
 }
 
 /**
@@ -545,7 +545,7 @@ const known = variant {
 /** The value of type `held_as` that a known value is, laid out as the target lays it out. */
 const encode = (store: types.t, held_as: type_id, found: known): value {
     var layouts = layout.new(store)
-    var made: value = {held_as, bytes = {}, pointers = {}}
+    var made: value = { held_as, bytes = {}, pointers = {} }
 
     let size = layouts.of(held_as).size
 
@@ -824,23 +824,23 @@ const decode_tagged = (
 
     // An option with no flag is what it holds, or zero for `none`.
     if (tagging.tag_size == 0) {
-        if (get_bytes(bytes, place, 8) == 0) return some(known.tagged({tag = 0, payload = none}))
+        if (get_bytes(bytes, place, 8) == 0) return some(known.tagged({ tag = 0, payload = none }))
 
         let held = decode_part(store, var layouts, bytes, payloads[1], place)?
 
-        return some(known.tagged({tag = 1, payload = some(held)}))
+        return some(known.tagged({ tag = 1, payload = some(held) }))
     }
 
     let tag: u32 = $cast(get_bytes(bytes, place, tagging.tag_size))
 
     if (tag >= payloads.len()) return none
-    if (payloads[tag] == types.void_type) return some(known.tagged({tag, payload = none}))
+    if (payloads[tag] == types.void_type) return some(known.tagged({ tag, payload = none }))
 
     let part = layouts.payload_at(held_as, tag)
     let at = if (part.is_boxed) get_bytes(bytes, place + part.offset, 8) else place + part.offset
     let held = decode_part(store, var layouts, bytes, payloads[tag], at)?
 
-    some(known.tagged({tag, payload = some(held)}))
+    some(known.tagged({ tag, payload = some(held) }))
 }
 
 /** The known values of `count` items of type `element` from `from` in the bytes of a value. */
@@ -1069,7 +1069,7 @@ const operand_of = (store: types.t, found: value): ?operand {
     let is_negative = is_signed(store, found.held_as) and word.truncate(i64) < 0
     let magnitude = if (is_negative) 0 -% word else word
 
-    some(operand.whole({magnitude, is_negative}))
+    some(operand.whole({ magnitude, is_negative }))
 }
 
 /**
@@ -1191,7 +1191,7 @@ const fail (var self: machine) = (message: string) {
         calls.push(self.program.functions[self.calls[place]].name)
     }
 
-    self.stopped = some(stop.failed({message, calls}))
+    self.stopped = some(stop.failed({ message, calls }))
 }
 
 /** Stops the run, which needs something the interpreter does not do yet. */
@@ -1365,7 +1365,7 @@ const call (var self: machine) = (
         places.push(self.allocate(self.size_of(held_as)))
     }
 
-    let running: frame = {function = callee, places}
+    let running: frame = { function = callee, places }
 
     for (place in 0..arguments.len()) {
         self.put(caller, arguments[place], places[place], function.temporaries[place])
@@ -1815,7 +1815,7 @@ const runs_in_place (var self: machine) = (
             worked_out(found) => {
                 let made = encode(self.program.types, self.type_of(running, kept), found)
 
-                self.load_data(running, kept, {bytes = made.bytes, pointers = made.pointers})
+                self.load_data(running, kept, { bytes = made.bytes, pointers = made.pointers })
             },
             failed(message) => self.fail(message)
         }
@@ -2062,10 +2062,10 @@ const append_bytes (var self: machine) = (header: u64, bytes: []u8) {
 
 /** A rune as the one to four bytes UTF-8 writes it with. */
 const rune_bytes = (code: u32): []u8 {
-    if (code < 0x80) return {code.truncate(u8)}
+    if (code < 0x80) return { code.truncate(u8) }
 
     if (code < 0x800) {
-        return {(0xC0 | (code >> 6)).truncate(u8), (0x80 | (code & 0x3F)).truncate(u8)}
+        return { (0xC0 | (code >> 6)).truncate(u8), (0x80 | (code & 0x3F)).truncate(u8) }
     }
 
     if (code < 0x10000) {
@@ -2681,8 +2681,8 @@ private worked_out = (source: string): string {
 /** What `worked_out` gives for a file checked with a runtime of its own. */
 private worked_out_with = (source: string, runtime: string): string {
     let files: []load.source_file = {
-        {path = "main.ruka", tree = parse.file(source)},
-        {path = "runtime:root.ruka", tree = parse.file(runtime)}
+        { path = "main.ruka", tree = parse.file(source) },
+        { path = "runtime:root.ruka", tree = parse.file(runtime) }
     }
 
     let checked = check.program(files)[0]
@@ -2771,9 +2771,9 @@ private limited = (source: string, name: string, limit: u64): string {
     for (id in 0..checked.program.declarations.len()) {
         if (checked.types.tables.names.text(checked.program.declarations[id].name) != name) continue
 
-        var lowering = $ref(lower.new_lowerer({checked}))
+        var lowering = $ref(lower.new_lowerer({ checked }))
 
-        return match (constant(var lowering, {checked}, $cast(id), limit)) {
+        return match (constant(var lowering, { checked }, $cast(id), limit)) {
             worked_out(found) => print_value(checked.types, found),
             failed(stopped) => stopped.message,
             outcome.left_out => "left out"
