@@ -34,6 +34,15 @@ const token_path = record {
     names: u32
 }
 
+/** The parts of a comprehension. `prefix` is the type written in front of it, if any. */
+const comprehension_parts = record {
+    prefix: ?node_id,
+    value: node_id,
+    pattern: ?node_id,
+    iterable: node_id,
+    filter: ?node_id
+}
+
 /** The stretch of source text a node was read from, as byte offsets. */
 const span = record {
     start: u32,
@@ -99,6 +108,11 @@ const node = variant {
     propagate: node_id,
     unwrap: node_id,
     /** Values in braces. `prefix` is the type written in front of them, if any. */
+    /**
+     * `{value for (pattern in iterable) if (filter)}`, an array of the value for each
+     * item kept.
+     */
+    comprehension: comprehension_parts,
     data_literal: record {
         prefix: ?node_id,
         items: node_range
@@ -384,6 +398,15 @@ const copy (var self: t) = (id: node_id): node_id {
         },
         propagate(inner) => node.propagate(self.copy(inner)),
         unwrap(inner) => node.unwrap(self.copy(inner)),
+        comprehension(parts) => {
+            let prefix = self.copy_optional(parts.prefix)
+            let value = self.copy(parts.value)
+            let pattern = self.copy_optional(parts.pattern)
+            let iterable = self.copy(parts.iterable)
+            let filter = self.copy_optional(parts.filter)
+
+            node.comprehension({prefix, value, pattern, iterable, filter})
+        },
         data_literal(parts) => {
             let prefix = self.copy_optional(parts.prefix)
             let items = self.copy_run(parts.items)
@@ -972,6 +995,14 @@ const print_node (self: t) = (id: node_id): string {
         index(parts) => "(index {self.print_node(parts.target)} {self.print_node(parts.index)})",
         propagate(operand) => "(? {self.print_node(operand)})",
         unwrap(operand) => "(! {self.print_node(operand)})",
+        comprehension(parts) => {
+            let prefix = self.print_optional("<", parts.prefix, ">")
+            let pattern = self.print_optional("", parts.pattern, " ")
+            let head = "(in {pattern}{self.print_node(parts.iterable)})"
+            let filter = self.print_optional(" (if ", parts.filter, ")")
+
+            "(comprehension{prefix} {self.print_node(parts.value)} {head}{filter})"
+        },
         data_literal(parts) => {
             let prefix = self.print_optional("<", parts.prefix, ">")
 

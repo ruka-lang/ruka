@@ -420,6 +420,8 @@ const checker = record {
     self_is_mutable: bool,
     /** How many loops of the function being checked the checker is inside. */
     loop_depth: int,
+    /** Whether the value or the filter of a comprehension is checked, outside any loop in it. */
+    is_in_comprehension: bool = false,
     /** The `loop_depth` inside the body of the innermost `const for`, or -1 outside one. */
     compile_time_loop_at: int = -1,
     /** How many branches of a `const if`, or bodies of a `const for`, are being checked. */
@@ -4297,6 +4299,7 @@ const literal_expectation (self: checker) = (id: node_id, wanted: expectation): 
 
     let is_literal = match (self.unit.tree.nodes[id]) {
         data_literal(parts) => true,
+        comprehension(parts) => true,
         function_literal(parts) => true,
         rune_literal(literal) => true,
         else => false
@@ -5664,6 +5667,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         },
         field(parts) => self.check_field(id, parts.target, parts.name),
         data_literal(parts) => self.check_literal(id, parts.prefix, parts.items, wanted),
+        comprehension(parts) => self.check_comprehension(id, parts, wanted),
         propagate(operand) => self.check_propagate(id, operand),
         unwrap(operand) => self.check_unwrap(id, operand),
         catch_expression(parts) => self.check_catch(id, parts.operand, parts.binding, parts.body),
@@ -13516,23 +13520,7 @@ const check_for (var self: checker) = (
     iterable: node_id,
     body: node_id
 ): type_id {
-    let iterable_type = self.resolve(self.check(iterable, expectation.anything))
-
-    let element = match (self.store.kind_of(iterable_type)) {
-        dynamic_array(found) => found,
-        fixed_array(parts) => parts.element,
-        view(found) or range_of(found) => found,
-        type_kind.unknown => types.unknown_type,
-        else => {
-            self.fail_with_help(
-                iterable,
-                "{self.describe(iterable_type)} cannot be looped over",
-                "for takes an array or a range"
-            )
-
-            types.unknown_type
-        }
-    }
+    let element = self.check_iterable(iterable)
 
     // A pattern that does not match an item skips it, so any pattern may be written.
     let depth = self.visible.len()
@@ -13558,8 +13546,198 @@ const check_for (var self: checker) = (
     types.void_type
 }
 
+/** Checks what a `for` loops over, and gives the type of its items. */
+const check_iterable (var self: checker) = (iterable: node_id): type_id {
+    let iterable_type = self.resolve(self.check(iterable, expectation.anything))
+
+    match (self.store.kind_of(iterable_type)) {
+        dynamic_array(found) => found,
+        fixed_array(parts) => parts.element,
+        view(found) or range_of(found) => found,
+        type_kind.unknown => types.unknown_type,
+        else => {
+            self.fail_with_help(
+                iterable,
+                "{self.describe(iterable_type)} cannot be looped over",
+                "for takes an array or a range"
+            )
+
+            types.unknown_type
+        }
+    }
+}
+
+/**
+ * Checks a comprehension, which is an array literal: of what its prefix or where it
+ * goes says, or else an array that grows of what its value is.
+ */
+const check_comprehension (var self: checker) = (
+    id: node_id,
+    parts: tree.comprehension_parts,
+    wanted: expectation
+): type_id {
+    let count = self.comprehension_count(parts)
+
+    var target = types.unknown_type
+
+    if (some(written) = parts.prefix) {
+        target = match (self.unit.tree.nodes[written]) {
+            array_prefix(found) => {
+                let written_count = count or 0
+
+                self.prefix_type(found.is_dynamic, found.length, found.element, written_count)
+            },
+            else => self.type_of_value(written)
+        }
+    } else if (some(expected) = self.wanted_type(wanted)) {
+        target = expected
+    }
+
+    let depth = self.visible.len()
+    let element = self.check_iterable(parts.iterable)
+
+    if (some(written) = parts.pattern) {
+        self.check_pattern(written, element, false, false)
+
+        if (binds_in_place(self.unit.tree, written)) {
+            self.fail(written, "a comprehension reads its items, so its pattern is not var")
+        }
+    }
+
+    // Leaving a loop the comprehension is in is not something its value or filter does.
+    let outer_depth = self.loop_depth
+    let outer_comprehension = self.is_in_comprehension
+
+    self.loop_depth = 0
+    self.is_in_comprehension = true
+
+    if (some(kept) = parts.filter) {
+        self.check(kept, expectation.exactly(types.bool_type))
+    }
+
+    let made = match (self.store.kind_of(target)) {
+        dynamic_array(item) => {
+            self.check(parts.value, expectation.exactly(item))
+
+            target
+        },
+        view(item) => {
+            self.check(parts.value, expectation.exactly(item))
+
+            self.store.add(type_kind.dynamic_array(item))
+        },
+        fixed_array(shape) => {
+            self.check(parts.value, expectation.exactly(shape.element))
+
+            match (count) {
+                some(known) => {
+                    let length: u64 = $cast(known)
+
+                    if (length != shape.length) {
+                        let items = counted(known, "item")
+
+                        self.fail(id, "this comprehension has {items}, but its type holds {shape.length}")
+                    }
+                },
+                none => {
+                    let known = "the number of its items is known when the program is built"
+                    let help =
+                        "loop over a fixed array, or a range with known ends, with no if and a pattern that always matches"
+
+                    self.fail_with_help(id, "a comprehension is a fixed array only when {known}", help)
+                }
+            }
+
+            target
+        },
+        else => {
+            let found = self.check(parts.value, expectation.anything)
+
+            if (target == types.unknown_type) self.store.add(type_kind.dynamic_array(found))
+            else {
+                self.fail(id, "a comprehension is an array, and {self.describe(target)} is wanted")
+
+                types.unknown_type
+            }
+        }
+    }
+
+    self.loop_depth = outer_depth
+    self.is_in_comprehension = outer_comprehension
+
+    self.leave(depth)
+
+    made
+}
+
+/**
+ * The number of items a comprehension has, when it is known before the program
+ * runs: the length of a fixed array or of a range with known ends, with nothing
+ * left out by a filter or a pattern.
+ */
+const comprehension_count (var self: checker) = (parts: tree.comprehension_parts): ?int {
+    if (parts.filter != none) return none
+
+    if (some(written) = parts.pattern) {
+        if (not self.always_matches(written)) return none
+    }
+
+    match (self.unit.tree.nodes[parts.iterable]) {
+        range_expression(range) => {
+            let first = self.fold(range.from?)?
+            let last = self.fold(range.to?)?
+            let length = if (range.is_inclusive) last - first + 1 else last - first
+
+            some(if (length < 0) 0 else $cast(length))
+        },
+        data_literal(literal) => {
+            let written = literal.prefix?
+
+            match (self.unit.tree.nodes[written]) {
+                array_prefix(found) => {
+                    if (found.is_dynamic) return none
+
+                    some(self.unit.tree.children(literal.items).len())
+                },
+                else => none
+            }
+        },
+        else => {
+            let iterable_type = self.resolve(self.check(parts.iterable, expectation.anything))
+
+            match (self.store.kind_of(iterable_type)) {
+                fixed_array(shape) => some($cast(shape.length)),
+                else => none
+            }
+        }
+    }
+}
+
+/** Whether a pattern matches any value it meets: a name, `_`, or a record of such patterns. */
+const always_matches (self: checker) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        bind_pattern or wildcard_pattern => true,
+        as_pattern(parts) => self.always_matches(parts.left) and self.always_matches(parts.right),
+        collection_pattern(parts) => {
+            for (item in self.unit.tree.children(parts.items)) {
+                if (not self.always_matches(item)) return false
+            }
+
+            true
+        },
+        item(parts) => self.always_matches(parts.value),
+        else => false
+    }
+}
+
 /** Checks `break` or `continue`, which leave or restart the loop they are in. */
 const check_jump (var self: checker) = (id: node_id, word: string, value: ?node_id): type_id {
+    if (self.loop_depth == 0 and self.is_in_comprehension) {
+        self.fail(id, "{word} cannot leave a comprehension, whose if keeps or skips its items")
+
+        return types.never_type
+    }
+
     if (self.loop_depth == 0) {
         let help = "only a loop written in the deferred code can be left from it"
 
@@ -14622,6 +14800,68 @@ test "the records that do not cast to each other" {
             "a point cannot be converted to a named: named has no field y\n" +
             "a hidden cannot be converted to a point: hidden has a private field, y\n" +
             "a line cannot be converted to a segment: its start is a point, and the start of segment is a place\n"
+    )?
+}
+
+test "a comprehension is an array of its value for each item it keeps" {
+    let source =
+        |"
+        | const pair = record \{
+        |     x: int,
+        |     y: int
+        | \}
+        |
+        | const found = (numbers: []int, maybe: []?int, seen: [&]int, pairs: []pair) \{
+        |     let squares = \{x * x for (x in 0..10)\}
+        |     let evens = \{x for (x in numbers) if (x % 2 == 0)\}
+        |     let rows = \{row for (some(row) in maybe)\}
+        |     let zeros = \{0 for (0..8)\}
+        |     let small: []u8 = \{1 for (x in seen)\}
+        |     let wide = []i64 \{1 for (x in numbers)\}
+        |     let fixed: [4]int = \{x * 2 for (x in 0..4)\}
+        |     let tripled: [3]int = \{x * 3 for (x in [3]int \{1, 2, 3\})\}
+        |     let sums: [2]int = \{x + y for (\{x, y\} in [2]pair \{\{x = 1, y = 2\}, \{x = 3, y = 4\}\})\}
+        |     let words = \{"\{x\}" for (x in numbers)\}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(source),
+        "pair: type\nfound: ([]int, []?int, [&]int, []pair) -> void\nnumbers: []int\nmaybe: []?int\n" +
+        "seen: [&]int\npairs: []pair\nsquares: []int\nx: int\nevens: []int\nx: int\nrows: []int\nrow: int\n" +
+        "zeros: []int\nsmall: []u8\nx: int\nwide: []i64\nx: int\nfixed: [4]int\nx: int\ntripled: [3]int\n" +
+        "x: int\nsums: [2]int\nx: int\ny: int\nwords: []string\nx: int"
+    )?
+}
+
+test "the mistakes of a comprehension" {
+    let source =
+        |"
+        | const found = (numbers: []int, count: int) \{
+        |     let a: [4]int = \{x for (x in 0..count)\}
+        |     let b: [4]int = \{x for (x in 0..4) if (x > 1)\}
+        |     let c: [3]int = \{x for (x in 0..4)\}
+        |     let d = \{x for (var x in numbers)\}
+        |     let e = \{x for (x in 5)\}
+        |     let f = \{x for (x in numbers) if (x)\}
+        |
+        |     for (n in numbers) \{
+        |         let g = \{match (x) \{ 0 => continue, else => x \} for (x in numbers)\}
+        |     \}
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "a comprehension is a fixed array only when the number of its items is known when the program is built\n" +
+            "a comprehension is a fixed array only when the number of its items is known when the program is built\n" +
+            "this comprehension has 4 items, but its type holds 3\n" +
+            "a comprehension reads its items, so its pattern is not var\n" +
+            "a number cannot be looped over\n" +
+            "expected a bool, found an int\n" +
+            "continue cannot leave a comprehension, whose if keeps or skips its items\n"
     )?
 }
 

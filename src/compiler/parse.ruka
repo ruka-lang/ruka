@@ -1149,7 +1149,14 @@ const parse_literal (var self: parser) = (prefix: ?node_id, start: int): node_id
         items.push(self.parse_item())
 
         if (self.at(kind.keyword_for)) {
-            self.add_error("comprehensions are not built yet")
+            let is_value = match (self.nodes[items[0]]) {
+                item(parts) => parts.name == none,
+                else => false
+            }
+
+            if (items.len() == 1 and is_value) return self.parse_comprehension(prefix, items[0], start)
+
+            self.add_error("a comprehension has one value before for")
             self.skip_to_closing_brace()
 
             break
@@ -1162,6 +1169,62 @@ const parse_literal (var self: parser) = (prefix: ?node_id, start: int): node_id
 
     self.add(
         node.data_literal({prefix, items = self.add_list(items)}),
+        start,
+        self.previous_end()
+    )
+}
+
+/**
+ * Parses the rest of a comprehension, from its `for`: the head of a `for` loop, then
+ * a filter if one is written. `item` is the value before the `for`.
+ */
+const parse_comprehension (var self: parser) = (prefix: ?node_id, item: node_id, start: int): node_id {
+    let value = match (self.nodes[item]) {
+        item(parts) => parts.value,
+        else => item
+    }
+
+    self.index = self.index + 1
+
+    if (not self.accept(kind.left_parenthesis)) {
+        self.add_error("expected (")
+        self.skip_to_closing_brace()
+        self.expect_close(kind.right_brace)
+
+        return self.add(node.invalid, start, self.previous_end())
+    }
+
+    let saved = self.save()
+    var pattern = self.try_pattern()
+    var has_pattern = false
+
+    if (some(found) = pattern) {
+        has_pattern = self.accept(kind.keyword_in)
+    }
+
+    if (not has_pattern) {
+        self.restore(saved, true)
+        pattern = none
+    }
+
+    let iterable = self.parse_expression()
+
+    self.expect_close(kind.right_parenthesis)
+
+    var filter: ?node_id = none
+
+    if (self.accept(kind.keyword_if)) {
+        if (not self.accept(kind.left_parenthesis)) self.add_error("expected (")
+
+        filter = some(self.parse_expression())
+
+        self.expect_close(kind.right_parenthesis)
+    }
+
+    self.expect_close(kind.right_brace)
+
+    self.add(
+        node.comprehension({prefix, value, pattern, iterable, filter}),
         start,
         self.previous_end()
     )
@@ -3231,18 +3294,31 @@ test "a match arm without an arrow" {
     std.check.equal(printed_file("const a = match (x) \{ 1 \}\nconst b = 2"), "(const a (match x))\n(const b 2)")?
 }
 
-test "what is not built yet" {
-    let expected: []error.t = {
-        {
-            message = "comprehensions are not built yet",
-            start = 39,
-            length = 3,
-            help = none
-        }
+test "a comprehension is a value and the head of a for, with a filter after it" {
+    std.check.equal(printed("\{x * x for (x in 0..10)\}"), "(comprehension (* x x) (in x (.. 0 10)))")?
+    std.check.equal(printed("\{x for (x in xs) if (x > 0)\}"), "(comprehension x (in x xs) (if (> x 0)))")?
+    std.check.equal(printed("\{0 for (0..8)\}"), "(comprehension 0 (in (.. 0 8)))")?
+    std.check.equal(printed("\{row for (ok(row) in results)\}"), "(comprehension row (in ok(row) results))")?
+    std.check.equal(printed("[]u32 \{f(x) for (x in s)\}"), "(comprehension<[]u32> (call f x) (in x s))")?
+    std.check.equal(printed("\{\{x\} for (x in xs)\}"), "(comprehension (literal x) (in x xs))")?
+}
+
+test "what a comprehension cannot be" {
+    let several: []error.t = {
+        {message = "a comprehension has one value before for", start = 16, length = 3, help = none}
     }
 
-    std.check.equal(file("const a = interface \{ b \}\nconst c = \{x for x in y\}").errors, expected)?
-    std.check.equal(printed_file("const a = interface \{ b \}\nconst c = \{x for x in y\}"), "(const a interface \{b\})\n(const c (literal x))")?
+    let named: []error.t = {
+        {message = "a comprehension has one value before for", start = 17, length = 3, help = none}
+    }
+
+    let unbracketed: []error.t = {
+        {message = "expected (", start = 17, length = 1, help = none}
+    }
+
+    std.check.equal(file("const c = \{x, y for (x in z)\}").errors, several)?
+    std.check.equal(file("const c = \{x = 1 for (x in z)\}").errors, named)?
+    std.check.equal(file("const c = \{x for x in y\}").errors, unbracketed)?
 }
 
 test "an interface lists methods and associated functions by their types, and the interfaces it embeds" {

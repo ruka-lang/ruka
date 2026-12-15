@@ -94,6 +94,24 @@ const deferral = record {
     is_error: bool
 }
 
+/** What a `for` does with each item: runs its body, or adds a comprehension's value. */
+const per_item = variant {
+    runs: node_id,
+    gathers: gathering
+}
+
+/**
+ * What a comprehension adds its values to: an array that grows, or a fixed array with
+ * `position` where the next value goes.
+ */
+const gathering = record {
+    value: node_id,
+    filter: ?node_id,
+    into: operand,
+    element: type_id,
+    position: ?temporary
+}
+
 /** Everything lowering changes as it goes. */
 const lowerer = record {
     files: [&]check.t,
@@ -2473,9 +2491,10 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
             parts.label,
             parts.pattern,
             parts.iterable,
-            parts.body
+            per_item.runs(parts.body)
         ),
         data_literal(parts) => self.lower_literal(id, parts.items),
+        comprehension(parts) => self.lower_comprehension(id, parts),
         range_expression(parts) => self.lower_range(id, parts.from, parts.to, parts.is_inclusive),
         match_expression(parts) => self.lower_match(id, parts.subject, parts.arms),
         propagate(inner) => self.lower_propagate(inner, true),
@@ -3075,7 +3094,7 @@ const lower_for (var self: lowerer) = (
     label: ?token_id,
     pattern: ?node_id,
     iterable: node_id,
-    body: node_id
+    each: per_item
 ): operand {
     let iterable_type = self.unit.node_types[iterable]
     let one = operand.whole({magnitude = 1, is_negative = false})
@@ -3251,15 +3270,21 @@ const lower_for (var self: lowerer) = (
         }
     }
 
-    self.loops.push({
-        label = self.label_of(label),
-        continue_to = step_block,
-        break_to = end,
-        deferred = self.deferred.len(),
-        start = self.unit.tree.spans[id].start
-    })
-    self.lower(body)
-    self.loops.pop()
+    match (each) {
+        runs(body) => {
+            self.loops.push({
+                label = self.label_of(label),
+                continue_to = step_block,
+                break_to = end,
+                deferred = self.deferred.len(),
+                start = self.unit.tree.spans[id].start
+            })
+            self.lower(body)
+            self.loops.pop()
+        },
+        gathers(parts) => self.gather(parts, step_block)
+    }
+
     self.leave(instruction.jump(step_block))
     self.start(step_block)
 
@@ -3287,6 +3312,83 @@ const lower_for (var self: lowerer) = (
     self.start(end)
 
     operand.nothing
+}
+
+/**
+ * Lowers a comprehension: an array made empty, or of its fixed length, then a `for`
+ * over its source that adds the value for each item it keeps.
+ */
+const lower_comprehension (var self: lowerer) = (id: node_id, parts: tree.comprehension_parts): operand {
+    let owner = self.unit.found_types[id]
+
+    match (self.store.kind_of(owner)) {
+        dynamic_array(element) => {
+            let made = self.call_runtime("new_array", {}, owner)
+
+            self.lower_for(id, none, parts.pattern, parts.iterable, per_item.gathers({
+                value = parts.value,
+                filter = parts.filter,
+                into = made,
+                element,
+                position = none
+            }))
+
+            made
+        },
+        fixed_array(shape) => {
+            let made = operand.held(self.new_temporary(owner))
+            let position = self.new_temporary(types.int_type)
+
+            self.assign(position, operand.whole({magnitude = 0, is_negative = false}))
+
+            self.lower_for(id, none, parts.pattern, parts.iterable, per_item.gathers({
+                value = parts.value,
+                filter = parts.filter,
+                into = made,
+                element = shape.element,
+                position = some(position)
+            }))
+
+            made
+        },
+        else => self.not_handled(id)
+    }
+}
+
+/**
+ * Adds a comprehension's value for the item a `for` is at to what it builds, when its
+ * filter holds; when it does not, the loop goes on to `next`.
+ */
+const gather (var self: lowerer) = (parts: gathering, next: block_id) {
+    if (some(condition) = parts.filter) {
+        let kept = self.new_block()
+
+        self.leave(instruction.branch({condition = self.lower(condition), then = kept, otherwise = next}))
+        self.start(kept)
+    }
+
+    let value = self.lower_kept(parts.value)
+
+    match (parts.position) {
+        // The runtime copies an item from where it is, so it is in a temporary.
+        none => {
+            let item = self.typed(value, parts.element)
+
+            self.call_runtime("push", {parts.into, item}, types.void_type)
+        },
+        some(position) => {
+            let address = self.item_address(parts.into, operand.held(position), parts.element)
+
+            self.add(instruction.store({address, value}))
+            self.add(instruction.binary({
+                target = position,
+                operation = binary_operation.add,
+                mode = overflow.checked,
+                left = operand.held(position),
+                right = operand.whole({magnitude = 1, is_negative = false})
+            }))
+        }
+    }
 }
 
 /** Whether a loop's counter is at its limit. */
@@ -5060,6 +5162,7 @@ const is_fresh (self: lowerer) = (id: node_id): bool {
         integer_literal or float_literal or boolean_literal or rune_literal => true,
         string_literal(parts) => true,
         data_literal(parts) => true,
+        comprehension(parts) => true,
         unary(parts) => true,
         binary(parts) => true,
         range_expression(parts) => true,
@@ -5280,6 +5383,7 @@ const is_kept_in (var self: lowerer) = (
             },
             item(parts) => self.derives(home, parts.value, parameter),
             data_literal(parts) => self.any_derives(home, parts.items, parameter),
+            comprehension(parts) => self.derives(home, parts.value, parameter),
             call(parts) => self.call_keeps(home, parts.callee, parts.arguments, parameter),
             condition(parts) => parts.pattern != none and self.derives(home, parts.value, parameter),
             match_expression(parts) => self.derives(home, parts.subject, parameter),
