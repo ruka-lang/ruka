@@ -356,3 +356,68 @@ test "only one layer is wrapped, and none is the outer none" {
     std.check.equal(empty, none)?
     std.check.equal(lifted, some(some(3)))?
 }
+
+/** Functions that may say they failed, and never do. */
+const always_one = (): !int { 1 }
+
+const always_done = (): !void {}
+
+/** Passes on the error of a function that has none, beside an error of its own. */
+const one_more = (is_wrong: bool): int!string {
+    if (is_wrong) return err("wrong")
+
+    always_one()? + 1
+}
+
+/** The error of a function that has none goes where any type is wanted. */
+const text_of_failure = (): string {
+    match (always_one()) {
+        ok(number) => "{number}",
+        err(problem) => problem
+    }
+}
+
+test "the error of a function that never fails is matched, caught and passed on" {
+    let matched = match (always_done()) {
+        ok => "done",
+        err(problem) => "{problem}"
+    }
+
+    let caught = always_one() catch (problem) {
+        $println(problem)
+
+        0
+    }
+
+    std.check.equal(matched, "done")?
+    std.check.equal(caught, 1)?
+    std.check.equal(one_more(false), ok(2))?
+    std.check.equal(one_more(true), err("wrong"))?
+    std.check.equal(text_of_failure(), "1")?
+
+    always_done()?
+}
+
+const done_when = (is_done: bool): !void {
+    if (is_done) return void
+
+    err("not done")
+}
+
+const done_at_end = (): !void { void }
+
+const gives_void = (): void { void }
+
+const maybe_void = (is_there: bool): ?void {
+    if (is_there) return void
+
+    none
+}
+
+test "void is wrapped as any other value where a result or an option of it is wanted" {
+    std.check.equal(done_when(true), ok(void))?
+    std.check.equal(done_when(false), err("not done"))?
+    std.check.equal("{done_at_end()} {gives_void()}", "ok(void) void")?
+    std.check.equal("{maybe_void(true)} {maybe_void(false)}", "some(void) none")?
+    std.check.equal(done_at_end() == ok(void), true)?
+}

@@ -5,12 +5,16 @@
  * holds may name places in it as they are. It has three segments:
  *
  * - the headers, the code and the texts, which are read and executed;
- * - what is only read: the name of the loader, the tables the loader reads, and the
+ * - what is only read: the name of the loader, the tables the loader reads, the name of
+ *   each function and where it is, unless the program is stripped of them, and the
  *   values worked out while the program was built;
  * - what is written: what the loader is told, and the slots, one for each function
  *   from outside, which the loader fills with the function's address and then makes
  *   read only; then the variables of the program's files, which take no room in the
  *   file.
+ *
+ * A file with names ends in headers of sections, which is where a debugger and a
+ * profiler look for them. A stripped one has none.
  *
  * Every segment starts on a page of its own in memory, at the place in its page that
  * it has in the file, so no room is left between them in the file.
@@ -58,6 +62,13 @@ const code_start = header_size + segment_count * segment_size
 const symbol_size = 24
 const relocation_size = 24
 const told_size = 16
+
+/** The size of the header of a section, and how many a file with names has. */
+const section_size = 64
+const section_count = 5
+
+/** The names of the sections, each ended by a zero, after the empty name of the first. */
+const section_names = { "", ".text", ".symtab", ".strtab", ".shstrtab" }
 
 /** The function of glibc that starts a program. */
 const starter = "__libc_start_main"
@@ -120,17 +131,23 @@ const tables = record {
     /** Where in the names each library's is. */
     library_names: []int,
     relocations: int,
+    /** Where the program's own functions are, and their names. */
+    functions: int,
+    function_names: int,
+    function_names_size: int,
     constant: int
 }
 
 /**
  * The segment that is only read: the loader's name, the functions from outside as
- * symbols and their names, a fixup for each slot, and then the values worked out
- * while the program was built. It is at `address` in memory, and the slots at `slots`.
+ * symbols and their names, a fixup for each slot, the program's own functions in
+ * `named`, and then the values worked out while the program was built. It is at
+ * `address` in memory, and the slots at `slots`.
  */
 const read_only = (
     image: assembled.t,
     outside: [&]string,
+    named: [&]assembled.named_code,
     address: int,
     slots: int,
     parts: processor_parts
@@ -188,6 +205,25 @@ const read_only = (
         put(var bytes, 0, 8)
     }
 
+    let functions = bytes.len()
+
+    if (named.len() > 0) put_functions(var bytes, named)
+
+    let function_names = bytes.len()
+
+    if (named.len() > 0) {
+        bytes.push(0)
+
+        // C's names have no underscore in front here, as they have on macOS.
+        for (one in named) {
+            put_text(var bytes, one.name[1..one.name.len()].to_string(), one.name.len())
+        }
+    }
+
+    let function_names_size = bytes.len() - function_names
+
+    pad_to(var bytes, rounded(bytes.len(), 8))
+
     let constant = bytes.len()
 
     for (one in image.constant) {
@@ -203,7 +239,136 @@ const read_only = (
         put_at(var bytes, place, start + read_at(bytes, place))
     }
 
-    { bytes, hash, symbols, names, names_size, library_names, relocations, constant }
+    {
+        bytes,
+        hash,
+        symbols,
+        names,
+        names_size,
+        library_names,
+        relocations,
+        functions,
+        function_names,
+        function_names_size,
+        constant
+    }
+}
+
+/**
+ * Adds the table of the program's own functions: where each one's name is, where its
+ * code is in memory, and how long that is. The first entry is no function.
+ */
+const put_functions = (var bytes: []u8, named: [&]assembled.named_code) {
+    var name_place = 1
+
+    pad_to(var bytes, bytes.len() + symbol_size)
+
+    for (one in named) {
+        put(var bytes, name_place, 4)
+
+        // A function seen only in this program, in the section of the code.
+        put(var bytes, 2, 1)
+        put(var bytes, 0, 1)
+        put(var bytes, 1, 2)
+        put(var bytes, base_address + code_start + one.start, 8)
+        put(var bytes, one.size, 8)
+
+        name_place = name_place + one.name.len()
+    }
+}
+
+/** Where a section is in the file and in memory, and what it holds. */
+const section = record {
+    kind: int,
+    flags: int = 0,
+    address: int = 0,
+    file_offset: int,
+    size: int,
+    link: int = 0,
+    info: int = 0,
+    alignment: int = 1,
+    entry_size: int = 0
+}
+
+/** Adds the header of a section, whose name is `name_place` into the names of sections. */
+const put_section = (var bytes: []u8, name_place: int, found: section) {
+    put(var bytes, name_place, 4)
+    put(var bytes, found.kind, 4)
+    put(var bytes, found.flags, 8)
+    put(var bytes, found.address, 8)
+    put(var bytes, found.file_offset, 8)
+    put(var bytes, found.size, 8)
+    put(var bytes, found.link, 4)
+    put(var bytes, found.info, 4)
+    put(var bytes, found.alignment, 8)
+    put(var bytes, found.entry_size, 8)
+}
+
+/**
+ * Adds the names of the sections and then their headers, and gives where the headers
+ * start. The code is `code_size` long, and what is only read starts at `read_start` in
+ * the file and at `read_address` in memory.
+ */
+const put_sections = (
+    var bytes: []u8,
+    found: tables,
+    code_size: int,
+    read_start: int,
+    read_address: int
+): int {
+    let names_start = bytes.len()
+
+    for (name in section_names) put_text(var bytes, name, name.len() + 1)
+
+    let names_size = bytes.len() - names_start
+
+    pad_to(var bytes, rounded(bytes.len(), 8))
+
+    let start = bytes.len()
+    let functions_size = found.function_names - found.functions
+
+    // The first is no section. Bits 2 and 4 say that one is in memory, and is run.
+    let sections: []section = {
+        { kind = 0, file_offset = 0, size = 0, alignment = 0 },
+        {
+            kind = 1,
+            flags = 2 | 4,
+            address = base_address + code_start,
+            file_offset = code_start,
+            size = code_size,
+            alignment = 16
+        },
+        // Its names are in the section after it, and all its functions are local.
+        {
+            kind = 2,
+            flags = 2,
+            address = base_address + read_address + found.functions,
+            file_offset = read_start + found.functions,
+            size = functions_size,
+            link = 3,
+            info = functions_size / symbol_size,
+            alignment = 8,
+            entry_size = symbol_size
+        },
+        {
+            kind = 3,
+            flags = 2,
+            address = base_address + read_address + found.function_names,
+            file_offset = read_start + found.function_names,
+            size = found.function_names_size
+        },
+        { kind = 3, file_offset = names_start, size = names_size }
+    }
+
+    var name_place = 0
+
+    for (place in 0..sections.len()) {
+        put_section(var bytes, name_place, sections[place])
+
+        name_place = name_place + section_names[place].len() + 1
+    }
+
+    start
 }
 
 /** How many things the loader is told, the last of which is that there are no more. */
@@ -247,12 +412,14 @@ const put_told = (var bytes: []u8, what: int, value: int) {
 
 /**
  * The bytes of an executable that runs the function called `entry`. Its exit code is
- * what the function gives when `gives_code` is set, and otherwise zero.
+ * what the function gives when `gives_code` is set, and otherwise zero. With `has_names`,
+ * the file says what each of its functions is called.
  */
 const executable = (
     image: assembled.t,
     entry: string,
     gives_code: bool,
+    has_names: bool,
     processor: arch
 ): []u8!string {
     let parts = parts_of(processor)
@@ -282,6 +449,13 @@ const executable = (
     let start_size =
         if (is_x86) x86_64_part.start_code(0, 0, 0).len() else aarch64_part.start_code(0, 0, 0).len()
 
+    var named: []assembled.named_code = {}
+
+    if (has_names) {
+        named = image.named_code_of(main_code.len())
+        named.push({ name = "__start", start = program_start - code_start, size = start_size })
+    }
+
     let text_start = program_start + start_size
     let code_end = text_start + image.text.len()
 
@@ -290,12 +464,12 @@ const executable = (
     // follows from it.
     let read_start = rounded(code_end, 16)
     let read_address = read_start + page_size
-    let read_size = read_only(image, outside, 0, 0, parts).bytes.len()
+    let read_size = read_only(image, outside, named, 0, 0, parts).bytes.len()
     let write_start = rounded(read_start + read_size, 16)
     let write_address = write_start + 2 * page_size
     let slots = write_address + told_count * told_size
     let write_size = told_count * told_size + outside.len() * arm.slot_size
-    let found = read_only(image, outside, read_address, slots, parts)
+    let found = read_only(image, outside, named, read_address, slots, parts)
 
     // What the loader closes once it has filled it ends on a page, and the variables
     // are after that.
@@ -409,7 +583,27 @@ const executable = (
 
     pad_to(var bytes, write_start + write_size)
 
+    if (has_names) {
+        let sections = put_sections(var bytes, found, text_start - code_start, read_start, read_address)
+
+        // The header, which is written, says where they are, how many, and which holds their names.
+        set_number(var bytes, 40, sections, 8)
+        set_number(var bytes, 58, section_size, 2)
+        set_number(var bytes, 60, section_count, 2)
+        set_number(var bytes, 62, section_count - 1, 2)
+    }
+
     ok(bytes)
+}
+
+/** Writes a number over the `count` bytes at `place`, lowest byte first. */
+const set_number = (var bytes: []u8, place: int, value: int, count: int) {
+    var rest = value
+
+    for (at in 0..count) {
+        bytes[place + at] = $cast(rest % 256)
+        rest = rest / 256
+    }
 }
 
 /** Adds the header of the file. `program_start` is where the program starts. */
@@ -428,7 +622,8 @@ const put_header = (var bytes: []u8, program_start: int, machine: int) {
     put(var bytes, 1, 4)
     put(var bytes, base_address + program_start, 8)
 
-    // Where the headers of the segments are. There are none of sections.
+    // Where the headers of the segments are. Those of sections, which a file with names
+    // has, are put in once the rest is laid out.
     put(var bytes, header_size, 8)
     put(var bytes, 0, 8)
     put(var bytes, 0, 4)
@@ -505,11 +700,11 @@ private text_at = (bytes: [&]u8, place: int): string {
     text
 }
 
-/** The executable of a file on its own, which runs its `main`. */
+/** The executable of a file on its own, which runs its `main`, without names. */
 private built = (source: string): []u8 {
     let made = lower.program({ check.file(parse.file(source)) })
 
-    executable(emit.program(made.program).assemble(), "_main", true, aarch64)!
+    executable(emit.program(made.program).assemble(), "_main", true, false, aarch64)!
 }
 
 /** A program with a function from outside, a text, a value worked out, and a variable. */
@@ -620,7 +815,7 @@ test "a pointer in a value that was worked out is to where the value is loaded" 
         constant_pointers = { 0 }
     }
 
-    let bytes = executable(image, "_main", true, aarch64)!
+    let bytes = executable(image, "_main", true, false, aarch64)!
     let reading = segment_at(bytes, 3)
     let place = reading.file_offset + reading.file_size - 16
 
@@ -629,11 +824,66 @@ test "a pointer in a value that was worked out is to where the value is loaded" 
     std.check.equal(read(bytes, place + 8, 8), 7)?
 }
 
+/** The header of the section at a place among them, and its name. */
+private section_at = (bytes: [&]u8, place: int): section {
+    let start = read(bytes, 40, 8) + place * section_size
+
+    {
+        kind = read(bytes, start + 4, 4),
+        flags = read(bytes, start + 8, 8),
+        address = read(bytes, start + 16, 8),
+        file_offset = read(bytes, start + 24, 8),
+        size = read(bytes, start + 32, 8),
+        link = read(bytes, start + 40, 4),
+        info = read(bytes, start + 44, 4),
+        alignment = read(bytes, start + 48, 8),
+        entry_size = read(bytes, start + 56, 8)
+    }
+}
+
+test "an executable for Linux names each of its functions and says where it is" {
+    let source = "const add = (a: int, b: int): int \{\n    a + b\n\}\n\nconst main = (): int \{\n    add(40, 2)\n\}"
+    let made = lower.program({ check.file(parse.file(source)) })
+    let bytes = executable(emit.program(made.program).assemble(), "_main", true, true, aarch64)!
+
+    std.check.equal(read(bytes, 60, 2), section_count)?
+    std.check.equal(bytes.len(), read(bytes, 40, 8) + section_count * section_size)?
+
+    let code = section_at(bytes, 1)
+    let functions = section_at(bytes, 2)
+    let names = section_at(bytes, functions.link)
+    let count = functions.size / functions.entry_size
+
+    var found: []string = {}
+    var end = code.address
+
+    // Each starts where the one before it ends, from the start of the code to its end.
+    for (place in 1..count) {
+        let one = functions.file_offset + place * symbol_size
+
+        std.check.equal(read(bytes, one + 8, 8), end)?
+
+        found.push(text_at(bytes, names.file_offset + read(bytes, one, 4)))
+        end = end + read(bytes, one + 16, 8)
+    }
+
+    std.check.equal(found, { "add", "main", "runtime.entry", "_start" })?
+    std.check.equal(end, code.address + code.size)?
+    std.check.equal(functions.info, count)?
+
+    // They are loaded with what is only read, so that a program can read its own.
+    let reading = segment_at(bytes, 3)
+    let offset = functions.file_offset - reading.file_offset
+
+    std.check.equal(functions.address, base_address + reading.address + offset)?
+    std.check.equal(offset + functions.size + names.size <= reading.file_size, true)?
+}
+
 test "a program for Linux must have the function it starts in" {
     let made = lower.program({ check.file(parse.file("const f = () \{\}")) })
 
     std.check.equal(
-        executable(emit.program(made.program).assemble(), "_main", true, aarch64),
+        executable(emit.program(made.program).assemble(), "_main", true, false, aarch64),
         err("the program has no function named main")
     )?
 }

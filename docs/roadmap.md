@@ -4,7 +4,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 
 ## What 1.0.0 means
 
-1.0.0 is the release in which every feature of the reference is implemented, on two targets: aarch64 macOS and x86-64 Linux. Optimising the code the compiler makes, and the extensions (Bloom and Root), come after it.
+1.0.0 is the release in which every feature of the reference is implemented, on two targets: aarch64 macOS and x86-64 Linux. The extensions (Bloom and Root) come after it, as do the larger optimisations of the code the compiler makes; some simpler ones may come before.
 
 ## How a release is made
 
@@ -119,6 +119,7 @@ The [packages](./toolchain.md#packages) of the toolchain, the server working on 
 - **The lock file,** and fetched packages kept in the project's `.ruka` folder.
 - **Types are inferred from use and from scope,** so that one is written only where there is a choice to settle, for style, or to pick an array or a number that is not the default. A record literal takes the one record in scope with exactly its fields, all of them public; a bare tag takes its variant; a parameter takes its type from the fields, methods and tags its function uses on it, and from what is done with it, as `x + 2` makes `x` an `int`; and a bare `self` is found the same way. A choice left open is an error that asks for an annotation. The type of a `const` parameter, and of a parameter that uses one, is always written, as in `(const t: type, x: t)`.
 - **A space inside braces on one line,** in the code, the documents and what a program prints.
+- **The names of functions in every program,** for debuggers and profilers, and two [build modes](./toolchain.md#build-modes): debug, and a release with `--release`, which a project may strip of its names.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
 - **Emit saves and restores the registers a function keeps values in two at a time.**
 
@@ -138,7 +139,8 @@ What is left between the reference and the compiler once the large parts are in.
 
 - **The language:** a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, and comparing records and variants in every place.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
-- **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic.
+- **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic, with functions and source lines in debug builds and releases alike.
+- **A file of symbols beside a stripped program,** in the system's own format and matched by an ID of the build, with which `ruka` reads the addresses of its panics back.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 - **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
 - **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.
@@ -164,8 +166,10 @@ Work set aside, to be thought about and given a milestone once settled. What the
 - **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
 - **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
 
+- **Simpler optimisations for releases,** such as putting a small function's code where it is called, and leaving out work whose result nothing uses. They may land in 0.7.0 or 0.8.0, each chosen by measuring what it gains and given its place when that milestone is planned. Only a release runs those that make building slower or code harder to debug.
+
 ## After 1.0.0
 
-Not planned yet, in no order: a register allocator and the other optimisations the toolchain puts off, running tasks on several threads, more targets, a registry of packages, and the Bloom and Root extensions.
+Not planned yet, in no order: a register allocator and the larger optimisations the toolchain puts off, running tasks on several threads, more targets, a registry of packages, and the Bloom and Root extensions.
 
 - **Incremental compilation, possibly.** The checker the language server keeps since 0.4.0 already knows what an edit changes: what each declaration, instance and test owns, what each used, and whether what was found for one changed, so that what used it needs nothing done again. A build could use the same knowledge, by a process that keeps the checked program in memory between builds, as the server does, or by keeping it on disk between runs of `ruka build`. Either needs Lower, Emit and the writers to work per function: lowered and emitted code kept for each function by what it depends on, and a binary changed in place or linked again. Reading, parsing and checking are about a sixth of the tool's own build, so the gain is in the back end.

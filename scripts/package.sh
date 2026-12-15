@@ -69,8 +69,8 @@ for target in $targets; do
 
     # `ruka build` leaves a program for a target under the folder it is run from,
     # in a folder of the target's name.
-    (cd "$repository" && bin/ruka build --target "$target" src/main.ruka)
-    cp "$repository/.ruka/build/$target/main" "$toolchain/bin/ruka"
+    (cd "$repository" && bin/ruka build --release --target "$target" src/main.ruka)
+    cp "$repository/.ruka/build/$target/release/main" "$toolchain/bin/ruka"
 
     # The toolchain is the three folders at the top of the archive, with nothing
     # above them, so it unpacks straight into the folder a version is kept in. What
@@ -82,8 +82,8 @@ for target in $targets; do
     (cd "$distribution" && $checksum "$archive" > "$archive.sha256")
 
     # Both are called `main`, so each is copied out before the next is built.
-    (cd "$repository" && bin/ruka build --target "$target" rukaup/main.ruka)
-    cp "$repository/.ruka/build/$target/main" "$distribution/rukaup-$target"
+    (cd "$repository" && bin/ruka build --release --target "$target" rukaup/main.ruka)
+    cp "$repository/.ruka/build/$target/release/main" "$distribution/rukaup-$target"
 done
 
 echo "packed ruka $version for $targets into $distribution:"

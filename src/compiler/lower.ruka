@@ -1562,7 +1562,16 @@ const fit (var self: lowerer) = (
     own: type_id,
     wanted: type_id
 ): operand {
-    if (own == wanted or own == types.unknown_type or own == types.never_type) return value
+    if (own == wanted or own == types.unknown_type) return value
+
+    // The error of a function that cannot fail goes anywhere. The code it goes to is
+    // never run, and is built as any other is, so it is given a place of the type wanted.
+    if (own == types.never_type) {
+        return match (value) {
+            held(source) => operand.held(self.new_temporary(wanted)),
+            else => value
+        }
+    }
 
     // A string goes where a strand is wanted as a view of its bytes. The checker
     // refuses a strand where a string is wanted, but a run while the program is
@@ -3766,6 +3775,9 @@ const lower_bare_tag (var self: lowerer) = (id: node_id): operand {
         else => return self.not_handled(id)
     }
 
+    // `void` is the one value of the type it names.
+    if (owner == types.void_type) return operand.nothing
+
     match (self.tag_place(owner, text)) {
         some(place) => self.make(owner, place, operand.nothing),
         none => self.not_handled(id)
@@ -3854,9 +3866,12 @@ const has_tag (var self: lowerer) = (subject: operand, place: u32, is_wanted: bo
 const take_payload (var self: lowerer) = (subject: operand, owner: type_id, place: u32): operand {
     let held_type = self.payload_type(owner, place)
 
-    if (not self.gives_value(held_type)) return operand.nothing
+    if (held_type == types.void_type) return operand.nothing
 
     let target = self.new_temporary(held_type)
+
+    // There is never a value to read, but the code that names it is still built.
+    if (held_type == types.never_type) return operand.held(target)
 
     // What holds its own variant is read from the block the variant says it is in.
     if (self.is_boxed(owner, held_type)) {
@@ -6836,7 +6851,8 @@ const lower_call (var self: lowerer) = (
 const typed (var self: lowerer) = (value: operand, held_as: type_id): operand {
     match (value) {
         held(found) => value,
-        operand.nothing => value,
+        // A `void` has a type and a place as any value does, though it takes no room.
+        operand.nothing => if (held_as == types.void_type) operand.held(self.new_temporary(held_as)) else value,
         else => self.copied(value, held_as)
     }
 }

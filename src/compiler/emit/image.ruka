@@ -282,6 +282,39 @@ const places = record {
     data: int
 }
 
+/** A function as a program's table of names gives it: its name, and where its code is, in bytes. */
+const named_code = record {
+    name: string,
+    start: int,
+    size: int
+}
+
+/** The name of the few instructions that call a program's first function, which Write adds. */
+const entry_name = "_runtime.entry"
+
+/**
+ * The functions of a program in the order of their code, each up to where the next one
+ * starts, with the last one the instructions after them that Write adds, `entry_size` long.
+ */
+const named_code_of (self: t) = (entry_size: int): []named_code {
+    var found: []named_code = {}
+
+    for (place in 0..self.symbols.len()) {
+        let one = self.symbols[place]
+        let start: int = one.start
+
+        let end: int =
+            if (place + 1 < self.symbols.len()) self.symbols[place + 1].start
+            else self.code.len()
+
+        found.push({ name = one.name, start, size = end - start })
+    }
+
+    found.push({ name = entry_name, start = self.code.len(), size = entry_size })
+
+    found
+}
+
 /** Where each symbol's code starts, in bytes. The first of a name counts. */
 const starts (self: t) = (): std.map(string, int) {
     var found = std.map(string, int).empty()

@@ -26,8 +26,8 @@ The language server is part of the same binary, so it is always the same version
 
 | Command | Does |
 | --- | --- |
-| `ruka build [file]` | Compiles and writes the executable. `--target name` builds for another machine. |
-| `ruka run [file or program] [-- arguments]` | Builds, then runs what was built. What follows `--` is given to the program. |
+| `ruka build [file]` | Compiles and writes the executable. `--target name` builds for another machine, and `--release` a [release](#build-modes). |
+| `ruka run [file or program] [-- arguments]` | Builds, then runs what was built. It takes `--release` too. What follows `--` is given to the program. |
 | `ruka check [file]` | Reports every error and writes nothing. |
 | `ruka test [path]` | Builds and runs the tests under `src` and `tests`, or under the folder or in the file the path names, and prints the report under [Tests](#tests). |
 | `ruka new name` | Makes a package in a new folder `name`. |
@@ -44,6 +44,24 @@ The language server is part of the same binary, so it is always the same version
 - **Everything the tool makes goes in a hidden `.ruka/` folder,** beside the manifest, or in the current folder for a lone file. `ruka build` in the package `shapes` writes `.ruka/build/shapes`; `ruka build notes.ruka` writes `.ruka/build/notes`. With `--target`, a program goes in a folder of the target's name, as `.ruka/build/aarch64-linux/notes`. Deleting `.ruka/` loses nothing that cannot be made again.
 - **While a command works, a line on standard error shows what it is doing,** and is emptied when it is done: `reading the files`, `checking 12 of 48 files`, `lowering`, `emitting`, `writing`, and for `ruka test`, `finding what can be built`. Then, as each test runs, its line shows `..` and its name, and is written over with its result. Both are shown only on a terminal; a log or a pipe gets only what it got before.
 - **The exit code** is 0 when the command did what it was asked, 1 when the code has errors or a test failed, and 2 when the command itself was wrong. `ruka run` gives the program's own exit code.
+
+### Build modes
+
+A program is built in one of two modes. `ruka build`, `ruka run` and `ruka test` make a **debug** build, for working on the program. `ruka build --release` and `ruka run --release` make a **release**, for those who will use it. The mode is an argument and not a setting of the manifest, since it belongs to one build and not to the project.
+
+| | Debug | Release | Release, stripped |
+| --- | --- | --- | --- |
+| Names of functions | yes | yes | no |
+| Source lines, for a panic's trace (0.8.0) | yes | yes | no |
+| Optimisations that make building slower or code harder to debug, as they are added | no | yes | yes |
+
+- **Both keep the rules of the language.** Overflow panics in every mode, and so does an index outside an array.
+- **The names are in the system's own table of symbols,** so `lldb`, `gdb`, `sample` and `perf` show functions by name. They make the tool's own program about 3% larger, and take no time as it runs.
+- **A release is stripped when the project asks,** with `strip = true` in the manifest's [`build`](#the-manifest), or with `--strip` beside `--release` for one command or a file that is in no package. It is for a program that should be as small as it can be, or should not show its functions' names. What a program prints still names its types, fields and tags, and `$caller()` and `$location` its files. `--strip` on its own is an error, since a debug build keeps its names.
+- **A release does not take the place of a debug build:** it is written to `.ruka/build/release/`, and for a named target to `.ruka/build/<target>/release/`.
+- **Planned with the trace of a panic, in 0.8.0:** a stripped program prints the addresses of the trace with an ID of the build, and `ruka` reads them back with a file of symbols written beside the program, in the system's own format and matched by that ID.
+
+**Built so far:** the names, `--release` and `--strip`. Until lines or optimisations are in, a release that is not stripped is the same, byte for byte, as a debug build.
 
 ## The installed toolchain
 
@@ -106,7 +124,7 @@ The version is in `src/version.ruka`, and nowhere else. A release is a GitHub re
 | `ruka-0.1.0-aarch64-linux.tar.gz.sha256` | its SHA-256, as `shasum` writes one |
 | `rukaup-aarch64-linux` | the toolchain manager |
 
-- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool and `rukaup` for each with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka` and `rukaup` from `rukaup/main.ruka`, written so: a path to the source is put in the program, so every machine names them the same way and packs the same bytes. What macOS keeps beside a file is left out of the archives.
+- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool and `rukaup` for each as a release, with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka` and `rukaup` from `rukaup/main.ruka`, written so: a path to the source is put in the program, so every machine names them the same way and packs the same bytes. What macOS keeps beside a file is left out of the archives.
 - **`scripts/check-release.sh`** has the `rukaup` for this machine install what was packed for it into a folder of its own, builds and runs a program with the `ruka` it installed, and removes it again.
 - **The pull request check** (`.github/workflows/test.yml`) and the release share their jobs (`.github/workflows/check.yml`). On macOS and on each of GitHub's Linux runners, `ubuntu-24.04-arm` and `ubuntu-24.04`, side by side, the tool is built from the seed for that machine and tested, everything is packed, and the release for that machine is checked. Then `scripts/compare-packs.sh` checks that the three machines packed the same `ruka` and `rukaup` for every target, byte for byte; the archives are not compared, since they keep when each file was written. What each machine packs is kept for a day, since only the comparison and a release's publishing read it, in the same run.
 - **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tag is checked against `src/version.ruka`, every target is checked as a pull request is, and only then are the nine files that macOS packed published.
@@ -121,14 +139,18 @@ A package is a folder with a manifest, `package.ruka`, and its code in a `src` f
 The manifest is a Ruka file of `const` declarations, each a literal: a string, a number, a bool, a tag, or a record or an array of those. It holds no calls, no imports and no arithmetic. So the tool reads a manifest without running anything, `ruka add` can rewrite it, and the manifest of a fetched package cannot run code.
 
 ```ruka
-const name = "shapes"
-const version = "0.1.0"
-const ruka = "0.6.0"
+const package = {
+    name = "shapes",
+    version = "0.1.0",
+    ruka = "0.6.0"
+}
 
-const program = "src/main.ruka"
-const library = "src/shapes.ruka"
-
-const targets = { "aarch64-macos", "x86_64-linux" }
+const build = {
+    program = "src/main.ruka",
+    library = "src/shapes.ruka",
+    targets = { "aarch64-macos", "x86_64-linux" },
+    strip = true
+}
 
 const dependencies = {
     git({ name = "geometry", url = "https://example.com/geometry", version = "1.2.0" }),
@@ -136,21 +158,26 @@ const dependencies = {
 }
 ```
 
-| Declaration | Holds |
+Settings that belong together are the fields of one record: `package` says what the package is, and `build` how it is built. `package` is required, and `build` may leave out any field that has a default.
+
+| Setting | Holds |
 | --- | --- |
+| **`package`** | |
 | `name` | The package's name, which is the name it is imported by and the name of its executable. Required. |
 | `version` | Three numbers, `major.minor.patch`. Required. |
 | `ruka` | The oldest version of Ruka that builds the package. Required. An older tool stops and says which version is needed; a newer one builds it. |
+| **`build`** | |
 | `program` | The file a program starts in, which declares `main`. |
 | `programs` | For more than one program, in place of `program`: `{ { name = "shapes", file = "src/main.ruka" }, { name = "shapes_check", file = "src/check.ruka" } }`. |
 | `library` | The file whose public declarations another package gets from `$import("shapes")`. |
 | `targets` | The machines `ruka build` builds for. Without it, the one it runs on. |
 | `step_limit` | How many steps compile-time code may take, in place of the tool's own limit. |
-| `dependencies` | The packages this one imports. |
+| `strip` | Whether a release leaves out the names of its functions, as [Build modes](#build-modes) says. Without it, `false`. |
+| **`dependencies`** | The packages this one imports, as an array. |
 
 A package has a `program`, a `library`, or both, and says which file in `src` each starts in. Files within a package import each other by relative path.
 
-**What is set for a project is set in its manifest,** and not in the environment. An argument may stand in for what the manifest says, for one command: `ruka build --target aarch64-linux` builds for that machine alone, whether `targets` has it or not. `ruka run` and `ruka test` build for the machine they run on. The `targets` and the `step_limit` of a dependency are not used, only those of the package being built. How often a program collects is not the manifest's to say, since the program has no manifest when it runs: that is `RUKA_GC`, read as it starts.
+**What is set for a project is set in its manifest,** and not in the environment. An argument may stand in for what the manifest says, for one command: `ruka build --target aarch64-linux` builds for that machine alone, whether `targets` has it or not. `ruka run` and `ruka test` build for the machine they run on. The `targets`, the `step_limit` and the `strip` of a dependency are not used, only those of the package being built. How often a program collects is not the manifest's to say, since the program has no manifest when it runs: that is `RUKA_GC`, read as it starts.
 
 ### Dependencies
 
@@ -619,9 +646,10 @@ The file is a Mach-O executable, as small as the system accepts (`src/compiler/w
 | header and load commands | what is where: 600 bytes, or 752 when there are slots |
 | `__TEXT` | the header, the commands, the code straight after them and then the bytes of the program's texts, made up to a 16 KB page |
 | `__DATA_CONST` | one page of slots, one for each function from outside. Only a program that calls such a function has it. |
-| `__LINKEDIT` | the table of fixups, an empty table of names, and the signature |
+| `__LINKEDIT` | the table of fixups, where each function is and its name, and the signature |
 
 - **Eleven load commands, or twelve:** the three segments (`__PAGEZERO`, `__TEXT`, `__LINKEDIT`) and `__DATA_CONST` when there are slots, the chained fixups, the symbol table and its grouping, the loader (`/usr/lib/dyld`), the build version (macOS 11.0), the entry point, `libSystem`, and the signature. There is no exports table, no UUID and no unwind information.
+- **The table of symbols has each function of the program,** every one local to it, and `runtime.entry`, the instructions Write adds. A stripped program's is empty.
 - **The program is loaded at 4 GB,** above an empty `__PAGEZERO` that catches null pointers, and may be moved by the loader. Its code reaches everything by distance, so nothing needs fixing when it moves.
 - **Calls are finished here.** Each fixup from Emit becomes the distance from the call to its target's symbol.
 - **So are the addresses of texts.** The texts are read-only, so they sit in `__TEXT` after the last instruction, outside any section. An instruction that takes a text's page is finished with the number of 4096-byte pages from its own page to the text's, and the one after it with the text's place in that page.
@@ -633,14 +661,15 @@ The variables of files are in a segment of their own, `__DATA`, with one section
 
 #### Linux
 
-The file is an ELF executable (`src/compiler/write/elf.ruka`), loaded at 4 MB, a fixed address, so a pointer in its read-only data is written as it is. It has no sections. Three segments are loaded, with nothing between them in the file:
+The file is an ELF executable (`src/compiler/write/elf.ruka`), loaded at 4 MB, a fixed address, so a pointer in its read-only data is written as it is. It has sections only for what a debugger and a profiler look for, described below. Three segments are loaded, with nothing between them in the file:
 
 | Segment | Holds |
 | --- | --- |
 | read and execute | the headers, the code, and the bytes of the program's texts |
-| read | the loader's name, the symbols and their names, a fixup for each slot, and the values worked out while the program was built |
+| read | the loader's name, the functions from outside and their names, a fixup for each slot, the program's own functions and their names, and the values worked out while the program was built |
 | read and write | what the loader is told, the slots, and then the variables of files, which take none of the file |
 
+- **The program's functions are a table of symbols,** `.symtab`, with where each one is, how long it is and its name, in `.strtab`, without the underscore that macOS puts in front. Both are loaded, so that a program can read its own. The headers of the sections are at the end of the file: those two, `.text`, and `.shstrtab`, which names them. A stripped program has none of this.
 - **Each segment has pages of its own in memory,** 64 KB each, the largest an aarch64 Linux uses, which x86-64's 4 KB pages divide. Each is at the place in its page that it has in the file, and a page or two further on, so the file holds no padding.
 - **The loader fills every slot before the program starts,** and then closes what it was told and the slots to writing. The variables are on the page after. The stack is not executed.
 - **Functions from outside are named with no version,** so a program is not tied to the glibc of one release. It names `libc.so.6`, and `libm.so.6`, which has `pow`. It is tried on glibc 2.31 and on a current one.
@@ -779,7 +808,7 @@ Ruka functions call each other much as C code does on the processor: the aarch64
 
 ### Panics
 
-A panic prints its message and a stack trace to standard error and ends the process with a non-zero exit code. It does not run `defer`s, so the compiler writes no unwinding information and no second way out of a function. The executable carries a table from code addresses to function names and source lines for the stack trace.
+A panic prints its message and a stack trace to standard error and ends the process with a non-zero exit code. It does not run `defer`s, so the compiler writes no unwinding information and no second way out of a function. The executable carries its functions' names, unless it is [stripped](#build-modes), and is to carry a table from code addresses to source lines for the stack trace.
 
 ## Runtime
 

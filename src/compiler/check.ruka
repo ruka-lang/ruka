@@ -189,7 +189,10 @@ const instance_call = record {
     file: file_id,
     call: node_id,
     home: file_id,
-    first_node: node_id
+    first_node: node_id,
+    /** The function it is an instance of, and the function it is. */
+    generic: declaration_id,
+    literal: node_id
 }
 
 /**
@@ -400,6 +403,11 @@ const checker = record {
      * nothing decided points there.
      */
     origins: []?node_id,
+    /**
+     * The variables that are the error types of functions written to give `!T`, in the
+     * order they were made. One that no error decides is `never`: the function cannot fail.
+     */
+    failures: []u32,
     literals: []pending_literal,
     /** The tags and values the arms of the match being checked have handled. */
     covered: []name_id,
@@ -477,7 +485,7 @@ const checker = record {
     built_for: targets.t = targets.this_machine(),
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
     instances: []instance = {},
-    /** Which owner made each instance, in a kept program. */
+    /** Which owner made each instance. */
     instance_makers: []instance_maker = {},
     noted_makers: std.set(instance_maker),
     /** The calls that made the instances being checked, the latest last. */
@@ -538,7 +546,147 @@ const checker = record {
     rechecked: std.set(node_place) = std.set(node_place).empty(),
     removed_since: []declaration_id = {},
     /** How many declarations, instances and tests the last `check_again` checked again. */
-    checked_again: int = 0
+    checked_again: int = 0,
+    /**
+     * The names whose types the functions being checked are still finding, with the
+     * types declared in those functions, innermost function last.
+     */
+    open_names: []open_name = {},
+    /** The fields and methods used on values of no known type, innermost function last. */
+    open_uses: []open_use = {},
+    /** The types found for names by a pass over the function they are in, for the next one. */
+    found_names: []found_name = {},
+    /** The types declared in the functions being checked, which keep their types between passes. */
+    local_types: std.map(name_key, type_id) = std.map(name_key, type_id).empty(),
+    /** The functions with a `const` parameter that leave out a type they must write, which was reported. */
+    refused_generics: std.set(declaration_id) = std.set(declaration_id).empty(),
+    /** How many functions, of those being checked, can be checked again before they are done. */
+    attempt_depth: int = 0,
+    /** Where the innermost of those functions starts in `open_names`, `bindings` and its file's nodes. */
+    names_floor: int = 0,
+    variables_floor: int = 0,
+    nodes_floor: int = 0,
+    /** What each variable made before that function was before it was decided, in order. */
+    decided_before: []earlier_binding = {},
+    /** The declarations required since the outermost of those functions began, as they were before. */
+    begun: []begun_declaration = {},
+    /** The declaration being checked, at the top of a file or an instance, if one is. */
+    requiring: ?declaration_id = none,
+    /**
+     * The declarations checked with the type of a function that was not known yet, which
+     * are checked again with it, and, at the number of each declaration, whether it is one.
+     */
+    leaning: []declaration_id = {},
+    is_leaning: []bool = {},
+    /** Whether anything was ever reported. */
+    has_errors: bool = false,
+    /** How many times code was run while the program was built. */
+    runs_made: int = 0,
+    /**
+     * The owners with a name whose type was looked for among the types in scope, which
+     * are checked again when those types may be others.
+     */
+    scope_users: std.set(node_place) = std.set(node_place).empty()
+}
+
+/**
+ * What tells a name whose type is to be found from any other, the same in each pass
+ * over its function: its node, or, for one in a copy a pass made, where it is written,
+ * the instance it is in and how many of it came before.
+ */
+const name_key = record {
+    file: file_id,
+    place: u32,
+    made_in: name_id,
+    count: int
+}
+
+/** A name, or a function's result, whose type is found from how it is used. */
+const open_name = record {
+    key: name_key,
+    node: node_id,
+    /** Its type, which is a variable until something decides it. */
+    held_as: type_id,
+    is_parameter: bool,
+    /** The records and variants declared in the functions around it, for a parameter. */
+    types_around: []type_id
+}
+
+/** A field or a method used on a value whose type was not known there. */
+const open_use = record {
+    held_as: type_id,
+    target: node_id,
+    name: name_id
+}
+
+/** The type a name was found to have. */
+const found_name = record {
+    key: name_key,
+    held_as: type_id
+}
+
+/** What was known of a variable before it was decided. */
+const earlier_binding = record {
+    number: u32,
+    known: binding
+}
+
+/** A declaration as it was before it was checked. */
+const begun_declaration = record {
+    id: declaration_id,
+    base: declaration
+}
+
+/**
+ * The checking of a declaration or a test that may take several passes, since what a
+ * name is used for may come before what says its type. It holds how long each of the
+ * checker's lists was when it began, so that what a pass adds is found and taken back.
+ */
+const attempt = record {
+    owner: node_place,
+    /** The declaration, as it was when its checking began, or `none` for a test. */
+    base: ?begun_declaration,
+    passes: int,
+    variables: int,
+    literals: int,
+    declarations: int,
+    members: int,
+    captures: int,
+    instances: int,
+    makers: int,
+    uses: int,
+    copies: int,
+    begun: int,
+    leaning: int,
+    decided_before: int,
+    open_names: int,
+    open_uses: int,
+    found_names: int,
+    runs_made: int,
+    /** How many errors each file had, or nothing when none had any. */
+    errors: []int,
+    /** The types the last pass took from scope, which stand once a pass goes well with them. */
+    choices: []found_name,
+    /** The one of them being tried on its own, after a pass with them all did not go well. */
+    tried: ?int,
+    /** The types that were looked at in scope. */
+    looked_at: []type_id,
+    looked_in_scope: bool,
+    outer_names_floor: int,
+    outer_variables_floor: int,
+    outer_nodes_floor: int
+}
+
+/** How many errors a file had when the checking began. */
+const errors_in (self: attempt) = (file: file_id): int {
+    if (self.errors.len() == 0) 0 else self.errors[file]
+}
+
+/** The types in scope that have every field and method a parameter is used for. */
+const fitting_types = record {
+    fits: []type_id,
+    /** Whether an array has them too. */
+    fits_array: bool
 }
 
 /** A copy of a node of a file, made after every node the file had: its nodes are `first` to `root`. */
@@ -1177,6 +1325,11 @@ const check_edited (var self: checker) = (file: file_id, parsed: tree.t): []t {
         }
     }
 
+    // So is what looked for a type in scope, when the types or their members may be others.
+    if (self.scope_users.len() > 0 and may_change_scope(old_tree, old_items, parsed, new_items, pairs)) {
+        for (owner in self.scope_users.items()) batch.add(owner)
+    }
+
     self.close_batch(var batch, false)
 
     var before = std.map(node_place, string).empty()
@@ -1418,6 +1571,55 @@ private same_names = (
     }
 
     true
+}
+
+/**
+ * Whether an edit may change which types the file names, or the fields and methods
+ * they have: when it declares other names, or when an item that changed is not a
+ * function whose text is the same up to its body, or a test.
+ */
+private may_change_scope = (
+    old_tree: tree.t,
+    old_items: [&]node_id,
+    new_tree: tree.t,
+    new_items: [&]node_id,
+    pairs: item_pairs
+): bool {
+    if (not same_names(old_tree, old_items, new_tree, new_items)) return true
+
+    for (place in 0..old_items.len()) {
+        if (pairs.is_same[place]) continue
+
+        let new_place = pairs.old_to_new[place] or return true
+        let old_start = text_before_body(old_tree, old_items, place) or return true
+        let new_start = text_before_body(new_tree, new_items, new_place) or return true
+
+        if (old_start != new_start) return true
+    }
+
+    false
+}
+
+/**
+ * The text of a function at the top of a file up to its body, nothing for a test, or
+ * `none` for another item.
+ */
+private text_before_body = (parsed: tree.t, items: [&]node_id, place: int): ?strand {
+    let value = match (parsed.nodes[items[place]]) {
+        declaration(parts) => parts.value,
+        test_block(parts) => return some(""),
+        else => return none
+    }
+
+    let body = match (parsed.nodes[value]) {
+        function_literal(parts) => parts.body,
+        else => return none
+    }
+
+    let start: int = if (place == 0) 0 else parsed.spans[items[place - 1]].end
+    let end: int = parsed.spans[body].start
+
+    some(parsed.source[start..end].trim())
 }
 
 /** The names an item declares, as text: its name, or the pattern it takes them out with. */
@@ -1823,6 +2025,7 @@ const move_file (var self: checker) = (
 
     self.type_owners = type_owners
     self.runs_code = moved_owners(moved, self.runs_code)
+    self.scope_users = moved_owners(moved, self.scope_users)
 
     var makers: []instance_maker = {}
 
@@ -2143,6 +2346,10 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
 
     self.uses = uses
 
+    for (owner in gone.items()) {
+        let _ = self.scope_users.remove(owner)
+    }
+
     // Compile-time code lowered what it ran from what was found, which may change.
     self.lowering = none
 }
@@ -2255,6 +2462,7 @@ const new_checker = (files: [&]load.source_file): checker {
         visible = {},
         bindings = {},
         origins = {},
+        failures = {},
         literals = {},
         covered = {},
         spans = {},
@@ -2383,6 +2591,7 @@ const fail (var self: checker) = (id: node_id, message: string) {
     })
 
     self.error_owners[self.current].push(self.owner)
+    self.has_errors = true
 }
 
 /** Records an error about the text of a node, with a suggested fix. */
@@ -2398,6 +2607,7 @@ const fail_with_help (var self: checker) = (id: node_id, message: string, help: 
     })
 
     self.error_owners[self.current].push(self.owner)
+    self.has_errors = true
 }
 
 /**
@@ -2608,9 +2818,13 @@ const check_compile_for (var self: checker) = (
 
         self.grow_tables()
 
-        if (self.is_kept) {
-            self.copies.push({ file = self.current, source = body, first = first_copied, root = copied, owner = self.owner })
-        }
+        self.copies.push({
+            file = self.current,
+            source = body,
+            first = first_copied,
+            root = copied,
+            owner = self.owner
+        })
 
         let depth = self.visible.len()
 
@@ -3509,6 +3723,8 @@ const shared_lowerer (var self: checker) = (checked: [&]t): &lower.lowerer {
         if (some(found) = self.owner) self.runs_code.add(found)
     }
 
+    self.runs_made = self.runs_made + 1
+
     if (some(found) = self.lowering) return found
 
     let made = $ref(lower.new_lowerer(checked))
@@ -3825,6 +4041,75 @@ const fresh (var self: checker) = (known: binding, origin: ?node_id): type_id {
     self.store.add(type_kind.variable(number))
 }
 
+/** Notes the error type of a function that gives `given`, when it is `!T` and still to be found. */
+const note_failure (var self: checker) = (given: type_id) {
+    let failure = match (self.store.kind_of(given)) {
+        result(parts) => parts.error,
+        else => return
+    }
+
+    match (self.store.kind_of(failure)) {
+        variable(number) => self.failures.push(number),
+        else => {}
+    }
+}
+
+/**
+ * Makes `never` the error type of each function noted since `variables_before` whose
+ * body gives no error. One that a function around this one shares is left for it.
+ */
+const settle_failures (var self: checker) = (variables_before: int, shared: []u32) {
+    var place = self.failures.len()
+
+    while (place > 0) {
+        place = place - 1
+
+        let number = self.failures[place]
+
+        if (number < variables_before) return
+
+        let top = self.resolve(self.store.add(type_kind.variable(number)))
+
+        match (self.store.kind_of(top)) {
+            variable(last) => {
+                if (last >= variables_before and not holds_number(shared, last)) {
+                    self.bindings[last] = binding.bound(types.never_type)
+                }
+            },
+            else => {}
+        }
+    }
+}
+
+/**
+ * Makes `never` the error type of a function written inside another, when its body gives
+ * no error. One with a parameter still to be found is left until the function around it
+ * is done, since what the parameter turns out to be may decide the error.
+ */
+const settle_own_failure (var self: checker) = (signature: type_id) {
+    let parts = match (self.store.kind_of(self.resolve(signature))) {
+        function(found) => found,
+        else => return
+    }
+
+    for (parameter in self.store.parameters_of(parts.parameters).to_array()) {
+        if (self.store.holds_variable(self.settled_open(parameter))) return
+    }
+
+    let failure = match (self.store.kind_of(self.resolve(parts.result))) {
+        result(found) => found.error,
+        else => return
+    }
+
+    let noted = match (self.store.kind_of(failure)) {
+        variable(number) => number,
+        else => return
+    }
+
+    // A variable made before this one is of something outside the function.
+    self.settle_failures($cast(noted), self.variables_shared())
+}
+
 /** A type with the variables at its top replaced by what they were decided to be. */
 const resolve (self: checker) = (id: type_id): type_id {
     var current = id
@@ -3966,6 +4251,18 @@ const describe (var self: checker) = (id: type_id): string {
 }
 
 /**
+ * Says what is known of a variable. What was known of one made before the function
+ * being checked is kept, for when the function is checked again.
+ */
+const set_binding (var self: checker) = (number: u32, known: binding) {
+    if (number < self.variables_floor) {
+        self.decided_before.push({ number, known = self.bindings[number] })
+    }
+
+    self.bindings[number] = known
+}
+
+/**
  * Decides that a variable is `target`. Gives false, deciding nothing, when the
  * variable is the type of a number and `target` is not a type a number can have.
  */
@@ -3989,10 +4286,10 @@ const bind (var self: checker) = (number: u32, target: type_id): bool {
             }
 
             if (is_stricter) {
-                self.bindings[other] = known
+                self.set_binding(other, known)
             }
 
-            self.bindings[number] = binding.bound(target)
+            self.set_binding(number, binding.bound(target))
 
             return true
         },
@@ -4014,7 +4311,7 @@ const bind (var self: checker) = (number: u32, target: type_id): bool {
 
     if (not is_allowed) return false
 
-    self.bindings[number] = binding.bound(target)
+    self.set_binding(number, binding.bound(target))
 
     true
 }
@@ -4344,12 +4641,55 @@ const accept (var self: checker) = (id: node_id, found: type_id, wanted: type_id
         return wanted
     }
 
-    match (self.tag_help(id, wanted)) {
-        some(help) => self.fail_with_help(id, message, help),
+    var help = self.tag_help(id, wanted)
+
+    if (help == none) {
+        help = self.failure_help(found, wanted)
+    }
+
+    match (help) {
+        some(text) => self.fail_with_help(id, message, text),
         none => self.fail(id, message)
     }
 
     wanted
+}
+
+/**
+ * What to suggest when what cannot fail was given where a result with an error is
+ * wanted: the error of a function written to give `!T` is `never` when it gives none.
+ */
+const failure_help (self: checker) = (found: type_id, wanted: type_id): ?string {
+    let given = self.store.kind_of(self.resolve(found))
+    let expected = self.store.kind_of(self.resolve(wanted))
+
+    match (given) {
+        result(parts) => match (expected) {
+            result(other) => {
+                let is_same_value = self.resolve(parts.value) == self.resolve(other.value)
+
+                if (is_same_value and self.resolve(parts.error) == types.never_type) {
+                    return some("this never fails, so ? after it gives its value")
+                }
+            },
+            else => {}
+        },
+        function(parts) => match (expected) {
+            function(other) => {
+                let inner = self.failure_help(parts.result, other.result)
+
+                if (inner != none) {
+                    let shown = self.store.print(self.resolve(other.result))
+
+                    return some("the function never fails, so write its result as {shown}")
+                }
+            },
+            else => {}
+        },
+        else => {}
+    }
+
+    none
 }
 
 /**
@@ -4402,11 +4742,16 @@ const leave (var self: checker) = (depth: int) {
 
 /** Names in a sentence: `x`, `x and y`, `x, y and z`. */
 const listed = (words: []string): string {
+    listed_with(words, "and")
+}
+
+/** Names in a sentence with a word before the last, as `listed` gives them with `and`. */
+const listed_with = (words: []string, last: string): string {
     var sentence = ""
 
     for (place in 0..words.len()) {
         if (place > 0) {
-            sentence = sentence + (if (place == words.len() - 1) " and " else ", ")
+            sentence = sentence + (if (place == words.len() - 1) " {last} " else ", ")
         }
 
         sentence = sentence + words[place]
@@ -4722,15 +5067,28 @@ const may_refer_to_itself (self: checker) = (id: declaration_id): bool {
 const require (var self: checker) = (id: declaration_id) {
     self.note_use(self.owner_of(id))
 
-    if (self.program.declarations[id].state != progress.waiting) return
+    let state = self.program.declarations[id].state
+
+    if (state != progress.waiting) {
+        // This is done at each use of a name, nearly all of which lean on nothing.
+        let may_lean = state == progress.checking or (id < self.is_leaning.len() and self.is_leaning[id])
+
+        if (may_lean) self.note_leaning(id)
+
+        return
+    }
 
     // A declaration is checked in its own file, whichever file asked for it, and what
     // checking it makes is its own.
     let home = self.program.declarations[id].file
     let asking = self.current
     let outer_owner = self.owner
+    let outer_requiring = self.requiring
+
+    if (self.attempt_depth > 0) self.begun.push({ id, base = self.program.declarations[id] })
 
     self.owner = some(self.owner_of(id))
+    self.requiring = some(id)
 
     if (home != asking) {
         self.enter(home)
@@ -4746,6 +5104,8 @@ const require (var self: checker) = (id: declaration_id) {
     }
 
     self.owner = outer_owner
+    self.requiring = outer_requiring
+    self.note_leaning(id)
 }
 
 /**
@@ -4921,8 +5281,6 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     let outer_self_is_mutable = self.self_is_mutable
     let outer_loop_depth = self.loop_depth
     let outer_deferred = self.is_deferred
-    let variables_before = self.bindings.len()
-    let literals_before = self.literals.len()
 
     self.visible = {}
     self.enclosures = {}
@@ -4938,6 +5296,55 @@ const check_declaration (var self: checker) = (id: declaration_id) {
             self.self_type = some(own.owner)
             self.self_is_mutable = own.changes_self or own.takes_by_move
         }
+    }
+
+    var checking = self.begin_attempt(self.owner_of(id), some(id))
+
+    while (true) {
+        self.check_declared_value(id)
+
+        if (not self.needs_another_pass(var checking)) break
+    }
+
+    self.finish_attempt(var checking)
+
+    // A constant with no type written that is a whole number is used as one written.
+    if (parts.declared_type == none and not self.program.declarations[id].is_mutable) {
+        self.program.declarations[id].folded = self.fold(parts.value)
+        self.program.declarations[id].is_fraction = self.is_written_fraction(parts.value)
+    }
+
+    self.program.declarations[id].state = progress.done
+
+    // What compile-time code runs is declared at the top of a file, and a local is
+    // settled with the declaration it is in.
+    if (self.program.declarations[id].is_file_level) {
+        self.settle_in_place(id, declarations_before, nodes_before)
+    }
+
+    if (self.unit.errors.len() == errors_before) {
+        self.work_out(id, parts.value)
+        self.check_override(id)
+    }
+
+    self.visible = outer_visible
+    self.enclosures = outer_enclosures
+    self.return_type = outer_return
+    self.is_in_function = outer_in_function
+    self.self_type = outer_self
+    self.self_is_mutable = outer_self_is_mutable
+    self.loop_depth = outer_loop_depth
+    self.is_deferred = outer_deferred
+}
+
+/**
+ * Checks the value a declaration at the top of a file is given, and decides the
+ * declaration's type by it. It is done again for each pass over the declaration.
+ */
+const check_declared_value (var self: checker) = (id: declaration_id): void {
+    let parts = match (self.unit.tree.nodes[self.program.declarations[id].node]) {
+        declaration(found) => found,
+        else => return
     }
 
     let declared = self.program.declarations[id].declared_type
@@ -5044,36 +5451,6 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     } else {
         self.unify(declared, self.check(parts.value, wanted))
     }
-
-    self.settle(variables_before, literals_before)
-
-    // A constant with no type written that is a whole number is used as one written.
-    if (parts.declared_type == none and not self.program.declarations[id].is_mutable) {
-        self.program.declarations[id].folded = self.fold(parts.value)
-        self.program.declarations[id].is_fraction = self.is_written_fraction(parts.value)
-    }
-
-    self.program.declarations[id].state = progress.done
-
-    // What compile-time code runs is declared at the top of a file, and a local is
-    // settled with the declaration it is in.
-    if (self.program.declarations[id].is_file_level) {
-        self.settle_in_place(id, declarations_before, nodes_before)
-    }
-
-    if (self.unit.errors.len() == errors_before) {
-        self.work_out(id, parts.value)
-        self.check_override(id)
-    }
-
-    self.visible = outer_visible
-    self.enclosures = outer_enclosures
-    self.return_type = outer_return
-    self.is_in_function = outer_in_function
-    self.self_type = outer_self
-    self.self_is_mutable = outer_self_is_mutable
-    self.loop_depth = outer_loop_depth
-    self.is_deferred = outer_deferred
 }
 
 /**
@@ -5118,9 +5495,19 @@ const declared_type_for (var self: checker) = (id: declaration_id, family: type_
         type_family.interfaces => self.store.new_interface(name)
     }
 
-    if (self.is_kept) self.made_types.set(id, made)
+    self.made_types.set(id, made)
 
     made
+}
+
+/** Takes the fields, the tags or the members of a declared type away, for it to be given them again. */
+const empty_type (var self: checker) = (id: type_id) {
+    match (self.store.kind_of(id)) {
+        record_of(place) => self.store.set_fields(id, {}),
+        variant_of(place) => self.store.set_tags(id, {}, none),
+        interface_of(place) => self.store.clear_members(id),
+        else => {}
+    }
 }
 
 /**
@@ -5354,10 +5741,15 @@ const checked_so_far (self: checker) = (): []t {
 /**
  * Finishes the type variables made since `variables_before`: a number that nothing
  * else decided takes its default, and a name whose type nothing decided is an error.
- * Then checks that each number written since `literals_before` fits its type.
+ * Then checks that each number written since `literals_before` fits its type. What a
+ * function around this one shares, as the two call each other, is left for it to finish.
  */
 const settle (var self: checker) = (variables_before: int, literals_before: int) {
+    let shared = self.variables_shared()
+
     for (number in variables_before..self.bindings.len()) {
+        if (holds_number(shared, $cast(number))) continue
+
         match (self.bindings[number]) {
             binding.any_number => {
                 self.bindings[number] = binding.bound(types.int_type)
@@ -5368,6 +5760,8 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
             else => {}
         }
     }
+
+    self.settle_failures(variables_before, shared)
 
     // A name is reported when its type ends at a variable that is still free, which
     // may be another name's: `w * h` leaves both without a type.
@@ -5380,7 +5774,16 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
         let own_type = self.store.add(type_kind.variable($cast(number)))
 
         let is_decided = match (self.store.kind_of(self.resolve(own_type))) {
-            variable(other) => false,
+            variable(other) => {
+                let is_shared = holds_number(shared, other)
+
+                // The function around this one reports its own parameter, and once is enough.
+                if (is_shared) {
+                    self.origins[number] = none
+                }
+
+                is_shared
+            },
             // A value of any type goes in a box the compiler makes, for the runtime's
             // functions alone; a function of Ruka takes a `const` type in its place.
             type_kind.anything => {
@@ -5410,7 +5813,7 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
     }
 
     for (number in variables_before..self.bindings.len()) {
-        if (self.bindings[number] == binding.free) {
+        if (self.bindings[number] == binding.free and not holds_number(shared, $cast(number))) {
             self.bindings[number] = binding.bound(types.unknown_type)
         }
     }
@@ -5420,6 +5823,1079 @@ const settle (var self: checker) = (variables_before: int, literals_before: int)
     }
 
     while (self.literals.len() > literals_before) self.literals.pop()
+}
+
+/**
+ * The variables that are the types of parameters, or of results that are numbers, of the
+ * functions around the one being checked, when it used one of those before it was done.
+ */
+const variables_shared (self: checker) = (): []u32 {
+    var found: []u32 = {}
+
+    let checked = self.requiring or return found
+
+    if (not self.leans(checked)) return found
+
+    for (place in 0..self.names_floor) {
+        let name = self.open_names[place]
+
+        match (self.store.kind_of(self.resolve(name.held_as))) {
+            variable(number) => {
+                if (name.is_parameter or self.bindings[number] != binding.free) found.push(number)
+            },
+            else => {}
+        }
+    }
+
+    found
+}
+
+/** Whether a variable is among these. */
+private holds_number = (numbers: [&]u32, wanted: u32): bool {
+    for (number in numbers) {
+        if (number == wanted) return true
+    }
+
+    false
+}
+
+/** Reports a field or a method used on a value whose type nothing said before. */
+const refuse_open_use (var self: checker) = (target: node_id) {
+    self.fail_with_help(
+        target,
+        "the type of this must be known before its fields are used",
+        "give it a type where it is declared"
+    )
+}
+
+/** What tells a name whose type is to be found from any other, in each pass over its function. */
+const key_of_name (var self: checker) = (id: node_id): name_key {
+    let file = self.current
+
+    if (id < self.nodes_floor) {
+        return { file, place = id, made_in = self.store.tables.names.intern(""), count = 0 }
+    }
+
+    // It is in a copy this pass made, whose nodes are others in the next.
+    let place = self.unit.tree.spans[id].start
+    let instance_name = if (self.making.len() == 0) "" else self.making[self.making.len() - 1].name
+    let made_in = self.store.tables.names.intern(instance_name)
+    var count = 1
+
+    for (index in self.names_floor..self.open_names.len()) {
+        let key = self.open_names[index].key
+
+        if (key.count > 0 and key.file == file and key.place == place and key.made_in == made_in) {
+            count = count + 1
+        }
+    }
+
+    { file, place, made_in, count }
+}
+
+/** The type an earlier pass found for a name, if one did. */
+const found_type (self: checker) = (key: name_key): ?type_id {
+    for (one in self.found_names) {
+        if (one.key == key) return some(one.held_as)
+    }
+
+    none
+}
+
+/**
+ * The type of a name, or of a function's result, that is found from how it is used:
+ * what an earlier pass over the function found, or a variable for this one to decide.
+ * `origin` is the name an error about it points at, if it has one.
+ */
+const type_to_find (var self: checker) = (id: node_id, origin: ?node_id, is_parameter: bool): type_id {
+    if (self.attempt_depth == 0) return self.fresh(binding.free, origin)
+
+    let key = self.key_of_name(id)
+    let held_as = self.found_type(key) or self.fresh(binding.free, origin)
+    var types_around: []type_id = {}
+
+    if (is_parameter) {
+        types_around = self.types_in_functions()
+    }
+
+    self.open_names.push({ key, node = id, held_as, is_parameter, types_around })
+
+    held_as
+}
+
+/** The records and variants in scope declared in the functions around this place, innermost first. */
+const types_in_functions (self: checker) = (): []type_id {
+    var found: []type_id = {}
+    var place = self.visible.len()
+
+    while (place > 0) {
+        place = place - 1
+
+        let declared = self.program.declarations[self.visible[place]]
+
+        let held_as = match (self.store.kind_of(self.resolve(declared.declared_type))) {
+            meta(inner) => self.resolve(inner),
+            else => continue
+        }
+
+        if (self.is_found_in_scope(held_as)) found.push(held_as)
+    }
+
+    found
+}
+
+/**
+ * Whether a type is one a parameter may be found to have: a record or a variant with a
+ * name, or a copy of a type.
+ */
+const is_found_in_scope (self: checker) = (id: type_id): bool {
+    if (self.store.is_copy(id)) return true
+
+    match (self.store.kind_of(id)) {
+        record_of(place) => self.store.tables.records[place].name != none,
+        variant_of(place) => self.store.tables.variants[place].name != none,
+        else => false
+    }
+}
+
+/**
+ * Notes that what is being checked used a function whose type is not known yet, since
+ * it is being checked too, or used what did. It is checked again with that function.
+ */
+const note_leaning (var self: checker) = (used: declaration_id) {
+    if (self.attempt_depth == 0) return
+
+    let is_checked = self.program.declarations[used].state != progress.checking
+
+    if (is_checked and not self.leans(used)) return
+
+    let user = self.requiring or return
+
+    if (user == used or self.leans(user)) return
+    if (not is_checked and not self.holds_open(self.program.declarations[used].declared_type)) return
+
+    while (self.is_leaning.len() <= user) self.is_leaning.push(false)
+
+    self.is_leaning[user] = true
+    self.leaning.push(user)
+}
+
+/** Whether a declaration is one that `note_leaning` noted. */
+const leans (self: checker) = (id: declaration_id): bool {
+    id < self.is_leaning.len() and self.is_leaning[id]
+}
+
+/** Forgets what `note_leaning` noted after the first `count` declarations. */
+const forget_leaning (var self: checker) = (count: int) {
+    while (self.leaning.len() > count) {
+        if (some(id) = self.leaning.pop()) {
+            self.is_leaning[id] = false
+        }
+    }
+}
+
+/** Whether something in a type is still to be decided. */
+const holds_open (var self: checker) = (id: type_id): bool {
+    self.store.holds_variable(self.settled_open(id))
+}
+
+/** Starts the checking of a declaration at the top of a file, or of a test, which may take several passes. */
+const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_id): attempt {
+    var errors: []int = {}
+
+    if (self.has_errors) {
+        for (one in self.units) errors.push(one.errors.len())
+    }
+
+    let made = attempt {
+        owner,
+        base = match (id) {
+            some(found) => some({ id = found, base = self.program.declarations[found] }),
+            none => none
+        },
+        passes = 1,
+        variables = self.bindings.len(),
+        literals = self.literals.len(),
+        declarations = self.program.declarations.len(),
+        members = self.program.members.len(),
+        captures = self.program.captures.len(),
+        instances = self.instances.len(),
+        makers = self.instance_makers.len(),
+        uses = self.uses.len(),
+        copies = self.copies.len(),
+        begun = self.begun.len(),
+        leaning = self.leaning.len(),
+        decided_before = self.decided_before.len(),
+        open_names = self.open_names.len(),
+        open_uses = self.open_uses.len(),
+        found_names = self.found_names.len(),
+        runs_made = self.runs_made,
+        errors,
+        choices = {},
+        tried = none,
+        looked_at = {},
+        looked_in_scope = false,
+        outer_names_floor = self.names_floor,
+        outer_variables_floor = self.variables_floor,
+        outer_nodes_floor = self.nodes_floor
+    }
+
+    self.attempt_depth = self.attempt_depth + 1
+    self.names_floor = made.open_names
+    self.variables_floor = made.variables
+    self.nodes_floor = self.unit.tree.nodes.len()
+
+    made
+}
+
+/**
+ * Whether a declaration is to be checked again, and makes it ready to be: when a field
+ * or a method was used on a value before anything said its type, and the type was found
+ * since. What use decided comes first, then the types in scope, then the default of a
+ * number. Each pass finds a type that no earlier one did, so there is a last one.
+ */
+const needs_another_pass (var self: checker) = (var checking: attempt): bool {
+    if (self.open_uses.len() == checking.open_uses and checking.choices.len() == 0) return false
+
+    let decided = self.names_decided_by_use(checking)
+
+    if (decided.len() > 0) {
+        // A type tried on its own that says what another is stands.
+        if (checking.tried != none) {
+            checking.choices = {}
+            checking.tried = none
+        }
+
+        for (one in decided) self.found_names.push(one)
+
+        self.start_pass(var checking)
+
+        return true
+    }
+
+    if (self.tries_choices(var checking)) {
+        self.start_pass(var checking)
+
+        return true
+    }
+
+    checking.choices = self.names_in_scope(var checking)
+
+
+    let found = if (checking.choices.len() == 0) self.names_by_default(checking) else checking.choices
+
+    if (found.len() == 0) return false
+
+    for (one in found) self.found_names.push(one)
+
+    self.start_pass(var checking)
+
+    true
+}
+
+/**
+ * The names of a pass whose fields or methods were used before something in the pass
+ * decided their types, with the types decided.
+ */
+const names_decided_by_use (var self: checker) = (checking: attempt): []found_name {
+    var decided: []found_name = {}
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let top = self.resolve(self.open_uses[place].held_as)
+        let held_as = self.settled_open(top)
+
+        if (self.store.holds_variable(held_as) or self.store.holds_unknown(held_as)) continue
+
+        for (index in checking.open_names..self.open_names.len()) {
+            let name = self.open_names[index]
+
+            if (self.resolve(name.held_as) != top or self.found_type(name.key) != none) continue
+            if (holds_name(decided, name.key)) continue
+
+            decided.push({ key = name.key, held_as })
+        }
+    }
+
+    decided
+}
+
+/** Whether a name is among those found. */
+private holds_name = (found: [&]found_name, key: name_key): bool {
+    for (one in found) {
+        if (one.key == key) return true
+    }
+
+    false
+}
+
+/**
+ * Goes on with the types the last pass took from scope. They stand when the pass went
+ * well. When it did not, one may be what another's use would have decided otherwise, so
+ * each is tried without the rest, until one says what another is; if none does, they all
+ * stand, and what is wrong is reported. Gives whether another pass is to be made.
+ */
+const tries_choices (var self: checker) = (var checking: attempt): bool {
+    if (checking.choices.len() == 0) return false
+
+    let next = match (checking.tried) {
+        some(place) => place + 1,
+        none => {
+            if (checking.choices.len() == 1 or not self.went_wrong(checking)) {
+                checking.choices = {}
+
+                return false
+            }
+
+            0
+        }
+    }
+
+    var kept: []found_name = {}
+
+    for (one in self.found_names) {
+        if (not holds_name(checking.choices, one.key)) kept.push(one)
+    }
+
+    self.found_names = kept
+
+    if (next < checking.choices.len()) {
+        self.found_names.push(checking.choices[next])
+        checking.tried = some(next)
+    } else {
+        for (one in checking.choices) self.found_names.push(one)
+
+        checking.choices = {}
+        checking.tried = none
+    }
+
+    true
+}
+
+/** Whether the last pass over a declaration reported something. */
+const went_wrong (self: checker) = (checking: attempt): bool {
+    for (place in checking.errors_in(self.current)..self.unit.errors.len()) {
+        if (self.error_owners[self.current][place] == some(checking.owner)) return true
+    }
+
+    false
+}
+
+/** The parameters nothing decided the types of that one type in scope fits, with that type. */
+const names_in_scope (var self: checker) = (var checking: attempt): []found_name {
+    var found: []found_name = {}
+
+    for (index in checking.open_names..self.open_names.len()) {
+        let name = self.open_names[index]
+
+        if (not name.is_parameter or not self.is_undecided(name.held_as)) continue
+
+        let used = self.names_used_on(checking, name.held_as)
+
+        if (used.len() == 0) continue
+
+        let fitting = self.types_that_fit(var checking, name, used)
+
+        if (fitting.fits.len() == 1 and not fitting.fits_array) {
+            found.push({ key = name.key, held_as = fitting.fits[0] })
+        }
+    }
+
+    found
+}
+
+/** The numbers whose methods were used before anything said their types, with the default of each. */
+const names_by_default (self: checker) = (checking: attempt): []found_name {
+    var found: []found_name = {}
+
+    for (index in checking.open_names..self.open_names.len()) {
+        let name = self.open_names[index]
+
+        if (self.names_used_on(checking, name.held_as).len() == 0) continue
+
+        let number = match (self.store.kind_of(self.resolve(name.held_as))) {
+            variable(made) => made,
+            else => continue
+        }
+
+        match (self.bindings[number]) {
+            binding.any_number => found.push({ key = name.key, held_as = types.int_type }),
+            binding.any_fraction => found.push({ key = name.key, held_as = types.float_type }),
+            else => {}
+        }
+    }
+
+    found
+}
+
+/** Whether nothing at all is known of a type. */
+const is_undecided (self: checker) = (id: type_id): bool {
+    match (self.store.kind_of(self.resolve(id))) {
+        variable(number) => self.bindings[number] == binding.free,
+        else => false
+    }
+}
+
+/** The fields and methods a pass used on values of a type that was not known, each once. */
+const names_used_on (self: checker) = (checking: attempt, held_as: type_id): []name_id {
+    let top = self.resolve(held_as)
+    var used: []name_id = {}
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        if (self.resolve(one.held_as) != top) continue
+
+        var is_listed = false
+
+        for (other in used) {
+            if (other == one.name) {
+                is_listed = true
+            }
+        }
+
+        if (not is_listed) used.push(one.name)
+    }
+
+    used
+}
+
+/**
+ * The types in scope that have every one of these fields and methods: the records and
+ * variants declared in the functions around the parameter, those the file names, and
+ * the prelude's types that have methods.
+ */
+const types_that_fit (var self: checker) = (
+    var checking: attempt,
+    name: open_name,
+    used: [&]name_id
+): fitting_types {
+    var candidates = name.types_around
+
+    checking.looked_in_scope = true
+
+    for (index in 0..self.unit.file_level.len()) {
+        let id = self.unit.file_level[index]
+
+        if (not self.names_type(id, 0)) continue
+
+        self.require(id)
+
+        match (self.store.kind_of(self.resolve(self.program.declarations[id].declared_type))) {
+            meta(inner) => {
+                let held_as = self.resolve(inner)
+
+                if (self.is_found_in_scope(held_as)) candidates.push(held_as)
+            },
+            else => {}
+        }
+    }
+
+    for (one in candidates) checking.looked_at.push(one)
+
+    for (one in self.store.method_types()) candidates.push(one)
+
+    var fits: []type_id = {}
+
+    for (candidate in candidates) {
+        var is_listed = false
+
+        for (one in fits) {
+            if (one == candidate) {
+                is_listed = true
+            }
+        }
+
+        if (not is_listed and self.has_every(candidate, used)) fits.push(candidate)
+    }
+
+    let any_array = self.store.add(type_kind.dynamic_array(types.unknown_type))
+
+    { fits, fits_array = self.has_every(any_array, used) }
+}
+
+/** Whether a value of a type has every one of these fields and methods, as this file sees it. */
+const has_every (var self: checker) = (held_as: type_id, used: [&]name_id): bool {
+    for (name in used) {
+        if (some(found) = self.store.find_field(held_as, name)) {
+            if (self.is_hidden_field(held_as, found.is_private)) return false
+
+            continue
+        }
+
+        if (some(found) = self.find_member(held_as, name)) {
+            let declared = self.program.declarations[found.declaration]
+
+            if (not found.takes_self or (declared.is_private and declared.file != self.current)) return false
+
+            continue
+        }
+
+        if (self.prelude_member(held_as, self.store.tables.names.text(name)) == none) return false
+    }
+
+    true
+}
+
+/** How many names may stand for one another before they are taken for a circle. */
+const most_names = 32
+
+/**
+ * Whether a declaration at the top of a file is the name of a type, told from what is
+ * written, so that nothing else has to be checked: a record or a variant, one a call of
+ * a function that gives a type makes, another name with methods of its own, or another
+ * name of one of these, as one taken out of a file is. `depth` is how many names led here.
+ */
+const names_type (var self: checker) = (id: declaration_id, depth: int): bool {
+    let declared = self.program.declarations[id]
+
+    if (declared.is_mutable or depth > most_names) return false
+
+    if (some(whole) = declared.whole) {
+        let home = self.file_imported_by(whole) or return false
+        let found = self.units[home].file_names.get(declared.part) or return false
+
+        return self.leads_to_type(found, depth)
+    }
+
+    let asking = self.current
+
+    self.enter(declared.file)
+
+    let is_copy = self.gains_members(id)
+
+    self.enter(asking)
+
+    if (is_copy) return true
+
+    match (self.units[declared.file].tree.nodes[declared.node]) {
+        declaration(parts) => self.is_type_written(declared.file, parts.value, depth),
+        else => false
+    }
+}
+
+/**
+ * Whether the declaration a name stands for is the name of a type, which is then
+ * checked, since an edit may have changed the type and not the name.
+ */
+const leads_to_type (var self: checker) = (id: declaration_id, depth: int): bool {
+    if (not self.names_type(id, depth + 1)) return false
+
+    self.require(id)
+
+    true
+}
+
+/** Whether what is written at a node of a file is a type, as `names_type` tells. */
+const is_type_written (var self: checker) = (file: file_id, node: node_id, depth: int): bool {
+    let written = match (self.units[file].tree.nodes[node]) {
+        record_type or variant_type => return true,
+        call(parts) => parts.callee,
+        else => node
+    }
+
+    let named = self.declaration_written(file, written) or return false
+
+    if (written == node) return self.leads_to_type(named, depth)
+
+    let declared = self.program.declarations[named]
+
+    match (self.units[declared.file].tree.nodes[declared.node]) {
+        declaration(parts) => gives_type(self.units[declared.file].tree, parts.value),
+        else => false
+    }
+}
+
+/** The declaration at the top of a file that a node names, by its name or through its file. */
+const declaration_written (var self: checker) = (file: file_id, node: node_id): ?declaration_id {
+    match (self.units[file].tree.nodes[node]) {
+        name(literal) => {
+            let name = self.store.tables.names.intern(self.units[file].tree.token_text(literal))
+
+            self.units[file].file_names.get(name)
+        },
+        field(parts) => {
+            let through = self.declaration_written(file, parts.target)?
+            let home = self.file_imported_by(through)?
+            let name = self.store.tables.names.intern(self.units[file].tree.token_text(parts.name))
+
+            self.units[home].file_names.get(name)
+        },
+        else => none
+    }
+}
+
+/** The file a declaration's value imports, when it is an `$import`. */
+const file_imported_by (var self: checker) = (id: declaration_id): ?file_id {
+    let declared = self.program.declarations[id]
+    let home = self.units[declared.file].tree
+
+    let value = match (home.nodes[declared.node]) {
+        declaration(parts) => parts.value,
+        else => return none
+    }
+
+    let callee = match (home.nodes[value]) {
+        call(parts) => parts.callee,
+        else => return none
+    }
+
+    match (home.nodes[callee]) {
+        prelude_name(literal) => if (home.prelude_text(literal) != "$import") return none,
+        else => return none
+    }
+
+    self.require(id)
+
+    match (self.store.kind_of(self.resolve(self.program.declarations[id].declared_type))) {
+        module(place) => some(place),
+        else => none
+    }
+}
+
+/**
+ * Makes a declaration ready to be checked again, with nothing left of the pass before
+ * but the types it found.
+ */
+const start_pass (var self: checker) = (var checking: attempt) {
+    var gone = std.set(node_place).empty()
+
+    gone.add(checking.owner)
+
+    for (place in checking.leaning..self.leaning.len()) gone.add(self.owner_of(self.leaning[place]))
+
+    // So is an instance of a function declared in what is checked again.
+    for (place in checking.instances..self.instances.len()) {
+        let one = self.instances[place]
+
+        let is_in_function = not self.program.declarations[one.generic].is_file_level
+
+        if (is_in_function and gone.has(self.owner_of(one.generic))) {
+            gone.add(self.owner_of(one.made))
+        }
+    }
+
+    self.take_back_since(checking, gone)
+
+    while (self.decided_before.len() > checking.decided_before) {
+        if (some(earlier) = self.decided_before.pop()) {
+            self.bindings[earlier.number] = earlier.known
+        }
+    }
+
+    while (self.literals.len() > checking.literals) self.literals.pop()
+    while (self.open_names.len() > checking.open_names) self.open_names.pop()
+    while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
+
+    self.forget_leaning(checking.leaning)
+
+    // Code that ran was lowered from what was found, which may change.
+    if (self.runs_made > checking.runs_made) {
+        self.lowering = none
+    }
+
+    // The variables of the pass before are nothing's types any more, and not reported.
+    for (number in checking.variables..self.origins.len()) {
+        self.origins[number] = none
+    }
+
+    checking.passes = checking.passes + 1
+    checking.variables = self.bindings.len()
+    self.variables_floor = checking.variables
+}
+
+/**
+ * Ends the checking of a declaration: reports the types that no pass found, settles the
+ * rest, and takes back the instances that only an earlier pass made.
+ */
+const finish_attempt (var self: checker) = (var checking: attempt) {
+    self.refuse_open_uses(var checking)
+    self.settle(checking.variables, checking.literals)
+
+    if (checking.passes > 1) self.drop_unmade_since(checking)
+
+    if (checking.looked_in_scope) {
+        if (some(user) = self.owner) self.scope_users.add(user)
+
+        for (one in checking.looked_at) self.note_type_uses(one)
+    }
+
+    while (self.open_names.len() > checking.open_names) self.open_names.pop()
+    while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
+    while (self.found_names.len() > checking.found_names) self.found_names.pop()
+
+    self.names_floor = checking.outer_names_floor
+    self.variables_floor = checking.outer_variables_floor
+    self.nodes_floor = checking.outer_nodes_floor
+    self.attempt_depth = self.attempt_depth - 1
+
+    if (self.attempt_depth > 0) return
+
+    self.begun = {}
+    self.forget_leaning(0)
+    self.decided_before = {}
+
+    if (self.local_types.len() > 0) {
+        self.local_types = std.map(name_key, type_id).empty()
+    }
+}
+
+/** Reports the fields and methods the last pass used on values whose types nothing said in time. */
+const refuse_open_uses (var self: checker) = (var checking: attempt) {
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+        let top = self.resolve(one.held_as)
+
+        // It was reported with another use of the same value.
+        if (top == types.unknown_type) continue
+
+        var parameter: ?open_name = none
+        var is_reported_later = false
+
+        if (self.is_undecided(top)) {
+            for (index in checking.open_names..self.open_names.len()) {
+                let name = self.open_names[index]
+
+                if (self.resolve(name.held_as) != top) continue
+
+                match (self.unit.tree.nodes[name.node]) {
+                    parameter(found) => if (parameter == none) {
+                        parameter = some(name)
+                    },
+                    function_literal(found) => {},
+                    // `settle` reports a `none` or a `{}` whose type nothing says.
+                    else => {
+                        is_reported_later = true
+                    }
+                }
+            }
+        }
+
+        if (some(name) = parameter) {
+            self.refuse_open_parameter(var checking, name)
+
+            match (self.store.kind_of(top)) {
+                variable(number) => self.set_binding(number, binding.bound(types.unknown_type)),
+                else => {}
+            }
+        } else if (not is_reported_later) {
+            self.refuse_open_use(one.target)
+        }
+    }
+}
+
+/** Reports a parameter whose type neither its use nor the types in scope say, with the types that fit. */
+const refuse_open_parameter (var self: checker) = (var checking: attempt, name: open_name) {
+    let used = self.names_used_on(checking, name.held_as)
+    let fitting = self.types_that_fit(var checking, name, used)
+    let place = self.unit.tree.spans[name.node]
+    let written = self.unit.tree.source[place.start..place.end]
+
+    let text = match (self.unit.tree.nodes[name.node]) {
+        parameter(parts) => self.text_of(parts.name),
+        else => written
+    }
+
+    if (fitting.fits.len() == 0 and fitting.fits_array) {
+        return self.fail_with_help(
+            name.node,
+            "the type of {text} cannot be told from how it is used",
+            "write its type after it, as in {written}: []int"
+        )
+    }
+
+    if (fitting.fits.len() == 0) {
+        var names: []string = {}
+
+        for (one in used) names.push(self.store.tables.names.text(one))
+
+        return self.fail_with_help(
+            name.node,
+            "no type this file names has {listed(names)}, which {text} is used for",
+            "write its type after the name, or take that type out of its file by name"
+        )
+    }
+
+    var choices: []string = {}
+
+    for (one in fitting.fits) {
+        if (choices.len() == most_choices) {
+            choices.push("another")
+
+            break
+        }
+
+        choices.push(self.store.print(one))
+    }
+
+    if (fitting.fits_array and choices.len() <= most_choices) choices.push("an array")
+
+    self.fail_with_help(
+        name.node,
+        "the type of {text} could be {listed_with(choices, "or")}",
+        "write the one it is after the name, as in {written}: {choices[0]}"
+    )
+}
+
+/** How many of the types that fit a parameter an error names. */
+const most_choices = 4
+
+/**
+ * Takes back what was made for the owners in `gone` since a declaration began to be
+ * checked, as `take_back` does for a whole program. A declaration of a file among them
+ * is as it was before, to be checked when it is next needed.
+ */
+const take_back_since (var self: checker) = (checking: attempt, gone: std.set(node_place)) {
+    for (place in 0..self.units.len()) {
+        let errors_before = checking.errors_in($cast(place))
+
+        if (self.units[place].errors.len() == errors_before) continue
+
+        var found = self.units[place]
+        var errors: []error.t = {}
+        var owners: []?node_place = {}
+
+        for (index in 0..found.errors.len()) {
+            let is_new = index >= errors_before
+
+            if (is_new and self.is_gone(self.error_owners[place][index], gone)) continue
+
+            errors.push(found.errors[index])
+            owners.push(self.error_owners[place][index])
+        }
+
+        found.errors = errors
+        self.error_owners[place] = owners
+    }
+
+    for (id in checking.declarations..self.program.declarations.len()) {
+        if (self.program.is_removed($cast(id))) continue
+
+        if (self.is_gone(self.declaration_owners[id], gone)) self.remove_declaration($cast(id))
+    }
+
+    if (some(begun) = checking.base) {
+        if (gone.has(checking.owner)) self.begin_again(begun)
+    } else if (gone.has(checking.owner)) {
+        let item = checking.owner.node
+
+        self.clear_nodes(checking.owner.file, self.first_node_of_item(item), item)
+    }
+
+    for (place in checking.begun..self.begun.len()) {
+        let begun = self.begun[place]
+
+        if (self.program.is_removed(begun.id) or not gone.has(self.owner_of(begun.id))) continue
+
+        self.begin_again(begun)
+    }
+
+    self.take_back_members(checking, gone)
+
+    var captures: []capture_made = {}
+
+    while (self.program.captures.len() > checking.captures) {
+        let captured = self.program.captures.pop() or break
+        let owner = self.capture_owners.pop() or break
+
+        if (self.is_gone(owner, gone)) {
+            let _ = self.noted_captures.remove(captured)
+        } else {
+            captures.push({ captured, owner })
+        }
+    }
+
+    for (place in 0..captures.len()) {
+        let one = captures[captures.len() - 1 - place]
+
+        self.program.captures.push(one.captured)
+        self.capture_owners.push(one.owner)
+    }
+
+    var instances: []instance = {}
+
+    for (place in checking.instances..self.instances.len()) {
+        if (not self.program.is_removed(self.instances[place].made)) instances.push(self.instances[place])
+    }
+
+    while (self.instances.len() > checking.instances) self.instances.pop()
+
+    for (one in instances) self.instances.push(one)
+
+    var makers: []instance_maker = {}
+
+    for (place in checking.makers..self.instance_makers.len()) {
+        let one = self.instance_makers[place]
+
+        if (self.is_gone(one.maker, gone) or self.program.is_removed(one.made)) {
+            let _ = self.noted_makers.remove(one)
+        } else {
+            makers.push(one)
+        }
+    }
+
+    while (self.instance_makers.len() > checking.makers) self.instance_makers.pop()
+
+    for (one in makers) self.instance_makers.push(one)
+
+    var uses: []use = {}
+
+    for (place in checking.uses..self.uses.len()) {
+        let one = self.uses[place]
+
+        if (gone.has(one.user)) {
+            let _ = self.noted_uses.remove(one)
+        } else {
+            uses.push(one)
+        }
+    }
+
+    while (self.uses.len() > checking.uses) self.uses.pop()
+
+    for (one in uses) self.uses.push(one)
+
+    var copies: []copy_made = {}
+
+    for (place in checking.copies..self.copies.len()) {
+        let one = self.copies[place]
+
+        if (self.is_gone(one.owner, gone)) {
+            self.clear_nodes(one.file, one.first, one.root)
+        } else {
+            copies.push(one)
+        }
+    }
+
+    while (self.copies.len() > checking.copies) self.copies.pop()
+
+    for (one in copies) self.copies.push(one)
+
+    for (key in self.local_generics.keys()) {
+        if (not self.program.is_removed(key)) continue
+
+        let _ = self.local_generics.remove(key)
+        let _ = self.generic_signatures.remove(key)
+    }
+}
+
+/** A capture, and what it was made for. */
+const capture_made = record {
+    captured: capture,
+    owner: ?node_place
+}
+
+/** Takes back the members made for the owners in `gone` since a declaration began to be checked. */
+const take_back_members (var self: checker) = (checking: attempt, gone: std.set(node_place)) {
+    var members: []member = {}
+    var owners: []?node_place = {}
+
+    for (index in checking.members..self.program.members.len()) {
+        let made = self.program.members[index]
+        let key = member_key { owner = made.owner, name = made.name }
+
+        if ((self.member_places.get(key) or -1) >= checking.members) {
+            let _ = self.member_places.remove(key)
+        }
+        if ((self.declared_members.get(made.declaration) or -1) >= checking.members) {
+            let _ = self.declared_members.remove(made.declaration)
+        }
+
+        if (self.is_gone(self.member_owners[index], gone)) continue
+
+        members.push(made)
+        owners.push(self.member_owners[index])
+    }
+
+    while (self.program.members.len() > checking.members) {
+        self.program.members.pop()
+        self.member_owners.pop()
+    }
+
+    for (place in 0..members.len()) {
+        let made = members[place]
+        let key = member_key { owner = made.owner, name = made.name }
+        let index = self.program.members.len()
+
+        if (not self.member_places.has(key)) self.member_places.set(key, index)
+        if (not self.declared_members.has(made.declaration)) {
+            self.declared_members.set(made.declaration, index)
+        }
+
+        self.program.members.push(made)
+        self.member_owners.push(owners[place])
+    }
+}
+
+/** Puts a declaration back as it was before it was checked, with nothing found for the nodes of its value. */
+const begin_again (var self: checker) = (begun: begun_declaration) {
+    self.program.declarations[begun.id] = begun.base
+
+    let _ = self.generic_signatures.remove(begun.id)
+
+    let home = self.units[begun.base.file].tree
+
+    let parts = match (home.nodes[begun.base.node]) {
+        declaration(found) => found,
+        else => return
+    }
+
+    // The nodes of its value come after those of its name, its receiver and its type.
+    var first = parts.pattern + 1
+
+    if (some(receiver) = parts.receiver) {
+        if (receiver >= first) {
+            first = receiver + 1
+        }
+    }
+    if (some(annotation) = parts.declared_type) {
+        if (annotation >= first) {
+            first = annotation + 1
+        }
+    }
+
+    self.clear_nodes(begun.base.file, first, parts.value)
+}
+
+/** Forgets what was found for a run of nodes of a file. */
+const clear_nodes (var self: checker) = (file: file_id, first: node_id, last: node_id) {
+    var found = self.units[file]
+
+    for (node in first..=last) {
+        found.node_types[node] = types.unknown_type
+        found.found_types[node] = types.unknown_type
+        found.references[node] = none
+
+        let _ = found.chosen.remove(node)
+        let _ = found.named_fields.remove(node)
+        let _ = found.worked_out.remove(node)
+        let _ = self.program.caller_users.remove({ file, node })
+        let _ = self.members_ahead.remove({ file, node })
+    }
+}
+
+/**
+ * Takes back each instance made since a declaration began to be checked that nothing
+ * makes any more, since only a pass that was taken back did, and what those made in turn.
+ */
+const drop_unmade_since (var self: checker) = (checking: attempt) {
+    while (true) {
+        var still_made = std.set(declaration_id).empty()
+
+        for (place in checking.makers..self.instance_makers.len()) {
+            still_made.add(self.instance_makers[place].made)
+        }
+
+        var unmade = std.set(node_place).empty()
+
+        for (place in checking.instances..self.instances.len()) {
+            let made = self.instances[place].made
+
+            if (not still_made.has(made)) unmade.add(self.owner_of(made))
+        }
+
+        if (unmade.len() == 0) return
+
+        self.take_back_since(checking, unmade)
+    }
 }
 
 /** Reports a parameter whose type was taken from a function of the runtime as a value of any type. */
@@ -5643,7 +7119,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         block(statements) => self.check_block(statements, wanted),
         declaration(parts) => self.check_local_declaration(id),
         assignment(parts) => self.check_assignment(parts.target, parts.value),
-        if_expression(parts) => self.check_if(parts.condition, parts.then, parts.otherwise, wanted),
+        if_expression(parts) => self.check_if(id, parts.condition, parts.then, parts.otherwise, wanted),
         while_expression(parts) => self.check_while(parts.condition, parts.body),
         for_expression(parts) => self.check_for(parts.pattern, parts.iterable, parts.body),
         compile_time(inner) => self.check_compile_time(id, inner, wanted),
@@ -5658,6 +7134,9 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
             let signature = self.signature(id)
 
             self.check_body(id, signature)
+
+            // What follows may be checked by the type of the error, as a generic is.
+            if (wanted == expectation.anything) self.settle_own_failure(signature)
 
             // A `move` function that moves out what it captured holds it no longer
             // once it has run, so it may be called once.
@@ -5800,7 +7279,7 @@ const check_name (var self: checker) = (
     }
 
     // `void` is the empty type and also its only value.
-    if (text == "void" and self.wants(wanted, types.void_type)) return types.void_type
+    if (text == "void" and self.wants_void(wanted)) return types.void_type
 
     if (some(found) = self.prelude_type(text)) {
         return self.store.add(type_kind.meta(found))
@@ -5852,6 +7331,26 @@ const wants (self: checker) = (wanted: expectation, expected: type_id): bool {
     }
 }
 
+/**
+ * Whether the name `void` is the value where it is written, and not the type: where a
+ * `void` is wanted, or an option or a result that wraps one, and where the value is
+ * dropped, as at the end of a function that gives nothing.
+ */
+const wants_void (self: checker) = (wanted: expectation): bool {
+    let expected = match (wanted) {
+        exactly(found) => self.resolve(found),
+        expectation.discarded => return true,
+        expectation.anything => return false
+    }
+
+    match (self.store.kind_of(expected)) {
+        type_kind.nothing => true,
+        option(inner) => self.resolve(inner) == types.void_type,
+        result(parts) => self.resolve(parts.value) == types.void_type or self.resolve(parts.error) == types.void_type,
+        else => false
+    }
+}
+
 /** The type that is wanted, with what has been decided of it, if a type is wanted. */
 const wanted_type (self: checker) = (wanted: expectation): ?type_id {
     match (wanted) {
@@ -5869,7 +7368,7 @@ const check_none (var self: checker) = (id: node_id, wanted: expectation): type_
         }
     }
 
-    self.store.add(type_kind.option(self.fresh(binding.free, some(id))))
+    self.store.add(type_kind.option(self.type_to_find(id, some(id), false)))
 }
 
 /**
@@ -6636,6 +8135,20 @@ const one_value (var self: checker) = (id: node_id, text: strand, given: [&]node
     none
 }
 
+/**
+ * What is wanted of a value that nothing around it decides, where a running program has
+ * no use for a type, as in `ok(…)` or `$println(…)`: anything, but for the name `void`,
+ * which is the value there and not the type.
+ */
+const held_expectation (self: checker) = (value: node_id): expectation {
+    match (self.unit.tree.nodes[value]) {
+        name(literal) =>
+            if (self.text_of(literal) == "void") expectation.exactly(types.void_type)
+            else expectation.anything,
+        else => expectation.anything
+    }
+}
+
 /** Checks `some(value)`, `ok(value)` or `err(error)`. */
 const check_constructor (var self: checker) = (
     id: node_id,
@@ -6661,7 +8174,7 @@ const check_constructor (var self: checker) = (
             else => {}
         }
 
-        return self.store.add(type_kind.option(self.check(value, expectation.anything)))
+        return self.store.add(type_kind.option(self.check(value, self.held_expectation(value))))
     }
 
     match (expected_kind) {
@@ -6676,7 +8189,7 @@ const check_constructor (var self: checker) = (
     }
 
     // The half that is not given is decided by where the result goes.
-    let given_type = self.check(value, expectation.anything)
+    let given_type = self.check(value, self.held_expectation(value))
     let other = self.fresh(binding.free, none)
 
     if (text == "ok") return self.store.add(type_kind.result({ value = given_type, error = other }))
@@ -6772,7 +8285,9 @@ const check_prelude_call (var self: checker) = (
     let given = self.unit.tree.children(arguments)
 
     if (name == "$println" or name == "$print") {
-        for (argument in given) self.check_argument(argument, expectation.anything)
+        for (argument in given) {
+            self.check_argument(argument, self.held_expectation(self.argument_value(argument)))
+        }
 
         return types.void_type
     }
@@ -7505,10 +9020,28 @@ const check_local_type (var self: checker) = (id: node_id) {
 
     let named = self.store.tables.names.intern(self.text_of(name))
 
-    let made = match (self.unit.tree.nodes[parts.value]) {
+    let key = self.key_of_name(parts.pattern)
+    let earlier = self.local_types.get(key)
+
+    if (some(found) = earlier) self.empty_type(found)
+
+    let made = earlier or match (self.unit.tree.nodes[parts.value]) {
         record_type(fields) => self.store.new_record(named),
         interface_type(members) => self.store.new_interface(named),
         else => self.store.new_variant(named)
+    }
+
+    // A pass that is made again declares the same type, which a name may have been
+    // found to have.
+    if (self.attempt_depth > 0) {
+        self.local_types.set(key, made)
+        self.open_names.push({
+            key,
+            node = id,
+            held_as = types.unknown_type,
+            is_parameter = false,
+            types_around = {}
+        })
     }
 
     let made_type = self.store.add(type_kind.meta(made))
@@ -8661,6 +10194,7 @@ const instance_of (var self: checker) = (
     for (found in self.instances) {
         if (found.generic == generic and same_arguments(found.arguments, arguments)) {
             self.note_use(self.owner_of(found.made))
+            self.note_leaning(found.made)
             self.note_maker(found.made)
 
             return found.made
@@ -8670,15 +10204,14 @@ const instance_of (var self: checker) = (
     let made = self.make_instance(generic, arguments, call)
 
     self.note_use(self.owner_of(made))
+    self.note_leaning(made)
     self.note_maker(made)
 
     made
 }
 
-/** Notes that the owner being checked made an instance, in a kept program. */
+/** Notes that the owner being checked made an instance, which goes when nothing makes it any more. */
 const note_maker (var self: checker) = (made: declaration_id) {
-    if (not self.is_kept) return
-
     let noted = instance_maker { made, maker = self.owner }
 
     if (self.noted_makers.has(noted)) return
@@ -8794,15 +10327,13 @@ const make_instance (var self: checker) = (
     // out by what made it, which it is checked again with.
     let instance_owner = node_place { file = self.current, node = copied }
 
-    if (self.is_kept) {
-        self.copies.push({
-            file = self.current,
-            source = declared.node,
-            first = first_node,
-            root = copied,
-            owner = some(instance_owner)
-        })
-    }
+    self.copies.push({
+        file = self.current,
+        source = declared.node,
+        first = first_node,
+        root = copied,
+        owner = some(instance_owner)
+    })
 
     self.owner = some(instance_owner)
     self.note_use(self.owner_of(generic))
@@ -8881,7 +10412,9 @@ const make_instance (var self: checker) = (
         file = asking,
         call,
         home = self.current,
-        first_node
+        first_node,
+        generic,
+        literal = parts.value
     })
 
     let records_before = self.store.tables.records.len()
@@ -9440,6 +10973,7 @@ const join_branches (var self: checker) = (
 
 /** Checks an `if`. With an `else` its value is that of its branches. */
 const check_if (var self: checker) = (
+    id: node_id,
     condition: node_id,
     then: node_id,
     otherwise: ?node_id,
@@ -9459,7 +10993,18 @@ const check_if (var self: checker) = (
             self.check(then, expectation.discarded)
             self.leave(depth)
 
-            return types.void_type
+            // At the end of a function with no written result, it means there is none.
+            let is_end = is_tail and self.tail_is_loose
+
+            if (is_end or not self.wants_value(wanted)) return types.void_type
+
+            self.fail_with_help(
+                id,
+                "an if without an else gives no value",
+                "add an else with the value it has when the condition does not hold"
+            )
+
+            return types.unknown_type
         }
     }
 
@@ -9473,6 +11018,21 @@ const check_if (var self: checker) = (
     if (wanted == expectation.discarded) return types.void_type
 
     self.join_branches(other, first, second, is_tail and self.tail_is_loose)
+}
+
+/** Whether what is wanted is a value, and not `void`, nor one a function's end may do without. */
+const wants_value (self: checker) = (wanted: expectation): bool {
+    match (wanted) {
+        expectation.anything => true,
+        expectation.discarded => false,
+        exactly(expected) => match (self.store.kind_of(self.resolve(expected))) {
+            variable(number) => false,
+            type_kind.nothing or type_kind.unknown => false,
+            // The end of a function that gives `!void` is `ok(void)`.
+            result(parts) => self.resolve(parts.value) != types.void_type,
+            else => true
+        }
+    }
 }
 
 /** Checks `return` against what the function gives. */
@@ -9595,6 +11155,15 @@ const names_one_of (self: checker) = (node: node_id, declared: std.set(declarati
     }
 }
 
+/** Whether a function is the instance being made of one whose parameters must have their types written. */
+const is_instance_of_refused (self: checker) = (literal: node_id): bool {
+    if (self.refused_generics.len() == 0 or self.making.len() == 0) return false
+
+    let latest = self.making[self.making.len() - 1]
+
+    latest.home == self.current and latest.literal == literal and self.refused_generics.has(latest.generic)
+}
+
 /**
  * The type of a function, from its first line: its parameters and what it gives.
  * Whatever is not written is a variable for the body to decide.
@@ -9606,6 +11175,7 @@ const signature (var self: checker) = (id: node_id): type_id {
     }
 
     var parameters: []type_id = {}
+    let writes_all = self.is_instance_of_refused(id)
 
     for (parameter in self.unit.tree.children(parts.parameters)) {
         // A `const` parameter of an instance is a constant, and the program does not pass it.
@@ -9615,7 +11185,7 @@ const signature (var self: checker) = (id: node_id): type_id {
             continue
         }
 
-        let held_as = self.declare_parameter(parameter)
+        let held_as = self.declare_parameter(parameter, writes_all)
 
         parameters.push(
             if (self.is_var_parameter(parameter)) self.store.add(type_kind.var_parameter(held_as))
@@ -9629,10 +11199,11 @@ const signature (var self: checker) = (id: node_id): type_id {
             let found = self.type_from(annotation)
 
             self.refuse_interface_value(annotation, found)
+            self.note_failure(found)
 
             found
         },
-        none => self.fresh(binding.free, none)
+        none => self.type_to_find(id, none, false)
     }
 
     self.store.function(parameters, result)
@@ -9661,6 +11232,7 @@ const check_constrained_body (var self: checker) = (generic: declaration_id, lit
     var loose: []node_place = {}
     var loose_types: []type_id = {}
     var placeholders: []?type_id = {}
+    var takes_any = false
 
     for (parameter in self.unit.tree.children(parts.parameters)) {
         if (not is_const_parameter(self.unit.tree, parameter)) continue
@@ -9686,6 +11258,10 @@ const check_constrained_body (var self: checker) = (generic: declaration_id, lit
         let wanted = self.type_from(annotation)
         let is_interface = self.store.interface_definition_of(wanted) != none
 
+        if (not is_interface) {
+            takes_any = true
+        }
+
         if (not is_interface and wanted != types.type_type) {
             placeholders.push(none)
 
@@ -9707,6 +11283,14 @@ const check_constrained_body (var self: checker) = (generic: declaration_id, lit
             loose.push(place)
             loose_types.push(made)
         }
+    }
+
+    if (takes_any and self.refuse_open_parameters(generic, parts.parameters)) {
+        for (place in constrained) {
+            let _ = self.parameter_arguments.remove(place)
+        }
+
+        return
     }
 
     let outer_constraints = self.is_checking_constraints
@@ -9749,6 +11333,43 @@ const check_constrained_body (var self: checker) = (generic: declaration_id, lit
     for (place in constrained) {
         let _ = self.parameter_arguments.remove(place)
     }
+}
+
+/**
+ * Reports each parameter with no type written of a function with a `const` parameter
+ * that is not constrained by an interface, and gives whether there is one. Its body is
+ * checked for each type it is called with, where a parameter that should be written
+ * `t` cannot be told from one that is an `int`.
+ */
+const refuse_open_parameters (var self: checker) = (generic: declaration_id, parameters: node_range): bool {
+    var is_refused = false
+
+    let _ = self.refused_generics.remove(generic)
+
+    for (parameter in self.unit.tree.children(parameters)) {
+        if (is_const_parameter(self.unit.tree, parameter)) continue
+
+        let written = match (self.unit.tree.nodes[parameter]) {
+            parameter(found) => found,
+            else => continue
+        }
+
+        if (written.declared_type != none) continue
+
+        let name = self.text_of(written.name)
+
+        self.fail_with_help(
+            parameter,
+            "the type of {name} is always written here, since the function has a const parameter",
+            "write it after the name, as in {name}: int"
+        )
+
+        is_refused = true
+    }
+
+    if (is_refused) self.refused_generics.add(generic)
+
+    is_refused
 }
 
 /**
@@ -10166,8 +11787,11 @@ const declare_const_parameter (var self: checker) = (id: node_id) {
     self.visible.push(made)
 }
 
-/** Declares a parameter, and gives its type. */
-const declare_parameter (var self: checker) = (id: node_id): type_id {
+/**
+ * Declares a parameter, and gives its type. With `must_write`, one with no type
+ * written is an error that was reported where the function was checked as written.
+ */
+const declare_parameter (var self: checker) = (id: node_id, must_write: bool): type_id {
     let parts = match (self.unit.tree.nodes[id]) {
         parameter(found) => found,
         else => return types.unknown_type
@@ -10181,7 +11805,7 @@ const declare_parameter (var self: checker) = (id: node_id): type_id {
 
             found
         },
-        none => self.fresh(binding.free, some(id))
+        none => if (must_write) types.unknown_type else self.type_to_find(id, some(id), true)
     }
 
     // What a function takes by `move` is its own, which it may change.
@@ -11115,7 +12739,11 @@ const check_propagate (var self: checker) = (id: node_id, operand: node_id): typ
         },
         result(parts) => {
             let value = self.fresh(binding.free, none)
-            let passed_on = self.store.add(type_kind.result({ value, error = parts.error }))
+
+            // A function that cannot fail passes nothing on, whatever the errors of this one are.
+            let cannot_fail = self.resolve(parts.error) == types.never_type
+            let error = if (cannot_fail) self.fresh(binding.free, none) else parts.error
+            let passed_on = self.store.add(type_kind.result({ value, error }))
 
             if (not self.is_in_function or not self.unify(self.return_type, passed_on)) {
                 self.fail_with_help(
@@ -11384,7 +13012,7 @@ const is_written_fraction (var self: checker) = (id: node_id): bool {
         variable(number) => {
             if (self.bindings[number] != binding.any_fraction) return false
 
-            self.bindings[number] = binding.bound(types.float_type)
+            self.set_binding(number, binding.bound(types.float_type))
 
             return true
         },
@@ -12200,19 +13828,25 @@ const check_test (var self: checker) = (id: node_id) {
 
     self.owner = some({ file = self.current, node = id })
 
-    let variables_before = self.bindings.len()
-    let literals_before = self.literals.len()
-    let failure = self.fresh(binding.free, none)
+    var checking = self.begin_attempt({ file = self.current, node = id }, none)
 
-    self.visible = {}
-    self.return_type = self.store.add(type_kind.result({ value = types.void_type, error = failure }))
-    self.is_in_function = true
-    self.is_tail = true
-    self.tail_is_loose = false
-    self.tail_may_end = true
+    while (true) {
+        let failure = self.fresh(binding.free, none)
 
-    self.check(parts.body, expectation.exactly(self.return_type))
-    self.settle(variables_before, literals_before)
+        self.visible = {}
+        self.return_type = self.store.add(type_kind.result({ value = types.void_type, error = failure }))
+        self.note_failure(self.return_type)
+        self.is_in_function = true
+        self.is_tail = true
+        self.tail_is_loose = false
+        self.tail_may_end = true
+
+        self.check(parts.body, expectation.exactly(self.return_type))
+
+        if (not self.needs_another_pass(var checking)) break
+    }
+
+    self.finish_attempt(var checking)
 
     // A test's nodes are those after the item before it.
     var first: node_id = 0
@@ -12425,7 +14059,7 @@ const copy_for (var self: checker) = (id: declaration_id, name: name_id, origina
 
     let made = self.store.new_copy(name, original)
 
-    if (self.is_kept) self.made_types.set(id, made)
+    self.made_types.set(id, made)
 
     made
 }
@@ -12937,11 +14571,11 @@ const field_of_type (var self: checker) = (
     match (self.store.kind_of(target_type)) {
         variable(number) => match (self.bindings[number]) {
             binding.any_number => {
-                self.bindings[number] = binding.bound(types.int_type)
+                self.set_binding(number, binding.bound(types.int_type))
                 target_type = types.int_type
             },
             binding.any_fraction => {
-                self.bindings[number] = binding.bound(types.float_type)
+                self.set_binding(number, binding.bound(types.float_type))
                 target_type = types.float_type
             },
             else => {}
@@ -12965,11 +14599,12 @@ const field_of_type (var self: checker) = (
         type_kind.raw_module => return self.raw_member(id, text),
         pointer(held) => return self.pointer_member(id, target_type, held, text),
         variable(number) => {
-            self.fail_with_help(
-                target,
-                "the type of this must be known before its fields are used",
-                "give it a type where it is declared"
-            )
+            // What says its type may come later, and is known in the next pass.
+            if (self.attempt_depth > 0) {
+                self.open_uses.push({ held_as = target_type, target, name = field_name })
+            } else {
+                self.refuse_open_use(target)
+            }
 
             return types.unknown_type
         },
@@ -13275,6 +14910,8 @@ const check_literal (var self: checker) = (
         has_target = true
     }
 
+    if (self.refuse_loop_items(given)) return if (has_target) target else types.unknown_type
+
     match (self.store.kind_of(target)) {
         record_of(place) => return self.check_record_literal(id, given, target),
         dynamic_array(element) => {
@@ -13326,7 +14963,7 @@ const check_literal (var self: checker) = (
     }
 
     if (given.len() == 0) {
-        return self.store.add(type_kind.dynamic_array(self.fresh(binding.free, some(id))))
+        return self.store.add(type_kind.dynamic_array(self.type_to_find(id, some(id), false)))
     }
 
     let element = self.check(self.item_value(given[0]), expectation.anything)
@@ -13334,6 +14971,122 @@ const check_literal (var self: checker) = (
     self.check_items(given[1..given.len()], element)
 
     self.store.add(type_kind.dynamic_array(element))
+}
+
+/**
+ * Reports each item of an array literal that is a loop, which gives no value unless it
+ * breaks with one, and gives whether there is one. A `for` is most often a comprehension
+ * written with its parts the other way round, so the error shows it the right way.
+ */
+const refuse_loop_items (var self: checker) = (given: [&]node_id): bool {
+    var is_refused = false
+
+    for (one in given) {
+        let value = self.item_value(one)
+
+        if (self.breaks_with_value(value)) continue
+
+        match (self.unit.tree.nodes[value]) {
+            for_expression(parts) => {
+                let head = self.text_between(value, parts.body)
+                let body = self.only_value(parts.body)
+
+                let shown = match (body) {
+                    some(found) => if (parts.label == none) "{self.source_of(found)} {head}" else "value for (item in items)",
+                    none => "value for (item in items)"
+                }
+
+                self.fail_with_help(
+                    value,
+                    "a for gives no value, so it cannot be an item of an array",
+                    "a comprehension has its value first, as in \{ {shown} \}"
+                )
+
+                is_refused = true
+            },
+            while_expression(parts) => {
+                self.fail_with_help(
+                    value,
+                    "a while gives no value, so it cannot be an item of an array",
+                    "put the loop before the array, and push what it finds"
+                )
+
+                is_refused = true
+            },
+            else => {}
+        }
+    }
+
+    is_refused
+}
+
+/** Whether a `break` with a value is written in a node, which makes a loop give one. */
+const breaks_with_value (self: checker) = (id: node_id): bool {
+    let outer = self.unit.tree.spans[id]
+
+    match (self.unit.tree.nodes[id]) {
+        for_expression(parts) => {},
+        while_expression(parts) => {},
+        else => return false
+    }
+
+    for (place in 0..self.unit.tree.nodes.len()) {
+        let within = self.unit.tree.spans[place]
+
+        match (self.unit.tree.nodes[place]) {
+            break_expression(parts) => {
+                let is_inside = within.start >= outer.start and within.end <= outer.end
+
+                if (is_inside and parts.value != none) return true
+            },
+            else => {}
+        }
+    }
+
+    false
+}
+
+/**
+ * The one expression a loop's body is, alone or in a block, when it is nothing more and
+ * is on one line, so that an error can show it.
+ */
+const only_value (self: checker) = (body: node_id): ?node_id {
+    let value = match (self.unit.tree.nodes[body]) {
+        block(statements) => {
+            let written = self.unit.tree.children(statements)
+
+            if (written.len() != 1) return none
+
+            written[0]
+        },
+        else => body
+    }
+
+    let is_value = match (self.unit.tree.nodes[value]) {
+        declaration(parts) => false,
+        assignment(parts) => false,
+        else => true
+    }
+
+    let written = self.source_of(value)
+
+    for (place in 0..written.len()) {
+        if (written[place] == '\n') return none
+    }
+
+    if (is_value) some(value) else none
+}
+
+/** What a node is written as. */
+const source_of (self: checker) = (id: node_id): strand {
+    let place = self.unit.tree.spans[id]
+
+    self.unit.tree.source[place.start..place.end]
+}
+
+/** What is written from where a node starts to where one inside it does. */
+const text_between (self: checker) = (outer: node_id, inner: node_id): strand {
+    self.unit.tree.source[self.unit.tree.spans[outer].start..self.unit.tree.spans[inner].start].trim()
 }
 
 /** The value of an item of a literal, which is the node inside it. */
@@ -14470,6 +16223,444 @@ test "a parameter without a type takes it from the body" {
     )?
 }
 
+/** Types the tests of parameters found from what is done with them choose between. */
+private scope_source =
+    |"
+    | const point = record \{ x: f64, y: f64 \}
+    | const place = record \{ x: f64, name: string \}
+    | const circle = record \{ center: point, radius: f64 \}
+    |
+    | const area (self: circle) = (): f64 \{
+    |     self.radius * self.radius
+    | \}
+    |
+    | const grow (var self: circle) = (by: f64) \{
+    |     self.radius = self.radius + by
+    | \}
+    |"
+
+/** The types of the declarations of `added` and of their parameters, checked after `scope_source`. */
+private found_in_scope = (added: string): string {
+    let whole = checked(scope_source + "\n\n" + added)
+    let shared = checked(scope_source)
+    var shown = ""
+
+    for (line in lines_of(whole + "\n")) {
+        var is_shared = false
+
+        for (other in lines_of(shared + "\n")) {
+            if (line == other) {
+                is_shared = true
+            }
+        }
+
+        if (is_shared) continue
+
+        shown = shown + line + "\n"
+    }
+
+    shown
+}
+
+/** The messages of the errors in `added`, checked after `scope_source`. */
+private scope_messages = (added: string): string {
+    messages_with_help(scope_source + "\n\n" + added)
+}
+
+test "a loop written as an item of an array is an error that shows a comprehension" {
+    let expected =
+        "a for gives no value, so it cannot be an item of an array\n" +
+        "help: a comprehension has its value first, as in \{ n * 2 for (n in 0..3) \}\n"
+
+    for (body in {
+        "let a = \{ for (n in 0..3) n * 2 \}",
+        "let a = \{ for (n in 0..3) \{ n * 2 \} \}",
+        "let a: []int = \{ for (n in 0..3) n * 2 \}",
+        "let a = []int \{ for (n in 0..3) n * 2 \}"
+    }) {
+        std.check.equal(messages_with_help("const f = () \{\n    {body}\n\}"), expected)?
+    }
+
+    // With more than one statement there is no one value to show first.
+    std.check.equal(
+        messages_with_help(
+            "const f = () \{\n    let a = \{\n        1,\n        for (n in 0..3) \{\n            $println(n)\n            $println(n)\n        \}\n    \}\n\}"
+        ),
+        "a for gives no value, so it cannot be an item of an array\n" +
+        "help: a comprehension has its value first, as in \{ value for (item in items) \}\n"
+    )?
+    std.check.equal(
+        messages_with_help("const f = (is_on: bool) \{\n    let a = \{ while (is_on) 1 \}\n\}"),
+        "a while gives no value, so it cannot be an item of an array\n" +
+        "help: put the loop before the array, and push what it finds\n"
+    )?
+}
+
+test "a function that gives !T and no error has never for the type of its error" {
+    std.check.equal(checked("const f = (): !int \{\n    1\n\}"), "f: () -> int!never")?
+    std.check.equal(
+        checked("const f = () \{\n    let g = (): !int \{ 1 \}\n    let a = g()\n\}"),
+        "f: () -> void\ng: () -> int!never\na: int!never"
+    )?
+
+    // Passing its error on says nothing of the errors of the function that does.
+    std.check.equal(
+        checked("const g = (): int!string \{\n    f()? + 1\n\}\n\nconst f = (): !int \{\n    1\n\}"),
+        "g: () -> int!string\nf: () -> int!never"
+    )?
+
+    std.check.equal(
+        messages_with_help("const f = (): !int \{\n    1\n\}\n\nconst g = (): int!string \{\n    f()\n\}"),
+        "expected int!string, found int!never\nhelp: this never fails, so ? after it gives its value\n"
+    )?
+    std.check.equal(
+        messages_with_help(
+            "const f = (): !int \{\n    1\n\}\n\nconst run = (work: () -> int!string) \{\}\n\n" +
+                "const g = () \{\n    run(f)\n\}"
+        ),
+        "expected a function () -> int!string, found a function () -> int!never\n" +
+            "help: the function never fails, so write its result as int!string\n"
+    )?
+
+    // Two functions that call each other, and one that fails, are as they were.
+    std.check.equal(
+        messages(
+            "const f = (n: int): !int \{\n    if (n > 5) return err(\"big\")\n    g(n)\n\}\n\n" +
+                "const g = (n: int): !int \{\n    f(n + 1)\n\}\n\n" +
+                "const h = (): string \{\n    match (g(1)) \{\n        ok(n) => \"\",\n        err(e) => e\n    \}\n\}"
+        ),
+        ""
+    )?
+}
+
+test "a loop that breaks with a value is not refused as one that gives none" {
+    std.check.equal(
+        messages("const f = (items: []int) \{\n    let a = \{ for (n in items) \{ if (n < 0) break n \} \}\n\}"),
+        "the checker does not handle this yet\n"
+    )?
+}
+
+test "an if without an else ends a function that gives nothing, in a match too" {
+    std.check.equal(
+        messages(
+            "const f = (given: ?int) \{\n    match (given) \{\n" +
+                "        some(n) => if (n > 0) $println(n),\n        none => \{\}\n    \}\n\}"
+        ),
+        ""
+    )?
+}
+
+test "an if without an else is not a value" {
+    let expected =
+        "an if without an else gives no value\n" +
+        "help: add an else with the value it has when the condition does not hold\n"
+
+    for (body in { "let a = if (is_on) 1", "let a = \{ if (is_on) 1 \}", "$println(if (is_on) 1)", "let a = some(if (is_on) 1)" }) {
+        std.check.equal(messages_with_help("const f = (is_on: bool) \{\n    {body}\n\}"), expected)?
+    }
+
+    // As a statement, and at the end of a function that gives nothing, it is as before.
+    std.check.equal(messages("const f = (is_on: bool) \{\n    if (is_on) $println(1)\n    if (is_on) $println(2)\n\}"), "")?
+    std.check.equal(
+        messages("const f = (is_on: bool, run: (() -> void) -> void) \{\n    run(() \{ if (is_on) $println(1) \})\n    let g = () \{ if (is_on) $println(1) \}\n\}"),
+        ""
+    )?
+}
+
+test "a parameter is the one type in scope with the fields and methods used on it" {
+    let sources: []string = {
+        "const f = (p) \{ p.y \}",
+        "const f = (p) \{ p.x + p.y \}",
+        "const f = (c) \{ c.area() \}",
+        "const f = (c) \{ c.center.y * c.radius \}",
+        "const f = (var c) \{ c.grow(1.0) \}",
+        "const f = (p, c) \{ p.y + c.radius \}"
+    }
+
+    let expected: []string = {
+        "f: (point) -> f64\np: point\n",
+        "f: (point) -> f64\np: point\n",
+        "f: (circle) -> f64\nc: circle\n",
+        "f: (circle) -> f64\nc: circle\n",
+        "f: (var circle) -> void\nc: circle\n",
+        "f: (point, circle) -> f64\np: point\nc: circle\n"
+    }
+
+    for (index in 0..sources.len()) {
+        std.check.equal(scope_messages(sources[index]), "")?
+        std.check.equal(found_in_scope(sources[index]), expected[index])?
+    }
+}
+
+test "what a parameter is used for decides its type before the types in scope do" {
+    let sources: []string = {
+        // `x` fits two types, and the call after it says which.
+        "const take = (one: place) \{\}\n\nconst f = (p) \{\n    let found = p.x\n\n    take(p)\n    found\n\}",
+        // The result written decides it.
+        "const f = (p): place \{\n    let found = p.x\n\n    p\n\}",
+        // What `c` is decides what `p` is, in either order.
+        "const f = (p, var c) \{\n    let found = p.x\n\n    c.center = p\n    c.radius = found\n\}",
+        "const f = (var c, p) \{\n    let found = p.x\n\n    c.center = p\n    c.radius = found\n\}",
+        // A number written beside it gives it that number's default.
+        "const f = (n) \{\n    let size = n.abs()\n\n    n + 1\n\}"
+    }
+
+    let expected: []string = {
+        "take: (place) -> void\none: place\nf: (place) -> f64\np: place\nfound: f64\n",
+        "f: (place) -> place\np: place\nfound: f64\n",
+        "f: (point, var circle) -> void\np: point\nc: circle\nfound: f64\n",
+        "f: (var circle, point) -> void\nc: circle\np: point\nfound: f64\n",
+        "f: (int) -> int\nn: int\nsize: int\n"
+    }
+
+    for (index in 0..sources.len()) {
+        std.check.equal(scope_messages(sources[index]), "")?
+        std.check.equal(found_in_scope(sources[index]), expected[index])?
+    }
+}
+
+test "use decides before scope whichever parameter is written first" {
+    // Only `inner` and `near` have an `a`, so scope cannot say; `held` can.
+    for (first in { "q, var p", "var p, q" }) {
+        let source =
+            "const inner = record \{ a: int \}\n" +
+            "const near = record \{ a: int, b: int \}\n" +
+            "const outer = record \{ held: inner, z: int \}\n\n" +
+            "const f = ({first}) \{\n    let one = q.a\n\n    p.z = one\n    p.held = q\n\}"
+
+        std.check.equal(messages(source), "")?
+    }
+}
+
+test "a parameter that several types in scope fit, or none, is an error that says so" {
+    std.check.equal(
+        scope_messages("const f = (p) \{ p.x \}"),
+        "the type of p could be point or place\n" +
+        "help: write the one it is after the name, as in p: point\n"
+    )?
+    std.check.equal(
+        scope_messages("const f = (var p) \{ p.x = 1.0 \}"),
+        "the type of p could be point or place\n" +
+        "help: write the one it is after the name, as in var p: point\n"
+    )?
+    std.check.equal(
+        scope_messages("const f = (p) \{ p.x + p.radius \}"),
+        "no type this file names has x and radius, which p is used for\n" +
+        "help: write its type after the name, or take that type out of its file by name\n"
+    )?
+    std.check.equal(
+        scope_messages("const f = (text) \{ text.trim() \}"),
+        "the type of text could be string or strand\n" +
+        "help: write the one it is after the name, as in text: string\n"
+    )?
+    std.check.equal(
+        scope_messages("const f = (items) \{ items.len() \}"),
+        "the type of items could be string, strand or an array\n" +
+        "help: write the one it is after the name, as in items: string\n"
+    )?
+
+    // An associated function is not a method, and does not fit one.
+    std.check.equal(
+        scope_messages("const origin (point) = (): point \{\n    \{ x = 0.0, y = 0.0 \}\n\}\n\nconst f = (p) \{ p.origin() \}"),
+        "no type this file names has origin, which p is used for\n" +
+        "help: write its type after the name, or take that type out of its file by name\n"
+    )?
+}
+
+test "a function first checked for another that calls it finds the types of its parameters" {
+    std.check.equal(
+        scope_messages(
+            "const main = () \{\n" +
+            "    let one = point \{ x = 1.0, y = 2.0 \}\n" +
+            "\n" +
+            "    one.add(one) + later(one, circle \{ center = one, radius = 1.0 \})\n" +
+            "\}\n" +
+            "\n" +
+            "const later = (p, c) \{ p.y + c.radius \}\n" +
+            "\n" +
+            "const add (self: point) = (other) \{ self.y + other.y \}"
+        ),
+        ""
+    )?
+}
+
+test "another name of a type with methods of its own is found as a record is" {
+    std.check.equal(
+        checked(
+            "const meters = f64\n\n" +
+            "const doubled (self: meters) = () \{ self \}\n\n" +
+            "const f = (m) \{ m.doubled() \}"
+        ),
+        "meters: type\ndoubled: () -> meters\nf: (meters) -> meters\nm: meters"
+    )?
+}
+
+test "a function written in another finds the types of its parameters too" {
+    std.check.equal(
+        messages(
+            "const main = () \{\n" +
+            "    const spot = record \{ row: int, column: int \}\n" +
+            "\n" +
+            "    let row_of = (one) \{ one.row \}\n" +
+            "    const column_of = (one) \{ one.column \}\n" +
+            "    let found = row_of(spot \{ row = 1, column = 2 \}) + column_of(spot \{ row = 1, column = 2 \})\n" +
+            "\}"
+        ),
+        ""
+    )?
+
+    // A call in the same function comes after the field, and decides it.
+    std.check.equal(
+        scope_messages("const f = () \{\n    let x_of = (p) \{ p.x \}\n\n    x_of(point \{ x = 1.0, y = 2.0 \})\n\}"),
+        ""
+    )?
+    std.check.equal(
+        messages("const f = () \{\n    var items = \{\}\n\n    for (one in items) use(one.size)\n\n    items.push(sized \{ size = 1 \})\n\}\n\nconst sized = record \{ size: int \}\nconst use = (n: int) \{\}"),
+        ""
+    )?
+}
+
+test "a pass over a function that is made again leaves nothing of the one before" {
+    let source = scope_source +
+        "\n\nconst same = (const t: type, one: t): t \{ one \}\n" +
+        "const strict = (const t: type, one: t): t \{\n    let held: f64 = one\n\n    one\n\}\n" +
+        "\n" +
+        "const f = (p) \{\n" +
+        "    const small = record \{ size: f64 \}\n" +
+        "    const double (self: small) = () \{ self.size * 2.0 \}\n" +
+        "\n" +
+        "    let one = small \{ size = p.y \}\n" +
+        "    let held = () \{ one.size + p.y \}\n" +
+        "\n" +
+        "    const for (place in 0..2) \{ let inner = p.y \}\n" +
+        "\n" +
+        "    strict(2 * p.y) + one.double() + same(held())\n" +
+        "\}"
+
+    let found = file(parse.file(source))
+
+    std.check.equal(found.unit.errors.len(), 0)?
+
+    // One of each is left: its instances, and what it declares.
+    var names = ""
+
+    for (id in 0..found.program.declarations.len()) {
+        if (found.program.is_removed($cast(id))) continue
+
+        let name = found.types.tables.names.text(found.program.declarations[id].name)
+
+        for (wanted in { "strict(f64)", "strict(int)", "same(f64)", "small", "double", "held", "inner" }) {
+            if (name == wanted) {
+                names = names + name + " "
+            }
+        }
+    }
+
+    std.check.equal(names, "same(f64) small double held inner inner strict(f64) held ")?
+}
+
+test "functions that call each other while the type of one is found" {
+    std.check.equal(
+        messages(
+            scope_source +
+            "\n\nconst first = (p, count: int) \{\n    if (count == 0) return p.y\n\n    second(p, count - 1)\n\}\n" +
+            "\n" +
+            "const second = (q: point, count: int): f64 \{\n    first(q, count)\n\}"
+        ),
+        ""
+    )?
+}
+
+test "functions that call each other are found in either order, and one error asks for what neither says" {
+    let falls = "const falls = (steps) \{\n    if (steps == 0) return 0\n\n    climbs(steps - 1)\n\}\n"
+    let climbs = "const climbs = (count) \{\n    falls(count)\n\}\n"
+
+    for (source in { falls + climbs, climbs + falls }) std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        checked(falls + climbs),
+        "falls: (int) -> int\nsteps: int\nclimbs: (int) -> int\ncount: int"
+    )?
+    std.check.equal(
+        checked(climbs + falls),
+        "climbs: (int) -> int\ncount: int\nfalls: (int) -> int\nsteps: int"
+    )?
+
+    std.check.equal(
+        messages("const first = (p) \{ second(p) \}\n\nconst second = (q) \{ first(q) \}"),
+        "the type of p cannot be told from how it is used\n"
+    )?
+}
+
+test "a private field or method decides the type only in its own file" {
+    let shapes =
+        "const ring = record \{ private inside: f64, outside: f64 \}\n" +
+        "const band = record \{ inside: f64 \}\n" +
+        "\n" +
+        "private thickness (self: ring) = () \{ self.outside - self.inside \}\n" +
+        "\n" +
+        "const f = (r) \{ r.outside - r.inside \}\n" +
+        "const g = (r) \{ r.thickness() \}"
+
+    std.check.equal(messages(shapes), "")?
+
+    // In another file only `band` has one, and nothing has the method.
+    let main =
+        "const \{ ring, band as strip \} = $import(\"shapes.ruka\")\n" +
+        "\n" +
+        "const h = (r) \{ r.inside \}\n" +
+        "const k = (r) \{ r.thickness() \}"
+
+    let found = program({
+        { path = "main.ruka", tree = parse.file(main) },
+        { path = "shapes.ruka", tree = parse.file(shapes) }
+    })
+
+    var listed = ""
+
+    for (one in found[0].unit.errors) {
+        listed = listed + one.message + "\n"
+    }
+
+    std.check.equal(listed, "no type this file names has thickness, which r is used for\n")?
+    std.check.equal(found[0].print(), "ring: type\nstrip: type\nh: (band) -> f64\nr: band\nk: (unknown) -> unknown\nr: unknown")?
+}
+
+test "a type reached only through its file is not looked at, and another name of one is" {
+    let shapes = "const ring = record \{ inside: f64 \}\nconst band = record \{ inside: f64 \}"
+
+    let files_of = (main: string): []load.source_file {
+        {
+            { path = "main.ruka", tree = parse.file(main) },
+            { path = "shapes.ruka", tree = parse.file(shapes) }
+        }
+    }
+
+    let hidden = program(files_of("const shapes = $import(\"shapes.ruka\")\n\nconst f = (r) \{ r.inside \}"))
+
+    std.check.equal(hidden[0].unit.errors.len(), 1)?
+    std.check.equal(hidden[0].unit.errors[0].message, "no type this file names has inside, which r is used for")?
+
+    let named = program(
+        files_of(
+            "const shapes = $import(\"shapes.ruka\")\nconst ring = shapes.ring\nconst again = ring\n\nconst f = (r) \{ r.inside \}"
+        )
+    )
+
+    std.check.equal(named[0].unit.errors.len(), 0)?
+}
+
+test "a function over a const parameter that is any type writes the type of every parameter" {
+    std.check.equal(
+        messages_with_help(
+            "const f = (const t: type, item: t, count) \{\n    count + 1\n\}\n\n" +
+            "const g = (): int \{\n    f(int, 1, 2) + f(\"a\", 2)\n\}"
+        ),
+        "the type of count is always written here, since the function has a const parameter\n" +
+        "help: write it after the name, as in count: int\n"
+    )?
+}
+
 test "a parameter that nothing decides is an error" {
     let source = "const area = (w, h) \{\n    w * h\n\}"
 
@@ -14648,7 +16839,7 @@ test "if gives the type of its branches" {
     )?
     std.check.equal(
         messages("const pick = (flag: bool): int \{\n    if (flag) 1\n\}"),
-        "expected an int, found no value\n"
+        "an if without an else gives no value\n"
     )?
 }
 
@@ -15783,8 +17974,7 @@ test "fields are read and changed through what holds them" {
     )?
     std.check.equal(
         messages("const f = (p) \{\n    p.a\n\}"),
-        "the type of this must be known before its fields are used\n" +
-            "the type of p cannot be told from how it is used\n"
+        "no type this file names has a, which p is used for\n"
     )?
 }
 
@@ -20596,4 +22786,133 @@ private lines_with = (lines: [&]string, start: string): int {
     }
 
     count
+}
+
+/** The first file of the program the tests of types found in scope edit, and the one it imports. */
+private scope_main =
+    |"
+    | const \{ ring \} = $import("shapes.ruka")
+    | const shapes = $import("shapes.ruka")
+    |
+    | const point = record \{ x: f64, y: f64 \}
+    |
+    | const length (self: point) = () \{
+    |     self.x + self.y
+    | \}
+    |
+    | const across = (p) \{
+    |     p.x
+    | \}
+    |
+    | const long = (p, count: int) \{
+    |     if (count == 0) return p.length()
+    |
+    |     again(p, count - 1)
+    | \}
+    |
+    | const again = (p: point, count: int): f64 \{
+    |     long(p, count)
+    | \}
+    |
+    | const around = (r) \{
+    |     r.inside + r.outside
+    | \}
+    |
+    | const main = () \{
+    |     let spot = point \{ x = 1.0, y = 2.0 \}
+    |
+    |     $println(across(spot) + long(spot, 2))
+    | \}
+    |
+    | test "a closure" \{
+    |     let first = (p) \{ p.y \}
+    |     let found = first(point \{ x = 1.0, y = 2.0 \})
+    | \}
+    |"
+
+private scope_shapes =
+    |"
+    | const ring = record \{ inside: f64, outside: f64 \}
+    | const band = record \{ inside: f64, outside: f64 \}
+    |
+    | const size = 3
+    |"
+
+private scope_files = (main: string, shapes: string): []load.source_file {
+    {
+        { path = "main.ruka", tree = parse.file(main) },
+        { path = "shapes.ruka", tree = parse.file(shapes) }
+    }
+}
+
+test "an edit of what is in scope checks again what was found there, as a whole check does" {
+    std.check.equal(program(scope_files(scope_main, scope_shapes))[0].unit.errors.len(), 0)?
+
+    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0 }
+
+    let olds: []string = {
+        "const point = record",
+        "    self.x + self.y\n\}",
+        "x: f64, y: f64",
+        "\{ ring \}",
+        "const length (self: point) = ()",
+        "const shapes = $import(\"shapes.ruka\")",
+        "ring = record \{ inside: f64, outside: f64 \}",
+        "ring = record \{ inside: f64",
+        "const size = 3",
+        "    p.x\n",
+        "p.length()"
+    }
+
+    let news: []string = {
+        // Another type with an `x`, and another with a `length`.
+        "const place = record \{ x: f64 \}\n\nconst point = record",
+        "    self.x + self.y\n\}\n\nconst line = record \{ from: f64 \}\n\nconst length (self: line) = () \{ self.from \}",
+        "x: f64, y: f64, z: int",
+        "\{ ring, band \}",
+        "const len (self: point) = ()",
+        "const shapes = $import(\"shapes.ruka\")\nconst other = shapes.band",
+        "ring = record \{ inside: f64 \}",
+        "ring = record \{ private inside: f64",
+        "const size = record \{ x: f64 \}",
+        "    p.y\n",
+        "p.x"
+    }
+
+    for (place in 0..olds.len()) {
+        var kept = kept_program(scope_files(scope_main, scope_shapes))
+
+        // The edit, and then the edit that takes it back.
+        for (is_back in { false, true }) {
+            let after = if (is_back) olds[place] else news[place]
+            var texts: []string = { scope_main, scope_shapes }
+
+            texts[files[place]] = replaced(texts[files[place]], olds[place], after)
+
+            let found = summary(kept.check_edited($cast(files[place]), parse.file(texts[files[place]])))
+            let whole = summary(program(scope_files(texts[0], texts[1])))
+
+            if (not is_same_summary(found, whole)) return err("after {after}:\n{differences(found, whole)}")
+        }
+    }
+}
+
+test "an edit of a function's body leaves what was found in scope alone" {
+    var kept = kept_program(scope_files(scope_main, scope_shapes))
+
+    let _ = kept.check_edited(0, parse.file(replaced(scope_main, "    p.x\n", "    p.x + 1.0\n")))
+
+    std.check.equal(kept.checked_again, 1)?
+}
+
+test "each declaration with types found in scope is checked again as a whole check finds it" {
+    let whole = summary(program(scope_files(scope_main, scope_shapes)))
+    let count = kept_program(scope_files(scope_main, scope_shapes)).units[0].file_level.len()
+
+    for (place in 0..count) {
+        var kept = kept_program(scope_files(scope_main, scope_shapes))
+        let found = summary(kept.check_again({ kept.units[0].file_level[place] }))
+
+        if (not is_same_summary(found, whole)) return err("checking {place} again:\n{differences(found, whole)}")
+    }
 }

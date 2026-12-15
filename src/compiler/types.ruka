@@ -777,6 +777,44 @@ const holds_unknown (self: t) = (id: type_id): bool {
     }
 }
 
+/** The types of the prelude with methods that are not arrays: text and the whole numbers. */
+const method_types (var self: t) = (): []type_id {
+    var found: []type_id = { string_type, strand_type, int_type, uint_type }
+
+    for (is_signed in { true, false }) {
+        for (bits in { 8, 16, 32, 64 }) {
+            found.push(self.integer(bits, is_signed))
+        }
+    }
+
+    found
+}
+
+/** Whether a type is, or holds, a variable: one that is not decided yet, once those that are were put in. */
+const holds_variable (self: t) = (id: type_id): bool {
+    match (self.tables.kinds[id]) {
+        variable(number) => true,
+        option(inner) => self.holds_variable(inner),
+        result(parts) => self.holds_variable(parts.value) or self.holds_variable(parts.error),
+        dynamic_array(element) => self.holds_variable(element),
+        fixed_array(parts) => self.holds_variable(parts.element),
+        view(element) => self.holds_variable(element),
+        range_of(element) => self.holds_variable(element),
+        reference(held) => self.holds_variable(held),
+        meta(inner) => self.holds_variable(inner),
+        var_parameter(inner) => self.holds_variable(inner),
+        move_parameter(inner) => self.holds_variable(inner),
+        function(parts) => {
+            for (place in 0..parts.parameters.length) {
+                if (self.holds_variable(self.tables.lists[parts.parameters.start + place])) return true
+            }
+
+            self.holds_variable(parts.result)
+        },
+        else => false
+    }
+}
+
 /** Whether a type is, or holds, a `const` parameter constrained by an interface. */
 const holds_constrained (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {

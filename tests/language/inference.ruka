@@ -1,0 +1,121 @@
+/*!
+ * Language tests for types that are found, not written: from how a name is used, and
+ * from the types in scope.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-15
+ */
+
+const std = $import("std")
+
+const point = record { x: f64, y: f64 }
+const circle = record { center: point, radius: f64 }
+
+const area (self: circle) = () {
+    self.radius * self.radius * 3.0
+}
+
+const grow (var self: circle) = (by) {
+    self.radius = self.radius + by
+}
+
+const is_inside (self: circle) = (other) {
+    other.center.x - self.center.x < self.radius
+}
+
+const meters = f64
+
+const doubled (self: meters) = () {
+    $cast(f64, self) * 2.0
+}
+
+test "a parameter is the type in scope with the fields used on it" {
+    let height = (p) { p.y }
+
+    const total = (c) {
+        c.center.x + c.radius
+    }
+
+    std.check.equal(height(point { x = 1.0, y = 2.0 }), 2.0)?
+    std.check.equal(total(circle { center = point { x = 1.0, y = 2.0 }, radius = 4.0 }), 5.0)?
+}
+
+const widen = (var c, by) {
+    let before = c.area()
+
+    c.grow(by)
+    c.area() - before
+}
+
+test "a parameter is the type in scope with the methods used on it, and may be changed through them" {
+    var round = circle { center = point { x = 0.0, y = 0.0 }, radius = 1.0 }
+
+    std.check.equal(widen(var round, 1.0), 9.0)?
+    std.check.equal(round.radius, 2.0)?
+    std.check.equal(round.is_inside(circle { center = point { x = 1.5, y = 0.0 }, radius = 1.0 }), true)?
+    std.check.equal(round.is_inside(circle { center = point { x = 2.5, y = 0.0 }, radius = 1.0 }), false)?
+}
+
+const twice = (length) {
+    length.doubled()
+}
+
+test "a copy of a type is found by the methods of its own" {
+    std.check.equal(twice($cast(meters, 1.5)), 3.0)?
+}
+
+/** Both call each other, and only one says what they take. */
+const falls = (p, steps) {
+    if (steps == 0) return p.y
+
+    climbs(p, steps - 1)
+}
+
+const climbs = (p, steps) {
+    falls(p, steps)
+}
+
+const shape = interface { area: (self) () -> f64 }
+
+const above = (const t: shape, item: t, p) {
+    item.area() + p.y
+}
+
+test "functions that need one another, and one over an interface, find the types of their parameters" {
+    let here = point { x = 1.0, y = 2.0 }
+
+    std.check.equal(climbs(here, 3), 2.0)?
+    std.check.equal(above(circle { center = here, radius = 1.0 }, here), 5.0)?
+}
+
+/** Its closure, its own type and each copy of its loop are made again once `p` is known. */
+const gathered = (p) {
+    const part = record { size: f64 }
+
+    const half (self: part) = () {
+        self.size / 2.0
+    }
+
+    var total = 0.0
+
+    let add = (one) {
+        total = total + one.half() + p.x
+    }
+
+    const for (place in 0..3) {
+        add(part { size = p.y })
+    }
+
+    total
+}
+
+test "what a function declares is there once when its body is checked more than once" {
+    std.check.equal(gathered(point { x = 1.0, y = 2.0 }), 6.0)?
+}
+
+/** Worked out while the program is built, by a function whose parameter is found. */
+const built = gathered(point { x = 2.0, y = 4.0 })
+
+test "a function whose parameter is found runs while the program is built" {
+    std.check.equal(built, 12.0)?
+}

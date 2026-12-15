@@ -9,8 +9,8 @@
  *   page of slots, one for each such function, which the loader fills with the
  *   function's address before the program starts;
  * - the `__LINKEDIT` segment, which holds what the loader reads: the table of
- *   fixups, which says what goes in each slot, an empty symbol table, and the
- *   signature.
+ *   fixups, which says what goes in each slot, the name of each function and where
+ *   it is, unless the program is stripped of them, and the signature.
  *
  * Two rules of the platform shape it. A program is started by `dyld` and must link
  * `libSystem`, so the file names both. And the system runs only signed code, so the
@@ -69,8 +69,8 @@ const commands_size =
 /** Where the code starts in the file: after the header and the load commands. */
 const code_offset = header_size + commands_size
 
-/** The size of the table of names in `__LINKEDIT`, which comes before the signature. */
-const strings_size = 8
+/** The size of an entry of the table of symbols, which says where a function is. */
+const symbol_size = 16
 
 /** The bit of a pointer in a chain of fixups that says the loader binds it, and does not move it on. */
 const bind_bit: u64 = 1 << 63
@@ -129,15 +129,17 @@ const unsigned = record {
 /**
  * The bytes of an executable that runs the function called `entry`. Its exit code is
  * what the function gives when `gives_code` is set, and otherwise zero. `name` is
- * the name the signature gives the program.
+ * the name the signature gives the program. With `has_names`, the file says what each of
+ * its functions is called.
  */
 const executable = (
     image: assembled.t,
     entry: string,
     name: string,
-    gives_code: bool
+    gives_code: bool,
+    has_names: bool
 ): []u8!string {
-    var made = lay_out(image, entry, name, gives_code)?
+    var made = lay_out(image, entry, name, gives_code, has_names)?
     var bytes = made.bytes
     let signature_offset = bytes.len()
     let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
@@ -157,7 +159,8 @@ const lay_out = (
     image: assembled.t,
     entry: string,
     name: string,
-    gives_code: bool
+    gives_code: bool,
+    has_names: bool
 ): unsigned!string {
     let main_start = match (image.starts().get(entry)) {
         some(found) => found,
@@ -228,12 +231,21 @@ const lay_out = (
 
     let table_size = rounded(table.len(), 8)
 
+    var named: []assembled.named_code = {}
+
+    if (has_names) {
+        named = image.named_code_of(entry_code.len())
+    }
+
+    let strings = strings_of(named)
+
     let symbols_offset = link_offset + table_size
-    let signature_offset = symbols_offset + strings_size
+    let strings_offset = symbols_offset + named.len() * symbol_size
+    let signature_offset = strings_offset + strings.len()
     let page_count = rounded(signature_offset, signed_page_size) / signed_page_size
     let hashes_offset = directory_size + name.len() + 1
     let signature_size = rounded(wrapper_size + hashes_offset + page_count * 32, 16)
-    let link_size = table_size + strings_size + signature_size
+    let link_size = signature_offset - link_offset + signature_size
 
     var bytes: []u8 = {}
 
@@ -367,18 +379,24 @@ const lay_out = (
     put(var bytes, link_offset, 4)
     put(var bytes, table_size, 4)
 
-    // LC_SYMTAB: no symbols, and a table of names that holds none.
+    // LC_SYMTAB: where the functions are, and their names.
     put(var bytes, 0x2, 4)
     put(var bytes, symbols_command_size, 4)
     put(var bytes, symbols_offset, 4)
-    put(var bytes, 0, 4)
-    put(var bytes, symbols_offset, 4)
-    put(var bytes, strings_size, 4)
+    put(var bytes, named.len(), 4)
+    put(var bytes, strings_offset, 4)
+    put(var bytes, strings.len(), 4)
 
-    // LC_DYSYMTAB: how the symbols are grouped, which is not at all.
+    // LC_DYSYMTAB: how the symbols are grouped. Every one is the program's own, and
+    // those that others are to see, or that come from outside, start after them.
     put(var bytes, 0xb, 4)
     put(var bytes, dynamic_symbols_command_size, 4)
-    pad_to(var bytes, bytes.len() + dynamic_symbols_command_size - 8)
+    put(var bytes, 0, 4)
+    put(var bytes, named.len(), 4)
+    put(var bytes, named.len(), 4)
+    put(var bytes, 0, 4)
+    put(var bytes, named.len(), 4)
+    pad_to(var bytes, bytes.len() + dynamic_symbols_command_size - 28)
 
     // LC_LOAD_DYLINKER: the program that loads this one.
     put(var bytes, 0xe, 4)
@@ -433,9 +451,44 @@ const lay_out = (
         bytes.push(one)
     }
 
-    pad_to(var bytes, signature_offset)
+    pad_to(var bytes, symbols_offset)
+    put_symbols(var bytes, named, base_address + code_start)
+
+    for (one in strings) {
+        bytes.push(one)
+    }
 
     ok({ bytes, text_size, signature_size })
+}
+
+/** The names of the functions, each ended by a zero, after the empty name the table starts with. */
+const strings_of = (named: [&]assembled.named_code): []u8 {
+    var bytes: []u8 = { 0 }
+
+    for (one in named) {
+        put_text(var bytes, one.name, one.name.len() + 1)
+    }
+
+    pad_to(var bytes, rounded(bytes.len(), 8))
+
+    bytes
+}
+
+/** Adds the table of symbols: where each function's name is, and where its code is in memory. */
+const put_symbols = (var bytes: []u8, named: [&]assembled.named_code, code_address: int) {
+    var name_place = 1
+
+    for (one in named) {
+        put(var bytes, name_place, 4)
+
+        // In a section, the first, and seen only in this program.
+        put(var bytes, 0xe, 1)
+        put(var bytes, 1, 1)
+        put(var bytes, 0, 2)
+        put(var bytes, code_address + one.start, 8)
+
+        name_place = name_place + one.name.len() + 1
+    }
 }
 
 /** The bytes of the segment the loader fixes, and where in each of its pages the first fixup is. */
@@ -664,11 +717,78 @@ private read = (bytes: [&]u8, place: int, count: int): int {
     value
 }
 
-/** The executable of a file on its own, which runs its `main`. */
+/** The executable of a file on its own, which runs its `main`, without names. */
 private built = (source: string, gives_code: bool): []u8!string {
     let made = lower.program({ check.file(parse.file(source)) })
 
-    executable(emit.program(made.program).assemble(), "_main", "test", gives_code)
+    executable(emit.program(made.program).assemble(), "_main", "test", gives_code, false)
+}
+
+/** The bytes of a file up to the zero that ends them, as text. */
+private text_at = (bytes: [&]u8, place: int): string {
+    var text = ""
+    var at = place
+
+    while (bytes[at] != 0) {
+        let letter: rune = $cast(bytes[at])
+
+        text.push(letter)
+        at = at + 1
+    }
+
+    text
+}
+
+/** Where the load command of a kind is in a file. */
+private command_at = (bytes: [&]u8, kind: int): int {
+    var place = header_size
+
+    while (read(bytes, place, 4) != kind) {
+        place = place + read(bytes, place + 4, 4)
+    }
+
+    place
+}
+
+test "an executable names each of its functions and says where it is, unless it is stripped" {
+    let source = "const add = (a: int, b: int): int \{\n    a + b\n\}\n\nconst main = (): int \{\n    add(40, 2)\n\}"
+    let made = lower.program({ check.file(parse.file(source)) })
+    let image = emit.program(made.program).assemble()
+    let bytes = executable(image, "_main", "test", true, true)!
+
+    let command = command_at(bytes, 0x2)
+    let symbols = read(bytes, command + 8, 4)
+    let count = read(bytes, command + 12, 4)
+    let strings = read(bytes, command + 16, 4)
+
+    var names: []string = {}
+
+    for (place in 0..count) {
+        let one = symbols + place * symbol_size
+
+        names.push(text_at(bytes, strings + read(bytes, one, 4)))
+
+        // Each is the program's own, in its first section, the code.
+        std.check.equal(read(bytes, one + 4, 2), 0x010e)?
+    }
+
+    std.check.equal(names, { "_add", "_main", "_runtime.entry" })?
+
+    // The first function is where the code starts, and what starts the program is after the others.
+    let last = symbols + (count - 1) * symbol_size
+    let entry = command_at(bytes, 0x80000028)
+
+    std.check.equal(read(bytes, symbols + 8, 8), base_address + code_offset)?
+    std.check.equal(read(bytes, last + 8, 8), base_address + read(bytes, entry + 8, 8))?
+
+    // All of them are told to be local.
+    let groups = command_at(bytes, 0xb)
+
+    std.check.equal(read(bytes, groups + 12, 4), count)?
+
+    let stripped = executable(image, "_main", "test", true, false)!
+
+    std.check.equal(read(stripped, command_at(stripped, 0x2) + 12, 4), 0)?
 }
 
 test "an executable is a header, the commands, the code, and a signature of its pages" {
@@ -712,7 +832,7 @@ test "the entry point calls main, and a call is finished with where its target i
 
     let made = lower.program({ check.file(parse.file(source)) })
     let image = emit.program(made.program).assemble()
-    let bytes = executable(image, "_main", "test", false)!
+    let bytes = executable(image, "_main", "test", false, false)!
     let call_place: int = image.fixups[0].place
     let main_start: int = image.symbols[1].start
     let entry_place = image.code.len()
@@ -750,7 +870,7 @@ test "a text is after the code, and the instructions that reach it are finished"
 
     let made = lower.program({ check.file(parse.file(source)) })
     let image = emit.program(made.program).assemble()
-    let bytes = executable(image, "_main", "test", true)!
+    let bytes = executable(image, "_main", "test", true, false)!
 
     // The entry point is five instructions, and the text follows it.
     let text_start = code_offset + image.code.len() + 5 * 4
@@ -794,7 +914,7 @@ private printing = (): assembled.t {
 }
 
 test "a function from outside has a slot the loader fills, in a segment of its own" {
-    let bytes = lay_out(printing(), "_main", "test", true)!.bytes
+    let bytes = lay_out(printing(), "_main", "test", true, false)!.bytes
     let code_start = code_offset + segment_size + section_size
 
     // One more command, for the segment of slots, which is the page after the code.
@@ -845,7 +965,7 @@ test "the variables of files are a segment of zeros that the program may write t
 
     let made = lower.program({ check.file(parse.file(source)) })
     let image = emit.program(made.program).assemble()
-    let bytes = lay_out(image, "_main", "test", true)!.bytes
+    let bytes = lay_out(image, "_main", "test", true, false)!.bytes
     let code_start = code_offset + segment_size + section_size
 
     // One more command, after the one for the code.
@@ -923,7 +1043,7 @@ test "a value worked out when the program is built is data, with each pointer in
 
     let made = lower.program({ check.file(parse.file(source)) })
     let image = emit.program(made.program).assemble()
-    let bytes = lay_out(image, "_main", "test", true)!.bytes
+    let bytes = lay_out(image, "_main", "test", true, false)!.bytes
 
     // One more command, for the segment the data is in, which is the page after the code.
     std.check.equal(read(bytes, 16, 4), command_count + 1)?

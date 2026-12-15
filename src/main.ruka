@@ -4,7 +4,8 @@
  * The commands in docs/toolchain.md are being built. So far `ruka check <file>`
  * prints the errors in a file and in every file it imports, `ruka build <file>`
  * writes the program to `.ruka/build/`, for this machine or the one `--target`
- * names, `ruka run <file>` builds the program and runs it, and `ruka test` builds
+ * names, `ruka run <file>` builds the program and runs it, either as a release with
+ * `--release`, and `ruka test` builds
  * and runs the tests of the folder it is run in. Two more show what the first stages of the
  * compiler make of a file: `ruka tokens <file>` prints its tokens, and
  * `ruka tree <file>` its syntax tree.
@@ -166,12 +167,25 @@ const toolchain_name = (toolchain: string, place: string): ?string {
     none
 }
 
+/**
+ * How a program is built.
+ *
+ * - `debug`: for working on it, which is how every command builds unless told.
+ * - `release`: for those who will use it. When it is stripped, it does not hold the names
+ *   of its functions, so it is smaller, and a debugger or a profiler shows only addresses.
+ */
+const build_mode = variant {
+    debug,
+    release: record { is_stripped: bool }
+}
+
 /** What `ruka build` is asked for. */
 const build_order = record {
     path: string,
     built_for: targets.t,
     /** The folder the program is written to, with its last `/`. */
-    folder: string
+    folder: string,
+    mode: build_mode
 }
 
 /** What `ruka run` is asked to do: build a program for this machine, and run it with `given`. */
@@ -214,13 +228,15 @@ const read_run_order = (arguments: [&]string): run_order!string {
 
 /**
  * Reads what is written after `ruka build`, or after `ruka run`, which `command`
- * names: a file, and a target if one is named. A program for a target that is
- * named is kept in a folder of the target's name, so that one for another machine
- * does not take the place of one for this.
+ * names: a file, a target if one is named, and whether it is a release. A program for a
+ * target that is named is kept in a folder of the target's name, and a release in one of
+ * its own, so that no build takes the place of one of another kind.
  */
 const read_order = (command: string, arguments: [&]string): build_order!string {
     var path: ?string = none
     var target: ?targets.t = none
+    var is_release = false
+    var is_stripped = false
     var place = 0
 
     while (place < arguments.len()) {
@@ -245,6 +261,18 @@ const read_order = (command: string, arguments: [&]string): build_order!string {
             continue
         }
 
+        if (found == "--release") {
+            is_release = true
+
+            continue
+        }
+
+        if (found == "--strip") {
+            is_stripped = true
+
+            continue
+        }
+
         if (found.len() > 2 and found[0..2] == "--") return err("ruka {command} has no option {found}")
         if (path != none) return err("ruka {command} takes one file")
 
@@ -253,13 +281,26 @@ const read_order = (command: string, arguments: [&]string): build_order!string {
 
     let named = path or return err("ruka {command} takes a file")
 
+    if (is_stripped and not is_release) {
+        return err("--strip is for a release: a debug build keeps the names of its functions, so add --release")
+    }
+
+    let mode: build_mode = if (is_release) release({ is_stripped }) else debug
+    let release_folder = if (is_release) "release/" else ""
+
     match (target) {
         some(wanted) => ok({
             path = named,
             built_for = wanted,
-            folder = "{build_folder}{wanted.name()}/"
+            folder = "{build_folder}{wanted.name()}/{release_folder}",
+            mode
         }),
-        none => ok({ path = named, built_for = targets.this_machine(), folder = build_folder })
+        none => ok({
+            path = named,
+            built_for = targets.this_machine(),
+            folder = build_folder + release_folder,
+            mode
+        })
     }
 }
 
@@ -345,6 +386,9 @@ const build_program = (wanted: build_order): string!std.files.error {
         count = count + print_errors(home.path, home.unit.tree.source, { problem.found })
     }
 
+    // What could not be lowered would be reported again, less clearly, by what emits it.
+    if (count > 0) std.process.exit(1)
+
     // A program whose `main` can fail starts in the function Lower added to run it.
     var entry = "main"
 
@@ -387,6 +431,11 @@ const build_program = (wanted: build_order): string!std.files.error {
 
     let name = program_name(path)
 
+    let has_names = match (wanted.mode) {
+        debug => true,
+        release(parts) => not parts.is_stripped
+    }
+
     progress.show("writing")
 
     let bytes = write.executable(
@@ -394,7 +443,8 @@ const build_program = (wanted: build_order): string!std.files.error {
         code.assemble(),
         "_" + entry,
         name,
-        gives_code
+        gives_code,
+        has_names
     ) catch (message) {
         progress.clear()
         std.console.error.println("{path}: {message}")
@@ -414,8 +464,8 @@ const print_usage = () {
     std.console.error.println("usage: ruka tokens <file>")
     std.console.error.println("       ruka tree <file>")
     std.console.error.println("       ruka check <file>")
-    std.console.error.println("       ruka build [--target name] <file>")
-    std.console.error.println("       ruka run <file> [-- arguments]")
+    std.console.error.println("       ruka build [--target name] [--release [--strip]] <file>")
+    std.console.error.println("       ruka run [--release [--strip]] <file> [-- arguments]")
     std.console.error.println("       ruka test [path]")
     std.console.error.println("       ruka lsp")
     std.console.error.println("       ruka version")
@@ -499,6 +549,32 @@ test "what ruka build does not take is said" {
         ordered({ "--target", "windows", "a.ruka" }),
         "there is no target named windows: there are aarch64-macos, aarch64-linux and x86_64-linux"
     )?
+}
+
+/** How a program is to be built, as text, or what is wrong with the words. */
+private mode_ordered = (arguments: [&]string): string {
+    match (read_order("build", arguments)) {
+        ok(found) => "{found.mode} {found.folder}",
+        err(message) => message
+    }
+}
+
+test "a build is a debug one unless --release is given, and only a release is stripped" {
+    std.check.equal(mode_ordered({ "a.ruka" }), "debug .ruka/build/")?
+
+    std.check.equal(
+        mode_ordered({ "--release", "a.ruka" }),
+        "release(\{ is_stripped = false \}) .ruka/build/release/"
+    )?
+    std.check.equal(
+        mode_ordered({ "a.ruka", "--strip", "--target", "x86_64-linux", "--release" }),
+        "release(\{ is_stripped = true \}) .ruka/build/x86_64-linux/release/"
+    )?
+    std.check.equal(
+        mode_ordered({ "a.ruka", "--strip" }),
+        "--strip is for a release: a debug build keeps the names of its functions, so add --release"
+    )?
+    std.check.equal(run_ordered({ "--release", "a.ruka", "--", "--strip" }), "a.ruka .ruka/build/release/ [--strip]")?
 }
 
 test "ruka run takes a file, and gives the program what follows --" {
