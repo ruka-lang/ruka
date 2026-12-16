@@ -2,10 +2,10 @@
  * The command line of the `ruka` tool.
  *
  * The commands are those in docs/toolchain.md, but for the ones that add and remove
- * packages, which are being built. `ruka build`, `ruka run`, `ruka check` and `ruka test`
- * work on the package of the folder they are run in, or on a file. Two more show what the
- * first stages of the compiler make of a file: `ruka tokens <file>` prints its tokens, and
- * `ruka tree <file>` its syntax tree.
+ * dependencies, which are being built. `ruka new` makes a package. `ruka build`, `ruka run`,
+ * `ruka check` and `ruka test` work on the package of the folder they are run in, or on a
+ * file. Two more show what the first stages of the compiler make of a file: `ruka tokens
+ * <file>` prints its tokens, and `ruka tree <file>` its syntax tree.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
@@ -18,6 +18,7 @@ const error = $import("compiler/error.ruka")
 const load = $import("compiler/load.ruka")
 const manifest = $import("package/manifest.ruka")
 const lower = $import("compiler/lower.ruka")
+const new = $import("package/new.ruka")
 const package = $import("package/find.ruka")
 const parse = $import("compiler/parse.ruka")
 const position = $import("compiler/position.ruka")
@@ -58,6 +59,12 @@ const main = (): !void {
         return
     }
 
+    if (arguments.len() > 0 and arguments[0] == "new") {
+        make_package(arguments[1..])
+
+        return
+    }
+
     if (arguments.len() > 0 and arguments[0] == "build") {
         let wanted = read_order("build", arguments[1..]) catch (message) {
             std.console.error.println(message)
@@ -92,13 +99,21 @@ const main = (): !void {
         return
     }
 
+    if (arguments.len() > 0 and not is_command(arguments[0])) {
+        std.console.error.println("ruka has no command {arguments[0]}")
+        print_usage()
+    }
+
     if (arguments.len() != 2) {
         print_usage()
     }
 
     let path = arguments[1]
 
-    let source = std.files.read(path)?
+    let source = std.files.read(path) catch {
+        std.console.error.println("there is no file to read at {path}")
+        std.process.exit(1)
+    }
 
     if (arguments[0] == "tokens") {
         let scanned = scan.scan(source)
@@ -117,6 +132,28 @@ const main = (): !void {
     } else {
         print_usage()
     }
+}
+
+/** Whether a word is one of the tool's commands. */
+private is_command = (word: string): bool {
+    match (word) {
+        "build" or "check" or "help" or "lsp" or "new" or "run" or "test" or "tokens" or "tree" or "version" => true,
+        else => false
+    }
+}
+
+/** Makes the package that the words after `ruka new` ask for, and says how to start with it. */
+private make_package = (arguments: [&]string) {
+    let wanted = new.read_order(arguments) catch (message) refuse(message)
+
+    new.make("", wanted, version.number) catch (message) {
+        std.console.error.println(message)
+        std.process.exit(1)
+    }
+
+    let next = if (wanted.is_library) "ruka test" else "ruka run"
+
+    std.console.out.println("made the package {wanted.name}: cd {wanted.name}, then {next}")
 }
 
 /**
@@ -722,6 +759,7 @@ const print_usage = () {
     std.console.error.println("       ruka build [--target name] [--release [--strip]] [file]")
     std.console.error.println("       ruka run [--release [--strip]] [file or program] [-- arguments]")
     std.console.error.println("       ruka test [path]")
+    std.console.error.println("       ruka new [--library] <name>")
     std.console.error.println("       ruka lsp")
     std.console.error.println("       ruka version")
     std.process.exit(2)

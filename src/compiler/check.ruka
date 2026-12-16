@@ -13880,9 +13880,7 @@ const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id
     }
 
     match (value) {
-        #some(found) => {
-            self.check(found, expectation.exactly(self.return_type))
-        },
+        #some(found) => self.check_returned(found),
         #none => {
             // A function that gives `!void` gives `#ok(void)` when it returns nothing.
             let gives_empty_result = match (self.store.kind_of(self.resolve(self.return_type))) {
@@ -13903,6 +13901,24 @@ const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id
     }
 
     types.never_type
+}
+
+/**
+ * Checks the value of a `return` against what the function gives. One that never comes, as
+ * from a call that ends the program, goes with any value, so it does not decide what a
+ * function gives that does not write it.
+ */
+const check_returned (var self: checker) = (value: node_id) {
+    let given = self.resolve(self.return_type)
+
+    self.check(value, expectation.exactly(given))
+
+    match (self.store.kind_of(given)) {
+        #variable(number) => {
+            if (self.resolve(given) == types.never_type) self.set_binding(number, binding.free)
+        },
+        else => {}
+    }
 }
 
 /**
@@ -20749,6 +20765,20 @@ test "return decides what a function gives" {
         "expected an int, found a string\n"
     )?
     std.check.equal(messages("const a = return 1"), "return can only be used inside a function\n")?
+}
+
+test "returning a call that never comes back does not decide what a function gives" {
+    let stop = "private stop = (): never \{ $panic(\"no\") \}\n"
+    let value = stop + "const f = (n: int) \{\n    if (n < 0) return stop()\n\n    n\n\}"
+    let nothing = stop + "const f = (n: int) \{\n    if (n < 0) return stop()\n\n    $println(\"\")\n\}"
+
+    std.check.equal(messages(value), "")?
+    std.check.equal(checked(value), "stop: () -> never\nf: (int) -> int\nn: int")?
+    std.check.equal(messages(nothing), "")?
+    std.check.equal(checked(nothing), "stop: () -> never\nf: (int) -> void\nn: int")?
+
+    // One that gives nothing else never comes back either.
+    std.check.equal(checked(stop + "const f = () \{\n    return stop()\n\}"), "stop: () -> never\nf: () -> never")?
 }
 
 test "a loop runs while its test holds" {

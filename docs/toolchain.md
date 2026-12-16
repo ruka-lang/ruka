@@ -30,7 +30,7 @@ The language server is part of the same binary, so it is always the same version
 | `ruka run [file or program] [-- arguments]` | Builds, then runs what was built. It takes `--release` too. What follows `--` is given to the program. |
 | `ruka check [file]` | Reports every error and writes nothing. |
 | `ruka test [path]` | Builds and runs the tests under `src` and `tests`, or under the folder or in the file the path names, and prints the report under [Tests](#tests). |
-| `ruka new name` | Makes a package in a new folder `name`. |
+| `ruka new name` | Makes a package in a new folder `name`, or with `--library` one for other packages to import. |
 | `ruka add --git address` | Adds a dependency to the manifest and fetches it. `--path folder` adds one on this machine. |
 | `ruka remove name` | Takes a dependency out of the manifest. |
 | `ruka lsp` | Runs the language server, speaking to an editor over standard input and output. |
@@ -205,7 +205,7 @@ There is no registry. One can be added later as a way to find a package's reposi
 
 ### The package commands
 
-- `ruka new shapes` makes the folder `shapes` with a manifest, `src/main.ruka` holding a `main` that prints a line, and a `.gitignore` that leaves out `.ruka/`. `ruka new shapes --library` makes `src/shapes.ruka` in place of a program.
+- `ruka new shapes` makes the folder `shapes` with a manifest, `src/main.ruka` holding a `main` that prints a line, and a `.gitignore` that leaves out `.ruka/`. `ruka new shapes --library` makes `src/shapes.ruka` in place of a program, with a function and a test of it. The version is `0.1.0`, and the version of Ruka is the tool's own. A name the manifest would not take is refused, and so is one that something in the folder already has: nothing is written over.
 - `ruka add --git https://example.com/geometry` adds the newest version tagged there, or the one given with `--version 1.2.0`. `ruka add --path ../units` adds a folder. The name is read from the package. Both rewrite `dependencies` in the manifest and update the lock file.
 - `ruka remove geometry` takes it out of both.
 

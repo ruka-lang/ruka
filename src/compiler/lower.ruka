@@ -6785,6 +6785,7 @@ const lower_call (var self: lowerer) = (
 
         if (not self.gives_value(given_back)) {
             self.add(instruction.call_outside({ target = #none, name, arguments = passed, fixed }))
+            self.end_at_never(given_back)
 
             return operand.nothing
         }
@@ -6847,6 +6848,7 @@ const lower_call (var self: lowerer) = (
 
     if (not self.gives_value(own)) {
         self.add(instruction.call({ target = #none, callee = target_function, arguments = given }))
+        self.end_at_never(own)
 
         return operand.nothing
     }
@@ -7202,6 +7204,7 @@ const lower_value_call (var self: lowerer) = (
 
     if (not self.gives_value(own)) {
         self.add(instruction.call_value({ target = #none, callee = held, arguments = given }))
+        self.end_at_never(own)
 
         return operand.nothing
     }
@@ -7774,12 +7777,30 @@ const give_body (var self: lowerer) = (value: operand, result: type_id) {
 
     match (value) {
         operand.nothing => {
-            let message = self.text_value("a function that never comes back came back")
-
-            self.leave(instruction.panic(message))
+            self.end_at_never(types.never_type)
         },
         else => self.leave(instruction.give(value))
     }
+}
+
+/**
+ * Ends the current block after a call that gives `own`, when that is `never`. What is
+ * written after such a call is never reached, so it is not built, and nothing there looks
+ * for the value the call does not give. If the function does come back, as one from outside
+ * could, the program says so.
+ */
+const end_at_never (var self: lowerer) = (own: type_id) {
+    if (own != types.never_type) return
+
+    // Whoever called a function that gives `never` says so itself. The runtime's own panic is
+    // one, and would call itself without end.
+    if (self.result_type == types.never_type) {
+        self.leave(instruction.give(operand.nothing))
+
+        return
+    }
+
+    self.leave(instruction.panic(self.text_value("a function that never comes back came back")))
 }
 
 /** Lowers `return`, with the value it gives if it has one. */

@@ -788,12 +788,18 @@ private climbs = (path: string): bool {
     false
 }
 
+/** Why a name is refused, and what to do about it. */
+const refusal = record {
+    message: string,
+    help: ?string
+}
+
 /**
- * Whether a text may name a package or a program, which is the name of a file that is
- * built and what `$import` is given. What may not is reported.
+ * Why a text may not name a package or a program, which is the name of a file that is
+ * built and what `$import` is given, or `#none` when it may.
  */
-const is_name (var self: reader) = (id: node_id, text: string): bool {
-    var is_right = is_letter(text[0])
+const refused_name = (text: string): ?refusal {
+    var is_right = text.len() > 0 and is_letter(text[0])
 
     for (place in 0..text.len()) {
         let byte = text[place]
@@ -805,30 +811,41 @@ const is_name (var self: reader) = (id: node_id, text: string): bool {
     }
 
     if (not is_right) {
-        self.fail(
-            id,
-            "a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"{text}\"",
-            #none
-        )
-
-        return false
+        return #some({
+            message = "a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"{text}\"",
+            help = #none
+        })
     }
 
     // `$import` gives something else for each of these.
     if (text == "std" or text == "raw" or text == "host") {
-        self.fail(id, "`{text}` is a name the toolchain has for itself", #some("choose another name"))
-
-        return false
+        return #some({
+            message = "`{text}` is a name the toolchain has for itself",
+            help = #some("choose another name")
+        })
     }
 
     // Builds of these are written to folders of those names, beside the programs.
     if (text == "release" or targets.named(text) != #none) {
-        self.fail(id, "`{text}` is the name of a folder that builds are written to", #some("choose another name"))
-
-        return false
+        return #some({
+            message = "`{text}` is the name of a folder that builds are written to",
+            help = #some("choose another name")
+        })
     }
 
-    true
+    #none
+}
+
+/** Whether a text may name a package or a program. What may not is reported. */
+const is_name (var self: reader) = (id: node_id, text: string): bool {
+    let refused = match (refused_name(text)) {
+        #some(found) => found,
+        #none => return true
+    }
+
+    self.fail(id, refused.message, refused.help)
+
+    false
 }
 
 /** Whether a byte is a letter of the alphabet. */

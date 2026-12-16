@@ -1,0 +1,227 @@
+/*!
+ * A new package, as `ruka new` makes one: a folder with a manifest, a first file of code,
+ * and what git leaves out.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const manifest = $import("manifest.ruka")
+const parse = $import("../compiler/parse.ruka")
+
+/** What `ruka new` is asked to make. */
+const order = record {
+    name: string,
+    /** Whether it is for other packages to import, with no program of its own. */
+    is_library: bool
+}
+
+/** A file of a new package: where it goes in the package's folder, and what it holds. */
+const new_file = record {
+    path: string,
+    text: string
+}
+
+/** Reads what is written after `ruka new`: the name of the package, and whether it is a library. */
+const read_order = (arguments: [&]string): order!string {
+    var name: ?string = #none
+    var is_library = false
+
+    for (written in arguments) {
+        if (written == "--library") {
+            is_library = true
+
+            continue
+        }
+
+        if (written.len() > 0 and written[0] == '-') {
+            return #err("ruka new has no option {written}: it has --library")
+        }
+
+        if (#some(first) = name) return #err("ruka new makes one package, and is given {first} and {written}")
+
+        name = #some(written)
+    }
+
+    let found = match (name) {
+        #some(written) => written,
+        #none => return #err("ruka new takes the name of the package to make, as in ruka new shapes")
+    }
+
+    if (#some(refused) = manifest.refused_name(found)) {
+        return #err(if (#some(help) = refused.help) "{refused.message}: {help}" else refused.message)
+    }
+
+    #ok({ name = found, is_library })
+}
+
+/** The files of a new package. `tool_version` is the oldest Ruka that is known to build it. */
+const files_of = (wanted: order, tool_version: string): []new_file {
+    let start = if (wanted.is_library) "src/{wanted.name}.ruka" else "src/main.ruka"
+    let setting = if (wanted.is_library) "library" else "program"
+
+    let settings =
+        |"
+        | const package = \{
+        |     name = "{wanted.name}",
+        |     version = "0.1.0",
+        |     ruka = "{tool_version}"
+        | \}
+        |
+        | const build = \{
+        |     {setting} = "{start}"
+        | \}
+        |"
+
+    let program =
+        |"
+        | const main = () \{
+        |     $println("Hello from {wanted.name}")
+        | \}
+        |"
+
+    let library =
+        |"
+        | private std = $import("std")
+        |
+        | /** The sum of two numbers. A package that imports {wanted.name} sees what is not private here. */
+        | const add = (a: int, b: int): int \{
+        |     a + b
+        | \}
+        |
+        | test "add gives the sum of two numbers" \{
+        |     std.check.equal(add(2, 3), 5)?
+        | \}
+        |"
+
+    [
+        { path = manifest.file_name, text = settings + "\n" },
+        { path = start, text = (if (wanted.is_library) library else program) + "\n" },
+        { path = ".gitignore", text = ".ruka/\n" }
+    ]
+}
+
+/**
+ * Makes a package in a new folder of its name, in the folder `parent`, which ends in `/` or
+ * is empty for the one the tool runs in. Nothing that is there is written over.
+ */
+const make = (parent: string, wanted: order, tool_version: string): void!string {
+    let root = parent + wanted.name
+
+    if (#ok(place) = std.files.real_path(root)) {
+        return #err(
+            "there is already something named {wanted.name} here: choose another name, or remove it first"
+        )
+    }
+
+    std.files.make_folder(root + "/src") catch (problem) {
+        return #err("{root} could not be made: {reason(problem)}")
+    }
+
+    for (one in files_of(wanted, tool_version)) {
+        let path = root + "/" + one.path
+
+        std.files.write(path, one.text) catch (problem) {
+            return #err("{path} could not be written: {reason(problem)}")
+        }
+    }
+
+    #ok(void)
+}
+
+/** Why a file could not be made, as it is said to a user. */
+private reason = (problem: std.files.error): string {
+    match (problem) {
+        #not_found => "the folder it goes in is not there",
+        #permission_denied => "permission was denied",
+        #is_directory => "a folder is there",
+        #other(said) => said
+    }
+}
+
+/** What the words after `ruka new` ask for, as text, or what is wrong with them. */
+private ordered = (arguments: [&]string): string {
+    let wanted = read_order(arguments) catch (message) return message
+
+    "{wanted.name} {wanted.is_library}"
+}
+
+/** A package to make, for the tests. */
+private shapes = (is_library: bool): order {
+    { name = "shapes", is_library }
+}
+
+test "ruka new takes a name, and --library before or after it" {
+    std.check.equal(ordered(["shapes"]), "shapes false")?
+    std.check.equal(ordered(["shapes", "--library"]), "shapes true")?
+    std.check.equal(ordered(["--library", "shapes"]), "shapes true")?
+}
+
+test "what ruka new does not take is said" {
+    std.check.equal(ordered([]), "ruka new takes the name of the package to make, as in ruka new shapes")?
+    std.check.equal(ordered(["--library"]), "ruka new takes the name of the package to make, as in ruka new shapes")?
+    std.check.equal(ordered(["shapes", "units"]), "ruka new makes one package, and is given shapes and units")?
+    std.check.equal(ordered(["shapes", "--program"]), "ruka new has no option --program: it has --library")?
+}
+
+test "a name that a manifest would not take is refused before anything is made" {
+    std.check.equal(
+        ordered(["tools/shapes"]),
+        "a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"tools/shapes\""
+    )?
+    std.check.equal(
+        ordered([""]),
+        "a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"\""
+    )?
+    std.check.equal(ordered(["std"]), "`std` is a name the toolchain has for itself: choose another name")?
+    std.check.equal(
+        ordered(["release"]),
+        "`release` is the name of a folder that builds are written to: choose another name"
+    )?
+}
+
+test "a new package has a manifest that says what it starts from, and code that parses" {
+    for (is_library in [false, true]) {
+        let files = files_of(shapes(is_library), "0.6.0")
+
+        std.check.equal(files.len(), 3)?
+        std.check.equal(files[0].path, "package.ruka")?
+        std.check.equal(files[1].path, if (is_library) "src/shapes.ruka" else "src/main.ruka")?
+        std.check.equal(files[2].path, ".gitignore")?
+        std.check.equal(files[2].text, ".ruka/\n")?
+
+        let found = manifest.read(files[0].text, "0.6.0")
+
+        std.check.equal(found.errors.len(), 0)?
+        std.check.equal("{found.manifest.name} {found.manifest.version} {found.manifest.ruka}", "shapes 0.1.0 0.6.0")?
+        std.check.equal(found.manifest.programs.len(), if (is_library) 0 else 1)?
+        std.check.equal(found.manifest.library != #none, is_library)?
+        std.check.equal(parse.file(files[1].text).errors.len(), 0)?
+    }
+}
+
+test "the files are written in a folder of the package's name, which must not be there" {
+    let parent = "/tmp/ruka-new-test/"
+    let made = files_of(shapes(false), "0.6.0")
+
+    // What an earlier run left is taken away first, the folders last.
+    for (one in made) {
+        let _ = std.files.remove(parent + "shapes/" + one.path)
+    }
+
+    for (folder in ["shapes/src", "shapes"]) {
+        let _ = std.files.remove(parent + folder)
+    }
+
+    std.check.equal(make(parent, shapes(false), "0.6.0"), #ok(void))?
+
+    for (one in made) {
+        std.check.equal(std.files.read(parent + "shapes/" + one.path), #ok(one.text))?
+    }
+
+    std.check.equal(
+        make(parent, shapes(true), "0.6.0"),
+        #err("there is already something named shapes here: choose another name, or remove it first")
+    )?
+}
