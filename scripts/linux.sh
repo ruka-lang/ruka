@@ -9,7 +9,7 @@
 # processor is emulated, and is slow. The command is run in the folder this is run
 # from, which must be in the repository.
 #
-# With `--oldest` the container has the oldest glibc a program must run with (2.31),
+# With `--oldest` the container has the oldest glibc a program must run with (2.35),
 # and with `--current`, or neither, a current one.
 #
 # Author: Devon James Webb <clake.dw@gmail.com>
@@ -27,7 +27,7 @@ image=debian:stable-slim
 
 case "${1:-}" in
     --oldest)
-        image=debian:11-slim
+        image=ubuntu:22.04
         shift
         ;;
     --current) shift ;;
@@ -43,7 +43,16 @@ esac
 
 shift
 
-# An image is kept by its name alone, whichever platform it was fetched for last, so
-# the platform is always given.
+# Packages are fetched with `git`, which the image does not have, so it is added to one of
+# our own. Docker keeps that, and builds it again only when what it is made from changes.
+# An image is kept by its name alone, whichever platform it was fetched for last, so the
+# platform is in the name, and is always given.
+with_git="ruka-$(echo "$image-$platform" | tr ':/' '--')"
+
+docker build --quiet --platform "$platform" --tag "$with_git" - > /dev/null <<IMAGE
+FROM $image
+RUN apt-get update && apt-get install --yes --no-install-recommends git
+IMAGE
+
 exec docker run --rm --interactive --init --platform "$platform" \
-    --volume "$repository:$repository" --workdir "$PWD" "$image" "$@"
+    --volume "$repository:$repository" --workdir "$PWD" "$with_git" "$@"

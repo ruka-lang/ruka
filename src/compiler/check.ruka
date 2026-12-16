@@ -702,6 +702,8 @@ const use_of_open = variant {
     beside_rune,
     /** It is compared with text, which a string and a strand both may be. */
     beside_text,
+    /** It was passed to a function over any type, which is made for the type it has. */
+    passed,
     /** It is a record literal or a bare tag, whose type is to be found. */
     filled
 }
@@ -6187,6 +6189,7 @@ const settle (var self: checker) = (variables_before: int, literals_before: int,
 
         let help =
             if (is_name) "write its type after it, as in {text}: int"
+            else if (text == "[]") "say what type it is where its value goes, as in let found: []int = []"
             else "say what type it is where its value goes, as in let found: ?int = {text}"
 
         self.fail_with_help(origin, "the type of {text} cannot be told from how it is used", help)
@@ -6482,6 +6485,7 @@ const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open)
         #operated => "an operator is used on it",
         #beside_rune => "it is compared with a rune",
         #beside_text => "it is compared with text",
+        #passed => "it is passed to a function of any type",
         #filled => "it is made"
     }
 
@@ -7478,12 +7482,25 @@ const is_to_find (self: checker) = (held_as: type_id): bool {
     false
 }
 
+/** Whether a type, some of which is not known yet, is that of a name that a later pass may find. */
+const is_of_open_name (var self: checker) = (held_as: type_id): bool {
+    if (self.attempt_depth == 0 or not self.store.holds_variable(self.settled_open(held_as))) return false
+
+    let top = self.resolve(held_as)
+
+    for (index in self.names_floor..self.open_names.len()) {
+        if (self.resolve(self.open_names[index].held_as) == top) return true
+    }
+
+    false
+}
+
 /**
  * The names whose types nothing else said, with the default of each: that of a number
- * whose methods were used, a rune for what stands beside one, and a bool for what `or` is
- * used on.
+ * whose methods were used or that a function over any type was given, a rune for what stands
+ * beside one, and a bool for what `or` is used on.
  */
-const names_by_default (self: checker) = (checking: attempt): []found_name {
+const names_by_default (var self: checker) = (checking: attempt): []found_name {
     var found: []found_name = []
 
     for (index in checking.open_names..self.open_names.len()) {
@@ -7494,6 +7511,17 @@ const names_by_default (self: checker) = (checking: attempt): []found_name {
                 found.push({ key = name.key, held_as = types.rune_type })
             } else if (self.is_used_for(checking, name.held_as, use_of_open.fallen_back)) {
                 found.push({ key = name.key, held_as = types.bool_type })
+            }
+
+            continue
+        }
+
+        // It may be an array of numbers, or an option of one, as well as a number.
+        if (self.is_used_for(checking, name.held_as, use_of_open.passed)) {
+            let usual = self.settled(name.held_as)
+
+            if (self.found_type(name.key) == #none and not self.store.holds_unknown(usual)) {
+                found.push({ key = name.key, held_as = usual, is_default = true })
             }
 
             continue
@@ -8786,8 +8814,8 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
         // It was reported with another use of the same value.
         if (top == types.unknown_type) continue
 
-        // An operator says nothing of it, and `settle` reports what it stands for.
-        if (one.used == use_of_open.operated) continue
+        // These say nothing of it, and `settle` reports what it stands for.
+        if (one.used == use_of_open.operated or one.used == use_of_open.passed) continue
 
         // So is what a function around this one finds the type of, or reports.
         if (self.is_shared(top, shared)) continue
@@ -9534,6 +9562,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         #function_literal(parts) => {
             let signature = self.signature(id)
 
+            self.take_parameter_types(signature, wanted)
             self.check_body(id, signature)
 
             // What follows may be checked by the type of the error, as a generic is.
@@ -12511,6 +12540,18 @@ const check_inferred_call (var self: checker) = (
         }
     }
 
+    // What comes after may say the type of one, or more of it, and the call is then checked
+    // again.
+    for (argument in given) {
+        let held_as = self.unit.node_types[argument]
+
+        // What an array or an option holds is found on its own.
+        let inner = self.innermost(held_as)
+
+        if (self.is_of_open_name(held_as)) self.note_open_use(held_as, argument, use_of_open.passed)
+        else if (self.is_of_open_name(inner)) self.note_open_use(inner, argument, use_of_open.passed)
+    }
+
     // Types that are decided come first, then where the result goes, then numbers
     // written, as what they default to.
     for (is_defaulting in [false, true]) {
@@ -14058,6 +14099,38 @@ const signature (var self: checker) = (id: node_id): type_id {
     }
 
     self.store.function(parameters, result)
+}
+
+/**
+ * Gives the parameters of a function that have no type written the types that where the
+ * function goes says. Its body is checked after, and may need them, as a call of a function
+ * over any type does.
+ */
+const take_parameter_types (var self: checker) = (signature: type_id, wanted: expectation) {
+    let given = match (wanted) {
+        #exactly(expected) => match (self.store.kind_of(self.resolve(expected))) {
+            #function(parts) => self.store.parameters_of(parts.parameters).to_array(),
+            else => return
+        },
+        else => return
+    }
+
+    let own = match (self.store.kind_of(signature)) {
+        #function(parts) => self.store.parameters_of(parts.parameters).to_array(),
+        else => return
+    }
+
+    // That there are too many or too few is reported where the function is used.
+    if (own.len() != given.len()) return
+
+    for (place in 0..own.len()) {
+        let parameter = self.resolve(self.store.taken_by(own[place]))
+        let known = self.resolve(self.store.taken_by(given[place]))
+
+        if (self.is_undecided(parameter) and not self.is_undecided(known)) {
+            let _ = self.unify(parameter, known)
+        }
+    }
 }
 
 /**
@@ -25666,9 +25739,8 @@ test "a function type says which parameters the function changes" {
             "held changes this argument, so it is marked var\n" +
             "expected an int, found a u8\n" +
             "move_by changes this argument, so it is marked var\n" +
-            "expected a function (var int) -> void, found a function (unknown) -> void\n" +
-            "expected a function (var int) -> void, found a function (var u8) -> void\n" +
-            "the type of count cannot be told from how it is used\n"
+            "expected a function (var int) -> void, found a function (int) -> void\n" +
+            "expected a function (var int) -> void, found a function (var u8) -> void\n"
     )?
 }
 

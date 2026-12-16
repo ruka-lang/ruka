@@ -12,7 +12,7 @@ The command line tool for the `Ruka` programming language: compiling, testing, p
 
 # Installation
 
-Ruka is released for macOS on Apple silicon, and for Linux on aarch64 and x86-64 with glibc 2.31 or newer. This installs the `rukaup` for your machine, the toolchain manager, which then installs the newest toolchain:
+Ruka is released for macOS on Apple silicon, and for Linux on aarch64 and x86-64 with glibc 2.35 or newer. This installs the `rukaup` for your machine, the toolchain manager, which then installs the newest toolchain:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ruka-lang/ruka/main/install.sh | sh

@@ -15,7 +15,9 @@
 const std = $import("std")
 const error = $import("../compiler/error.ruka")
 const evaluate = $import("../compiler/evaluate.ruka")
+const fetch = $import("fetch.ruka")
 const load = $import("../compiler/load.ruka")
+const lock = $import("lock.ruka")
 const manifest = $import("manifest.ruka")
 const version = $import("../version.ruka")
 
@@ -27,7 +29,9 @@ const settings = record {
     around: load.surroundings,
     step_limit: u64 = evaluate.step_limit,
     is_stripped: bool = false,
-    stack_megabytes: u16 = 0
+    stack_megabytes: u16 = 0,
+    /** The packages that were fetched for it, which its lock file is to list. */
+    locked: []lock.entry = []
 }
 
 /** A package that was found: the folder it is in, with its last `/`, and its manifest. */
@@ -35,7 +39,9 @@ const package = record {
     root: string,
     manifest: manifest.t,
     /** The text of the manifest, which an error about it shows. */
-    source: string
+    source: string,
+    /** The folder of the repository it was fetched with, if it was. */
+    repository: ?string = #none
 }
 
 /** A manifest that has mistakes in it, to be printed. */
@@ -48,6 +54,12 @@ const mistaken = record {
 /** The text of a file, or none when there is none to read. */
 const reader = (string) -> ?string
 
+/**
+ * Has a package in its folder, which is in the one that is given, and gives what is there or
+ * why it is not.
+ */
+const getter = (string, fetch.wanted) -> (lock.entry!manifest.refusal)
+
 /** What is set for a program that starts in the file at `path`, and is in no package. */
 const alone = (path: string): settings {
     { root = "", around = { boundary = load.folder_of(path) } }
@@ -56,18 +68,46 @@ const alone = (path: string): settings {
 /**
  * What a package sets for its programs and its tests, with the packages it imports, or what
  * is wrong with its manifest or with one of theirs. `folder` is the full path of the one the
- * tool runs in.
+ * tool runs in, and `get` gives the packages that are in git repositories.
  */
-const settings_of (self: package) = (folder: string, read: reader): settings!mistaken {
-    let packages = gathered(self, folder, read)?
+const settings_of (self: package) = (folder: string, read: reader, get: getter): settings!mistaken {
+    let chosen = self.locked_choices(read)?
+    var choosing: resolver = { first = self, folder, read, get, chosen }
+    let packages = choosing.resolved()?
 
     #ok({
         root = self.root,
         around = { boundary = self.root, packages },
         step_limit = self.manifest.step_limit or evaluate.step_limit,
         is_stripped = self.manifest.is_stripped,
-        stack_megabytes = self.manifest.stack_megabytes
+        stack_megabytes = self.manifest.stack_megabytes,
+        locked = choosing.entries()
     })
+}
+
+/** The versions that the package's lock file has, to start choosing from. */
+private locked_choices (self: package) = (read: reader): []choice!mistaken {
+    let path = self.root + lock.file_name
+    let source = read(path) or return #ok([])
+
+    let entries = lock.read(source) or return #err({
+        path,
+        source,
+        errors = [{
+            message = "this is not a lock file as ruka writes one",
+            start = 0,
+            length = 1,
+            help = #some("remove it, and run the command again: it is written anew from package.ruka")
+        }]
+    })
+
+    var chosen: []choice = []
+
+    for (one in entries) {
+        chosen.push({ name = one.name, url = one.url, version = one.version, locked = #some(one) })
+    }
+
+    #ok(chosen)
 }
 
 /** The folder of the package the tool runs in, when it runs where a manifest is. */
@@ -89,7 +129,29 @@ const root_of = (path: string, folder: string, read: reader): ?string {
     for (steps in climbs_of(folder, path)) {
         let root = above(path, steps)
 
-        if (has_manifest(root, read)) return #some(root)
+        if (not has_manifest(root, read)) continue
+
+        // A fetched package is built as part of the project it was fetched for.
+        if (#some(project) = project_of(root)) {
+            if (has_manifest(project, read)) return #some(project)
+        }
+
+        return #some(root)
+    }
+
+    #none
+}
+
+/** The folder of the project that the package in the folder `root` was fetched for, if it was. */
+private project_of = (root: string): ?string {
+    let marked = fetch.packages_folder
+
+    for (place in 0..root.len() - marked.len()) {
+        let starts_name = place == 0 or root[place - 1] == '/'
+
+        if (starts_name and root[place..place + marked.len()] == marked) {
+            return #some(root[0..place].to_string())
+        }
     }
 
     #none
@@ -177,13 +239,108 @@ private mistake (self: package) = (listed: manifest.dependency, message: string,
     { path = self.root + manifest.file_name, source = self.source, errors = [found] }
 }
 
+/** One package of a build that is fetched, and the version of it that is used. */
+private choice = record {
+    name: string,
+    url: string,
+    version: string,
+    /** What the lock file says of it. */
+    locked: ?lock.entry = #none,
+    /** What is in its folder, once it is there at this version. */
+    entry: ?lock.entry = #none,
+    /** The newest version asked for so far on this round, and the package that asks for it. */
+    asked: ?string = #none,
+    asker: string = "",
+    /** Whether it was once put back to an older version, since nothing asked for the newer. */
+    is_lowered: bool = false
+}
+
 /**
- * A package and every package it needs, each with those its own manifest lists. The first
- * is the package itself. Each is there once, however many import it, so two that import
- * each other are fine.
+ * Finds the packages of a build, and the version of each that is fetched.
+ *
+ * A round goes from the first package to those it lists, and on to those they do. Where one
+ * asks for a newer version than the round has used, what that version lists may differ, so
+ * the round starts again with it. The first round starts from the versions of the lock file,
+ * so a build whose manifests have not changed fetches nothing.
  */
-private gathered = (first: package, folder: string, read: reader): []load.package!mistaken {
-    var opened: []package = [first]
+private resolver = record {
+    first: package,
+    folder: string,
+    read: reader,
+    get: getter,
+    chosen: []choice
+}
+
+/** More rounds than any build needs whose packages do not ask for versions in a circle. */
+private most_rounds = 200
+
+/** Every package of the build, the first of them the one that is being built. */
+private resolved (var self: resolver) = (): []load.package!mistaken {
+    for (round in 0..most_rounds) {
+        for (place in 0..self.chosen.len()) {
+            self.chosen[place].asked = #none
+        }
+
+        let packages = self.gathered()? or continue
+
+        if (self.settles()) return #ok(packages)
+    }
+
+    let place = self.first.manifest.dependencies[0]
+
+    #err(self.first.mistake(
+        place,
+        "no versions of the dependencies go together: each choice of them asks for another",
+        #some("list newer versions of them here")
+    ))
+}
+
+/**
+ * Whether the versions of a round that ended are those that were asked for. A package that
+ * none asks for any more is left out, and one at a newer version than any asks for is put
+ * back, which takes another round.
+ */
+private settles (var self: resolver) = (): bool {
+    var kept: []choice = []
+    var is_settled = true
+
+    for (one in self.chosen) {
+        let asked = one.asked or continue
+        var next = one
+
+        if (asked != one.version and not one.is_lowered) {
+            next.version = asked
+            next.entry = #none
+            next.is_lowered = true
+            is_settled = false
+        }
+
+        kept.push(next)
+    }
+
+    self.chosen = kept
+
+    is_settled
+}
+
+/** What is in the folder of each package that was fetched. */
+private entries (self: resolver) = (): []lock.entry {
+    var found: []lock.entry = []
+
+    for (one in self.chosen) {
+        if (#some(entry) = one.entry) found.push(entry)
+    }
+
+    found
+}
+
+/**
+ * The package being built and every package it needs, each with those its own manifest lists,
+ * or `#none` when a version changed on the way and the round is to start again. Each package
+ * is there once, however many import it, so two that import each other are fine.
+ */
+private gathered (var self: resolver) = (): (?[]load.package)!mistaken {
+    var opened: []package = [self.first]
     var found: []load.package = []
     var next = 0
 
@@ -194,21 +351,15 @@ private gathered = (first: package, folder: string, read: reader): []load.packag
         next = next + 1
 
         for (listed in one.manifest.dependencies) {
-            let way = match (listed.home) {
-                #path(written) => written,
-                #git(written) => return #err(one.mistake(
-                    listed,
-                    "{listed.name} is in a git repository, and this ruka does not fetch packages yet",
-                    #some("fetch it yourself, and write #path(\{ name = \"{listed.name}\", folder = … \})")
-                ))
-            }
-
-            let root = seen_from(folder, one.root + way)
-            let other = dependency_in(opened, root, one, listed, read)?
+            let place = self.place_of(one, listed)? or return #ok(#none)
+            var other = dependency_in(opened, place.root, one, listed, self.read)?
 
             uses.push(listed.name)
 
-            if (not is_opened(opened, root)) opened.push(other)
+            if (not is_opened(opened, place.root)) {
+                other.repository = place.repository
+                opened.push(other)
+            }
         }
 
         found.push({
@@ -219,7 +370,184 @@ private gathered = (first: package, folder: string, read: reader): []load.packag
         })
     }
 
-    #ok(found)
+    #ok(#some(found))
+}
+
+/** Where a package is: its folder, and that of the repository it was fetched with, if it was. */
+private found_place = record {
+    root: string,
+    repository: ?string
+}
+
+/**
+ * Where a package that `user` lists is, or `#none` when that takes a newer version than the
+ * round has used.
+ */
+private place_of (var self: resolver) = (
+    user: package,
+    listed: manifest.dependency
+): (?found_place)!mistaken {
+    match (listed.home) {
+        #path(way) => {
+            let root = seen_from(self.folder, user.root + way)
+
+            if (#some(repository) = user.repository) {
+                if (not load.is_within(repository, root)) {
+                    return #err(user.mistake(
+                        listed,
+                        "{user.manifest.name} was fetched, and \"{way}\" is outside its repository",
+                        #some(
+                            "{listed.name} has to be listed there with #git(…), which is for whoever makes " +
+                                "{user.manifest.name} to change"
+                        )
+                    ))
+                }
+            }
+
+            #ok(#some({ root, repository = user.repository }))
+        },
+        #git(wanted) => {
+            if (#some(root) = self.stand_in(listed.name)) return #ok(#some({ root, repository = #none }))
+
+            let place = self.choose(user, listed, wanted.url, wanted.version)? or return #ok(#none)
+
+            if (self.chosen[place].entry == #none) {
+                let one = self.chosen[place]
+
+                // What the lock file says counts for the version it says it of.
+                let locked = match (one.locked) {
+                    #some(entry) =>
+                        if (entry.version == one.version and fetch.is_same_address(entry.url, one.url)) one.locked
+                        else #none,
+                    #none => #none
+                }
+
+                let get = self.get
+                let packages = self.first.root + fetch.packages_folder
+
+                let wanted_now: fetch.wanted = { name = listed.name, url = one.url, version = one.version, locked }
+
+                let entry = get(packages, wanted_now) catch (why) {
+                    return #err(user.mistake(listed, why.message, why.help))
+                }
+
+                self.chosen[place].entry = #some(entry)
+            }
+
+            let root = self.first.root + fetch.packages_folder + listed.name + "/"
+
+            #ok(#some({ root, repository = #some(root) }))
+        }
+    }
+}
+
+/**
+ * The folder of the package that stands in for the fetched one of a name: the one being
+ * built, or one that its manifest lists by `#path`, so that it can be worked on.
+ */
+private stand_in (self: resolver) = (name: string): ?string {
+    if (self.first.manifest.name == name) return #some(self.first.root)
+
+    for (one in self.first.manifest.dependencies) {
+        if (one.name != name) continue
+
+        match (one.home) {
+            #path(way) => return #some(seen_from(self.folder, self.first.root + way)),
+            else => {}
+        }
+    }
+
+    #none
+}
+
+/**
+ * Which of the choices is the package that `user` lists, once its version is at least the one
+ * asked for, or `#none` when an older one was used on this round.
+ */
+private choose (var self: resolver) = (
+    user: package,
+    listed: manifest.dependency,
+    url: string,
+    version: string
+): (?int)!mistaken {
+    let asker = user.manifest.name
+
+    for (place in 0..self.chosen.len()) {
+        let one = self.chosen[place]
+
+        if (one.name != listed.name) continue
+
+        // The first to ask on this round settles it, whatever the round before ended with.
+        if (one.asked == #none) {
+            let is_kept = fetch.is_same_address(one.url, url) and goes_with(one.version, version)
+
+            if (not is_kept or is_older(one.version, version)) {
+                self.chosen[place].url = url
+                self.chosen[place].version = version
+                self.chosen[place].entry = #none
+            }
+
+            self.chosen[place].asked = #some(version)
+            self.chosen[place].asker = asker
+
+            return #ok(#some(place))
+        }
+
+        let asked = one.asked!
+
+        if (not fetch.is_same_address(one.url, url)) {
+            return #err(user.mistake(
+                listed,
+                "{asker} gets {listed.name} from {url}, and {one.asker} gets it from {one.url}",
+                #some("a build has one package of a name")
+            ))
+        }
+
+        if (not goes_with(asked, version)) {
+            return #err(user.mistake(
+                listed,
+                "{asker} asks for {listed.name} {version}, and {one.asker} for {asked}, which do not go together",
+                #some(
+                    "two versions go together when their first numbers are the same, or the first two when " +
+                        "the first is 0"
+                )
+            ))
+        }
+
+        if (is_older(asked, version)) {
+            self.chosen[place].asked = #some(version)
+            self.chosen[place].asker = asker
+        }
+
+        if (is_older(one.version, version)) {
+            self.chosen[place].version = version
+            self.chosen[place].entry = #none
+
+            return #ok(#none)
+        }
+
+        return #ok(#some(place))
+    }
+
+    self.chosen.push({ name = listed.name, url, version, asked = #some(version), asker })
+
+    #ok(#some(self.chosen.len() - 1))
+}
+
+/** Whether the version `first` came before `second`. */
+private is_older = (first: string, second: string): bool {
+    let one = manifest.numbered_of(first) or return true
+    let two = manifest.numbered_of(second) or return false
+
+    one.is_before(two)
+}
+
+/** Whether what uses one of two versions can use the newer of them. */
+private goes_with = (first: string, second: string): bool {
+    let one = manifest.numbered_of(first) or return false
+    let two = manifest.numbered_of(second) or return false
+
+    one.major == two.major and (one.major != 0 or one.minor == two.minor)
 }
 
 /** Whether the package in a folder is among those opened. */
@@ -285,7 +613,13 @@ private dependency_in = (
         return #err(user.mistake(
             listed,
             "two packages of this build are named {name}: the one in {root}, and the one in {here}",
-            #none
+            match (listed.home) {
+                #git(wanted) => #some(
+                    "to use the one in {here} everywhere, list it with #path(…) in the package.ruka of what " +
+                        "is being built"
+                ),
+                #path(way) => #none
+            }
         ))
     }
 
@@ -348,12 +682,21 @@ private library_manifest = (name: string, dependencies: string): string {
         "const dependencies = [{dependencies}]\n"
 }
 
+/** Gives no package, for what lists none that are fetched. */
+private no_getter = (folder: string, wanted: fetch.wanted): lock.entry!manifest.refusal {
+    #err({ message = "there is no {wanted.name} in {folder}", help = #none })
+}
+
 /** The packages of a build as a line of text each, or what is wrong with one of the manifests. */
 private shown_packages = (files: [][2]string): string {
     let read = texts(files)
 
     let found = open("", read) catch (problem) return "{problem.path}: {problem.errors[0].message}"
-    let set = found.settings_of("/work/shapes", read) catch (problem) return "{problem.path}: {problem.errors[0].message}"
+
+    let set = found.settings_of("/work/shapes", read, no_getter) catch (problem) {
+        return "{problem.path}: {problem.errors[0].message}"
+    }
+
     var shown = ""
 
     for (one in set.around.packages) {
@@ -417,8 +760,8 @@ test "a dependency that is not what the manifest says is an error in that manife
     )?
 
     std.check.equal(
-        shown_packages([listing("#git(\{ name = \"a\", url = \"b\", version = \"1.0.0\" \})"), own]),
-        "package.ruka: a is in a git repository, and this ruka does not fetch packages yet"
+        shown_packages([listing(from_git("a", "1.0.0")), own]),
+        "package.ruka: there is no a in .ruka/packages/"
     )?
 }
 
@@ -444,4 +787,216 @@ test "a folder is written the same way however it is reached" {
     std.check.equal(seen_from("/work/shapes", "../units"), "../units/")?
     std.check.equal(seen_from("/work/shapes", "parts"), "parts/")?
     std.check.equal(seen_from("/work/shapes", "/other/a/../b"), "/other/b/")?
+}
+
+/** A dependency in a git repository, as a manifest lists it. */
+private from_git = (name: string, version: string): string {
+    "#git(\{ name = \"{name}\", url = \"https://a.org/{name}\", version = \"{version}\" \})"
+}
+
+/** A package in a repository, at one version, with what its manifest lists. */
+private published = record {
+    name: string,
+    version: string,
+    dependencies: string
+}
+
+/**
+ * The versions a build uses of the packages it fetches, and then each that was fetched on the
+ * way, in order, or what is wrong. `files` are those of the project, and `locked` is what its
+ * lock file lists.
+ */
+private shown_versions = (
+    dependencies: string,
+    every: []published,
+    locked: []lock.entry,
+    files: [][2]string
+): string {
+    var fetched = ""
+    var there: []published = []
+
+    let read = (path: string): ?string {
+        if (path == "package.ruka") return #some(library_manifest("app", dependencies))
+        if (path == "lock.ruka") return #some(lock.written(locked))
+
+        for (one in files) {
+            if (one[0] == path) return #some(one[1])
+        }
+
+        for (back in 0..there.len()) {
+            let one = there[there.len() - 1 - back]
+            let root = ".ruka/packages/{one.name}/"
+
+            if (path == root + "package.ruka") return #some(library_manifest(one.name, one.dependencies))
+        }
+
+        if (path.len() >= 12 and path[path.len() - 12..path.len()] == "src/all.ruka") #some("") else #none
+    }
+
+    let get = (folder: string, wanted: fetch.wanted): lock.entry!manifest.refusal {
+        for (one in every) {
+            if (one.name != wanted.name or one.version != wanted.version) continue
+
+            there.push(one)
+
+            if (#some(entry) = wanted.locked) return #ok(entry)
+
+            fetched = fetched + " {one.name} {one.version}"
+
+            return #ok({ name = one.name, url = wanted.url, version = one.version, commit = "c", checksum = "s" })
+        }
+
+        #err({ message = "{wanted.name} has no version {wanted.version}", help = #none })
+    }
+
+    let found = open("", read) catch (problem) return "{problem.path}: {problem.errors[0].message}"
+
+    let set = found.settings_of("/work/app", read, get) catch (problem) {
+        return "{problem.path}: {problem.errors[0].message}"
+    }
+
+    var used = ""
+
+    for (one in set.locked) {
+        used = used + "{one.name} {one.version} "
+    }
+
+    used + "fetched" + fetched
+}
+
+/** What a lock file says of a package. */
+private locked_at = (name: string, version: string): lock.entry {
+    { name, url = "https://a.org/{name}", version, commit = "c", checksum = "s" }
+}
+
+test "the newest version asked for of a package is used, with what that one lists" {
+    let every: []published = [
+        { name = "shapes", version = "1.0.0", dependencies = from_git("units", "1.2.0") },
+        { name = "units", version = "1.1.0", dependencies = from_git("old", "1.0.0") },
+        { name = "units", version = "1.2.0", dependencies = "" },
+        { name = "units", version = "2.0.0", dependencies = "" },
+        { name = "old", version = "1.0.0", dependencies = "" }
+    ]
+
+    let both = from_git("units", "1.1.0") + ", " + from_git("shapes", "1.0.0")
+
+    // What only the older version lists is fetched before the newer is asked for, and not kept.
+    std.check.equal(
+        shown_versions(both, every, [], []),
+        "units 1.2.0 shapes 1.0.0 fetched units 1.1.0 shapes 1.0.0 old 1.0.0 units 1.2.0"
+    )?
+
+    // With the lock file of that build, nothing is fetched.
+    std.check.equal(
+        shown_versions(both, every, [locked_at("shapes", "1.0.0"), locked_at("units", "1.2.0")], []),
+        "shapes 1.0.0 units 1.2.0 fetched"
+    )?
+
+    // A manifest that asks for an older one gets it, and one that is not asked for is dropped.
+    std.check.equal(
+        shown_versions(
+            from_git("units", "1.1.0"),
+            every,
+            [locked_at("shapes", "1.0.0"), locked_at("units", "1.2.0")],
+            []
+        ),
+        "units 1.1.0 old 1.0.0 fetched units 1.1.0 old 1.0.0"
+    )?
+    std.check.equal(
+        shown_versions(from_git("units", "2.0.0"), every, [locked_at("units", "1.2.0")], []),
+        "units 2.0.0 fetched units 2.0.0"
+    )?
+}
+
+test "versions that do not go together, and two addresses for one package, are errors" {
+    let every: []published = [
+        { name = "shapes", version = "1.0.0", dependencies = from_git("units", "2.0.0") },
+        { name = "units", version = "1.0.0", dependencies = "" },
+        {
+            name = "maps",
+            version = "1.0.0",
+            dependencies = "#git(\{ name = \"units\", url = \"https://b.org/units\", version = \"1.0.0\" \})"
+        }
+    ]
+
+    std.check.equal(
+        shown_versions(from_git("units", "1.0.0") + ", " + from_git("shapes", "1.0.0"), every, [], []),
+        ".ruka/packages/shapes/package.ruka: shapes asks for units 2.0.0, and app for 1.0.0, which do not go together"
+    )?
+    std.check.equal(
+        shown_versions(from_git("units", "1.0.0") + ", " + from_git("maps", "1.0.0"), every, [], []),
+        ".ruka/packages/maps/package.ruka: maps gets units from https://b.org/units, and app gets it from https://a.org/units"
+    )?
+    std.check.equal(
+        shown_versions(from_git("units", "3.0.0"), every, [], []),
+        "package.ruka: units has no version 3.0.0"
+    )?
+
+    std.check.equal(goes_with("1.2.0", "1.9.3"), true)?
+    std.check.equal(goes_with("0.2.0", "0.2.9"), true)?
+    std.check.equal(goes_with("0.2.0", "0.3.0"), false)?
+}
+
+test "a folder that the project lists stands in for the package of that name" {
+    let every: []published = [
+        { name = "shapes", version = "1.0.0", dependencies = from_git("units", "1.2.0") + ", " + from_git("app", "1.0.0") }
+    ]
+
+    // The project is itself in place of the published one, too.
+    std.check.equal(
+        shown_versions(
+            from_git("shapes", "1.0.0") + ", #path(\{ name = \"units\", folder = \"../units\" \})",
+            every,
+            [],
+            [["../units/package.ruka", library_manifest("units", "")]]
+        ),
+        "shapes 1.0.0 fetched shapes 1.0.0"
+    )?
+}
+
+test "a fetched package lists by its folder only one of its own repository" {
+    let listing = (way: string): []published {
+        [{
+            name = "shapes",
+            version = "1.0.0",
+            dependencies = "#path(\{ name = \"parts\", folder = \"{way}\" \})"
+        }]
+    }
+
+    std.check.equal(
+        shown_versions(
+            from_git("shapes", "1.0.0"),
+            listing("parts"),
+            [],
+            [[".ruka/packages/shapes/parts/package.ruka", library_manifest("parts", "")]]
+        ),
+        "shapes 1.0.0 fetched shapes 1.0.0"
+    )?
+    std.check.equal(
+        shown_versions(from_git("shapes", "1.0.0"), listing("../parts"), [], []),
+        ".ruka/packages/shapes/package.ruka: shapes was fetched, and \"../parts\" is outside its repository"
+    )?
+}
+
+test "a file of a fetched package is in the project it was fetched for" {
+    let read = texts([["package.ruka", ""], [".ruka/packages/units/package.ruka", ""], ["/a/.ruka/packages/b/package.ruka", ""]])
+
+    std.check.equal(root_of(".ruka/packages/units/src/all.ruka", "/work", read), #some(""))?
+    std.check.equal(root_of("/a/.ruka/packages/b/src/all.ruka", "/work", read), #some("/a/.ruka/packages/b/"))?
+}
+
+test "a lock file that ruka did not write is an error that says what to do" {
+    let files = texts([
+        ["package.ruka", library_manifest("shapes", "")],
+        ["src/all.ruka", ""],
+        ["lock.ruka", "<<<<<<< HEAD"]
+    ])
+    let found = open("", files) catch return
+    let set = found.settings_of("/work", files, no_getter) catch (problem) {
+        std.check.equal("{problem.path}: {problem.errors[0].message}", "lock.ruka: this is not a lock file as ruka writes one")?
+
+        return
+    }
+
+    std.check.equal("a lock file in conflict", "an error")?
 }

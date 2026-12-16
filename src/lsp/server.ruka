@@ -21,6 +21,7 @@ const answer = $import("answer.ruka")
 const error = $import("../compiler/error.ruka")
 const protocol = $import("protocol.ruka")
 const load = $import("../compiler/load.ruka")
+const fetch = $import("../package/fetch.ruka")
 const manifest = $import("../package/manifest.ruka")
 const package = $import("../package/find.ruka")
 const position = $import("../compiler/position.ruka")
@@ -194,7 +195,8 @@ const settings_at = (path: string, read: (string) -> ?string): package.settings!
         if (manifest.is_manifest(path)) load.folder_of(path)
         else package.root_of(path, "", read) or return #ok(package.alone(path))
 
-    package.open(root, read)?.settings_of("", read)
+    // An editor asks at every key, so a package that is missing is said to be, and not fetched.
+    package.open(root, read)?.settings_of("", read) (folder, wanted) { fetch.in_place(folder, wanted, read) }
 }
 
 /** Gives an open file a new text, or opens it. */
@@ -950,6 +952,28 @@ test "a file of a package imports another by its name, as the open manifest list
         server.sent_for(told("textDocument/didOpen", opening(manifest_address, manifest_of_a("b")))),
         none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka") + none_in("/packages/a/package.ruka")
     )?
+}
+
+test "a package that was not fetched is an error in the manifest that lists it, and is not fetched" {
+    let source =
+        "const package = \{ name = \"a\", version = \"0.1.0\", ruka = \"0.1.0\" \}\n" +
+            "const build = \{ program = \"src/a.ruka\" \}\n" +
+            "const dependencies = [#git(\{ name = \"b\", url = \"https://a.org/b\", version = \"1.0.0\" \})]\n"
+
+    let read = (path: string): ?string {
+        match (path) {
+            "/packages/a/package.ruka" => #some(source),
+            "/packages/a/src/a.ruka" => #some(""),
+            else => #none
+        }
+    }
+
+    let found = match (settings_at("/packages/a/src/a.ruka", read)) {
+        #ok(set) => "nothing",
+        #err(problem) => "{problem.path}: {problem.errors[0].message}"
+    }
+
+    std.check.equal(found, "/packages/a/package.ruka: b 1.0.0 has not been fetched yet")?
 }
 
 test "a name is found where it is declared, and described, through an open file" {

@@ -180,7 +180,7 @@ A package has a `program`, a `library`, or both, and says which file in `src` ea
 
 A name, of a package or a program, is letters, digits, `_` and `-`, and starts with a letter. It is not `std`, `raw` or `host`, which `$import` gives something else for, nor `release` or a target's name, which are folders that builds are written to. What a manifest does not have, misspelled or not, is an error that says what it has.
 
-**Built so far:** the manifest is read and all of it is checked, in `src/package/manifest.ruka`, and `ruka build`, `ruka run`, `ruka check` and `ruka test` follow it, whether they are given a file of the package or nothing. `ruka check` finds the errors of every program and the library together. A dependency by `path` is found and imported, in `src/package/find.ruka` and `src/compiler/load.ruka`, and an editor follows the manifest too. One by `git` is an error that says it cannot be fetched yet.
+**Built so far:** the manifest is read and all of it is checked, in `src/package/manifest.ruka`, and `ruka build`, `ruka run`, `ruka check` and `ruka test` follow it, whether they are given a file of the package or nothing. `ruka check` finds the errors of every program and the library together. A dependency by `path` is found and imported, in `src/package/find.ruka` and `src/compiler/load.ruka`, and an editor follows the manifest too. One by `git` is fetched, in `src/package/fetch.ruka`, and held to the lock file, in `src/package/lock.ruka`. `ruka add` and `ruka remove` are not built yet.
 
 **What is set for a project is set in its manifest,** and not in the environment. An argument may stand in for what the manifest says, for one command: `ruka build --target aarch64-linux` builds for that machine alone, whether `targets` has it or not. `ruka run` and `ruka test` build for the machine they run on. The `targets`, the `step_limit`, the `stack_megabytes` and the `strip` of a dependency are not used, only those of the package being built. How often a program collects is not the manifest's to say, since the program has no manifest when it runs: that is `RUKA_GC`, read as it starts.
 
@@ -197,11 +197,31 @@ A dependency is a tag that says where it lives.
 
 There is no registry. One can be added later as a way to find a package's repository by name, without changing any of this.
 
-**Versions are exact.** A manifest names one version of each dependency, and moving to a newer one is changing the number. There are no ranges and nothing to solve. When two packages of a build ask for different versions of a third, the higher is used if the two are compatible: they have the same major version, or, before 1.0.0, the same minor one. Otherwise the build stops with an error that names both.
+**Versions are exact.** A manifest names one version of each dependency, and moving to a newer one is changing the number. There are no ranges and nothing to solve. When two packages of a build ask for different versions of a third, the higher is used if the two are compatible: they have the same major version, or, before 1.0.0, the same minor one. Otherwise the build stops with an error that names both. So it does when they give two addresses for it; a `.git` or a `/` at the end makes no difference. The build goes through the manifests in rounds (`src/package/find.ruka`): one that finds a newer version asked for starts again with it, since that one may list others, and a package that only an older version listed is left out.
 
-**The lock file** is `lock.ruka`, beside the manifest, and is read as the manifest is. The tool writes it and nobody edits it; it is committed with the code. It lists every fetched package of the build, the dependencies of dependencies included, each with the version used, the git commit that version's tag pointed at, and a checksum of its files. A build that finds a different commit or checksum stops with an error, so every machine builds the same code. Only the lock file of the package being built is used, not those of its dependencies.
+**A `#path` in the manifest of the package being built stands in for the one of that name** wherever the build asks for it from `git`, so a dependency can be worked on in a folder beside the project. Its version is not checked. The package being built stands in for itself in the same way. In a fetched package, a `#path` may only be to a folder of its own repository.
 
-**Fetched packages are kept in the project,** in `.ruka/packages/<name>/` beside the manifest, where a build has one version of each. Nothing is shared between projects, so each fetches its own. A build fetches whatever is missing, so there is no command to install.
+**The lock file** is `lock.ruka`, beside the manifest, and is read as the manifest is. The tool writes it and nobody edits it; it is committed with the code. It lists every fetched package of the build, the dependencies of dependencies included, each with the version used, the git commit that version's tag pointed at, and a checksum of its files. A build that finds a different commit or checksum stops with an error, so every machine builds the same code.
+
+```ruka
+/*! Written by ruka. Commit this file, and do not edit it. */
+
+const packages = [
+    {
+        name = "geometry",
+        url = "https://example.com/geometry",
+        version = "1.2.0",
+        commit = "6b8ec09a59d8761cfcafdd80050d0295f6e50e1d",
+        checksum = "92abbb878e54e7e1a5d8167c13b7fa6a91ba39d08ce855249d3a979818bd6aeb"
+    }
+]
+```
+
+The checksum is the SHA-256 of a line for each file, in order, with the SHA-256 of what it holds and its path. It is worked out again in each build, at about 40 MB a second, so a fetched file that was changed is found. The commit is compared when the package is fetched. `ruka build`, `ruka run`, `ruka check` and `ruka test` write the file whenever the manifests ask for something it does not have, and a package that fetches nothing has none. Only the lock file of the package being built is used, not those of its dependencies.
+
+**Fetched packages are kept in the project,** in `.ruka/packages/<name>/` beside the manifest, where a build has one version of each. Nothing is shared between projects, so each fetches its own. A build fetches whatever is missing, so there is no command to install. A list beside the folders, in the form of a lock file, says what each holds, so nothing is asked of the network when all of it is there. The language server never fetches: a package that is not there is an error in the manifest, which says to run `ruka check`. A file of a fetched package is checked and built as part of the project it was fetched for.
+
+**Packages are fetched by `git`,** with the user's own settings and keys, and only the commit of the version's tag. A link in a repository is written as a plain file, so that none leads out of the package's folder, and lines end as they do in the repository, so that the checksum is the same everywhere. The repositories inside a repository are not fetched. The `url` is an address, as `https://…` or `git@example.com:shapes`, and never a folder.
 
 ### The package commands
 
@@ -293,7 +313,10 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-4` as the seed, nothing the compiler or `std` has is held back.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-4` as the seed, these are:
+
+- `std.process.output` and `std.files.remove_folder`, which `src/package/fetch.ruka` does without: it has `git` write to a file through the shell, and removes folders itself.
+- A closure's parameter with no type written that is passed to a function over any type, as in `(text) { std.console.out.println(text) }`, and a value passed to one before the line that decides its type. The tool writes those types.
 
 **Not used until the compiler has them:**
 
@@ -388,6 +411,7 @@ The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordina
 | `host.make_folder(path)` | makes a folder and the folders above it that are missing; `#ok(void)`, or an `#err` holding the reason |
 | `host.list_folder(path)` | the names of what a folder holds, in the system's order, a folder's name ending with `/`; or an `#err` holding the reason. `std.files.list` puts them in order and gives each as an `entry` with `name` and `is_folder`. |
 | `host.run_program(path, arguments)` | runs a program, waits for it to end, and gives its exit code, or 128 and the signal that ended it; or an `#err` holding the reason. `std.process.run` is over it. |
+| `host.program_output(path, arguments)` | runs a program as `run_program` does, and gives what it printed to standard output with its exit code. `std.process.output` is over it. |
 | `host.write(handle, value)` | prints a value of any type, with a `const t: type` for its type that is left out, as `$print` does, to standard output (1) or standard error (2) |
 | `host.read(handle, count)` | the next `count` bytes of a handle, such as standard input (0), as a `[]u8`; fewer only when there are no more |
 | `host.read_line(handle)` | the next line of a handle without the `\n` or `\r\n` that ends it, or `#none` at the end. It reads a byte at a time, so nothing after the line is taken. `std.console.input.read_line()` and `read_bytes(count)` are over these two. |
@@ -679,7 +703,7 @@ The file is an ELF executable (`src/compiler/write/elf.ruka`), loaded at 4 MB, a
 - **The program's functions are a table of symbols,** `.symtab`, with where each one is, how long it is and its name, in `.strtab`, without the underscore that macOS puts in front. Both are loaded, so that a program can read its own. The headers of the sections are at the end of the file: those two, `.text`, and `.shstrtab`, which names them. A stripped program has none of this.
 - **Each segment has pages of its own in memory,** 64 KB each, the largest an aarch64 Linux uses, which x86-64's 4 KB pages divide. Each is at the place in its page that it has in the file, and a page or two further on, so the file holds no padding.
 - **The loader fills every slot before the program starts,** and then closes what it was told and the slots to writing. The variables are on the page after. The stack is not executed.
-- **Functions from outside are named with no version,** so a program is not tied to the glibc of one release. It names `libc.so.6`, and `libm.so.6`, which has `pow`. It is tried on glibc 2.31 and on a current one.
+- **Functions from outside are named with no version,** so a program is not tied to the glibc of one release. It names `libc.so.6`, and `libm.so.6`, which has `pow`. The oldest a program is made to run with is glibc 2.35, which Ubuntu 22.04 has, and it is tried on that and on a current one.
 - **A program starts at a few instructions** (`start_code` in each part) that call glibc's `__libc_start_main` with the arguments the kernel left on the stack and the function that is C's `main`, which is the one macOS programs have. glibc sets itself up, calls it, and ends the program with the code it gives.
 - **What differs by processor** is the number the header gives it (183 for aarch64, 62 for x86-64), the loader (`/lib/ld-linux-aarch64.so.1`, `/lib64/ld-linux-x86-64.so.2`), and the kind of fixup that fills a slot (`R_AARCH64_GLOB_DAT`, `R_X86_64_GLOB_DAT`).
 - **C's names have no underscore in front** here, as they have on macOS, so Emit names a function from outside as it is declared, and the Mach-O writer adds the underscore.
@@ -899,7 +923,7 @@ lsp/server
 
 `ruka test src/compiler` runs the tests under that folder, and `ruka test src/compiler/scan.ruka` those of one file. A path is all the tool takes: it knows no names for parts of a project. A file reached by two paths, as through a link, is one file of the program, since a file is known by where it really is; and a file of the toolchain's own `std` or runtime is known by its name there, however it is reached, so `ruka test` given the folder of a standard library is given the same files the library's users import. This repository's tests are under `src` and `tests`, and also under `std`, `runtime` and `rukaup`, which `scripts/test.sh` runs as well.
 
-**On Linux,** `scripts/test-linux.sh target [path]`, for `aarch64-linux` or `x86_64-linux`, runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/` and the target's name, beside links to this source's `std` and runtime, and that tool runs `scripts/test.sh`, or the tests the path names, on glibc 2.31 and on a current glibc. With no path it then builds itself there (see [Building the tool](#building-the-tool)). There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
+**On Linux,** `scripts/test-linux.sh target [path]`, for `aarch64-linux` or `x86_64-linux`, runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/` and the target's name, beside links to this source's `std` and runtime, and that tool runs `scripts/test.sh`, or the tests the path names, on glibc 2.35 and on a current glibc. With no path it then builds itself there (see [Building the tool](#building-the-tool)). There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
 
 ### Language tests
 

@@ -1,0 +1,531 @@
+/*!
+ * Fetches packages from git repositories, each into a folder of its name in the project's
+ * `.ruka/packages`. Nothing is shared between projects.
+ *
+ * Beside those folders is a list of what each holds, in the form of a lock file, so that
+ * what is there already is known without asking its repository, and one that was changed
+ * since it was fetched is found.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const lock = $import("lock.ruka")
+const manifest = $import("manifest.ruka")
+const sha256 = $import("../compiler/sha256.ruka")
+
+/** Where fetched packages go, below the folder of the package being built. */
+const packages_folder = ".ruka/packages/"
+
+/** A package to have in its folder, at one version. */
+const wanted = record {
+    name: string,
+    url: string,
+    version: string,
+    /** What the lock file says of it, when that is of the same version. */
+    locked: ?lock.entry = #none
+}
+
+/** A tag of a repository, and the commit it stands for. */
+const tagged = record {
+    name: string,
+    commit: string
+}
+
+/** What runs `git`, which is looked for as a shell looks for it. */
+const program_finder = "/usr/bin/env"
+
+/** The exit code of a program that could not be found. */
+const not_found_code = 127
+
+/** Settings that make what is fetched the same on every machine, whatever its user has set. */
+const git_settings = [_]string [
+    "git",
+    "-c", "core.symlinks=false",
+    "-c", "core.autocrlf=false",
+    "-c", "core.eol=lf",
+    "-c", "advice.detachedHead=false",
+    "-c", "protocol.ext.allow=never"
+]
+
+/** What a git command is given: the settings, and then its own words. */
+private git_words = (words: [&]string): []string {
+    var given: []string = []
+
+    for (one in git_settings) given.push(one)
+    for (one in words) given.push(one)
+
+    given
+}
+
+/** An address without the endings that say nothing, as `.git` and `/` do. */
+private plain_address = (url: string): string {
+    var end = url.len()
+
+    while (end > 0 and url[end - 1] == '/') {
+        end = end - 1
+    }
+
+    if (end > 4 and url[end - 4..end] == ".git") {
+        end = end - 4
+    }
+
+    url[0..end].to_string()
+}
+
+/** Whether two addresses are of one repository, as far as can be told by reading them. */
+const is_same_address = (first: string, second: string): bool {
+    plain_address(first) == plain_address(second)
+}
+
+/** Whether an entry is of the package that is wanted. */
+private is_of = (found: lock.entry, package: wanted): bool {
+    if (found.version != package.version or not is_same_address(found.url, package.url)) return false
+
+    match (package.locked) {
+        #some(held) => found.commit == held.commit and found.checksum == held.checksum,
+        #none => true
+    }
+}
+
+/** What each folder of `folder` holds, as it was noted when it was fetched. */
+private noted = (folder: string, read: (string) -> ?string): []lock.entry {
+    lock.read(read(folder + lock.file_name) or "") or []
+}
+
+/**
+ * The package as it is in its folder, for what may not fetch it, as an editor may not.
+ * `folder` is the one fetched packages are in, with its last `/`.
+ */
+const in_place = (
+    folder: string,
+    package: wanted,
+    read: (string) -> ?string
+): lock.entry!manifest.refusal {
+    if (#some(found) = lock.named(noted(folder, read), package.name)) {
+        if (is_of(found, package)) return #ok(found)
+    }
+
+    #err({
+        message = "{package.name} {package.version} has not been fetched yet",
+        help = #some("ruka check fetches it, as building the package does")
+    })
+}
+
+/** The text of a file, or none when there is none to read. */
+private read_text = (path: string): ?string {
+    match (std.files.read(path)) {
+        #ok(text) => #some(text),
+        #err(problem) => #none
+    }
+}
+
+/**
+ * Has the package in its folder, and gives what is there. It is fetched when it is not
+ * there at this version, and otherwise only looked at, with no network. `say` is told when
+ * one is being fetched, on a line of its own, since what `git` says is printed after it.
+ */
+const fetched = (
+    folder: string,
+    package: wanted,
+    say: (string) -> void
+): lock.entry!manifest.refusal {
+    let place = folder + package.name
+    let entries = noted(folder, read_text)
+
+    if (#some(found) = lock.named(entries, package.name)) {
+        if (is_of(found, package) and std.files.real_path(place) != #err(std.files.error.not_found)) {
+            let sum = checksum_of(place) catch (problem) return #err(unreadable(place, problem))
+
+            if (sum == found.checksum) return #ok(found)
+
+            return #err({
+                message = "the files of {package.name} in {place} were changed since it was fetched",
+                help = #some(
+                    "remove that folder to fetch it again. To work on {package.name}, have it in a folder " +
+                        "of your own, and list it as #path(\{ name = \"{package.name}\", folder = … \})"
+                )
+            })
+        }
+    }
+
+    say("fetching {package.name} {package.version}")
+
+    fetch(folder, package, entries)
+}
+
+/** Fetches a package into its folder, in place of what is there, and notes that it did. */
+private fetch = (folder: string, package: wanted, entries: [&]lock.entry): lock.entry!manifest.refusal {
+    let place = folder + package.name
+
+    std.files.make_folder(folder) catch (problem) return #err(unwritable(folder, problem))
+
+    let tag = tag_of(folder, package)?
+    var others: []lock.entry = []
+
+    for (one in entries) {
+        if (one.name != package.name) others.push(one)
+    }
+
+    // Until the package is whole, nothing says that it is there.
+    std.files.write(folder + lock.file_name, lock.written(others)) catch (problem) {
+        return #err(unwritable(folder, problem))
+    }
+    remove_folder(place) catch (problem) return #err(unwritable(place, problem))
+
+    let words = git_words([
+        "clone", "--quiet", "--depth", "1", "--no-recurse-submodules",
+        "--branch", tag.name, "--", package.url, place
+    ])
+
+    let code = std.process.run(program_finder, words) catch (problem) return #err(no_git())
+
+    if (code != 0) {
+        return #err({
+            message = "{package.name} {package.version} could not be fetched from {package.url}",
+            help = #some("what git said of it is above")
+        })
+    }
+
+    let commit = read_text(place + "/.git/HEAD") or ""
+
+    // The tag may have been moved between asking for it and fetching it.
+    if (commit.trim() != tag.commit) {
+        return #err({
+            message = "the tag {tag.name} of {package.url} changed while it was being fetched",
+            help = #some("run the command again")
+        })
+    }
+
+    remove_folder(place + "/.git") catch (problem) return #err(unwritable(place, problem))
+
+    let checksum = checksum_of(place) catch (problem) return #err(unreadable(place, problem))
+
+    if (#some(held) = package.locked) {
+        if (held.checksum != checksum) {
+            return #err({
+                message = "the files of {package.name} {package.version} are not those lock.ruka was written for",
+                help = #some("its checksum there is {held.checksum}, and what was fetched has {checksum}")
+            })
+        }
+    }
+
+    let made: lock.entry = {
+        name = package.name,
+        url = package.url,
+        version = package.version,
+        commit = tag.commit,
+        checksum
+    }
+
+    others.push(made)
+
+    std.files.write(folder + lock.file_name, lock.written(others)) catch (problem) {
+        return #err(unwritable(folder, problem))
+    }
+
+    #ok(made)
+}
+
+/**
+ * Removes a folder and everything in it. A link is removed itself, and what it stands for is
+ * left. `std.files` has this too, for the tool to use once its seed has it.
+ */
+private remove_folder = (path: string): void!std.files.error {
+    // This is all there is to do for a link, and for a folder that holds nothing.
+    match (std.files.remove(path)) {
+        #ok => return #ok(void),
+        #err(problem) => if (problem == std.files.error.not_found) return #ok(void)
+    }
+
+    for (one in std.files.list(path)?) {
+        let inside = path + "/" + one.name
+
+        if (one.is_folder) remove_folder(inside)? else std.files.remove(inside)?
+    }
+
+    std.files.remove(path)
+}
+
+/**
+ * Runs `git` with what it prints written to the file at `path`, and gives its exit code.
+ * `std.process.output` gives what a program prints, for the tool to use once its seed has it.
+ */
+private git_into = (path: string, words: [&]string): int!std.files.error {
+    // The shell is given the path and the words as they are, and reads nothing in them.
+    var given: []string = ["-c", "out=$1; shift; exec {program_finder} \"$@\" > \"$out\"", "sh", path]
+
+    for (one in git_words(words)) given.push(one)
+
+    std.process.run("/bin/sh", given)
+}
+
+/**
+ * The tag of the version that is wanted, which is to be where the lock file says it was.
+ * `folder` is the one fetched packages are in.
+ */
+private tag_of = (folder: string, package: wanted): tagged!manifest.refusal {
+    // No package has a dot in its name, so none has a folder of this one.
+    let list_path = folder + "tags.txt"
+    let code = git_into(list_path, ["ls-remote", "--tags", "--", package.url]) catch (problem) return #err(no_git())
+    let listed = read_text(list_path) or ""
+    let _ = std.files.remove(list_path)
+
+    if (code == not_found_code) return #err(no_git())
+
+    if (code != 0) {
+        return #err({
+            message = "{package.name} could not be fetched: git cannot read {package.url}",
+            help = #some("what git said of it is above")
+        })
+    }
+
+    let tags = tags_in(listed)
+
+    let tag = version_among(tags, package.version) or return #err({
+        message = "{package.name} has no version {package.version} in {package.url}",
+        help = #some(versions_listed(tags))
+    })
+
+    if (#some(held) = package.locked) {
+        if (held.commit != tag.commit) {
+            return #err({
+                message = "the tag {tag.name} of {package.name} is not at the commit it was at when lock.ruka was written",
+                help = #some(
+                    "it was at {held.commit}, and is now at {tag.commit}. If that is right, remove lock.ruka " +
+                        "and run the command again, which writes it anew"
+                )
+            })
+        }
+    }
+
+    #ok(tag)
+}
+
+/**
+ * The tags that `git ls-remote --tags` lists: a line for each, with a commit, a tab and
+ * `refs/tags/` before its name. A tag that has a message has a line of its own before the
+ * one of its commit, whose name ends with `^\{\}`.
+ */
+private tags_in = (text: string): []tagged {
+    let start = "refs/tags/"
+    let ending = "^\{\}"
+    var tags: []tagged = []
+    var line_start = 0
+
+    for (place in 0..text.len()) {
+        if (text[place] != '\n') continue
+
+        let line = text[line_start..place]
+
+        line_start = place + 1
+
+        var tab = 0
+
+        while (tab < line.len() and line[tab] != '\t') {
+            tab = tab + 1
+        }
+
+        let name_start = tab + 1 + start.len()
+
+        if (line.len() <= name_start or line[tab + 1..name_start] != start) continue
+
+        let commit = line[0..tab].to_string()
+        let name = line[name_start..line.len()]
+        let plain = name.len() - ending.len()
+
+        if (plain > 0 and name[plain..name.len()] == ending) {
+            let last = tags.len() - 1
+
+            if (last >= 0 and tags[last].name == name[0..plain]) {
+                tags[last].commit = commit
+            }
+
+            continue
+        }
+
+        tags.push({ name = name.to_string(), commit })
+    }
+
+    tags
+}
+
+/** The tag of a version, which is the version itself, or that with a `v` before it. */
+private version_among = (tags: [&]tagged, version: string): ?tagged {
+    for (name in [version, "v" + version]) {
+        for (one in tags) {
+            if (one.name == name) return #some(one)
+        }
+    }
+
+    #none
+}
+
+/** Says which versions a repository has, the first few of them by the order of its tags. */
+private versions_listed = (tags: [&]tagged): string {
+    let most = 12
+    var listed = ""
+    var count = 0
+
+    for (one in tags) {
+        let start = if (one.name[0] == 'v') 1 else 0
+        let name = one.name[start..one.name.len()]
+
+        if (manifest.numbered_of(name) == #none) continue
+
+        count = count + 1
+
+        if (count <= most) {
+            listed = listed + (if (count == 1) "" else ", ") + name
+        }
+    }
+
+    if (count == 0) return "it has none: a version is a tag of the repository, as 1.2.0 or v1.2.0"
+
+    "it has {listed}" + (if (count > most) ", and {count - most} more" else "")
+}
+
+/**
+ * The checksum of a folder: the SHA-256 of a line for each of its files, in order, with the
+ * SHA-256 of what the file holds and its path from the folder.
+ */
+const checksum_of = (folder: string): string!std.files.error {
+    var lines = ""
+
+    add_sums(folder, "", var lines)?
+
+    #ok(sha256.hex(sha256.digest(raw_bytes(lines))))
+}
+
+/** Adds the lines of the files below `inside`, a part of the folder that is empty or ends in `/`. */
+private add_sums = (folder: string, inside: string, var lines: string): void!std.files.error {
+    for (one in std.files.list(folder + "/" + inside)?) {
+        let path = inside + one.name
+
+        if (one.is_folder) {
+            add_sums(folder, path + "/", var lines)?
+
+            continue
+        }
+
+        let bytes = std.files.read_bytes(folder + "/" + path)?
+
+        // No name holds a zero, so none can be taken for the end of one line and the next.
+        lines.append("{sha256.hex(sha256.digest(bytes))}  {path}\0")
+    }
+
+    #ok(void)
+}
+
+/** The bytes of a text. */
+private raw_bytes = (text: string): []u8 {
+    [text[place] for (place in 0..text.len())]
+}
+
+/** What to say when there is no `git` to run. */
+private no_git = (): manifest.refusal {
+    {
+        message = "git was not found, and ruka fetches packages with it",
+        help = #some("install git, and run the command again")
+    }
+}
+
+/** What to say of what could not be read. */
+private unreadable = (place: string, problem: std.files.error): manifest.refusal {
+    { message = "{place} could not be read: {problem}", help = #none }
+}
+
+/** What to say of what could not be written. */
+private unwritable = (place: string, problem: std.files.error): manifest.refusal {
+    { message = "{place} could not be written: {problem}", help = #none }
+}
+
+/** What `git ls-remote --tags` lists of a repository, for the tests. */
+private listed_tags =
+    |"
+    | aaa1\trefs/tags/1.0.0
+    | bbb1\trefs/tags/1.1.0
+    | bbb2\trefs/tags/1.1.0^\{\}
+    | ccc1\trefs/tags/nightly
+    | ddd1\trefs/tags/v1.2.0
+    |" + "\n"
+
+test "the commit of a version is read from the tags of its repository" {
+    let tags = tags_in(listed_tags)
+
+    std.check.equal(version_among(tags, "1.0.0"), #some({ name = "1.0.0", commit = "aaa1" }))?
+    std.check.equal(version_among(tags, "1.1.0"), #some({ name = "1.1.0", commit = "bbb2" }))?
+    std.check.equal(version_among(tags, "1.2.0"), #some({ name = "v1.2.0", commit = "ddd1" }))?
+    std.check.equal(version_among(tags, "1.3.0"), #none)?
+    std.check.equal(versions_listed(tags), "it has 1.0.0, 1.1.0, 1.2.0")?
+    std.check.equal(versions_listed([]), "it has none: a version is a tag of the repository, as 1.2.0 or v1.2.0")?
+}
+
+test "two addresses of one repository are the same" {
+    std.check.equal(is_same_address("https://a.org/b", "https://a.org/b.git"), true)?
+    std.check.equal(is_same_address("https://a.org/b/", "https://a.org/b"), true)?
+    std.check.equal(is_same_address("https://a.org/b", "https://a.org/c"), false)?
+}
+
+/** What fetching gives in a word or two, for the tests. */
+private shown = (outcome: lock.entry!manifest.refusal): string {
+    match (outcome) {
+        #ok(found) => "{found.name} {found.version}",
+        #err(why) => why.message
+    }
+}
+
+test "a package is fetched at its version, looked at when it is there, and held to the lock file" {
+    let work = "/tmp/ruka-fetch-test"
+    let folder = work + "/packages/"
+    let url = "file://" + work + "/geometry"
+
+    std.check.equal(remove_folder(work), #ok(void))?
+    std.check.equal(std.files.make_folder(work + "/geometry/src"), #ok(void))?
+
+    // One process makes the repository, with a link out of it and two versions.
+    let script =
+        "cd {work}/geometry && git init -q . && export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a && " +
+            "git config commit.gpgsign false && git config tag.gpgsign false && " +
+            "echo one > src/a.ruka && ln -s /etc/hosts link && git add . && git commit -qm one && git tag 1.0.0 && " +
+            "echo two > src/a.ruka && git commit -qam two && git tag -a v1.1.0 -m two"
+
+    std.check.equal(std.process.run("/bin/sh", ["-c", script]), #ok(0))?
+
+    var said = ""
+    let say = (text: string) { said = said + text + "\n" }
+
+    let first: wanted = { name = "geometry", url, version = "1.0.0" }
+    let second: wanted = { name = "geometry", url, version = "1.1.0" }
+
+    std.check.equal(shown(in_place(folder, first, read_text)), "geometry 1.0.0 has not been fetched yet")?
+    std.check.equal(shown(fetched(folder, first, say)), "geometry 1.0.0")?
+    std.check.equal(shown(in_place(folder, first, read_text)), "geometry 1.0.0")?
+    std.check.equal(std.files.read(folder + "geometry/src/a.ruka"), #ok("one\n"))?
+
+    // The link is a file that holds where it led, and nothing of git is left.
+    std.check.equal(std.files.read(folder + "geometry/link"), #ok("/etc/hosts"))?
+    std.check.equal(std.files.real_path(folder + "geometry/.git"), #err(std.files.error.not_found))?
+
+    let entry = fetched(folder, second, say) catch (why) return #err(why.message)
+
+    std.check.equal(std.files.read(folder + "geometry/src/a.ruka"), #ok("two\n"))?
+    std.check.equal(entry.commit.len(), 40)?
+
+    std.check.equal(said, "fetching geometry 1.0.0\nfetching geometry 1.1.0\n")?
+
+    // What is there is not asked for again, so its repository need not be reached.
+    std.check.equal(remove_folder(work + "/geometry"), #ok(void))?
+
+    let locked: wanted = { name = "geometry", url, version = "1.1.0", locked = #some(entry) }
+
+    std.check.equal(fetched(folder, locked, say), #ok(entry))?
+
+    std.check.equal(std.files.write(folder + "geometry/src/a.ruka", "three\n"), #ok(void))?
+    std.check.equal(
+        shown(fetched(folder, locked, say)),
+        "the files of geometry in {folder}geometry were changed since it was fetched"
+    )?
+    std.check.equal(remove_folder(work), #ok(void))?
+}

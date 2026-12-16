@@ -1,0 +1,208 @@
+/*!
+ * The lock file, `lock.ruka`: which commit of each package that is fetched a build uses,
+ * and a checksum of its files, so that every machine builds the same code.
+ *
+ * The tool writes it and reads it back, as it does a list of the same form beside the
+ * fetched packages themselves, which says what is in each of their folders.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const manifest = $import("manifest.ruka")
+const parse = $import("../compiler/parse.ruka")
+
+/** The name of the lock file, which is beside the manifest. */
+const file_name = "lock.ruka"
+
+/** One package that is fetched. */
+const entry = record {
+    name: string,
+    url: string,
+    version: string,
+    /** The commit the version's tag pointed at. */
+    commit: string,
+    /** The checksum of the package's files. */
+    checksum: string
+}
+
+/** The fields of an entry, in the order they are written. */
+const fields = [_]string ["name", "url", "version", "commit", "checksum"]
+
+/** The entry of the package with a name, if there is one. */
+const named = (entries: [&]entry, name: string): ?entry {
+    for (one in entries) {
+        if (one.name == name) return #some(one)
+    }
+
+    #none
+}
+
+/** The entries a lock file holds, or `#none` when it is not as this tool writes one. */
+const read = (source: string): ?[]entry {
+    let parsed = parse.file(source)
+
+    if (parsed.errors.len() > 0) return #none
+
+    var reading: manifest.reader = { tree = parsed }
+    let declared = reading.declarations()
+
+    if (declared.len() != 1 or declared[0].name != "packages") return #none
+
+    var found: []entry = []
+
+    for (one in reading.list_of(declared[0].value, "packages", "")) {
+        let written = reading.fields_of(one, "a package", fields)?
+        var texts: []string = []
+
+        for (name in fields) {
+            texts.push(reading.text_of(manifest.value_of(written, name)?, name)?)
+        }
+
+        let made: entry = {
+            name = texts[0],
+            url = texts[1],
+            version = texts[2],
+            commit = texts[3],
+            checksum = texts[4]
+        }
+
+        if (manifest.refused_name(made.name) != #none or named(found, made.name) != #none) return #none
+
+        found.push(made)
+    }
+
+    if (reading.errors.len() > 0) #none else #some(found)
+}
+
+/** A text as it is written in Ruka, with its quotes. */
+private quoted = (text: string): string {
+    var written = "\""
+
+    for (place in 0..text.len()) {
+        let byte = text[place]
+
+        if (byte == '"' or byte == '\\' or byte == '{' or byte == '}') {
+            written = written + "\\"
+        }
+
+        written = written + text[place..place + 1]
+    }
+
+    written + "\""
+}
+
+/** The text of a lock file that holds these entries, which it lists by name. */
+const written = (entries: [&]entry): string {
+    var shown = "/*! Written by ruka. Commit this file, and do not edit it. */\n\nconst packages = ["
+
+    for (place in 0..entries.len()) {
+        let one = in_order(entries, place)
+        let values = [one.name, one.url, one.version, one.commit, one.checksum]
+
+        shown = shown + (if (place == 0) "\n    \{\n" else ",\n    \{\n")
+
+        for (index in 0..fields.len()) {
+            let end = if (index + 1 == fields.len()) "\n" else ",\n"
+
+            shown = shown + "        {fields[index]} = {quoted(values[index])}" + end
+        }
+
+        shown = shown + "    \}"
+    }
+
+    shown + (if (entries.len() == 0) "]\n" else "\n]\n")
+}
+
+/** The entry that `place` others come before, by name. */
+private in_order = (entries: [&]entry, place: int): entry {
+    for (one in entries) {
+        var before = 0
+
+        for (other in entries) {
+            if (other.name < one.name) {
+                before = before + 1
+            }
+        }
+
+        if (before == place) return one
+    }
+
+    entries[place]
+}
+
+/**
+ * Makes the lock file of the package in the folder `root` hold these entries. One that
+ * holds them already is left alone, and a package that fetches nothing has none.
+ */
+const save = (root: string, entries: [&]entry): void!std.files.error {
+    let path = root + file_name
+    let text = written(entries)
+
+    match (std.files.read(path)) {
+        #ok(held) => {
+            if (entries.len() == 0) return std.files.remove(path)
+            if (held == text) return #ok(void)
+        },
+        #err(problem) => {
+            if (entries.len() == 0) return #ok(void)
+        }
+    }
+
+    std.files.write(path, text)
+}
+
+/** An entry for the tests. */
+private entry_of = (name: string): entry {
+    { name, url = "https://example.com/{name}", version = "1.2.0", commit = "c0", checksum = "5a" }
+}
+
+test "a lock file lists its packages by name, and is read back as it was" {
+    let odd: entry = {
+        name = "units",
+        url = "https://example.com/\{a\}\"\\",
+        version = "0.1.0",
+        commit = "c1",
+        checksum = "5b"
+    }
+
+    let text = written([odd, entry_of("geometry")])
+
+    std.check.equal(
+        text,
+        |"
+        | /*! Written by ruka. Commit this file, and do not edit it. */
+        |
+        | const packages = [
+        |     \{
+        |         name = "geometry",
+        |         url = "https://example.com/geometry",
+        |         version = "1.2.0",
+        |         commit = "c0",
+        |         checksum = "5a"
+        |     \},
+        |     \{
+        |         name = "units",
+        |         url = "https://example.com/\\\{a\\\}\\"\\\\",
+        |         version = "0.1.0",
+        |         commit = "c1",
+        |         checksum = "5b"
+        |     \}
+        | ]
+        |" + "\n"
+    )?
+    std.check.equal(read(text), #some([entry_of("geometry"), odd]))?
+    std.check.equal(read(written([])), #some([]))?
+}
+
+test "a file that is not as ruka writes a lock file is not read as one" {
+    let whole = written([entry_of("geometry")])
+
+    std.check.equal(read(""), #none)?
+    std.check.equal(read("<<<<<<< HEAD\n" + whole), #none)?
+    std.check.equal(read("const packages = 3"), #none)?
+    std.check.equal(read("const packages = [\{ name = \"a\" \}]"), #none)?
+    std.check.equal(read(written([entry_of("../a")])), #none)?
+    std.check.equal(read(written([entry_of("a"), entry_of("a")])), #none)?
+}

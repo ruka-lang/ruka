@@ -49,8 +49,9 @@ const system_write_handle: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 const system_close_handle: (i32) -> i32 = raw.extern("close")
 const system_real_path: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("realpath")
 /**
- * Starts a program: where to put its number, its path, two settings that are not
- * used, its arguments, and its environment. It gives 0, or the number of a failure.
+ * Starts a program: where to put its number, its path, what to do with its handles, a
+ * setting that is not used, its arguments, and its environment. It gives 0, or the number
+ * of a failure.
  */
 const system_start: (
     raw.ptr(i32),
@@ -60,6 +61,10 @@ const system_start: (
     raw.ptr(raw.ptr(u8)),
     raw.ptr(raw.ptr(u8))
 ) -> i32 = raw.extern("posix_spawn")
+const system_handles_begin: (raw.ptr(u8)) -> i32 = raw.extern("posix_spawn_file_actions_init")
+const system_handles_copy: (raw.ptr(u8), i32, i32) -> i32 = raw.extern("posix_spawn_file_actions_adddup2")
+const system_handles_close: (raw.ptr(u8), i32) -> i32 = raw.extern("posix_spawn_file_actions_addclose")
+const system_handles_end: (raw.ptr(u8)) -> i32 = raw.extern("posix_spawn_file_actions_destroy")
 
 /**
  * What an array that grows is, behind the one pointer a program holds. The runtime
@@ -465,10 +470,10 @@ const environment = (): raw.ptr(raw.ptr(u8)) {
 }
 
 /**
- * Starts a program with arguments, waits for it to end, and
- * gives its exit code. The program is given this program's environment.
+ * Starts a program with arguments and this program's environment, and gives its number.
+ * `handles` says what to do with its handles, or is none to let it have this program's.
  */
-const run_program = (path: string, arguments: [&]string): int!string {
+const start_program = (path: string, arguments: [&]string, handles: ?raw.ptr(u8)): i32!string {
     // What a program is given starts with its own path.
     var texts: []raw.ptr(u8) = [c_text(path)]
 
@@ -479,10 +484,15 @@ const run_program = (path: string, arguments: [&]string): int!string {
     let given = c_list(texts)
     var started: i32 = 0
     let failed =
-        system_start(raw.address_of(var started), given.value, #none, #none, given, environment())
+        system_start(raw.address_of(var started), given.value, handles, #none, given, environment())
 
     if (failed != 0) return #err(reason_of(failed))
 
+    #ok(started)
+}
+
+/** Waits for the program of this number to end, and gives its exit code. */
+const wait_for = (started: i32): int!string {
     var status: i32 = 0
 
     if (system_wait(started, raw.address_of(var status), 0) < 0) return #err(reason())
@@ -496,6 +506,64 @@ const run_program = (path: string, arguments: [&]string): int!string {
     let code: int = (status >> 8) & 255
 
     #ok(code)
+}
+
+/** Runs a program with arguments, waits for it to end, and gives its exit code. */
+const run_program = (path: string, arguments: [&]string): int!string {
+    let started = start_program(path, arguments, #none)?
+
+    wait_for(started)
+}
+
+/** How a program ended, and what it printed to standard output. */
+const program_end = record {
+    code: int,
+    text: string
+}
+
+/** Room for what the system keeps of a program's handles, which is 80 bytes at most. */
+const handles_room: uint = 128
+
+/** Runs a program as `run_program` does, and gives what it prints to standard output too. */
+const program_output = (path: string, arguments: [&]string): program_end!string {
+    var ends: [2]i32 = [0, 0]
+
+    if (system_pipe(raw.items(ends)) != 0) return #err(reason())
+
+    // The program writes to the pipe where it would to its output. It has no other hold on
+    // the pipe, so that its end is the end of what is read.
+    let handles = allocate(handles_room)
+    let _ = system_handles_begin(handles)
+    let _ = system_handles_copy(handles, ends[1], 1)
+    let _ = system_handles_close(handles, ends[0])
+    let _ = system_handles_close(handles, ends[1])
+
+    let outcome = start_program(path, arguments, #some(handles))
+
+    let _ = system_handles_end(handles)
+    let _ = system_close_handle(ends[1])
+
+    let started = outcome catch (why) {
+        let _ = system_close_handle(ends[0])
+
+        return #err(why)
+    }
+
+    var printed: []u8 = []
+
+    while (true) {
+        let taken = read(ends[0], 65536)
+
+        if (taken.len() == 0) break
+
+        for (byte in taken) printed.push(byte)
+    }
+
+    let _ = system_close_handle(ends[0])
+    let code = wait_for(started)?
+    let text: strand = raw.text(raw.items(printed), printed.len())
+
+    #ok({ code, text = text.to_string() })
 }
 
 /**
@@ -857,4 +925,26 @@ test "the path of the running program is a file that can be read" {
     }
 
     check.equal(held.length > 0, true)?
+}
+
+test "what a program prints is given with its exit code, however long it is" {
+    check.equal(program_output("/bin/sh", ["-c", "echo one; echo two; exit 3"]), #ok({ code = 3, text = "one\ntwo\n" }))?
+
+    // More than a pipe holds at once, and more than is asked for in one read.
+    let long = match (program_output("/bin/sh", ["-c", "head -c 200000 /dev/zero | tr '\\0' a"])) {
+        #ok(found) => found,
+        #err(why) => return #err(why)
+    }
+
+    check.equal(long.text.len(), 200000)?
+    check.equal(long.text[199999], 'a')?
+
+    // Where the system cannot say that a program did not start, as an emulator cannot, the
+    // exit code does, as a shell's would.
+    let is_missing = match (program_output("/no/such/program", [])) {
+        #ok(found) => found.code == 127,
+        #err(why) => why == "not_found"
+    }
+
+    check.equal(is_missing, true)?
 }

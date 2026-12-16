@@ -170,23 +170,6 @@ const default_of = (found: settings): ?releases.version {
     #some(named)
 }
 
-/** Removes a folder and everything in it. A folder that is not there is left alone. */
-const remove_folder = (folder: string) {
-    let entries = std.files.list(folder) catch (why) {
-        return
-    }
-
-    for (one in entries) {
-        if (one.is_folder) {
-            remove_folder(folder + "/" + one.name)
-        } else {
-            let removed = std.files.remove(folder + "/" + one.name)
-        }
-    }
-
-    let removed = std.files.remove(folder)
-}
-
 /** Why a file operation failed, in words. */
 const reason = (why: std.files.error): string {
     match (why) {
@@ -297,7 +280,7 @@ const install = (found: settings, wanted: releases.version): void!string {
 
     let target = folder_of(found, wanted)
 
-    remove_folder(target)
+    let _ = std.files.remove_folder(target)
 
     std.files.make_folder(target) catch (why) {
         return #err("the folder {target} could not be made: {reason(why)}")
@@ -306,7 +289,7 @@ const install = (found: settings, wanted: releases.version): void!string {
     let unpacked = run_found("tar", ["-xzf", archive, "-C", target]) catch (why) {
         let removed_archive = std.files.remove(archive)
 
-        remove_folder(target)
+        let _ = std.files.remove_folder(target)
 
         return #err(why)
     }
@@ -314,7 +297,7 @@ const install = (found: settings, wanted: releases.version): void!string {
     let removed = std.files.remove(archive)
 
     if (unpacked != 0 or not is_installed(found, wanted)) {
-        remove_folder(target)
+        let _ = std.files.remove_folder(target)
 
         return #err("{name} could not be unpacked into a toolchain")
     }
@@ -453,7 +436,7 @@ const run_remove = (found: settings, arguments: [&]string): void!string {
         #none => ""
     }
 
-    remove_folder(folder_of(found, wanted))
+    let _ = std.files.remove_folder(folder_of(found, wanted))
 
     std.console.out.println("removed ruka {shown}")
 

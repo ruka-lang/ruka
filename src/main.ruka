@@ -14,7 +14,9 @@ const std = $import("std")
 const check = $import("compiler/check.ruka")
 const emit = $import("compiler/emit/emit.ruka")
 const error = $import("compiler/error.ruka")
+const fetch = $import("package/fetch.ruka")
 const load = $import("compiler/load.ruka")
+const lock = $import("package/lock.ruka")
 const manifest = $import("package/manifest.ruka")
 const lower = $import("compiler/lower.ruka")
 const new = $import("package/new.ruka")
@@ -422,15 +424,28 @@ private open_package = (root: string): package.package {
     }
 }
 
+/** Has a package in its folder, fetching it when it is not there, and says so. */
+private get_package = (folder: string, wanted: fetch.wanted): lock.entry!manifest.refusal {
+    fetch.fetched(folder, wanted) (text: string) { std.console.error.println(text) }
+}
+
 /**
- * What a package sets for its programs, with the packages it imports. Prints what is wrong
- * with one of their manifests, and ends the tool, if anything is.
+ * What a package sets for its programs, with the packages it imports, which are fetched when
+ * they are missing and written in its lock file. Prints what is wrong with one of their
+ * manifests, and ends the tool, if anything is.
  */
 private package_settings = (found: package.package): package.settings {
-    match (found.settings_of(current_folder(), read_text)) {
-        #ok(set) => set,
+    let set = match (found.settings_of(current_folder(), read_text, get_package)) {
+        #ok(made) => made,
         #err(problem) => refuse_mistaken(problem)
     }
+
+    lock.save(set.root, set.locked) catch (problem) {
+        std.console.error.println("{set.root}{lock.file_name} could not be written: {problem}")
+        std.process.exit(1)
+    }
+
+    set
 }
 
 /** The package of the folder the tool is run in, which a command that is given no file works on. */
@@ -856,7 +871,7 @@ private two_programs = (targets_listed: []targets.t, is_stripped: bool): package
 
 /** What that package sets. */
 private settings_there = (found: package.package): package.settings {
-    let set = found.settings_of("/work", (path: string): ?string { #none })
+    let set = found.settings_of("/work", (path: string): ?string { #none }, get_package)
 
     set catch package.alone("")
 }

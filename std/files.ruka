@@ -142,6 +142,51 @@ const list = (path: string): []entry!error {
     #ok(found)
 }
 
+/**
+ * Removes the folder at `path` and everything in it. A link is removed itself, and what it
+ * stands for is left, whether the link is in the folder or is at `path`. One that is not
+ * there is left alone.
+ */
+const remove_folder = (path: string): void!error {
+    // This is all there is to do for a link, and for a folder that holds nothing.
+    match (remove(path)) {
+        #ok => return #ok(void),
+        #err(problem) => if (problem == error.not_found) return #ok(void)
+    }
+
+    for (one in list(path)?) {
+        let inside = path + "/" + one.name
+
+        if (one.is_folder) remove_folder(inside)? else remove(inside)?
+    }
+
+    remove(path)
+}
+
+test "a folder is removed with what it holds, and what its links stand for is kept" {
+    let folder = "/tmp/ruka-files-test"
+
+    check.equal(remove_folder(folder), #ok(void))?
+    check.equal(make_folder(folder + "/gone/deep/empty"), #ok(void))?
+    check.equal(make_folder(folder + "/kept"), #ok(void))?
+    check.equal(write(folder + "/kept/note.txt", "kept"), #ok(void))?
+    check.equal(write(folder + "/gone/deep/note.txt", "gone"), #ok(void))?
+    check.equal(link("../../kept", folder + "/gone/deep/link"), #ok(void))?
+
+    check.equal(remove_folder(folder + "/gone"), #ok(void))?
+
+    check.equal(list(folder), #ok([{ name = "kept", is_folder = true }]))?
+    check.equal(read(folder + "/kept/note.txt"), #ok("kept"))?
+
+    // So is a link that is given itself.
+    check.equal(link("kept", folder + "/link"), #ok(void))?
+    check.equal(remove_folder(folder + "/link"), #ok(void))?
+
+    check.equal(read(folder + "/kept/note.txt"), #ok("kept"))?
+    check.equal(remove_folder(folder), #ok(void))?
+    check.equal(real_path(folder), #err(error.not_found))?
+}
+
 test "a failure the host names becomes its tag" {
     check.equal(failure("not_found"), error.not_found)?
     check.equal(failure("permission_denied"), error.permission_denied)?
