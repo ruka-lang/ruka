@@ -107,13 +107,19 @@ const node = variant {
     },
     propagate: node_id,
     unwrap: node_id,
-    /** Values in braces. `prefix` is the type written in front of them, if any. */
+    /** A tag written without its type, as in `#none`: its name, which comes after the `#`. */
+    bare_tag: token_id,
     /**
      * `{ value for (pattern in iterable) if (filter) }`, an array of the value for each
      * item kept.
      */
     comprehension: comprehension_parts,
+    /**
+     * Values in braces, or in brackets when `is_array`. `prefix` is the type written in
+     * front of them, if any.
+     */
     data_literal: record {
+        is_array: bool,
         prefix: ?node_id,
         items: node_range
     },
@@ -320,8 +326,12 @@ const node = variant {
         to: ?node_id,
         is_inclusive: bool
     },
-    /** A record or an array, told apart by the value it meets. */
+    /**
+     * An array in brackets, when `is_array`, or a record or an array in braces, told
+     * apart by the value it meets.
+     */
     collection_pattern: record {
+        is_array: bool,
         qualifier: ?token_id,
         items: node_range
     },
@@ -411,7 +421,7 @@ const copy (var self: t) = (id: node_id): node_id {
             let prefix = self.copy_optional(parts.prefix)
             let items = self.copy_run(parts.items)
 
-            node.data_literal({ prefix, items })
+            node.data_literal({ is_array = parts.is_array, prefix, items })
         },
         item(parts) => node.item({ name = parts.name, value = self.copy(parts.value) }),
         array_prefix(parts) => {
@@ -593,7 +603,11 @@ const copy (var self: t) = (id: node_id): node_id {
 
             node.range_pattern({ from, to, is_inclusive = parts.is_inclusive })
         },
-        collection_pattern(parts) => node.collection_pattern({ qualifier = parts.qualifier, items = self.copy_run(parts.items) }),
+        collection_pattern(parts) => node.collection_pattern({
+            is_array = parts.is_array,
+            qualifier = parts.qualifier,
+            items = self.copy_run(parts.items)
+        }),
         tag_pattern(parts) => node.tag_pattern({ path = parts.path, payload = self.copy_optional(parts.payload) }),
         as_pattern(parts) => {
             let left = self.copy(parts.left)
@@ -860,6 +874,11 @@ const print_range (self: t) = (from: ?node_id, to: ?node_id, is_inclusive: bool)
     "({operator} {self.print_bound(from)} {self.print_bound(to)})"
 }
 
+/** Whether a name is that of a tag written without its type, with a `#` in front. */
+const follows_hash (self: t) = (name: token_id): bool {
+    name > 0 and self.tokens[name - 1].kind == token.kind.hash
+}
+
 /** The names of a path with dots between them. */
 const print_path (self: t) = (path: token_path): string {
     var printed = ""
@@ -971,6 +990,7 @@ const print_node (self: t) = (id: node_id): string {
         string_literal(parts) => self.print_string(parts),
         string_text(literal) => quote(unescape(self.token_text(literal), true)),
         name(literal) => self.token_text(literal).to_string(),
+        bare_tag(literal) => "#" + self.token_text(literal),
         node.self_value => "self",
         prelude_name(literal) => self.token_text(literal).to_string(),
         unary(parts) => "({self.token_text(parts.operator)} {self.print_node(parts.operand)})",
@@ -1013,7 +1033,9 @@ const print_node (self: t) = (id: node_id): string {
         data_literal(parts) => {
             let prefix = self.print_optional("<", parts.prefix, ">")
 
-            "(literal{prefix}{self.print_run(parts.items, " ", "")})"
+            let word = if (parts.is_array) "array" else "literal"
+
+            "({word}{prefix}{self.print_run(parts.items, " ", "")})"
         },
         item(parts) => self.print_optional_token("", parts.name) +
             (if (parts.name == none) "" else "=") + self.print_node(parts.value),
@@ -1200,12 +1222,16 @@ const print_node (self: t) = (id: node_id): string {
                 none => ""
             }
 
+            if (parts.is_array) return "{qualifier}[{self.print_run(parts.items, "", ", ")}]"
+
             qualifier + self.print_braced(parts.items, " ")
         },
         tag_pattern(parts) => {
             let payload = self.print_optional("(", parts.payload, ")")
 
-            self.print_path(parts.path) + payload
+            let mark = if (self.follows_hash(parts.path.first)) "#" else ""
+
+            mark + self.print_path(parts.path) + payload
         },
         as_pattern(parts) => "(as {self.print_node(parts.left)} {self.print_node(parts.right)})",
         alternatives_pattern(options) => "(or{self.print_run(options, " ", "")})"

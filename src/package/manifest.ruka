@@ -222,7 +222,7 @@ private value_of = (settings: [&]setting, name: strand): ?node_id {
 const needs_newer (self: reader) = (declared: [&]setting, tool_version: string): ?error.t {
     let package = value_of(declared, "package")?
 
-    for (one in self.items_of(package)?) {
+    for (one in self.items_of(package, false)?) {
         let field = self.named_item(one) or continue
 
         if (field.name != "ruka") continue
@@ -507,7 +507,7 @@ const dependency_of (var self: reader) = (id: node_id): ?dependency {
         given = self.tree.children(written.arguments).to_array()
 
         match (self.tree.nodes[written.callee]) {
-            name(token) => {
+            name(token) or bare_tag(token) => {
                 kind = self.tree.token_text(token).to_string()
             },
             else => {}
@@ -575,11 +575,11 @@ const dependency_of (var self: reader) = (id: node_id): ?dependency {
     some({ name = texts[0], home = home.git({ url = texts[1], version = texts[2] }), place })
 }
 
-/** The items of a literal in braces, or none for any other value. */
-const items_of (self: reader) = (id: node_id): ?[]node_id {
+/** The items of a literal, or none for any other value. Only an array, `is_list`, is in brackets. */
+const items_of (self: reader) = (id: node_id, is_list: bool): ?[]node_id {
     match (self.tree.nodes[id]) {
         data_literal(parts) => {
-            if (parts.prefix != none) return none
+            if (parts.prefix != none or (parts.is_array and not is_list)) return none
 
             some(self.tree.children(parts.items).to_array())
         },
@@ -604,7 +604,7 @@ const named_item (self: reader) = (id: node_id): ?setting {
  * is there twice, is an error and is left out.
  */
 const fields_of (var self: reader) = (id: node_id, what: string, allowed: [&]string): ?[]setting {
-    let items = self.items_of(id)
+    let items = self.items_of(id, false)
 
     if (items == none) {
         self.fail(id, "{what} is a record, with {listed(allowed)}", none)
@@ -647,7 +647,7 @@ const fields_of (var self: reader) = (id: node_id, what: string, allowed: [&]str
 const list_of (var self: reader) = (id: node_id, what: string, example: string): []node_id {
     var found: []node_id = {}
 
-    let items = self.items_of(id)
+    let items = self.items_of(id, true)
 
     if (items == none) {
         self.fail(id, "`{what}` is an array, as \{ {example} \}", none)
@@ -1093,6 +1093,23 @@ test "a name is one that a program's file and an import may have" {
     std.check.equal(
         named("release"),
         "1: `release` is the name of a folder that builds are written to\n   choose another name"
+    )?
+}
+
+test "the lists of a manifest are arrays in brackets, and a dependency a tag with a #" {
+    let source =
+        |"
+        | const package = \{ name = "shapes", version = "0.1.0", ruka = "0.6.0" \}
+        | const build = \{ program = "src/main.ruka", targets = ["aarch64-macos"] \}
+        | const dependencies = [#path(\{ name = "units", folder = "../units" \})]
+        |"
+
+    std.check.equal(faults(source), "")?
+    std.check.equal(read(source, "0.6.0").manifest.dependencies[0].name, "units")?
+
+    std.check.equal(
+        faults("const package = [\"shapes\"]\nconst build = \{ program = \"src/main.ruka\" \}"),
+        "1: `package` is a record, with `name`, `version` and `ruka`"
     )?
 }
 

@@ -687,6 +687,8 @@ const use_of_open = variant {
     /** Part of it was taken, which is of this type. */
     sliced: type_id,
     looped,
+    /** A pattern in brackets took it apart, so it is an array. */
+    taken_apart,
     /** A pattern it was matched with names this tag. */
     matched: matched_tag,
     /** What it holds was taken with `!` or `?`, so it is an option or a result. */
@@ -5558,6 +5560,7 @@ const is_known (self: checker) = (id: node_id): bool {
         argument(parts) => self.is_known(parts.value),
         unary(parts) => self.is_known(parts.operand),
         binary(parts) => self.is_known(parts.left) and self.is_known(parts.right),
+        bare_tag(literal) => true,
         // A name is a constant of a file, or a tag, which has no declaration.
         name(literal) => match (self.unit.references[id]) {
             some(found) => self.is_constant(found),
@@ -5573,6 +5576,7 @@ const is_known (self: checker) = (id: node_id): bool {
         // and so are `$cast` and `$fill`. A call of a function is not known.
         call(parts) => {
             let makes_value = match (self.unit.tree.nodes[parts.callee]) {
+                bare_tag(literal) => true,
                 name(literal) => self.unit.references[parts.callee] == none,
                 field(callee) => self.unit.references[parts.callee] == none,
                 prelude_name(literal) => {
@@ -6472,6 +6476,7 @@ const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open)
         member(name) => "its fields are used",
         indexed or sliced => "it is indexed",
         looped => "it is looped over",
+        taken_apart => "it is taken apart",
         matched(tag) => "it is matched",
         unwrapped => "what it holds is taken",
         fallen_back => "it is given a fallback",
@@ -7360,7 +7365,7 @@ const is_used_as_array (self: checker) = (checking: attempt, held_as: type_id): 
         if (self.resolve(one.held_as) != top) continue
 
         match (one.used) {
-            indexed or looped or sliced => return true,
+            indexed or looped or sliced or taken_apart => return true,
             else => {}
         }
     }
@@ -7384,7 +7389,7 @@ const texts_that_fit (var self: checker) = (checking: attempt, held_as: type_id)
         if (self.resolve(one.held_as) != top) continue
 
         match (one.used) {
-            looped => return {},
+            looped or taken_apart => return {},
             beside_text => {
                 is_text = true
             },
@@ -7914,14 +7919,17 @@ const written_tag = record {
 /** The bare tag a node is written as, if it is a name, or a call of a name with one value. */
 const tag_written (var self: checker) = (id: node_id): ?written_tag {
     match (self.unit.tree.nodes[id]) {
-        name(literal) => some({ name = self.store.tables.names.intern(self.text_of(literal)), value = none }),
+        name(literal) or bare_tag(literal) => some({
+            name = self.store.tables.names.intern(self.text_of(literal)),
+            value = none
+        }),
         call(parts) => {
             let given = self.unit.tree.children(parts.arguments)
 
             if (given.len() != 1 or parts.trailing != none) return none
 
             match (self.unit.tree.nodes[parts.callee]) {
-                name(literal) => some({
+                name(literal) or bare_tag(literal) => some({
                     name = self.store.tables.names.intern(self.text_of(literal)),
                     value = some(self.argument_value(given[0]))
                 }),
@@ -8102,10 +8110,11 @@ const value_goes (var self: checker) = (value: node_id, wanted: type_id): bool {
 
     match (self.unit.tree.nodes[value]) {
         data_literal(parts) => {
+            if (parts.is_array and self.is_record(inner)) return false
             if (parts.prefix == none) return self.literal_goes(value, self.unit.tree.children(parts.items), inner)
         },
         rune_literal(literal) => if (self.check_rune(literal, expectation.exactly(inner)) == inner) return true,
-        name or call => if (self.is_open_tag(value)) {
+        name or bare_tag or call => if (self.is_open_tag(value)) {
             let tag = self.tag_written(value) or return false
 
             return self.tag_goes(tag, inner)
@@ -8121,7 +8130,7 @@ const value_goes (var self: checker) = (value: node_id, wanted: type_id): bool {
     }
 }
 
-/** Whether a node is a name that stands for nothing, or a call of one, whose type is not known. */
+/** Whether a node is a tag without its type, or a call of one, whose type is not known. */
 const is_open_tag (self: checker) = (id: node_id): bool {
     let name_node = match (self.unit.tree.nodes[id]) {
         call(parts) => parts.callee,
@@ -8129,7 +8138,7 @@ const is_open_tag (self: checker) = (id: node_id): bool {
     }
 
     let is_name = match (self.unit.tree.nodes[name_node]) {
-        name(literal) => true,
+        name or bare_tag => true,
         else => false
     }
 
@@ -8360,14 +8369,25 @@ const refuse_beside_number (var self: checker) = (var checking: attempt, id: nod
     self.refuse_name(id)
 }
 
-/** Reports a name, or the name a call is of, that nothing in scope has. */
+/** Reports a name or a tag, or the one a call is of, that nothing in scope has. */
 const refuse_name (var self: checker) = (id: node_id) {
     let name_node = match (self.unit.tree.nodes[id]) {
         call(parts) => parts.callee,
         else => id
     }
 
-    self.fail(name_node, "nothing here is named {self.source_of(name_node)}")
+    match (self.unit.tree.nodes[name_node]) {
+        bare_tag(literal) => {
+            let text = self.text_of(literal)
+
+            self.fail_with_help(
+                name_node,
+                "no variant this file names has a tag named {text}",
+                "write it through its type, as in shape.{text}, or give what holds it a type"
+            )
+        },
+        else => self.fail(name_node, "nothing here is named {self.source_of(name_node)}")
+    }
 }
 
 /**
@@ -9516,6 +9536,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         rune_literal(literal) => self.check_rune(literal, wanted),
         string_literal(parts) => self.check_string(parts),
         name(literal) => self.check_name(id, literal, wanted),
+        bare_tag(literal) => self.check_written_tag(id, literal, wanted),
         prelude_name(literal) => {
             self.refuse_prelude_name(id, self.unit.tree.prelude_text(literal))
 
@@ -9553,7 +9574,7 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
             signature
         },
         field(parts) => self.check_field(id, parts.target, parts.name),
-        data_literal(parts) => self.check_literal(id, parts.prefix, parts.items, wanted),
+        data_literal(parts) => self.check_literal(id, parts.is_array, parts.prefix, parts.items, wanted),
         comprehension(parts) => self.check_comprehension(id, parts, wanted),
         propagate(operand) => self.check_propagate(id, operand),
         unwrap(operand) => self.check_unwrap(id, operand),
@@ -9702,6 +9723,53 @@ const check_name (var self: checker) = (
     self.fail(id, "nothing here is named {text}")
 
     types.unknown_type
+}
+
+/** A tag without its type and with nothing in it, as `#none` or `#empty`. */
+const check_written_tag (var self: checker) = (
+    id: node_id,
+    literal: token_id,
+    wanted: expectation
+): type_id {
+    let text = self.text_of(literal)
+
+    if (text == "none") return self.check_none(id, wanted)
+    if (some(found) = self.check_bare_tag(id, text, wanted)) return found
+    if (some(found) = self.check_open_tag(id, text, none, wanted)) return found
+
+    self.refuse_tag(id, text, wanted)
+
+    types.unknown_type
+}
+
+/** Reports a tag that nothing where it is written has: one that is wanted has no such tag, or nothing is. */
+const refuse_tag (var self: checker) = (id: node_id, text: strand, wanted: expectation) {
+    if (text == "some" or text == "ok" or text == "err") {
+        self.fail_with_help(id, "#{text} holds a value", "give it one, as in #{text}(value)")
+
+        return
+    }
+
+    let expected = self.wanted_type(wanted) or types.unknown_type
+
+    match (self.store.kind_of(expected)) {
+        type_kind.unknown => {
+            // The type that is wanted was written and is wrong, which has been reported.
+            if (self.wanted_type(wanted) != none) return
+
+            self.fail_with_help(
+                id,
+                "nothing says which variant #{text} is a tag of",
+                "write it through its type, as in shape.{text}, or give what holds it a type"
+            )
+        },
+        variant_of(place) => self.fail_with_help(
+            id,
+            "{self.describe(expected)} has no tag named {text}",
+            "its tags are {listed(self.tag_names(expected))}"
+        ),
+        else => self.fail(id, "expected {self.describe(expected)}, found the tag #{text}")
+    }
 }
 
 /**
@@ -10009,9 +10077,10 @@ const check_compared (var self: checker) = (left: node_id, right: node_id): oper
     self.check_operands(left, right, expectation.anything)
 }
 
-/** Whether a node is a name that nothing in scope has, which a bare tag is. */
+/** Whether a node is a tag without its type, or a name that nothing in scope has, which may be one. */
 const may_be_bare_tag (var self: checker) = (id: node_id): bool {
     match (self.unit.tree.nodes[id]) {
+        bare_tag(literal) => true,
         name(literal) => self.lookup(self.store.tables.names.intern(self.text_of(literal))) == none,
         else => false
     }
@@ -10409,6 +10478,7 @@ const check_call (var self: checker) = (
     // A name that nothing in scope has may be a constructor of the prelude, or a
     // tag of the variant that is wanted.
     match (self.unit.tree.nodes[callee]) {
+        bare_tag(literal) => return self.check_called_tag(id, self.text_of(literal), given, trailing, wanted),
         name(literal) => {
             let text = self.text_of(literal)
 
@@ -10765,6 +10835,47 @@ const one_value (var self: checker) = (id: node_id, text: strand, given: [&]node
     for (argument in given) self.check_argument(argument, expectation.anything)
 
     none
+}
+
+/** A tag without its type and with what it holds, as `#some(x)` or `#circle(2.0)`. */
+const check_called_tag (var self: checker) = (
+    id: node_id,
+    text: strand,
+    given: [&]node_id,
+    trailing: ?node_id,
+    wanted: expectation
+): type_id {
+    if (some(function) = trailing) {
+        self.fail_with_help(
+            function,
+            "a tag is not a function, so it takes no function after it",
+            "write the function in the parentheses, as what the tag holds"
+        )
+
+        return types.unknown_type
+    }
+
+    if (text == "some" or text == "ok" or text == "err") {
+        return self.check_constructor(id, text, given, wanted)
+    }
+
+    if (some(made) = self.check_tag_call(id, text, given, wanted)) return made
+
+    if (text != "none" and given.len() == 1) {
+        let value = self.argument_value(given[0])
+
+        if (some(made) = self.check_open_tag(id, text, some(value), wanted)) return made
+    }
+
+    if (text == "none") {
+        self.fail_with_help(id, "the tag none holds nothing", "write it without parentheses")
+    } else {
+        self.refuse_tag(id, text, wanted)
+    }
+
+    for (argument in given) self.check_argument(argument, expectation.anything)
+
+    types.unknown_type
 }
 
 /**
@@ -16290,6 +16401,7 @@ const check_pattern (var self: checker) = (
         ),
         collection_pattern(parts) => self.check_record_pattern(
             id,
+            parts.is_array,
             parts.qualifier,
             parts.items,
             target,
@@ -16593,9 +16705,13 @@ const check_tag_pattern (var self: checker) = (
     false
 }
 
-/** Checks a pattern in braces against a record: each name takes the field of that name. */
+/**
+ * Checks a pattern in braces against a record, where each name takes the field of that
+ * name. One in brackets takes an array apart, as `is_array` says.
+ */
 const check_record_pattern (var self: checker) = (
     id: node_id,
+    is_array: bool,
     qualifier: ?token_id,
     items: node_range,
     target: type_id,
@@ -16605,6 +16721,20 @@ const check_record_pattern (var self: checker) = (
 
     match (self.store.kind_of(target)) {
         record_of(place) => {
+            if (is_array) {
+                self.fail_with_help(
+                    id,
+                    "this pattern takes an array apart, but the value is {self.describe(target)}",
+                    "a record is taken apart in braces, by the names of its fields"
+                )
+
+                for (one in self.unit.tree.children(items)) {
+                    self.check_pattern(one, types.unknown_type, is_mutable, false)
+                }
+
+                return true
+            }
+
             is_record = true
         },
         fixed_array(parts) => {
@@ -16626,6 +16756,17 @@ const check_record_pattern (var self: checker) = (
 
     if (some(word) = qualifier) {
         makes_var = makes_var or self.text_of(word) == "var"
+    }
+
+    // It is of an array whose type nothing has said yet.
+    if (is_array) {
+        if (self.is_undecided(target)) self.note_open_use(target, id, use_of_open.taken_apart)
+
+        for (one in self.unit.tree.children(items)) {
+            self.check_pattern(one, types.unknown_type, makes_var, false)
+        }
+
+        return true
     }
 
     var always_matches = true
@@ -17817,9 +17958,13 @@ const prefix_type (var self: checker) = (
     self.store.add(type_kind.fixed_array({ length = counted_length, element = element_type }))
 }
 
-/** Checks values in braces: the fields of a record, or the items of an array. */
+/**
+ * Checks a data literal: the fields of a record, or the items of an array, which it is
+ * when it is written in brackets, as `is_array` says.
+ */
 const check_literal (var self: checker) = (
     id: node_id,
+    is_array: bool,
     prefix: ?node_id,
     items: node_range,
     wanted: expectation
@@ -17848,7 +17993,15 @@ const check_literal (var self: checker) = (
     if (self.refuse_loop_items(given)) return if (has_target) target else types.unknown_type
 
     match (self.store.kind_of(target)) {
-        record_of(place) => return self.check_record_literal(id, given, target),
+        record_of(place) => {
+            if (not is_array) return self.check_record_literal(id, given, target)
+
+            self.refuse_array(id, target)
+
+            for (one in given) self.check(self.item_value(one), expectation.anything)
+
+            return target
+        },
         dynamic_array(element) => {
             self.check_items(given, element)
 
@@ -17908,6 +18061,28 @@ const check_literal (var self: checker) = (
     self.store.add(type_kind.dynamic_array(element))
 }
 
+/** Reports an array literal written where a record is wanted. */
+const refuse_array (var self: checker) = (id: node_id, wanted: type_id) {
+    self.fail_with_help(
+        id,
+        "expected {self.describe(wanted)}, found an array",
+        "a record is written in braces, as in \{ {listed_fields(self.field_names(wanted))} \}"
+    )
+}
+
+/** The names of a record's fields as a literal gives them, each with a value left to write. */
+private listed_fields = (names: [&]string): string {
+    var written = ""
+
+    for (name in names) {
+        if (written != "") written.append(", ")
+
+        written.append("{name} = …")
+    }
+
+    written
+}
+
 /**
  * Checks a record literal that nothing where it is written says the type of. Its type is
  * found from how it is used, or is the one record in scope that fits.
@@ -17930,7 +18105,7 @@ const check_open_literal (var self: checker) = (
     let held_as = self.type_to_find(id, none, false)
 
     if (self.is_decided(held_as)) {
-        return self.check_literal(id, none, items, self.literal_expectation(id, expectation.exactly(held_as)))
+        return self.check_literal(id, false, none, items, self.literal_expectation(id, expectation.exactly(held_as)))
     }
 
     let errors_before = self.unit.errors.len()
@@ -23143,6 +23318,56 @@ test "the uses of what a wrong import would give are not mistakes of their own" 
     std.check.equal(
         messages_of(check_sources({ "main.ruka", main })[0]),
         "there is no file at gone.ruka\nthere is no file at gone.ruka\nexpected an int, found a bool\n"
+    )?
+}
+
+test "the mistakes of arrays in brackets and of tags with a #" {
+    let main =
+        |"
+        | const point = record \{ x: int, y: int \}
+        | const shape = variant \{ circle: int, empty \}
+        |
+        | const a: point = [1, 2]
+        | const b: int = #empty
+        | const c: shape = #emty
+        | const d: shape = #circle
+        | const e: shape = #empty(1)
+        | const f: ?int = #some
+        | const g: shape = #square(2)
+        | const h: []int = ["a"]
+        | const i: [2]int = [1, 2, 3]
+        | const j: ?int = #none(1)
+        |
+        | const take = (s: shape, p: point): int \{
+        |     let [x, y] = p
+        |
+        |     match (s) \{
+        |         #circle(r) => r,
+        |         #emty => 0,
+        |         #empty => x
+        |     \}
+        | \}
+        |
+        | const lost = () \{
+        |     $println(#nowhere)
+        | \}
+        |"
+
+    std.check.equal(
+        messages_of(check_sources({ "main.ruka", main })[0]),
+        "expected a point, found an array\n" +
+            "expected an int, found the tag #empty\n" +
+            "a shape has no tag named emty\n" +
+            "the tag circle holds an int\n" +
+            "the tag empty holds nothing\n" +
+            "#some holds a value\n" +
+            "a shape has no tag named square\n" +
+            "expected an int, found a string\n" +
+            "this array has 3 items, but its type holds 2\n" +
+            "the tag none holds nothing\n" +
+            "this pattern takes an array apart, but the value is a point\n" +
+            "a shape has no tag named emty\n" +
+            "no variant this file names has a tag named nowhere\n"
     )?
 }
 

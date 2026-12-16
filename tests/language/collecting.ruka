@@ -1,0 +1,69 @@
+/*!
+ * Language tests that what a program still needs outlives a collection, wherever the
+ * collection comes: between the items of an array, the fields of a record or the
+ * arguments of a call.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+
+const pair = record {
+    first: string,
+    second: string
+}
+
+/** A string of its own in the heap, and not one the program was built with. */
+private made = (name: string): string {
+    "the text of {name}"
+}
+
+/** The same, made after a collection whose freed memory is written over. */
+private late = (name: string): string {
+    std.memory.collect()
+
+    var filler: []string = {}
+
+    for (number in 0..200) filler.push("{number} written over what was given back")
+
+    made(name)
+}
+
+private joined = (parts: [2]string, last: string): string {
+    parts[0] + parts[1] + last
+}
+
+test "the items of a fixed array outlive a collection before the array is used" {
+    std.check.equal(joined({ made("a"), late("b") }, late("c")), made("a") + made("b") + made("c"))?
+
+    let nested: [2][2]string = { { made("a"), late("b") }, { late("c"), late("d") } }
+
+    std.check.equal(nested[0][0] + nested[0][1], made("a") + made("b"))?
+    std.check.equal(nested[1][0] + nested[1][1], made("c") + made("d"))?
+}
+
+test "the items of a fixed comprehension outlive a collection while it is built" {
+    let items: [3]string = { late("{number}") for (number in 0..3) }
+
+    std.check.equal(items[0] + items[1] + items[2], made("0") + made("1") + made("2"))?
+}
+
+test "the fields of a record and the items of an array outlive a collection" {
+    let both = pair { first = made("a"), second = late("b") }
+    let items = { made("a"), late("b") }
+
+    std.check.equal(both.first + both.second, made("a") + made("b"))?
+    std.check.equal(items[0] + items[1], made("a") + made("b"))?
+}
+
+test "what a function that stays captured with one that outlives it is kept" {
+    var kept = made("a")
+    let outlives = (): string { kept }
+
+    let twice = (use: () -> string): string { late("b") + use() }
+    let said = twice((): string { kept })
+
+    std.check.equal(said, made("b") + made("a"))?
+    std.check.equal(outlives(), made("a"))?
+}

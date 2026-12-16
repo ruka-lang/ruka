@@ -1,0 +1,148 @@
+/*!
+ * Language tests for arrays written in brackets, and for tags written without their
+ * type, which have a `#` in front.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+
+const point = record {
+    x: int,
+    y: int
+}
+
+const shape = variant {
+    circle: int,
+    box: point,
+    empty
+}
+
+const primes = [2, 3, 5]
+const blank: shape = #empty
+const unit: shape = #box({ x = 1, y = 1 })
+
+test "an array is its items in brackets" {
+    let numbers = [1, 2, 3]
+    let points: []point = [{ x = 1, y = 2 }, { x = 3, y = 4 }]
+    let nested = [[1, 2], [3]]
+    let none_yet: []string = []
+
+    std.check.equal(numbers[2] + primes[1], 6)?
+    std.check.equal(points[1].y, 4)?
+    std.check.equal(nested[1][0], 3)?
+    std.check.equal(none_yet.len(), 0)?
+    std.check.equal([4, 5][1], 5)?
+    std.check.equal([4, 5].len(), 2)?
+}
+
+test "an array after its type is of that type" {
+    let colour = [3]u8 [255, 128, 0]
+    let counted = [_]int [1, 2]
+    let grid: [2][2]int = [[1, 2], [3, 4]]
+    let bytes = []u8 [1, 2]
+
+    std.check.equal(colour.len() + counted.len(), 5)?
+    std.check.equal(colour[0], 255)?
+    std.check.equal(grid[1][0], 3)?
+    std.check.equal(bytes[1], 2)?
+}
+
+test "an array that is pushed to grows" {
+    var names = ["a"]
+
+    names.push("b")
+
+    std.check.equal(names, ["a", "b"])?
+}
+
+test "a comprehension is written in brackets" {
+    std.check.equal([x * x for (x in 0..4)], [0, 1, 4, 9])?
+    std.check.equal([x for (x in [5, 6, 7]) if (x != 6)], [5, 7])?
+    std.check.equal([{ x, y = 0 } for (x in 1..3)][1].x + 0, 2)?
+}
+
+/** The area of a shape, by its tags. */
+private area = (of: shape): int {
+    match (of) {
+        #circle(r) => 3 * r * r,
+        #box({ x, y }) => x * y,
+        #empty => 0
+    }
+}
+
+test "a tag has a # in front, as a value and in a pattern" {
+    let empty = 5
+
+    std.check.equal(area(#circle(2)), 12)?
+    std.check.equal(area(#box({ x = 2, y = 4 })), 8)?
+    std.check.equal(area(#empty) + empty, 5)?
+    std.check.equal(area(unit), 1)?
+    std.check.equal(blank == #empty, true)?
+    std.check.equal(#empty != unit, true)?
+}
+
+/** The first item that is more than a limit. */
+private first_above = (numbers: [&]int, limit: int): ?int {
+    for (one in numbers) {
+        if (one > limit) return #some(one)
+    }
+
+    #none
+}
+
+/** Half of a number that has one. */
+private half = (number: int): int!string {
+    if (number % 2 != 0) return #err("{number} is odd")
+
+    #ok(number / 2)
+}
+
+test "the tags of the prelude have one too" {
+    std.check.equal(first_above([1, 5, 9], 4), #some(5))?
+    std.check.equal(first_above([], 4) == #none, true)?
+
+    if (#some(found) = first_above(primes, 2)) {
+        std.check.equal(found, 3)?
+    } else {
+        return #err("nothing was found")
+    }
+
+    let said = match (half(3)) {
+        #ok(whole) => "{whole}",
+        #err(message) => message
+    }
+
+    std.check.equal(said, "3 is odd")?
+    std.check.equal([x for (#some(x) in []?int [#some(1), #none, #some(3)])], [1, 3])?
+}
+
+test "an array is taken apart in brackets" {
+    let pair: [2]int = [1, 2]
+    let [first, second] = pair
+    let [one, two] = ["a"]
+
+    std.check.equal(first + second, 3)?
+    std.check.equal(one, #some("a"))?
+    std.check.equal(two, #none)?
+
+    for ([a, b] in [][2]int [[1, 2], [3, 4]]) std.check.equal(b, a + 1)?
+}
+
+/** The first two items together, where the pattern says the parameter is an array. */
+private joined = (items): string {
+    let [first, second] = items
+
+    (first or "") + (second or "")
+}
+
+test "taking a parameter apart in brackets makes it an array" {
+    std.check.equal(joined(["a", "b", "c"]), "ab")?
+}
+
+test "the variant of a tag is found where nothing else says it" {
+    let made = #circle(4)
+
+    std.check.equal(area(made), 48)?
+}

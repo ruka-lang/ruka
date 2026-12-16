@@ -1435,6 +1435,15 @@ const item_address (var self: lowerer) = (
     operand.held(target)
 }
 
+/** A temporary for a fixed array that is filled after this, an item at a time. */
+const new_items (var self: lowerer) = (held_as: type_id): temporary {
+    let target = self.new_temporary(held_as)
+
+    self.add(instruction.start_items(target))
+
+    target
+}
+
 /** Whether a type is one that an operator works on directly: a number, a `bool` or a rune. */
 const is_scalar (self: lowerer) = (found: type_id): bool {
     match (self.store.kind_of(found)) {
@@ -2110,7 +2119,7 @@ const frame_environment (var self: lowerer) = (
 
     let slots = self.store.add(type_kind.pointer(types.uint_type))
     let held_type = self.store.add(type_kind.fixed_array({ length = $cast(carried.len()), element = slots }))
-    let whole = self.new_temporary(held_type)
+    let whole = self.new_items(held_type)
     let block = self.new_temporary(slots)
 
     self.add(instruction.address_of({ target = block, source = whole }))
@@ -2490,6 +2499,7 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         rune_literal(literal) => self.lower_rune(literal),
         boolean_literal(written) => operand.truth(written),
         name(literal) => self.lower_name(id),
+        bare_tag(literal) => self.lower_bare_tag(id),
         node.self_value => self.lower_self(id),
         field(parts) => self.lower_field(id, parts.target, parts.name),
         string_literal(parts) => self.lower_string(id, parts),
@@ -2804,7 +2814,7 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
             made
         },
         fixed_array(parts) => {
-            let made = operand.held(self.new_temporary(owner))
+            let made = operand.held(self.new_items(owner))
 
             for (place in 0..values.len()) {
                 let position = operand.whole({ magnitude = $cast(place), is_negative = false })
@@ -3345,7 +3355,7 @@ const lower_comprehension (var self: lowerer) = (id: node_id, parts: tree.compre
             made
         },
         fixed_array(shape) => {
-            let made = operand.held(self.new_temporary(owner))
+            let made = operand.held(self.new_items(owner))
             let position = self.new_temporary(types.int_type)
 
             self.assign(position, operand.whole({ magnitude = 0, is_negative = false }))
@@ -3770,7 +3780,7 @@ const lower_bare_tag (var self: lowerer) = (id: node_id): operand {
     let owner = self.unit.found_types[id]
 
     let text = match (self.unit.tree.nodes[id]) {
-        name(literal) => self.unit.tree.token_text(literal),
+        name(literal) or bare_tag(literal) => self.unit.tree.token_text(literal),
         field(parts) => self.unit.tree.token_text(parts.name),
         else => return self.not_handled(id)
     }
@@ -3976,7 +3986,7 @@ const written_tag (var self: lowerer) = (id: node_id, owner: type_id): ?u32 {
     if (self.unit.references[id] != none) return none
 
     let text = match (self.unit.tree.nodes[id]) {
-        name(literal) => self.unit.tree.token_text(literal),
+        name(literal) or bare_tag(literal) => self.unit.tree.token_text(literal),
         field(parts) => match (self.store.kind_of(self.unit.node_types[parts.target])) {
             meta(inner) => self.unit.tree.token_text(parts.name),
             else => return none
@@ -5209,7 +5219,7 @@ const is_fresh (self: lowerer) = (id: node_id): bool {
  */
 const is_place (self: lowerer) = (id: node_id): bool {
     match (self.unit.tree.nodes[id]) {
-        name(literal) => true,
+        name or bare_tag => true,
         node.self_value => true,
         field(parts) => self.is_place(parts.target),
         index(parts) => {
@@ -6711,6 +6721,7 @@ const lower_call (var self: lowerer) = (
 
             return self.not_handled(id)
         },
+        bare_tag(literal) => return self.lower_tag_call(id, self.unit.tree.token_text(literal), arguments),
         name(literal) => {
             match (self.unit.references[callee]) {
                 // A local or a parameter that holds a function.
@@ -8664,6 +8675,7 @@ test "an array is built, read, changed and cut" {
             "    t3 = constant 2\n" +
             "    call runtime.push(t1, t3)\n" +
             "    t4 = copy t1\n" +
+            "    t5 = items\n" +
             "    t6 = item_address t5, 0\n" +
             "    store t6, 4\n" +
             "    t7 = item_address t5, 1\n" +
@@ -9466,6 +9478,7 @@ test "a function written in place is a function of its own" {
             "function g(t0: int): int\n" +
             "block0:\n" +
             "    t1 = address_of t0\n" +
+            "    t2 = items\n" +
             "    t3 = address_of t2\n" +
             "    t4 = item_address t3, 0\n" +
             "    store t4, t1\n" +
@@ -9916,14 +9929,17 @@ test "an item of a fixed array in a fixed array is put back in the array it came
         last_lowered(source),
         "function f(): int\n" +
             "block0:\n" +
+            "    t0 = items\n" +
             "    t1 = item_address t0, 0\n" +
             "    store t1, 1\n" +
             "    t2 = item_address t0, 1\n" +
             "    store t2, 2\n" +
+            "    t3 = items\n" +
             "    t4 = item_address t3, 0\n" +
             "    store t4, 3\n" +
             "    t5 = item_address t3, 1\n" +
             "    store t5, 4\n" +
+            "    t6 = items\n" +
             "    t7 = item_address t6, 0\n" +
             "    store t7, t0\n" +
             "    t8 = item_address t6, 1\n" +
@@ -10283,6 +10299,7 @@ test "a function that stays in its frame is given the frame addresses of what it
             "block0:\n" +
             "    t0 = constant 0\n" +
             "    t1 = address_of t0\n" +
+            "    t2 = items\n" +
             "    t3 = address_of t2\n" +
             "    t4 = item_address t3, 0\n" +
             "    store t4, t1\n" +
@@ -10449,6 +10466,7 @@ test "a move function that stays in its frame holds its copies in the frame" {
             "    t0 = constant 1\n" +
             "    t1 = copy t0\n" +
             "    t2 = address_of t1\n" +
+            "    t3 = items\n" +
             "    t4 = address_of t3\n" +
             "    t5 = item_address t4, 0\n" +
             "    store t5, t2\n" +
@@ -10483,6 +10501,7 @@ test "a fixed array whose view outlives its function is in a cell from the start
         lowered(source),
         "function first(): [&]int\n" +
             "block0:\n" +
+            "    t0 = items\n" +
             "    t1 = item_address t0, 0\n" +
             "    store t1, 1\n" +
             "    t2 = item_address t0, 1\n" +
