@@ -180,7 +180,7 @@ A package has a `program`, a `library`, or both, and says which file in `src` ea
 
 A name, of a package or a program, is letters, digits, `_` and `-`, and starts with a letter. It is not `std`, `raw` or `host`, which `$import` gives something else for, nor `release` or a target's name, which are folders that builds are written to. What a manifest does not have, misspelled or not, is an error that says what it has.
 
-**Built so far:** the manifest is read and all of it is checked, in `src/package/manifest.ruka`, and `ruka build`, `ruka run`, `ruka check` and `ruka test` follow it, whether they are given a file of the package or nothing. `ruka check` finds the errors of every program and the library together. A dependency by `path` is found and imported, in `src/package/find.ruka` and `src/compiler/load.ruka`, and an editor follows the manifest too. One by `git` is fetched, in `src/package/fetch.ruka`, and held to the lock file, in `src/package/lock.ruka`. `ruka add` and `ruka remove` are not built yet.
+**Built so far:** the manifest is read and all of it is checked, in `src/package/manifest.ruka`, and `ruka build`, `ruka run`, `ruka check` and `ruka test` follow it, whether they are given a file of the package or nothing. `ruka check` finds the errors of every program and the library together. A dependency by `path` is found and imported, in `src/package/find.ruka` and `src/compiler/load.ruka`, and an editor follows the manifest too. One by `git` is fetched, in `src/package/fetch.ruka`, and held to the lock file, in `src/package/lock.ruka`. `ruka add` and `ruka remove` are in `src/package/add.ruka`, and change the text of the manifest in `src/package/change.ruka`.
 
 **What is set for a project is set in its manifest,** and not in the environment. An argument may stand in for what the manifest says, for one command: `ruka build --target aarch64-linux` builds for that machine alone, whether `targets` has it or not. `ruka run` and `ruka test` build for the machine they run on. The `targets`, the `step_limit`, the `stack_megabytes` and the `strip` of a dependency are not used, only those of the package being built. How often a program collects is not the manifest's to say, since the program has no manifest when it runs: that is `RUKA_GC`, read as it starts.
 
@@ -227,7 +227,9 @@ The checksum is the SHA-256 of a line for each file, in order, with the SHA-256 
 
 - `ruka new shapes` makes the folder `shapes` with a manifest, `src/main.ruka` holding a `main` that prints a line, and a `.gitignore` that leaves out `.ruka/`. `ruka new shapes --library` makes `src/shapes.ruka` in place of a program, with a function and a test of it. The version is `0.1.0`, and the version of Ruka is the tool's own. A name the manifest would not take is refused, and so is one that something in the folder already has: nothing is written over.
 - `ruka add --git https://example.com/geometry` adds the newest version tagged there, or the one given with `--version 1.2.0`. `ruka add --path ../units` adds a folder. The name is read from the package. Both rewrite `dependencies` in the manifest and update the lock file.
-- `ruka remove geometry` takes it out of both.
+- `ruka remove geometry` takes it out of both, and removes the folders of fetched packages that nothing lists any more.
+
+Only the lines of the dependency change: the rest of the manifest, with its comments, stays as it was written. `ruka add` writes nothing until the package is known to have a library and to go together with the others, so one that does not leaves the manifest as it was. Adding a package that is listed from the same place moves it to the version given, or to the newest; one of that name from another place is an error, which says to remove the first. A package whose address does not end with its name is fetched twice, the first time to read the name.
 
 ## Language server
 

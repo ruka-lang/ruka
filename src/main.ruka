@@ -1,16 +1,16 @@
 /*!
  * The command line of the `ruka` tool.
  *
- * The commands are those in docs/toolchain.md, but for the ones that add and remove
- * dependencies, which are being built. `ruka new` makes a package. `ruka build`, `ruka run`,
- * `ruka check` and `ruka test` work on the package of the folder they are run in, or on a
- * file.
+ * The commands are those in docs/toolchain.md. `ruka new` makes a package, and `ruka add` and
+ * `ruka remove` change what it depends on. `ruka build`, `ruka run`, `ruka check` and
+ * `ruka test` work on the package of the folder they are run in, or on a file.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
  */
 
 const std = $import("std")
+const add = $import("package/add.ruka")
 const check = $import("compiler/check.ruka")
 const emit = $import("compiler/emit/emit.ruka")
 const error = $import("compiler/error.ruka")
@@ -60,6 +60,18 @@ const main = (): !void {
 
     if (arguments.len() > 0 and arguments[0] == "new") {
         make_package(arguments[1..])
+
+        return
+    }
+
+    if (arguments.len() > 0 and arguments[0] == "add") {
+        add_dependency(arguments[1..])
+
+        return
+    }
+
+    if (arguments.len() > 0 and arguments[0] == "remove") {
+        remove_dependency(arguments[1..])
 
         return
     }
@@ -114,7 +126,7 @@ const main = (): !void {
 /** Whether a word is one of the tool's commands. */
 private is_command = (word: string): bool {
     match (word) {
-        "new" or "build" or "run" or "check" or "test" or "lsp" or "version" or "help" => true,
+        "new" or "add" or "remove" or "build" or "run" or "check" or "test" or "lsp" or "version" or "help" => true,
         else => false
     }
 }
@@ -131,6 +143,72 @@ private make_package = (arguments: [&]string) {
     let next = if (wanted.is_library) "ruka test" else "ruka run"
 
     std.console.out.println("made the package {wanted.name}: cd {wanted.name}, then {next}")
+}
+
+/**
+ * Adds the dependency that the words after `ruka add` ask for to the package the tool runs in.
+ * Its manifest is written only once the packages of the build are found to go together.
+ */
+private add_dependency = (arguments: [&]string) {
+    let wanted = add.read_order(arguments) catch (message) refuse(message)
+    let user = package_here("add")
+
+    let made = match (add.added(user, wanted, current_folder(), read_text, get_package, fetch.newest)) {
+        #ok(found) => found,
+        #err(problem) => match (problem) {
+            #refused(why) => {
+                std.console.error.println("error: {why.message}")
+
+                if (#some(help) = why.help) std.console.error.println("help: {help}")
+
+                std.process.exit(1)
+            },
+            #mistaken(why) => {
+                let _ = print_errors(why.path, why.source, why.errors)
+
+                std.console.error.println("{user.root}{manifest.file_name} is left as it was")
+                std.process.exit(1)
+            }
+        }
+    }
+
+    write_manifest(user, made.source)
+    save_lock(made.set)
+
+    // One whose address does not end with its name was fetched under another to read that.
+    fetch.forget_others(user.root + fetch.packages_folder, made.set.locked)
+    std.console.out.println(made.said)
+}
+
+/** Takes the dependency that is named after `ruka remove` out of the package the tool runs in. */
+private remove_dependency = (arguments: [&]string) {
+    if (arguments.len() != 1) refuse("ruka remove takes the name of one dependency, as in ruka remove units")
+
+    let user = package_here("remove")
+    let name = arguments[0]
+
+    let source = add.removed(user, name) catch (message) {
+        std.console.error.println(message)
+        std.process.exit(1)
+    }
+
+    // It goes whatever is wrong with the others, since one may be removed to mend that.
+    write_manifest(user, source)
+    std.console.out.println("removed {name}")
+
+    let set = package_settings(open_package(user.root))
+
+    fetch.forget_others(user.root + fetch.packages_folder, set.locked)
+}
+
+/** Writes the manifest of a package anew. */
+private write_manifest = (user: package.package, source: string) {
+    let path = user.root + manifest.file_name
+
+    std.files.write(path, source) catch (problem) {
+        std.console.error.println("{path} could not be written: {problem}")
+        std.process.exit(1)
+    }
 }
 
 /**
@@ -440,19 +518,29 @@ private package_settings = (found: package.package): package.settings {
         #err(problem) => refuse_mistaken(problem)
     }
 
+    save_lock(set)
+
+    set
+}
+
+/** Has the lock file of a package list what was fetched for it. */
+private save_lock = (set: package.settings) {
     lock.save(set.root, set.locked) catch (problem) {
         std.console.error.println("{set.root}{lock.file_name} could not be written: {problem}")
         std.process.exit(1)
     }
-
-    set
 }
 
 /** The package of the folder the tool is run in, which a command that is given no file works on. */
 private package_here = (command: string): package.package {
     match (package.here(read_text)) {
         #some(root) => open_package(root),
-        #none => refuse("there is no package.ruka in this folder: run ruka {command} in a package's folder, or give it a file")
+        #none => {
+            // What changes a package is given no file to work on in place of it.
+            let other = if (command == "add" or command == "remove") "" else ", or give it a file"
+
+            refuse("there is no package.ruka in this folder: run ruka {command} in a package's folder{other}")
+        }
     }
 }
 
@@ -745,6 +833,8 @@ const build_program = (wanted: program_build): string!std.files.error {
 private usage =
     |"
     | usage: ruka new [--library] <name>
+    |        ruka add --git <address> [--version number] or --path <folder>
+    |        ruka remove <name>
     |        ruka build [--target name] [--release [--strip]] [file]
     |        ruka run [--release [--strip]] [file or program] [-- arguments]
     |        ruka check [file]

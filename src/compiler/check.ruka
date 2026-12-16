@@ -16305,7 +16305,7 @@ const check_match (var self: checker) = (
     }
 
     if (not handles_everything and not self.spans_cover(subject_type, spans_before)) {
-        self.check_exhaustive(subject, subject_type, covered_before)
+        self.check_exhaustive(subject, subject_type, arms, covered_before)
     }
 
     while (self.covered.len() > covered_before) self.covered.pop()
@@ -16332,42 +16332,36 @@ const note_matched_tag (var self: checker) = (
 const check_exhaustive (var self: checker) = (
     subject: node_id,
     subject_type: type_id,
+    arms: node_range,
     covered_before: int
 ) {
-    var needed: []string = []
+    if (subject_type == types.unknown_type) return
 
-    match (self.store.kind_of(subject_type)) {
-        #variant_of(place) => {
-            needed = self.tag_names(subject_type)
-        },
-        type_kind.boolean => {
-            needed = ["true", "false"]
-        },
-        #option(inner) => {
-            needed = ["some", "none"]
-        },
-        #result(parts) => {
-            needed = ["ok", "err"]
-        },
-        type_kind.unknown => return,
-        else => {
-            // Its type is found, or reported, once the whole function has been checked.
-            if (self.is_undecided(subject_type)) return
+    // Its type is found, or reported, once the whole function has been checked.
+    if (self.is_undecided(subject_type)) return
 
-            self.fail_with_help(
-                subject,
-                "this match does not handle every {self.store.print(subject_type)}",
-                "add an else arm"
-            )
+    var rows: [][]?node_id = []
 
-            return
+    for (arm_id in self.unit.tree.children(arms)) {
+        match (self.unit.tree.nodes[arm_id]) {
+            #arm(parts) => {
+                if (parts.guard == #none) rows.push([parts.pattern])
+            },
+            else => {}
         }
     }
 
+    let tags = self.choices_of(subject_type)
     var missing: []string = []
 
-    for (word in needed) {
-        let name = self.store.tables.names.intern(word)
+    if (tags.len() == 0) {
+        let left = self.unhandled([subject_type], rows) or return
+
+        missing.push(left.written(0))
+    }
+
+    for (tag in tags) {
+        let name = self.store.tables.names.intern(tag)
         var is_handled = false
 
         for (place in covered_before..self.covered.len()) {
@@ -16376,16 +16370,344 @@ const check_exhaustive (var self: checker) = (
             }
         }
 
-        if (not is_handled) missing.push(word)
+        if (is_handled) continue
+
+        // Several arms may each handle a part of what the tag holds, and all of it together.
+        if (#some(left) = self.unhandled_choice([subject_type], rows, tag)) missing.push(left.written(0))
     }
 
     if (missing.len() == 0) return
 
+    let is_number = tags.len() == 0 and not self.is_record_type(subject_type)
+
     self.fail_with_help(
         subject,
         "this match does not handle {listed(missing)}",
-        "add an arm for each, or an else arm"
+        if (is_number) "add an else arm" else "add an arm for each, or an else arm"
     )
+}
+
+/** Values that no row of patterns handles, written as patterns, one for each column. */
+private unhandled_values = record {
+    patterns: []string,
+    /** Whether some values of these are handled, as `#some(1)` is of `#some(int)`. */
+    is_partial: bool
+}
+
+/** One of the patterns, as it is said in a message. */
+private written (self: unhandled_values) = (column: int): string {
+    let pattern = if (self.patterns[column] == "") "value" else self.patterns[column]
+
+    if (self.is_partial) "every {pattern}" else pattern
+}
+
+/** The tags of a type, or the two values of a `bool`. One without either has none. */
+private choices_of (self: checker) = (id: type_id): []string {
+    match (self.store.kind_of(id)) {
+        #variant_of(place) => self.tag_names(id),
+        type_kind.boolean => ["true", "false"],
+        #option(inner) => ["some", "none"],
+        #result(parts) => ["ok", "err"],
+        else => []
+    }
+}
+
+/** Whether a type is a record. */
+private is_record_type (self: checker) = (id: type_id): bool {
+    match (self.store.kind_of(id)) {
+        #record_of(place) => true,
+        else => false
+    }
+}
+
+/**
+ * Values of the `columns` that none of the `rows` handles, or `#none` when they handle every
+ * one together. Each row has a pattern for each column, and one of `#none` matches anything.
+ *
+ * The first column is taken apart into what its values hold, and each of those is a column of
+ * its own in front of the rest, until there are no more.
+ */
+private unhandled (var self: checker) = (columns: []type_id, rows: [][]?node_id): ?unhandled_values {
+    if (columns.len() == 0) {
+        return if (rows.len() == 0) #some({ patterns = [], is_partial = false }) else #none
+    }
+
+    let first = self.resolve(columns[0])
+    let split = self.split_alternatives(rows)
+    let rest = columns[1..columns.len()].to_array()
+    var open_rows: [][]?node_id = []
+    var is_taken_apart = false
+
+    for (row in split) {
+        if (self.matches_all(row[0])) {
+            open_rows.push(row[1..row.len()].to_array())
+        } else {
+            is_taken_apart = true
+        }
+    }
+
+    if (is_taken_apart) {
+        let choices = self.choices_of(first)
+
+        if (choices.len() > 0) {
+            for (choice in choices) {
+                if (#some(left) = self.unhandled_choice(columns, split, choice)) return #some(left)
+            }
+
+            return #none
+        }
+
+        if (self.is_record_type(first)) return self.unhandled_record(columns, split)
+        if (self.numbers_cover(first, split)) return #none
+    }
+
+    // What is left is what the patterns that match anything here do not handle in the others.
+    var left = self.unhandled(rest, open_rows)?
+    var patterns = [""]
+
+    if (is_taken_apart) {
+        patterns = [if (self.is_undecided(first)) "" else self.store.print(first)]
+        left.is_partial = true
+    }
+
+    for (one in left.patterns) patterns.push(one)
+
+    #some({ patterns, is_partial = left.is_partial })
+}
+
+/** Values of the columns whose first has the tag `choice`, or is that `bool`, that no row handles. */
+private unhandled_choice (var self: checker) = (
+    columns: []type_id,
+    rows: [][]?node_id,
+    choice: string
+): ?unhandled_values {
+    let first = self.resolve(columns[0])
+    let is_tag = self.store.kind_of(first) != type_kind.boolean
+    let held = self.resolve(self.tag_payload(first, choice) or types.void_type)
+    let holds_value = held != types.void_type
+    var inner: []type_id = []
+    var chosen: [][]?node_id = []
+
+    if (holds_value) inner.push(held)
+
+    for (place in 1..columns.len()) inner.push(columns[place])
+
+    for (row in self.split_alternatives(rows)) {
+        var payload: ?node_id = #none
+
+        if (not self.matches_all(row[0])) {
+            let pattern = self.bare_pattern(row[0]!)
+
+            match (self.unit.tree.nodes[pattern]) {
+                #tag_pattern(parts) => {
+                    let tag = self.text_of(parts.path.first + (parts.path.names - 1) * 2)
+
+                    if (tag != choice) continue
+
+                    payload = parts.payload
+                },
+                #value_pattern(value) => match (self.unit.tree.nodes[value]) {
+                    #boolean_literal(written) => {
+                        if (written != (choice == "true")) continue
+                    },
+                    else => continue
+                },
+                else => continue
+            }
+        }
+
+        var made: []?node_id = []
+
+        if (holds_value) made.push(payload)
+
+        for (place in 1..row.len()) made.push(row[place])
+
+        chosen.push(made)
+    }
+
+    let left = self.unhandled(inner, chosen)?
+    var patterns: []string = []
+    var next = 0
+    var shown = if (is_tag) "#{choice}" else choice
+
+    if (holds_value) {
+        if (left.patterns[0] != "") {
+            shown = "{shown}({left.patterns[0]})"
+        }
+
+        next = 1
+    }
+
+    patterns.push(shown)
+
+    for (place in next..left.patterns.len()) patterns.push(left.patterns[place])
+
+    #some({ patterns, is_partial = left.is_partial })
+}
+
+/** Values of the columns whose first is a record that no row handles: its fields are columns. */
+private unhandled_record (var self: checker) = (columns: []type_id, rows: [][]?node_id): ?unhandled_values {
+    let first = self.resolve(columns[0])
+    let fields = self.store.fields_of(first)
+    var inner: []type_id = []
+    var opened: [][]?node_id = []
+
+    for (one in fields) inner.push(one.field_type)
+    for (place in 1..columns.len()) inner.push(columns[place])
+
+    for (row in rows) {
+        var made: []?node_id = []
+
+        for (one in fields) {
+            made.push(self.field_pattern(row[0], self.store.tables.names.text(one.name)))
+        }
+
+        for (place in 1..row.len()) made.push(row[place])
+
+        opened.push(made)
+    }
+
+    let left = self.unhandled(inner, opened)?
+    var shown = ""
+
+    for (place in 0..fields.len()) {
+        if (left.patterns[place] == "") continue
+
+        let name = self.store.tables.names.text(fields[place].name)
+
+        shown = shown + (if (shown == "") "" else ", ") + "{name} as {left.patterns[place]}"
+    }
+
+    var patterns = [if (shown == "") "" else "\{ {shown} \}"]
+
+    for (place in fields.len()..left.patterns.len()) patterns.push(left.patterns[place])
+
+    #some({ patterns, is_partial = left.is_partial })
+}
+
+/** The pattern that a record pattern has for a field, if it says more of it than a name. */
+private field_pattern (self: checker) = (pattern: ?node_id, field: strand): ?node_id {
+    if (self.matches_all(pattern)) return #none
+
+    let items = match (self.unit.tree.nodes[self.bare_pattern(pattern!)]) {
+        #collection_pattern(parts) => parts.items,
+        else => return #none
+    }
+
+    for (item in self.unit.tree.children(items)) {
+        match (self.unit.tree.nodes[item]) {
+            #as_pattern(parts) => match (self.unit.tree.nodes[parts.left]) {
+                #bind_pattern(left) => {
+                    if (self.text_of(left.name) == field) return #some(parts.right)
+                },
+                else => {}
+            },
+            else => {}
+        }
+    }
+
+    #none
+}
+
+/** The rows with each alternative of a first pattern, as `1 or 2` has, in a row of its own. */
+private split_alternatives (self: checker) = (rows: [][]?node_id): [][]?node_id {
+    var made: [][]?node_id = []
+
+    for (row in rows) {
+        if (row[0] == #none) {
+            made.push(row)
+
+            continue
+        }
+
+        for (choice in self.alternatives_in(row[0]!)) {
+            var one = row
+
+            one[0] = #some(choice)
+            made.push(one)
+        }
+    }
+
+    made
+}
+
+/** The alternatives of a pattern, and of those in it, or the pattern itself. */
+private alternatives_in (self: checker) = (pattern: node_id): []node_id {
+    let bare = self.bare_pattern(pattern)
+    var found: []node_id = []
+
+    match (self.unit.tree.nodes[bare]) {
+        #alternatives_pattern(run) => {
+            for (choice in self.unit.tree.children(run)) {
+                for (one in self.alternatives_in(choice)) found.push(one)
+            }
+        },
+        else => found.push(bare)
+    }
+
+    found
+}
+
+/** The side of `left as right` that says which values it matches, where the other matches all. */
+private bare_pattern (self: checker) = (pattern: node_id): node_id {
+    match (self.unit.tree.nodes[pattern]) {
+        #as_pattern(parts) => {
+            if (self.matches_all(#some(parts.left))) return self.bare_pattern(parts.right)
+            if (self.matches_all(#some(parts.right))) return self.bare_pattern(parts.left)
+
+            // Both choose, which is not followed: it then counts for nothing.
+            pattern
+        },
+        else => pattern
+    }
+}
+
+/** Whether a pattern matches any value by how it is written: names, `_`, and those made of them. */
+private matches_all (self: checker) = (pattern: ?node_id): bool {
+    let written = pattern or return true
+
+    match (self.unit.tree.nodes[written]) {
+        node.wildcard_pattern => true,
+        #bind_pattern(parts) => true,
+        #as_pattern(parts) => self.matches_all(#some(parts.left)) and self.matches_all(#some(parts.right)),
+        #collection_pattern(parts) => {
+            for (item in self.unit.tree.children(parts.items)) {
+                if (not self.matches_all(#some(item))) return false
+            }
+
+            true
+        },
+        else => false
+    }
+}
+
+/** Whether the rows that only choose in the first column handle every whole number of its type. */
+private numbers_cover (var self: checker) = (subject_type: type_id, rows: [][]?node_id): bool {
+    let spans_before = self.spans.len()
+
+    for (row in rows) {
+        var is_only_first = row[0] != #none
+
+        for (place in 1..row.len()) {
+            if (not self.matches_all(row[place])) {
+                is_only_first = false
+            }
+        }
+
+        if (not is_only_first) continue
+
+        match (self.unit.tree.nodes[self.bare_pattern(row[0]!)]) {
+            #value_pattern(value) => self.note_span(#some(value), #some(value), true),
+            #range_pattern(parts) => self.note_span(parts.from, parts.to, parts.is_inclusive),
+            else => {}
+        }
+    }
+
+    let covers = self.spans_cover(subject_type, spans_before)
+
+    while (self.spans.len() > spans_before) self.spans.pop()
+
+    covers
 }
 
 /**
@@ -22723,7 +23045,7 @@ test "a match handles every value" {
 
     let expected: []error.t = [
         {
-            message = "this match does not handle circle and empty",
+            message = "this match does not handle #circle and #empty",
             start = 143,
             length = 1,
             help = #some("add an arm for each, or an else arm")
@@ -22747,6 +23069,48 @@ test "a match handles every value" {
         "this match does not handle every int\n"
     )?
     std.check.equal(messages(head + "(n) \{ 1 or 2 => 1, else => 2 \}\n\}"), "")?
+}
+
+test "arms that each handle a part of what a tag holds handle it together" {
+    let head =
+        shape_source + "const choice = variant \{ many: shape, one: ?bool \}\n" +
+            "const pair = record \{ left: ?int, right: bool \}\n" +
+            "const f = (c: !choice, o: ?int, p: pair, n: ?u8) \{\n    match "
+
+    // Every value is handled, by arms inside arms.
+    std.check.equal(
+        messages(
+            head + "(c) \{ #ok(choice.many(s)) => 1, #ok(#one(#some(true) or #none)) => 2, " +
+                "#ok(#one(#some(false))) => 3, #err(e) => 4 \}\n\}"
+        ),
+        ""
+    )?
+    std.check.equal(
+        messages(
+            head + "(p) \{ \{ left as #some(n) \} => 1, \{ left as #none, right as true \} => 2, " +
+                "\{ right as false \} => 3 \}\n\}"
+        ),
+        ""
+    )?
+    std.check.equal(messages(head + "(n) \{ #some(0..=99) => 1, #some(100..) => 2, #some(..0) or #none => 3 \}\n\}"), "")?
+
+    // What is left out is said as far in as it is.
+    std.check.equal(
+        messages(head + "(c) \{ #ok(#many(#circle)) => 1, #ok(#one) => 2, #err(e) => 3 \}\n\}"),
+        "this match does not handle #ok(#many(#rect))\n"
+    )?
+    std.check.equal(
+        messages(head + "(p) \{ \{ left as #some(n) \} => 1, \{ right as false \} => 2 \}\n\}"),
+        "this match does not handle \{ left as #none, right as true \}\n"
+    )?
+    std.check.equal(
+        messages(head + "(o) \{ #some(1) => 1, #none => 2 \}\n\}"),
+        "this match does not handle every #some(int)\n"
+    )?
+    std.check.equal(
+        messages(head + "(c) \{ #ok(#many(s)) if true => 1, #ok(#one(b)) => 2, #err(e) => 3 \}\n\}"),
+        "this match does not handle #ok(#many)\n"
+    )?
 }
 
 test "the mistakes of match arms" {

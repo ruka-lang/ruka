@@ -158,9 +158,6 @@ const fetched = (
 /** Fetches a package into its folder, in place of what is there, and notes that it did. */
 private fetch = (folder: string, package: wanted, entries: [&]lock.entry): lock.entry!manifest.refusal {
     let place = folder + package.name
-
-    std.files.make_folder(folder) catch (problem) return #err(unwritable(folder, problem))
-
     let tag = tag_of(folder, package)?
     var others: []lock.entry = []
 
@@ -261,14 +258,13 @@ private git_into = (path: string, words: [&]string): int!std.files.error {
     std.process.run("/bin/sh", given)
 }
 
-/**
- * The tag of the version that is wanted, which is to be where the lock file says it was.
- * `folder` is the one fetched packages are in.
- */
-private tag_of = (folder: string, package: wanted): tagged!manifest.refusal {
+/** The tags of the repository at `url`, of the package `name`. `folder` is the one fetched packages are in. */
+private tags_of = (folder: string, name: string, url: string): []tagged!manifest.refusal {
+    std.files.make_folder(folder) catch (problem) return #err(unwritable(folder, problem))
+
     // No package has a dot in its name, so none has a folder of this one.
     let list_path = folder + "tags.txt"
-    let code = git_into(list_path, ["ls-remote", "--tags", "--", package.url]) catch (problem) return #err(no_git())
+    let code = git_into(list_path, ["ls-remote", "--tags", "--", url]) catch (problem) return #err(no_git())
     let listed = read_text(list_path) or ""
     let _ = std.files.remove(list_path)
 
@@ -276,12 +272,59 @@ private tag_of = (folder: string, package: wanted): tagged!manifest.refusal {
 
     if (code != 0) {
         return #err({
-            message = "{package.name} could not be fetched: git cannot read {package.url}",
+            message = "{name} could not be fetched: git cannot read {url}",
             help = #some("what git said of it is above")
         })
     }
 
-    let tags = tags_in(listed)
+    #ok(tags_in(listed))
+}
+
+/** The newest version that the repository at `url` has, of the package `name`. */
+const newest = (folder: string, name: string, url: string): string!manifest.refusal {
+    let tags = tags_of(folder, name, url)?
+
+    let found = newest_among(tags) or return #err({
+        message = "{name} has no version to add, in {url}",
+        help = #some(versions_listed(tags))
+    })
+
+    #ok(found)
+}
+
+/** The newest version there is a tag for. */
+private newest_among = (tags: [&]tagged): ?string {
+    var found: ?string = #none
+
+    for (one in tags) {
+        let version = version_in(one.name)
+        let numbers = manifest.numbered_of(version) or continue
+        let is_newer = match (found) {
+            #some(held) => manifest.numbered_of(held)!.is_before(numbers),
+            #none => true
+        }
+
+        if (is_newer) {
+            found = #some(version)
+        }
+    }
+
+    found
+}
+
+/** The version a tag is of, if it is one: its name without a `v` before it. */
+private version_in = (name: string): string {
+    let start = if (name.len() > 0 and name[0] == 'v') 1 else 0
+
+    name[start..name.len()].to_string()
+}
+
+/**
+ * The tag of the version that is wanted, which is to be where the lock file says it was.
+ * `folder` is the one fetched packages are in.
+ */
+private tag_of = (folder: string, package: wanted): tagged!manifest.refusal {
+    let tags = tags_of(folder, package.name, package.url)?
 
     let tag = version_among(tags, package.version) or return #err({
         message = "{package.name} has no version {package.version} in {package.url}",
@@ -369,8 +412,7 @@ private versions_listed = (tags: [&]tagged): string {
     var count = 0
 
     for (one in tags) {
-        let start = if (one.name[0] == 'v') 1 else 0
-        let name = one.name[start..one.name.len()]
+        let name = version_in(one.name)
 
         if (manifest.numbered_of(name) == #none) continue
 
@@ -384,6 +426,39 @@ private versions_listed = (tags: [&]tagged): string {
     if (count == 0) return "it has none: a version is a tag of the repository, as 1.2.0 or v1.2.0"
 
     "it has {listed}" + (if (count > most) ", and {count - most} more" else "")
+}
+
+/** Removes the folders of the packages that are not among `kept`, which the build no longer has. */
+const forget_others = (folder: string, kept: [&]lock.entry) {
+    let entries = noted(folder, read_text)
+    var left: []lock.entry = []
+
+    for (one in entries) {
+        if (lock.named(kept, one.name) != #none) {
+            left.push(one)
+        } else {
+            // One that stays does no harm, and is fetched anew if it is asked for again.
+            let _ = remove_folder(folder + one.name)
+        }
+    }
+
+    if (left.len() != entries.len()) {
+        let _ = std.files.write(folder + lock.file_name, lock.written(left))
+    }
+}
+
+/** The last name in an address, which is most often that of the package. */
+const name_in = (url: string): string {
+    let whole = plain_address(url)
+    var start = 0
+
+    for (place in 0..whole.len()) {
+        if (whole[place] == '/' or whole[place] == ':') {
+            start = place + 1
+        }
+    }
+
+    whole[start..whole.len()].to_string()
 }
 
 /**
@@ -458,6 +533,9 @@ test "the commit of a version is read from the tags of its repository" {
     std.check.equal(version_among(tags, "1.1.0"), #some({ name = "1.1.0", commit = "bbb2" }))?
     std.check.equal(version_among(tags, "1.2.0"), #some({ name = "v1.2.0", commit = "ddd1" }))?
     std.check.equal(version_among(tags, "1.3.0"), #none)?
+    std.check.equal(newest_among(tags), #some("1.2.0"))?
+    std.check.equal(newest_among([{ name = "1.10.0", commit = "" }, { name = "v1.9.0", commit = "" }]), #some("1.10.0"))?
+    std.check.equal(newest_among([{ name = "nightly", commit = "" }]), #none)?
     std.check.equal(versions_listed(tags), "it has 1.0.0, 1.1.0, 1.2.0")?
     std.check.equal(versions_listed([]), "it has none: a version is a tag of the repository, as 1.2.0 or v1.2.0")?
 }
@@ -466,6 +544,8 @@ test "two addresses of one repository are the same" {
     std.check.equal(is_same_address("https://a.org/b", "https://a.org/b.git"), true)?
     std.check.equal(is_same_address("https://a.org/b/", "https://a.org/b"), true)?
     std.check.equal(is_same_address("https://a.org/b", "https://a.org/c"), false)?
+    std.check.equal(name_in("https://a.org/b.git"), "b")?
+    std.check.equal(name_in("git@a.org:b"), "b")?
 }
 
 /** What fetching gives in a word or two, for the tests. */

@@ -1,0 +1,476 @@
+/*!
+ * What `ruka add` and `ruka remove` do: they find the package that is meant, and write the
+ * manifest anew with it or without it. Nothing is written here, so that a manifest is only
+ * changed once the packages of the build are known to go together.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const change = $import("change.ruka")
+const fetch = $import("fetch.ruka")
+const lock = $import("lock.ruka")
+const manifest = $import("manifest.ruka")
+const package = $import("find.ruka")
+
+/** What `ruka add` is asked to add. */
+const order = variant {
+    /** A repository, at a version or at its newest. */
+    git: record { url: string, version: ?string },
+    /** A folder, from the one the tool runs in. */
+    path: string
+}
+
+/** Why a dependency is not added. */
+const problem = variant {
+    /** What was asked for cannot be done. */
+    refused: manifest.refusal,
+    /** A manifest has a mistake in it, or its dependencies do not go together. */
+    mistaken: package.mistaken
+}
+
+/** A manifest with its dependencies changed, and what is said of it. */
+const changed = record {
+    source: string,
+    said: string,
+    /** What the package now sets. */
+    set: package.settings
+}
+
+/** What finds the newest version of a package, from the folder for fetched ones, its name and its address. */
+const finder = (string, string, string) -> (string!manifest.refusal)
+
+/** Reads what is written after `ruka add`. */
+const read_order = (arguments: [&]string): order!string {
+    var url: ?string = #none
+    var folder: ?string = #none
+    var version: ?string = #none
+    var place = 0
+
+    while (place < arguments.len()) {
+        let written = arguments[place]
+
+        if (written != "--git" and written != "--path" and written != "--version") {
+            if (written.len() > 0 and written[0] == '-') {
+                return #err("ruka add has no option {written}: it has --git, --path and --version")
+            }
+
+            if (manifest.is_address(written)) return #err("write ruka add --git {written} to add a repository")
+
+            return #err(
+                "ruka add takes --git and an address, or --path and a folder: there is no list of packages " +
+                    "to find {written} in"
+            )
+        }
+
+        if (place + 1 == arguments.len()) return #err("{written} takes {taken_by(written)} after it")
+
+        let given = arguments[place + 1]
+
+        place = place + 2
+
+        match (written) {
+            "--git" => {
+                if (url != #none) return #err("--git is given twice")
+
+                url = #some(given)
+            },
+            "--path" => {
+                if (folder != #none) return #err("--path is given twice")
+
+                folder = #some(given)
+            },
+            else => {
+                if (version != #none) return #err("--version is given twice")
+
+                version = #some(given)
+            }
+        }
+    }
+
+    if (#some(way) = folder) {
+        if (url != #none) return #err("a package is added with --git or with --path, and not both")
+        if (version != #none) return #err("--version goes with --git: a folder is used as it is")
+
+        if (way == "" or way[0] == '/') {
+            return #err("a folder is given by the way to it from this one, as ../units, and not as \"{way}\"")
+        }
+
+        return #ok(order.path(without_end(way)))
+    }
+
+    let address = match (url) {
+        #some(written) => written,
+        #none => return #err(
+            "ruka add takes --git and the address of a repository, or --path and a folder, as in ruka add --path ../units"
+        )
+    }
+
+    if (not manifest.is_address(address)) {
+        return #err(
+            "--git takes the address of a repository, as https://example.com/geometry, and this is \"{address}\": " +
+                "a folder is added with --path"
+        )
+    }
+
+    if (#some(written) = version) {
+        if (manifest.numbered_of(written) == #none) {
+            return #err("--version takes three numbers with dots between, as 1.2.0, and this is \"{written}\"")
+        }
+    }
+
+    #ok(order.git({ url = address, version }))
+}
+
+/** What an option of `ruka add` is given. */
+private taken_by = (option: string): string {
+    match (option) {
+        "--git" => "the address of a repository",
+        "--path" => "a folder",
+        else => "a version, as 1.2.0,"
+    }
+}
+
+/** A way to a folder without the `/` it may end with. */
+private without_end = (way: string): string {
+    var end = way.len()
+
+    while (end > 1 and way[end - 1] == '/') {
+        end = end - 1
+    }
+
+    way[0..end].to_string()
+}
+
+/** What refuses an order, as a problem. */
+private refused = (message: string, help: ?string): problem {
+    problem.refused({ message, help })
+}
+
+/**
+ * The manifest of `user`, the package the tool runs in, with a dependency added, or at another
+ * version when it is listed already. `folder` is the full path of the one the tool runs in.
+ */
+const added = (
+    user: package.package,
+    wanted: order,
+    folder: string,
+    read: package.reader,
+    get: package.getter,
+    newest: finder
+): changed!problem {
+    let home = home_of(user, wanted, newest)?
+    let other = package_at(user, home, read, get)?
+    let name = other.manifest.name
+
+    if (name == user.manifest.name) {
+        return #err(refused("that is {name} itself, which does not import itself by name", #none))
+    }
+
+    if (other.manifest.library == #none) {
+        return #err(refused(
+            "{name} has no library, so there is nothing to import",
+            #some("its package.ruka says which file others import, as library = \"src/{name}.ruka\"")
+        ))
+    }
+
+    let entry = change.entry_of(name, home)
+    var source = ""
+    var said = "added {shown(name, home)}, which $import(\"{name}\") gives"
+
+    match (place_of(user, name)) {
+        #some(place) => {
+            let held = user.manifest.dependencies[place].home
+
+            if (not is_same_home(held, home)) {
+                return #err(refused(
+                    "{user.manifest.name} already lists {name}, from {origin(held)}",
+                    #some("ruka remove {name} takes it out, and then this one can be added")
+                ))
+            }
+
+            let before = shown(name, held)
+
+            source = change.with_changed(user.source, place, entry)
+            said =
+                if (before == shown(name, home)) "{before} is already listed, and is as it was"
+                else "changed {before} to {shown(name, home)}"
+        },
+        #none => {
+            source = change.with_added(user.source, entry)
+        }
+    }
+
+    let set = settings_with(user, source, folder, read, get) catch (why) return #err(problem.mistaken(why))
+
+    #ok({ source, said, set })
+}
+
+/** What a package sets once its manifest has the text `source`. */
+const settings_with = (
+    user: package.package,
+    source: string,
+    folder: string,
+    read: package.reader,
+    get: package.getter
+): package.settings!package.mistaken {
+    let path = user.root + manifest.file_name
+
+    let read_new = (wanted: string): ?string {
+        if (wanted == path) #some(source) else read(wanted)
+    }
+
+    package.open(user.root, read_new)?.settings_of(folder, read_new, get)
+}
+
+/** Where what is to be added lives, with the version of it that is meant. */
+private home_of = (user: package.package, wanted: order, newest: finder): manifest.home!problem {
+    let parts = match (wanted) {
+        #path(way) => return #ok(manifest.home.path(way)),
+        #git(written) => written
+    }
+
+    if (#some(version) = parts.version) return #ok(manifest.home.git({ url = parts.url, version }))
+
+    let packages = user.root + fetch.packages_folder
+
+    let version = newest(packages, fetch.name_in(parts.url), parts.url) catch (why) {
+        return #err(problem.refused(why))
+    }
+
+    #ok(manifest.home.git({ url = parts.url, version }))
+}
+
+/**
+ * The package that lives somewhere, which names itself. One in a repository is fetched under
+ * the name its address ends with, which is most often its own, so it is fetched once.
+ */
+private package_at = (
+    user: package.package,
+    home: manifest.home,
+    read: package.reader,
+    get: package.getter
+): package.package!problem {
+    let root = match (home) {
+        #path(way) => user.root + way + "/",
+        #git(parts) => {
+            let last = fetch.name_in(parts.url)
+            let name = if (manifest.refused_name(last) == #none) last else "package"
+            let packages = user.root + fetch.packages_folder
+
+            let _ = get(packages, { name, url = parts.url, version = parts.version }) catch (why) {
+                return #err(problem.refused(why))
+            }
+
+            packages + name + "/"
+        }
+    }
+
+    if (read(root + manifest.file_name) == #none) {
+        return #err(refused("there is no package in {origin(home)}, which has no package.ruka", #none))
+    }
+
+    let found = package.open(root, read) catch (why) return #err(problem.mistaken(why))
+
+    #ok(found)
+}
+
+/** Where a package lives, as it is said to a user. */
+private origin = (home: manifest.home): string {
+    match (home) {
+        #git(parts) => parts.url,
+        #path(way) => way
+    }
+}
+
+/** A package with its version, or with its folder when it has none. */
+private shown = (name: string, home: manifest.home): string {
+    match (home) {
+        #git(parts) => "{name} {parts.version}",
+        #path(way) => "{name} in {way}"
+    }
+}
+
+/** Whether two places are one repository, at whichever versions, or one folder. */
+private is_same_home = (first: manifest.home, second: manifest.home): bool {
+    match (first) {
+        #git(one) => match (second) {
+            #git(two) => fetch.is_same_address(one.url, two.url),
+            else => false
+        },
+        #path(one) => match (second) {
+            #path(two) => without_end(one) == two,
+            else => false
+        }
+    }
+}
+
+/** Which of the dependencies of a package has a name. */
+private place_of = (user: package.package, name: string): ?int {
+    for (place in 0..user.manifest.dependencies.len()) {
+        if (user.manifest.dependencies[place].name == name) return #some(place)
+    }
+
+    #none
+}
+
+/** The manifest of a package without the dependency that has a name, or why there is none. */
+const removed = (user: package.package, name: string): string!string {
+    if (#some(place) = place_of(user, name)) return #ok(change.with_removed(user.source, place))
+
+    var listed = ""
+
+    for (one in user.manifest.dependencies) {
+        listed = listed + (if (listed == "") "" else ", ") + one.name
+    }
+
+    let has = if (listed == "") "it lists none" else "it has {listed}"
+
+    #err("{user.manifest.name} has no dependency named {name}: {has}")
+}
+
+/** What the words after `ruka add` ask for, as text, or what is wrong with them. */
+private ordered = (arguments: [&]string): string {
+    let wanted = read_order(arguments) catch (message) return message
+
+    match (wanted) {
+        #git(parts) => "git {parts.url} {parts.version or "newest"}",
+        #path(way) => "path {way}"
+    }
+}
+
+test "ruka add takes a repository, at its newest version or the one given, or a folder" {
+    std.check.equal(ordered(["--git", "https://a.org/units"]), "git https://a.org/units newest")?
+    std.check.equal(ordered(["--version", "1.2.0", "--git", "git@a.org:units"]), "git git@a.org:units 1.2.0")?
+    std.check.equal(ordered(["--path", "../units/"]), "path ../units")?
+}
+
+test "what ruka add does not take is said, with what it does" {
+    std.check.equal(
+        ordered(["units"]),
+        "ruka add takes --git and an address, or --path and a folder: there is no list of packages to find units in"
+    )?
+    std.check.equal(
+        ordered(["https://a.org/units"]),
+        "write ruka add --git https://a.org/units to add a repository"
+    )?
+    std.check.equal(ordered(["--git"]), "--git takes the address of a repository after it")?
+    std.check.equal(ordered(["--url", "a"]), "ruka add has no option --url: it has --git, --path and --version")?
+    std.check.equal(
+        ordered(["--git", "../units"]),
+        "--git takes the address of a repository, as https://example.com/geometry, and this is \"../units\": a folder is added with --path"
+    )?
+    std.check.equal(
+        ordered(["--git", "https://a.org/units", "--version", "^1"]),
+        "--version takes three numbers with dots between, as 1.2.0, and this is \"^1\""
+    )?
+    std.check.equal(
+        ordered(["--path", "../units", "--version", "1.0.0"]),
+        "--version goes with --git: a folder is used as it is"
+    )?
+    std.check.equal(
+        ordered(["--path", "/units"]),
+        "a folder is given by the way to it from this one, as ../units, and not as \"/units\""
+    )?
+}
+
+/** A manifest of a package with a library, for the tests, with what follows its `build`. */
+private manifest_of = (name: string, rest: string): string {
+    "const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = \"0.1.0\" \}\n" +
+        "const build = \{ library = \"src/all.ruka\" \}\n" + rest
+}
+
+/**
+ * What adding something to the package `app` says, and what its manifest then has after its
+ * `build`, or what is wrong. The repository at `https://a.org/geo` has the package `geometry`.
+ */
+private shown_adding = (wanted: order, rest: string): string {
+    let read = (path: string): ?string {
+        match (path) {
+            "package.ruka" => #some(manifest_of("app", rest)),
+            "../units/package.ruka" => #some(manifest_of("units", "")),
+            "../app/package.ruka" => #some(manifest_of("app", "")),
+            ".ruka/packages/geo/package.ruka" => #some(manifest_of("geometry", "")),
+            ".ruka/packages/geometry/package.ruka" => #some(manifest_of("geometry", "")),
+            "src/all.ruka" or "../units/src/all.ruka" or "../app/src/all.ruka" => #some(""),
+            ".ruka/packages/geo/src/all.ruka" or ".ruka/packages/geometry/src/all.ruka" => #some(""),
+            else => #none
+        }
+    }
+
+    let get = (folder: string, one: fetch.wanted): lock.entry!manifest.refusal {
+        #ok({ name = one.name, url = one.url, version = one.version, commit = "c", checksum = "s" })
+    }
+
+    let newest = (folder: string, name: string, url: string): string!manifest.refusal { #ok("1.3.0") }
+    let user = package.open("", read) catch (why) return why.errors[0].message
+
+    match (added(user, wanted, "/work/app", read, get, newest)) {
+        #ok(found) => {
+            let start = manifest_of("app", "").len()
+
+            "{found.said}\n{found.source[start..found.source.len()]}"
+        },
+        #err(found) => match (found) {
+            #refused(why) => why.message,
+            #mistaken(why) => "{why.path}: {why.errors[0].message}"
+        }
+    }
+}
+
+test "a package is added under the name it gives itself, at its newest version" {
+    std.check.equal(
+        shown_adding(order.git({ url = "https://a.org/geo", version = #none }), ""),
+        "added geometry 1.3.0, which $import(\"geometry\") gives\n\nconst dependencies = [\n" +
+            "    #git(\{ name = \"geometry\", url = \"https://a.org/geo\", version = \"1.3.0\" \})\n]\n"
+    )?
+    std.check.equal(
+        shown_adding(order.path("../units"), ""),
+        "added units in ../units, which $import(\"units\") gives\n\nconst dependencies = [\n" +
+            "    #path(\{ name = \"units\", folder = \"../units\" \})\n]\n"
+    )?
+}
+
+test "a package that is listed moves to another version, and is not taken for another of its name" {
+    let listed = "const dependencies = [\n    #git(\{ name = \"geometry\", url = \"https://a.org/geo\", version = \"1.2.0\" \})\n]\n"
+
+    std.check.equal(
+        shown_adding(order.git({ url = "https://a.org/geo", version = #none }), listed),
+        "changed geometry 1.2.0 to geometry 1.3.0\nconst dependencies = [\n" +
+            "    #git(\{ name = \"geometry\", url = \"https://a.org/geo\", version = \"1.3.0\" \})\n]\n"
+    )?
+    std.check.equal(
+        shown_adding(order.git({ url = "https://a.org/geo", version = #some("1.2.0") }), listed),
+        "geometry 1.2.0 is already listed, and is as it was\n" + listed
+    )?
+    std.check.equal(
+        shown_adding(order.git({ url = "https://b.org/geo", version = #none }), listed),
+        "app already lists geometry, from https://a.org/geo"
+    )?
+}
+
+test "what is no package to import is not added" {
+    std.check.equal(
+        shown_adding(order.path("../nothing"), ""),
+        "there is no package in ../nothing, which has no package.ruka"
+    )?
+    std.check.equal(
+        shown_adding(order.path("../app"), ""),
+        "that is app itself, which does not import itself by name"
+    )?
+}
+
+test "a dependency is removed by its name" {
+    let read = (path: string): ?string {
+        match (path) {
+            "package.ruka" => #some(manifest_of("app", "const dependencies = [#path(\{ name = \"units\", folder = \"../units\" \})]\n")),
+            else => #some("")
+        }
+    }
+
+    let user = package.open("", read) catch (why) return #err(why.errors[0].message)
+
+    std.check.equal(removed(user, "units"), #ok(manifest_of("app", "const dependencies = []\n")))?
+    std.check.equal(removed(user, "unit"), #err("app has no dependency named unit: it has units"))?
+}

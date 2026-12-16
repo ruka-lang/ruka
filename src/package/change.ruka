@@ -1,0 +1,285 @@
+/*!
+ * Changes the dependencies a manifest lists, as `ruka add` and `ruka remove` do, in its text:
+ * the rest of it stays as it was written, its comments and its layout among them.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const lock = $import("lock.ruka")
+const manifest = $import("manifest.ruka")
+const parse = $import("../compiler/parse.ruka")
+const tree = $import("../compiler/tree.ruka")
+
+/** How far a dependency on a line of its own is moved in, when no other shows it. */
+const indent = "    "
+
+/** Where the dependencies are in the text of a manifest. */
+private listing = record {
+    /** The whole array, with its brackets. */
+    whole: tree.span,
+    /** Each dependency, in order. */
+    items: []tree.span
+}
+
+/** A dependency as a manifest lists it. */
+const entry_of = (name: string, home: manifest.home): string {
+    let named = "name = {lock.quoted(name)}"
+
+    match (home) {
+        #git(parts) =>
+            "#git(\{ {named}, url = {lock.quoted(parts.url)}, version = {lock.quoted(parts.version)} \})",
+        #path(folder) => "#path(\{ {named}, folder = {lock.quoted(folder)} \})"
+    }
+}
+
+/** Where the dependencies are, or `#none` when the manifest declares none. */
+private listing_in = (source: string): ?listing {
+    var reading: manifest.reader = { tree = parse.file(source) }
+    let value = manifest.value_of(reading.declarations(), "dependencies")?
+    var items: []tree.span = []
+
+    for (one in reading.list_of(value, "dependencies", "")) items.push(reading.tree.spans[one])
+
+    #some({ whole = reading.tree.spans[value], items })
+}
+
+/** The text with what is from `start` to `end` replaced. */
+private replaced = (source: string, start: int, end: int, text: string): string {
+    source[0..start] + text + source[end..source.len()]
+}
+
+/** Where the line that holds a place starts. */
+private line_start = (source: string, place: int): int {
+    var start = place
+
+    while (start > 0 and source[start - 1] != '\n') {
+        start = start - 1
+    }
+
+    start
+}
+
+/** Where the line that holds a place ends, before what ends it. */
+private line_end = (source: string, place: int): int {
+    var end = place
+
+    while (end < source.len() and source[end] != '\n') {
+        end = end + 1
+    }
+
+    end
+}
+
+/** Where the first byte is, from a place on, that is no space. */
+private after_spaces = (source: string, place: int): int {
+    var found = place
+
+    while (found < source.len() and source[found] == ' ') {
+        found = found + 1
+    }
+
+    found
+}
+
+/** Where the comma after a dependency is, if one is on its line. */
+private comma_after = (source: string, end: int): ?int {
+    let place = after_spaces(source, end)
+
+    if (place < source.len() and source[place] == ',') #some(place) else #none
+}
+
+/** Whether there is nothing but spaces before a place on its line. */
+private starts_line = (source: string, place: int): bool {
+    after_spaces(source, line_start(source, place)) == place
+}
+
+/** The text of a manifest with a dependency added after those it lists. */
+const with_added = (source: string, entry: string): string {
+    let found = listing_in(source) or {
+        whole = { start = 0, end = 0 },
+        items = []
+    }
+
+    let start: int = $cast(found.whole.start)
+    let close: int = $cast(found.whole.end) - 1
+
+    if (close < 0) {
+        let gap = if (source.len() > 0 and source[source.len() - 1] == '\n') "\n" else "\n\n"
+
+        return source + gap + "const dependencies = [\n{indent}{entry}\n]\n"
+    }
+
+    if (found.items.len() == 0) {
+        let inside = source[start + 1..close]
+        let rest = if (inside.trim() == "") "\n" else inside
+
+        return replaced(source, start + 1, close, "\n{indent}{entry}" + rest)
+    }
+
+    let last = found.items[found.items.len() - 1]
+    let last_start: int = $cast(last.start)
+    let last_end: int = $cast(last.end)
+    let end = line_end(source, last_end)
+
+    // The new one goes on a line of its own below the last, after any comment beside that.
+    if (end < close) {
+        let first = line_start(source, last_start)
+        let before = source[first..after_spaces(source, first)]
+        let has_comma = comma_after(source, last_end) != #none
+        let line = "\n" + before + entry + (if (has_comma) "," else "")
+        let with_line = replaced(source, end, end, line)
+
+        return if (has_comma) with_line else replaced(with_line, last_end, last_end, ",")
+    }
+
+    if (not is_plain_line(source, found)) return replaced(source, last_end, last_end, ", " + entry)
+
+    // Those on one line are each given one, which another would make too long.
+    var lines = "["
+
+    for (one in found.items) {
+        lines = lines + "\n" + indent + source[$cast(int, one.start)..$cast(int, one.end)] + ","
+    }
+
+    replaced(source, start, close + 1, lines + "\n" + indent + entry + "\n]")
+}
+
+/** Whether the dependencies are on one line with only commas and spaces between them. */
+private is_plain_line = (source: string, found: listing): bool {
+    var place: int = $cast(found.whole.start) + 1
+
+    for (one in found.items) {
+        for (between in place..$cast(int, one.start)) {
+            if (source[between] != ' ' and source[between] != ',') return false
+        }
+
+        place = $cast(one.end)
+    }
+
+    for (between in place..$cast(int, found.whole.end) - 1) {
+        if (source[between] != ' ' and source[between] != ',') return false
+    }
+
+    true
+}
+
+/** The text of a manifest with the dependency at `place`, in the order listed, written anew. */
+const with_changed = (source: string, place: int, entry: string): string {
+    let found = listing_in(source) or return source
+    let item = found.items[place]
+
+    replaced(source, $cast(item.start), $cast(item.end), entry)
+}
+
+/** The text of a manifest without the dependency at `place`, in the order listed. */
+const with_removed = (source: string, place: int): string {
+    let found = listing_in(source) or return source
+    let start: int = $cast(found.items[place].start)
+    let end: int = $cast(found.items[place].end)
+    let is_last = place + 1 == found.items.len()
+    let comma = comma_after(source, end)
+    let after = if (#some(one) = comma) one + 1 else end
+    let rest = line_end(source, after)
+
+    if (found.items.len() == 1) {
+        let open: int = $cast(found.whole.start) + 1
+        let close: int = $cast(found.whole.end) - 1
+
+        if (source[open..start].trim() == "" and source[after..close].trim() == "") {
+            return replaced(source, open, close, "")
+        }
+    }
+
+    let close: int = $cast(found.whole.end) - 1
+    let is_alone = starts_line(source, start) and rest < close
+
+    var made =
+        if (is_alone) replaced(source, line_start(source, start), rest + 1, "")
+        else if (is_last) replaced(source, start, after, "")
+        else replaced(source, start, after_spaces(source, after), "")
+
+    // The one before it is the last now, and has a comma only if this one had.
+    if (is_last and place > 0 and comma == #none) {
+        let before: int = $cast(found.items[place - 1].end)
+
+        if (#some(one) = comma_after(made, before)) {
+            made = replaced(made, one, if (is_alone) one + 1 else after_spaces(made, one + 1), "")
+        }
+    }
+
+    made
+}
+
+/** What comes before the dependencies in the manifests of the tests. */
+private start_of_manifest = "const package = \{ name = \"a\" \}\n"
+
+/** A manifest whose `dependencies` are written so, for the tests. */
+private listing_of = (written: string): string {
+    start_of_manifest + "\nconst dependencies = " + written + "\n"
+}
+
+test "a dependency is added where the manifest has its others, or at its end" {
+    std.check.equal(with_added(start_of_manifest, "#path(new)"), listing_of("[\n    #path(new)\n]"))?
+    std.check.equal(with_added(listing_of("[]"), "#path(new)"), listing_of("[\n    #path(new)\n]"))?
+    std.check.equal(
+        with_added(listing_of("[\n  #path(b)\n]"), "#path(new)"),
+        listing_of("[\n  #path(b),\n  #path(new)\n]")
+    )?
+
+    // A comma at the end is kept, and so is a comment beside the last.
+    std.check.equal(
+        with_added(listing_of("[\n    #path(b),\n]"), "#path(new)"),
+        listing_of("[\n    #path(b),\n    #path(new),\n]")
+    )?
+    std.check.equal(
+        with_added(listing_of("[\n    #path(b) // of mine\n]"), "#path(new)"),
+        listing_of("[\n    #path(b), // of mine\n    #path(new)\n]")
+    )?
+}
+
+test "dependencies on one line are each given a line when one is added" {
+    std.check.equal(
+        with_added(listing_of("[#path(b), #path(c)]"), "#path(new)"),
+        listing_of("[\n    #path(b),\n    #path(c),\n    #path(new)\n]")
+    )?
+    std.check.equal(
+        with_added(listing_of("[/* mine */ #path(b)]"), "#path(new)"),
+        listing_of("[/* mine */ #path(b), #path(new)]")
+    )?
+}
+
+test "a dependency is changed where it is, and nothing around it" {
+    std.check.equal(
+        with_changed(listing_of("[\n    // Shapes.\n    #path(b), // of mine\n    #path(c)\n]"), 0, "#path(new)"),
+        listing_of("[\n    // Shapes.\n    #path(new), // of mine\n    #path(c)\n]")
+    )?
+}
+
+test "a dependency is removed with its line, and its comma" {
+    let three = listing_of("[\n    #path(b),\n    #path(c), // of mine\n    #path(d)\n]")
+
+    std.check.equal(with_removed(three, 0), listing_of("[\n    #path(c), // of mine\n    #path(d)\n]"))?
+    std.check.equal(with_removed(three, 1), listing_of("[\n    #path(b),\n    #path(d)\n]"))?
+    std.check.equal(with_removed(three, 2), listing_of("[\n    #path(b),\n    #path(c) // of mine\n]"))?
+    std.check.equal(
+        with_removed(listing_of("[\n    #path(b),\n    #path(c),\n]"), 1),
+        listing_of("[\n    #path(b),\n]")
+    )?
+
+    std.check.equal(with_removed(listing_of("[#path(b), #path(c)]"), 0), listing_of("[#path(c)]"))?
+    std.check.equal(with_removed(listing_of("[#path(b), #path(c)]"), 1), listing_of("[#path(b)]"))?
+    std.check.equal(with_removed(listing_of("[\n    #path(b)\n]"), 0), listing_of("[]"))?
+}
+
+test "a dependency is written as the documents show one" {
+    std.check.equal(
+        entry_of("units", manifest.home.git({ url = "https://a.org/units", version = "1.2.0" })),
+        "#git(\{ name = \"units\", url = \"https://a.org/units\", version = \"1.2.0\" \})"
+    )?
+    std.check.equal(
+        entry_of("units", manifest.home.path("../units")),
+        "#path(\{ name = \"units\", folder = \"../units\" \})"
+    )?
+}
