@@ -28,9 +28,21 @@ const message = record {
     result: json.value
 }
 
+/**
+ * Asks the system which of some handles have something to read, without waiting for it. The
+ * tool declares it itself, since `std` has nothing that asks.
+ */
+private system_poll: (raw.ptr(i32), uint, i32) -> i32 = raw.extern("poll")
+
 /** The codes the protocol gives the failures a server reports. */
 const not_json = -32700
 const no_such_method = -32601
+
+/** The request was taken back by the editor before it was answered. */
+const cancelled = -32800
+
+/** The file was changed after the request was made, which an editor does not show. */
+const changed_since = -32801
 
 /** The name the header gives the length of a message by, in lower case. */
 const length_name = "content-length:"
@@ -105,6 +117,19 @@ const read = (input: std.console.source): ?string {
     let text: strand = raw.text(raw.items(bytes), count)
 
     #some(text.to_string())
+}
+
+/**
+ * Whether there is more on standard input, or it has ended, so that reading it does not wait
+ * for the editor. What was read is never kept behind, so the system knows of all there is.
+ */
+const is_waiting = (): bool {
+    // A handle, and then what is asked of it, in the lower half of a number whose upper half
+    // is given the answer.
+    let to_read = 1
+    var asked: [2]i32 = [0, to_read]
+
+    system_poll(raw.address_of(var asked).cast(raw.ptr(i32)), 1, 0) > 0
 }
 
 /** What the text of a message says, or why it cannot be read. */

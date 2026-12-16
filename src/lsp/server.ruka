@@ -2,9 +2,15 @@
  * The language server: what it knows of the files an editor has open, and what it
  * sends back for each message the editor sends.
  *
- * `handle` is the whole of it as far as the protocol goes: a message in, the
- * messages to send out. It reads no input and writes no output, so the tests give
- * it messages as text. `run` is the loop around it that `ruka lsp` starts.
+ * `handle` is most of it as far as the protocol goes: the messages that have arrived in, the
+ * messages to send out. It only notes that files were changed, and `settle` checks them once
+ * no more are waiting, so of several changes only the last is checked. Neither reads input or
+ * writes output, so the tests give them messages as text. `run` is the loop around them that
+ * `ruka lsp` starts.
+ *
+ * The files of a package are checked together, as `ruka check` does, whether they are open or
+ * not. An open file that none of them imports, or that is in no package, is checked as the
+ * start of a program of its own.
  *
  * The server is one program from the first message to the last, and keeps what it
  * knows in memory: the text of the open files, and every file it has read and parsed,
@@ -18,6 +24,7 @@
 const std = $import("std")
 const raw = $import("raw")
 const answer = $import("answer.ruka")
+const check = $import("../compiler/check.ruka")
 const error = $import("../compiler/error.ruka")
 const protocol = $import("protocol.ruka")
 const load = $import("../compiler/load.ruka")
@@ -43,8 +50,10 @@ const t = record {
     toolchain: string,
     /** Every file read and parsed so far, and each program checked, by the file it starts at. */
     kept: answer.kept,
-    /** The manifests whose errors the editor shows, which are taken away once they are right. */
-    mistaken: []string = [],
+    /** The last file that was opened, changed or closed since the files were checked. */
+    changed: ?string = #none,
+    /** The files whose errors the editor shows, which are taken away once they are right. */
+    shown: []string = [],
     /** Which kinds of inlay hint the editor shows. */
     settings: answer.hint_settings,
     /** Whether the editor answers when it is asked for its settings. */
@@ -186,17 +195,27 @@ const reading (self: t) = (read_disk: (string) -> ?string): (string) -> ?string 
     }
 }
 
+/** What a file is checked with. */
+const unit = record {
+    /** The files its package starts in, which are checked together, or none when it is in none. */
+    starts: []string,
+    set: package.settings
+}
+
 /**
- * What is set for the file at `path`, by the package it is in, or what is wrong with that
+ * What the file at `path` is checked with, by the package it is in, or what is wrong with that
  * one's manifest or with that of a package it imports.
  */
-const settings_at = (path: string, read: (string) -> ?string): package.settings!package.mistaken {
+const unit_of = (path: string, read: (string) -> ?string): unit!package.mistaken {
     let root =
         if (manifest.is_manifest(path)) load.folder_of(path)
-        else package.root_of(path, "", read) or return #ok(package.alone(path))
+        else package.root_of(path, "", read) or return #ok({ starts = [], set = package.alone(path) })
 
     // An editor asks at every key, so a package that is missing is said to be, and not fetched.
-    package.open(root, read)?.settings_of("", read) (folder, wanted) { fetch.in_place(folder, wanted, read) }
+    let found = package.open(root, read)?
+    let set = found.settings_of("", read) (folder, wanted) { fetch.in_place(folder, wanted, read) }?
+
+    #ok({ starts = found.starts(), set })
 }
 
 /** Gives an open file a new text, or opens it. */
@@ -221,6 +240,36 @@ const close (var self: t) = (path: string) {
     }
 
     self.documents = kept
+}
+
+/** A file of a checked program: every file of that, and the place of this one among them. */
+const opened = record {
+    every: []check.t,
+    file: int
+}
+
+/** The file at `path` in a checked program, if that has it. */
+private opened_in (self: t) = (every: []check.t, path: string): ?opened {
+    for (file in 0..every.len()) {
+        if (real_path(self.toolchain, every[file].path) == path) return #some({ every, file })
+    }
+
+    #none
+}
+
+/** The file at `path`, checked in its package, or in a program of its own when that has no use for it. */
+private open_at (var self: t) = (path: string, read: (string) -> ?string): ?opened {
+    let found = unit_of(path, read) catch return #none
+
+    if (found.starts.len() > 0) {
+        let every = answer.checked(found.starts, found.set, read, var self.kept)
+
+        if (#some(held) = self.opened_in(every, path)) return #some(held)
+    }
+
+    let every = answer.checked([path], found.set, read, var self.kept)
+
+    if (every.len() > 0) #some({ every, file = 0 }) else #none
 }
 
 /** A place in a file as the protocol writes it. */
@@ -292,46 +341,34 @@ const holds = (paths: [&]string, wanted: string): bool {
 }
 
 /**
- * The errors of every open file, and of the files they import, after the file at
- * `changed` was given a new text. Each open file is checked as the start of a
- * program, unless a program checked before it held it already. The changed file
- * goes last, since a file that imports it covers it.
+ * Checks the open files, and the packages they are in, when one was opened, changed or closed
+ * since they last were, and gives the messages that tell the editor their errors. The file
+ * that was changed last goes last, as one that imports it covers it.
  */
-const publish (var self: t) = (
-    var sent: []string,
-    changed: string,
-    read_disk: (string) -> ?string
-) {
+const settle (var self: t) = (read_disk: (string) -> ?string): []string {
+    let changed = self.changed or return []
+    let read = self.reading(read_disk)
     var roots: []string = []
+    var last: []string = []
 
     for (one in self.documents) {
-        if (one.path != changed) roots.push(one.path)
+        if (one.path == changed) last.push(one.path) else roots.push(one.path)
     }
 
-    roots.push(changed)
+    for (path in last) roots.push(path)
 
-    let toolchain = self.toolchain
-    let read = self.reading(read_disk)
-
-    var covered = std.set(string).empty()
-    var mistaken: []string = []
+    var telling: report = { before = self.shown }
+    var packages = std.set(string).empty()
 
     for (root in roots) {
-        if (covered.has(root)) continue
+        if (telling.covered.has(root)) continue
 
-        let set = match (settings_at(root, read)) {
-            #ok(found) => found,
+        let found = match (unit_of(root, read)) {
+            #ok(unit) => unit,
             #err(problem) => {
                 // No file of the package can be checked before its manifest is right.
-                if (not covered.has(problem.path)) {
-                    covered.add(problem.path)
-                    mistaken.push(problem.path)
-                    sent.push(self.diagnostics_of({
-                        path = problem.path,
-                        source = problem.source,
-                        errors = problem.errors
-                    }))
-                }
+                self.tell(var telling, { path = problem.path, source = problem.source, errors = problem.errors })
+                telling.is_held_up = true
 
                 continue
             }
@@ -339,31 +376,81 @@ const publish (var self: t) = (
 
         // A manifest is not a program, so there is nothing more to find in it.
         if (manifest.is_manifest(root)) {
-            covered.add(root)
-            sent.push(self.diagnostics_of({ path = root, source = "", errors = [] }))
-
-            continue
+            self.tell(var telling, { path = root, source = "", errors = [] })
         }
 
-        for (found in answer.errors_of(answer.checked(root, set, read, var self.kept))) {
-            if (covered.has(found.path)) continue
+        if (found.starts.len() > 0 and not packages.has(found.starts[0])) {
+            packages.add(found.starts[0])
 
-            covered.add(found.path)
-
-            // A file of the toolchain is spoken of only when something is wrong in it.
-            let is_own = real_path(toolchain, found.path) == found.path
-
-            if (is_own or found.errors.len() > 0) {
-                sent.push(self.diagnostics_of(found))
+            for (one in answer.errors_of(answer.checked(found.starts, found.set, read, var self.kept))) {
+                self.tell(var telling, one)
             }
         }
+
+        if (telling.covered.has(root)) continue
+
+        for (one in answer.errors_of(answer.checked([root], found.set, read, var self.kept))) {
+            self.tell(var telling, one)
+        }
     }
 
-    for (path in self.mistaken) {
-        if (not covered.has(path)) sent.push(self.diagnostics_of({ path, source = "", errors = [] }))
+    for (path in self.shown) {
+        if (telling.covered.has(path)) continue
+
+        // The errors of a file stay while a manifest keeps it from being checked again.
+        if (telling.is_held_up and not manifest.is_manifest(path)) {
+            telling.shown.push(path)
+        } else {
+            telling.sent.push(self.diagnostics_of({ path, source = "", errors = [] }))
+        }
     }
 
-    self.mistaken = mistaken
+    self.changed = #none
+    self.shown = telling.shown
+
+    telling.sent
+}
+
+/** What the editor is being told of the errors of the files. */
+private report = record {
+    /** The files whose errors the editor showed before. */
+    before: []string,
+    sent: []string = [],
+    /** The files that were checked. */
+    covered: std.set(string) = std.set(string).empty(),
+    /** Those that have errors. */
+    shown: []string = [],
+    /** Whether a manifest is wrong, so that the files of its package were not checked. */
+    is_held_up: bool = false
+}
+
+/**
+ * Tells the editor the errors of a file, once. One that has none is spoken of only when it is
+ * open, or had some before.
+ */
+private tell (self: t) = (var telling: report, found: answer.file_errors) {
+    let path = real_path(self.toolchain, found.path)
+
+    if (telling.covered.has(path)) return
+
+    telling.covered.add(path)
+
+    let has_errors = found.errors.len() > 0
+
+    if (has_errors) telling.shown.push(path)
+
+    if (has_errors or self.is_open(path) or holds(telling.before, path)) {
+        telling.sent.push(self.diagnostics_of(found))
+    }
+}
+
+/** Whether the editor has a file open. */
+private is_open (self: t) = (path: string): bool {
+    for (one in self.documents) {
+        if (one.path == path) return true
+    }
+
+    false
 }
 
 /** What the server says it can do, in answer to `initialize`. */
@@ -471,15 +558,14 @@ const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) 
 
     let read = self.reading(read_disk)
 
-    let set = settings_at(path, read) catch return json.value.null
-    let every = answer.checked(path, set, read, var self.kept)
+    let found = self.open_at(path, read) or return json.value.null
     var items: []json.value = []
 
     // The protocol's kinds of hint.
     let type_kind = 1
     let parameter_kind = 2
 
-    for (one in answer.hints(every, start, end, self.settings)) {
+    for (one in answer.hints(found.every, found.file, start, end, self.settings)) {
         var members: []json.member = [
             protocol.member("position", place_value(lines.place_of(one.byte))),
             protocol.member("label", json.value.text(one.label))
@@ -533,11 +619,10 @@ const answer_place (var self: t) = (
     let toolchain = self.toolchain
     let read = self.reading(read_disk)
 
-    let set = settings_at(asked.path, read) catch return json.value.null
-    let every = answer.checked(asked.path, set, read, var self.kept)
+    let place = self.open_at(asked.path, read) or return json.value.null
 
     if (method == "textDocument/definition") {
-        let found = match (answer.definition(every, asked.byte)) {
+        let found = match (answer.definition(place.every, place.file, asked.byte)) {
             #some(held) => held,
             #none => return json.value.null
         }
@@ -548,7 +633,7 @@ const answer_place (var self: t) = (
         ])
     }
 
-    let found = match (answer.describe(every, asked.byte)) {
+    let found = match (answer.describe(place.every, place.file, asked.byte)) {
         #some(held) => held,
         #none => return json.value.null
     }
@@ -580,22 +665,82 @@ const changed_text = (parameters: json.value): ?string {
 }
 
 /**
- * Handles one message from the editor, given as its text, and gives the messages
- * to send back. `read_disk` reads a file that the editor does not have open.
+ * Handles the messages from the editor that have arrived, each given as its text, and gives
+ * those to send back. `read_disk` reads a file that the editor does not have open. A request
+ * that a later one of them makes useless is refused, and not worked out.
  */
-const handle (var self: t) = (body: string, read_disk: (string) -> ?string): outcome {
+const handle (var self: t) = (bodies: [&]string, read_disk: (string) -> ?string): outcome {
     var sent: []string = []
+    var messages: []protocol.message = []
 
-    let message = protocol.decode(body) catch (why) {
-        sent.push(protocol.failure(json.value.null, protocol.not_json, why))
-
-        return { sent, ending = #none }
+    for (body in bodies) {
+        match (protocol.decode(body)) {
+            #ok(message) => messages.push(message),
+            #err(why) => sent.push(protocol.failure(json.value.null, protocol.not_json, why))
+        }
     }
 
+    for (place in 0..messages.len()) {
+        if (#some(refused) = refusal_of(messages, place)) {
+            sent.push(refused)
+
+            continue
+        }
+
+        let ending = self.handle_one(var sent, messages[place], read_disk)
+
+        if (ending != #none) return { sent, ending }
+    }
+
+    { sent, ending = #none }
+}
+
+/** The file a message is about, as the editor gives its address. */
+private address_in = (message: protocol.message): string {
+    protocol.text_in(message.parameters.get("textDocument") or json.value.null, "uri") or ""
+}
+
+/**
+ * The answer that refuses the request at `place` among some messages, when one after it takes
+ * it back, or changes the file it is about, as the editor then asks again.
+ */
+private refusal_of = (messages: [&]protocol.message, place: int): ?string {
+    let asked = messages[place]
+    let id = asked.id?
+
+    if (asked.method == "") return #none
+
+    let address = address_in(asked)
+
+    for (later in place + 1..messages.len()) {
+        let one = messages[later]
+
+        if (one.method == "$/cancelRequest") {
+            let wanted = one.parameters.get("id") or continue
+
+            if (json.encode(wanted) == json.encode(id)) {
+                return #some(protocol.failure(id, protocol.cancelled, "the request was cancelled"))
+            }
+        }
+
+        if (one.method == "textDocument/didChange" and address != "" and address_in(one) == address) {
+            return #some(protocol.failure(id, protocol.changed_since, "the file was changed since"))
+        }
+    }
+
+    #none
+}
+
+/** Handles one message, adds what to send back to `sent`, and gives the exit code if it ends the server. */
+private handle_one (var self: t) = (
+    var sent: []string,
+    message: protocol.message,
+    read_disk: (string) -> ?string
+): ?int {
     let parameters = message.parameters
     let method = message.method
 
-    if (method == "exit") return { sent, ending = #some(if (self.is_stopping) 0 else 1) }
+    if (method == "exit") return #some(if (self.is_stopping) 0 else 1)
 
     let document = parameters.get("textDocument") or json.value.null
     let path = path_of(protocol.text_in(document, "uri") or "")
@@ -603,25 +748,25 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
     if (method == "textDocument/didOpen") {
         if (#some(text) = protocol.text_in(document, "text")) {
             self.set_text(path, text)
-            self.publish(var sent, path, read_disk)
+            self.changed = #some(path)
         }
 
-        return { sent, ending = #none }
+        return #none
     }
 
     if (method == "textDocument/didChange") {
         if (#some(text) = changed_text(parameters)) {
             self.set_text(path, text)
-            self.publish(var sent, path, read_disk)
+            self.changed = #some(path)
         }
 
-        return { sent, ending = #none }
+        return #none
     }
 
     if (method == "initialized") {
         if (self.asks_settings) sent.push(self.settings_request())
 
-        return { sent, ending = #none }
+        return #none
     }
 
     if (method == "workspace/didChangeConfiguration") {
@@ -637,22 +782,20 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
             }
         }
 
-        return { sent, ending = #none }
+        return #none
     }
 
     if (method == "textDocument/didClose") {
         self.close(path)
+        self.changed = #some(path)
 
-        // The errors shown for a file are taken away when it is closed.
-        sent.push(self.diagnostics_of({ path, source = "", errors = [] }))
-
-        return { sent, ending = #none }
+        return #none
     }
 
     // What is left is answered only if it is a request, which has an id.
     let id = match (message.id) {
         #some(found) => found,
-        #none => return { sent, ending = #none }
+        #none => return #none
     }
 
     // A message with an id and no method answers what the server asked: only the
@@ -665,7 +808,7 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
             else => {}
         }
 
-        return { sent, ending = #none }
+        return #none
     }
 
     if (method == "initialize") {
@@ -691,7 +834,7 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
         ))
     }
 
-    { sent, ending = #none }
+    #none
 }
 
 /** The text of a file on disk, or `#none` if it cannot be read. */
@@ -713,23 +856,55 @@ const run = (): u8 {
     var state = new(toolchain)
 
     while (true) {
-        let body = protocol.read(std.console.input) or return 1
-        let result = state.handle(body, read_file)
+        // What was changed is checked once the editor has nothing more to say of it.
+        if (not protocol.is_waiting()) send(state.settle(read_file))
 
-        for (one in result.sent) {
-            std.console.out.print(protocol.framed(one))
+        var bodies: []string = [protocol.read(std.console.input) or return 1]
+        var has_ended = false
+
+        while (not has_ended and protocol.is_waiting()) {
+            match (protocol.read(std.console.input)) {
+                #some(body) => bodies.push(body),
+                #none => {
+                    has_ended = true
+                }
+            }
         }
 
+        let result = state.handle(bodies, read_file)
+
+        send(result.sent)
+
         if (#some(code) = result.ending) return if (code == 0) 0 else 1
+        if (has_ended) return 1
     }
 
     1
+}
+
+/** Sends some messages to the editor. */
+private send = (messages: [&]string) {
+    for (one in messages) std.console.out.print(protocol.framed(one))
 }
 
 /** The files on disk in the tests: one that an open file imports. */
 const on_disk = (path: string): ?string {
     if (path == "/work/shapes.ruka") {
         return #some("/** How far along. */\nconst along = (x: int): int \{\n    x\n\}\n")
+    }
+
+    // A package `pair` of two files, where one uses the other.
+    if (path == "/packages/pair/src/pair.ruka") {
+        return #some("const side = $import(\"side.ruka\")\n\nconst main = () \{\n    $println(side.two)\n\}\n")
+    }
+
+    if (path == "/packages/pair/src/side.ruka") return #some("const two = 2\n")
+
+    if (path == "/packages/pair/package.ruka") {
+        return #some(
+            "const package = \{ name = \"pair\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
+                "const build = \{ program = \"src/pair.ruka\" \}\n"
+        )
     }
 
     // A package `a`, which imports the package `b` beside it.
@@ -766,17 +941,31 @@ const opening = (address: string, text: string): string {
     json.encode(json.value.object([protocol.member("textDocument", document)]))
 }
 
+/** The parameters that give an open file another text. */
+const changing = (address: string, text: string): string {
+    json.encode(json.value.object([
+        protocol.member("textDocument", json.value.object([protocol.member("uri", json.value.text(address))])),
+        protocol.member("contentChanges", json.value.list([
+            json.value.object([protocol.member("text", json.value.text(text))])
+        ]))
+    ]))
+}
+
 /** The parameters of a request about a place in a file. */
 const at = (address: string, line: int, character: int): string {
     "\{\"textDocument\":\{\"uri\":\"{address}\"\}," +
         "\"position\":\{\"line\":{line},\"character\":{character}\}\}"
 }
 
-/** Everything a message made the server send, one message to a line. */
+/** Everything a message made the server send, with no other waiting, one message to a line. */
 const sent_for (var self: t) = (body: string): string {
     var shown = ""
 
-    for (one in self.handle(body, on_disk).sent) {
+    for (one in self.handle([body], on_disk).sent) {
+        shown = shown + one + "\n"
+    }
+
+    for (one in self.settle(on_disk)) {
         shown = shown + one + "\n"
     }
 
@@ -809,12 +998,12 @@ test "the server says what it can do, and ends as it is told to" {
             "verInfo\":\{\"name\":\"ruka\"\}\}\}\n"
     )?
     std.check.equal(server.sent_for(told("initialized", "\{\}")), "")?
-    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, #some(1))?
+    std.check.equal(server.handle([told("exit", "null")], on_disk).ending, #some(1))?
     std.check.equal(
         server.sent_for(request(2, "shutdown", "null")),
         "\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null\}\n"
     )?
-    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, #some(0))?
+    std.check.equal(server.handle([told("exit", "null")], on_disk).ending, #some(0))?
 }
 
 test "what the server does not do is refused, and what is not JSON is said to be" {
@@ -843,19 +1032,10 @@ test "opening and changing a file sends its errors, and closing it takes them aw
             "arams\":\{\"uri\":\"file:///work/main.ruka\",\"diagnostics\":[\{\"range\"" +
             ":\{\"start\":\{\"line\":3,\"character\":17\},\"end\":\{\"line\":3,\"char" +
             "acter\":22\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"nothing " +
-            "here is named wrong\"\}]\}\}\n" +
-            "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
-            "arams\":\{\"uri\":\"file:///work/shapes.ruka\",\"diagnostics\":[]\}\}\n"
+            "here is named wrong\"\}]\}\}\n"
     )?
 
-    let fixed = json.encode(json.value.object([
-        protocol.member("textDocument", json.value.object([
-            protocol.member("uri", json.value.text(address))
-        ])),
-        protocol.member("contentChanges", json.value.list([
-            json.value.object([protocol.member("text", json.value.text("const one: u8 = 300\n"))])
-        ]))
-    ]))
+    let fixed = changing(address, "const one: u8 = 300\n")
 
     std.check.equal(
         server.sent_for(told("textDocument/didChange", fixed)),
@@ -924,7 +1104,7 @@ test "a file of a package imports another by its name, as the open manifest list
 
     std.check.equal(
         server.sent_for(told("textDocument/didOpen", opening("file:///packages/a/src/a.ruka", source))),
-        none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka")
+        none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka")
     )?
 
     // A name that is not there, and then is, leaves nothing behind of the mistake.
@@ -935,7 +1115,7 @@ test "a file of a package imports another by its name, as the open manifest list
 
     std.check.equal(
         server.sent_for(told("textDocument/didOpen", opening("file:///packages/a/src/a.ruka", source))),
-        none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka")
+        none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka")
     )?
 
     // Only the manifest is spoken of while it is wrong, and the file again once it is right.
@@ -950,8 +1130,84 @@ test "a file of a package imports another by its name, as the open manifest list
 
     std.check.equal(
         server.sent_for(told("textDocument/didOpen", opening(manifest_address, manifest_of_a("b")))),
-        none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka") + none_in("/packages/a/package.ruka")
+        none_in("/packages/a/src/a.ruka") + none_in("/packages/a/package.ruka")
     )?
+}
+
+test "a change that breaks a file that is not open shows its error, until it is mended or let go" {
+    var server = new("/tools/")
+    let address = "file:///packages/pair/src/side.ruka"
+    let error_in_pair =
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///packages/pair/src/pair.ruka\",\"diagnostics\":[\{\"range\"" +
+            ":\{\"start\":\{\"line\":3,\"character\":13\},\"end\":\{\"line\":3,\"char" +
+            "acter\":21\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"" +
+            "/packages/pair/src/side.ruka declares nothing named two\"\}]\}\}\n"
+
+    // A file that is right and is not open is not spoken of.
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening(address, "const two = 2\n"))),
+        none_in("/packages/pair/src/side.ruka")
+    )?
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didChange", changing(address, "const three = 3\n"))),
+        error_in_pair + none_in("/packages/pair/src/side.ruka")
+    )?
+    std.check.equal(
+        server.sent_for(told("textDocument/didChange", changing(address, "const two = 3\n"))),
+        none_in("/packages/pair/src/pair.ruka") + none_in("/packages/pair/src/side.ruka")
+    )?
+
+    let _ = server.sent_for(told("textDocument/didChange", changing(address, "const three = 3\n")))
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didClose", "\{\"textDocument\":\{\"uri\":\"{address}\"\}\}")),
+        none_in("/packages/pair/src/pair.ruka")
+    )?
+
+    // The package is one program, whichever of its files is asked about.
+    std.check.equal(server.kept.programs.len(), 1)?
+}
+
+test "of several changes that arrive together only the last is checked" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+    let cancelling = told("$/cancelRequest", "\{\"id\":4\}")
+
+    let result = server.handle([
+        told("textDocument/didOpen", opening(address, main_text)),
+        request(1, "textDocument/hover", at(address, 3, 13)),
+        told("textDocument/didChange", changing(address, "const one: u8 = 300\n")),
+        request(2, "textDocument/inlayHint", lines_of(address, 0, 9)),
+        told("textDocument/didChange", changing(address, "const one = 1\n")),
+        request(3, "textDocument/hover", at(address, 0, 7)),
+        request(4, "textDocument/hover", at(address, 0, 7)),
+        cancelling
+    ], on_disk)
+
+    var shown = ""
+
+    for (one in result.sent) {
+        shown = shown + one + "\n"
+    }
+
+    let changed_since = "\"error\":\{\"code\":-32801,\"message\":\"the file was changed since\"\}\}\n"
+
+    std.check.equal(
+        shown,
+        "\{\"jsonrpc\":\"2.0\",\"id\":1," + changed_since +
+            "\{\"jsonrpc\":\"2.0\",\"id\":2," + changed_since +
+            "\{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\{\"contents\":\{\"kind\":\"markdown\"," +
+            "\"value\":\"```ruka\\none: int\\n```\"\}\}\}\n" +
+            "\{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":\{\"code\":-32800,\"message\":\"the request was cancelled\"\}\}\n"
+    )?
+
+    let settled = server.settle(on_disk)
+
+    std.check.equal(settled.len(), 1)?
+    std.check.equal(settled[0] + "\n", none_in("/work/main.ruka"))?
+    std.check.equal(server.settle(on_disk).len(), 0)?
 }
 
 test "a package that was not fetched is an error in the manifest that lists it, and is not fetched" {
@@ -968,7 +1224,7 @@ test "a package that was not fetched is an error in the manifest that lists it, 
         }
     }
 
-    let found = match (settings_at("/packages/a/src/a.ruka", read)) {
+    let found = match (unit_of("/packages/a/src/a.ruka", read)) {
         #ok(set) => "nothing",
         #err(problem) => "{problem.path}: {problem.errors[0].message}"
     }
@@ -979,7 +1235,7 @@ test "a package that was not fetched is an error in the manifest that lists it, 
 test "a name is found where it is declared, and described, through an open file" {
     var server = new("/tools/")
     let address = "file:///work/main.ruka"
-    let opened = server.handle(told("textDocument/didOpen", opening(address, main_text)), on_disk)
+    let opened = server.sent_for(told("textDocument/didOpen", opening(address, main_text)))
 
     std.check.equal(
         server.sent_for(request(5, "textDocument/definition", at(address, 3, 13))),
@@ -1039,7 +1295,7 @@ const lines_of = (address: string, first: int, last: int): string {
 test "the hints of the lines asked for are given, each kind as the settings say" {
     var server = new("/tools/")
     let address = "file:///work/main.ruka"
-    let opened = server.handle(told("textDocument/didOpen", opening(address, hinted_text)), on_disk)
+    let opened = server.sent_for(told("textDocument/didOpen", opening(address, hinted_text)))
 
     std.check.equal(
         server.sent_for(request(2, "textDocument/inlayHint", lines_of(address, 0, 9))),
@@ -1068,8 +1324,8 @@ test "the settings of hints are read from the options the server starts with, an
             "\"inlayHint\":\{\"refreshSupport\":true\}\}\}," +
             "\"initializationOptions\":\{\"inlayHints\":\{\"parameterNames\":false\}\}\}"
 
-    let started = server.handle(request(1, "initialize", starting), on_disk)
-    let opened = server.handle(told("textDocument/didOpen", opening(address, hinted_text)), on_disk)
+    let started = server.handle([request(1, "initialize", starting)], on_disk)
+    let opened = server.sent_for(told("textDocument/didOpen", opening(address, hinted_text)))
 
     std.check.equal(server.settings.parameter_names, false)?
     std.check.equal(server.settings.types, true)?

@@ -12,6 +12,7 @@
  */
 
 const std = $import("std")
+const braces = $import("braces.ruka")
 const error = $import("error.ruka")
 const scan = $import("scan.ruka")
 const token = $import("token.ruka")
@@ -115,18 +116,22 @@ const expression = (source: string): tree.t {
     state.finish(root)
 }
 
-/** A parser at the start of `source`, holding the errors the scanner found in it. */
+/** A parser at the start of `source`, holding the errors of the scanner and of braces left open. */
 const new_parser = (source: string): parser {
     let scanned = scan.scan(source)
+    let closed = braces.closed(source, scanned.tokens)
+    var errors = scanned.errors
+
+    for (one in closed.errors) errors.push(one)
 
     {
         source,
-        tokens = scanned.tokens,
+        tokens = closed.tokens,
         index = 0,
         nodes = [],
         spans = [],
         lists = [],
-        errors = scanned.errors,
+        errors,
         labels = [],
         label_floor = 0
     }
@@ -414,20 +419,28 @@ const closing_text = (closing: kind): string {
 
 /**
  * Expects the closing bracket of something that was opened. When it is missing, the
- * error is reported once and the parser skips to the bracket if it is on this line.
+ * error is reported once and the parser skips to the bracket if it is on this line. What was
+ * already found wrong where the bracket should be is not said to be wrong again.
  */
 const expect_close (var self: parser) = (closing: kind) {
     if (self.accept(closing)) return
 
-    self.add_error("expected {closing_text(closing)}")
+    if (not self.has_error_here()) self.add_error("expected {closing_text(closing)}")
 
     while (not self.at(kind.end) and not self.at(closing)) {
-        self.index = self.index + 1
-
         if (self.current().starts_line) return
+
+        self.index = self.index + 1
     }
 
     self.skip(closing)
+}
+
+/** Whether the last error is about the token the parser is at. */
+private has_error_here (self: parser) = (): bool {
+    if (self.errors.len() == 0) return false
+
+    self.errors[self.errors.len() - 1].start == self.current().start
 }
 
 /** Skips to what closes the braces or the brackets the parser is inside, as `closing` says. */
@@ -3527,6 +3540,82 @@ test "text after an expression" {
 
     std.check.equal(expression("1 2").errors, expected)?
     std.check.equal(printed("1 2"), "1")?
+}
+
+/** The line each error of a file is on, counted from 1, and what it says. */
+private mistakes_in = (source: string): string {
+    var shown = ""
+
+    for (one in file(source).errors) {
+        var line = 1
+
+        for (place in 0..$cast(int, one.start)) {
+            if (source[place] == '\n') {
+                line = line + 1
+            }
+        }
+
+        shown = shown + "{line}: {one.message}\n"
+    }
+
+    shown
+}
+
+test "a brace that is not closed is the one error, and what follows it is read as it was" {
+    let rest = "\nprivate two = (a: int): int \{\n    for (i in 0..a) \{\n        return i\n    \}\n\n    a\n\}\n"
+    let unclosed = "const one = (): int \{\n    if (true) \{\n\n    1\n\}\n" + rest
+    let closed = "const one = (): int \{\n    if (true) \{\}\n    1\n\}\n" + rest
+
+    std.check.equal(mistakes_in(unclosed), "2: this \{ is not closed\n")?
+    std.check.equal(file(unclosed).print(), file(closed).print())?
+
+    // The brace of the declaration itself, with another after it and with nothing after it.
+    std.check.equal(mistakes_in("const one = (): int \{\n    1\n" + rest), "1: this \{ is not closed\n")?
+    std.check.equal(mistakes_in("const one = () \{\n    if (a) \{\n        b()\n    \}\n"), "1: this \{ is not closed\n")?
+    std.check.equal(mistakes_in("const point = record \{\n    x: int\n" + rest), "1: this \{ is not closed\n")?
+
+    // One inside others that are closed, a literal on one line, and two at once.
+    std.check.equal(
+        mistakes_in("const one = () \{\n    if (a) \{\n        if (b) \{\n        c()\n    \}\n\}\n" + rest),
+        "3: this \{ is not closed\n"
+    )?
+    std.check.equal(
+        mistakes_in("const one = () \{\n    let p = \{ x = 1\n    let y = 2\n\}\n" + rest),
+        "2: this \{ is not closed\n"
+    )?
+    std.check.equal(
+        mistakes_in("const one = () \{\n    if (a) \{\n        b()\n    else \{\n        c()\n    \}\n\}\n" + rest),
+        "2: this \{ is not closed\n"
+    )?
+    std.check.equal(
+        mistakes_in("const one = () \{\n    f(\{ x = 1, y = [2])\n\}\n" + rest),
+        "2: this \{ is not closed\n"
+    )?
+    std.check.equal(
+        mistakes_in("const one = () \{\n    if (a) \{\n        b()\n" + rest),
+        "1: this \{ is not closed\n2: this \{ is not closed\n"
+    )?
+}
+
+test "braces that are all closed are read the same however they are laid out" {
+    let source = "const one = (): int \{\n        if (true) \{\n  b()\n \}\nconst c = 1\n   c \}\n"
+
+    std.check.equal(mistakes_in(source), "")?
+}
+
+test "a parenthesis that is not closed leaves the brace on the next line to its block" {
+    std.check.equal(
+        mistakes_in("const one = () \{\n    two(1,\n\}\n\nconst two = 2\n"),
+        "3: expected an expression\n"
+    )?
+    std.check.equal(
+        mistakes_in("const one = () \{\n    two(1\n\}\n\nconst two = 2\n"),
+        "3: expected )\n"
+    )?
+    std.check.equal(
+        mistakes_in("const one = () \{\n    let xs = [1, 2\n\n    xs[0]\n\}\n\nconst two = 2\n"),
+        "4: expected ]\n"
+    )?
 }
 
 test "a bracket that is not closed" {
