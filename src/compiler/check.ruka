@@ -395,6 +395,12 @@ const unit = record {
      */
     chosen: std.map(node_id, []node_id) = std.map(node_id, []node_id).empty(),
     named_fields: std.map(node_id, string) = std.map(node_id, string).empty(),
+    /**
+     * In a kept program: what each name of a name with dots refers to, as of `shapes` and
+     * `point` in `shapes.point`, and the declaration that a name is of where `references`
+     * has the function that stands for. The language server reads it.
+     */
+    names: std.map(node_id, []?declaration_id) = std.map(node_id, []?declaration_id).empty(),
     worked_out: std.map(node_id, evaluate.value) = std.map(node_id, evaluate.value).empty(),
     errors: []error.t
 }
@@ -1956,6 +1962,7 @@ const move_file (var self: checker) = (
     let old_chosen = found.chosen
     let old_named_fields = found.named_fields
     let old_worked_out = found.worked_out
+    let old_names = found.names
 
     var node_types: []type_id = []
     var found_types: []type_id = []
@@ -1980,6 +1987,7 @@ const move_file (var self: checker) = (
     found.file_names = std.map(name_id, declaration_id).empty()
     found.chosen = std.map(node_id, []node_id).empty()
     found.named_fields = std.map(node_id, string).empty()
+    found.names = std.map(node_id, []?declaration_id).empty()
     found.worked_out = std.map(node_id, evaluate.value).empty()
     found.errors = errors
     self.error_owners[file] = error_owners
@@ -2121,6 +2129,12 @@ const move_file (var self: checker) = (
         let node = moved.node_of(key) or continue
 
         found.named_fields.set(node, old_named_fields.get(key) or "")
+    }
+
+    for (key in old_names.keys()) {
+        let node = moved.node_of(key) or continue
+
+        found.names.set(node, old_names.get(key) or [])
     }
 
     for (key in old_worked_out.keys()) {
@@ -2516,6 +2530,7 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
 
                     let _ = found.chosen.remove(node)
                     let _ = found.named_fields.remove(node)
+                    let _ = found.names.remove(node)
                     let _ = found.worked_out.remove(node)
                     let _ = self.program.caller_users.remove({ file, node })
                     let _ = self.members_ahead.remove({ file, node })
@@ -9280,6 +9295,7 @@ const clear_nodes (var self: checker) = (file: file_id, first: node_id, last: no
 
         let _ = found.chosen.remove(node)
         let _ = found.named_fields.remove(node)
+        let _ = found.names.remove(node)
         let _ = found.worked_out.remove(node)
         let _ = self.program.caller_users.remove({ file, node })
         let _ = self.members_ahead.remove({ file, node })
@@ -9684,6 +9700,7 @@ const check_name (var self: checker) = (
 
         // What a name stands for is known once the name has been checked.
         self.unit.references[id] = #some(self.stood_for(found))
+        self.note_named(id, found)
 
         // A constant that is a whole number is a number written here.
         if (#some(value) = self.program.declarations[found].folded) {
@@ -12073,6 +12090,7 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
             let found = self.lookup(self.store.tables.names.intern(self.text_of(literal)))?
 
             self.require(found)
+            self.note_named(callee, found)
 
             self.generic_named(found)
         },
@@ -12107,6 +12125,8 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
             self.require(found)
 
             if (path.names == 1) {
+                self.note_named(callee, found)
+
                 return self.generic_named(found)
             }
 
@@ -12115,7 +12135,16 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
                 else => return #none
             }
 
-            self.generic_member(callee, home, self.text_of(path.first + 2))
+            let member = self.text_of(path.first + 2)
+            let generic = self.generic_member(callee, home, member)?
+
+            if (self.is_kept) {
+                let name = self.store.tables.names.intern(member)
+
+                self.unit.names.set(callee, [#some(found), self.units[home].file_names.get(name)])
+            }
+
+            #some(generic)
         },
         else => #none
     }
@@ -12134,6 +12163,8 @@ const generic_member (var self: checker) = (id: node_id, home: file_id, text: st
 
     let generic = self.generic_named(found)?
 
+    self.note_named(id, found)
+
     if (self.program.declarations[found].is_private and home != self.current) {
         self.fail(id, "{text} is private to {self.units[home].path}")
     }
@@ -12146,6 +12177,11 @@ const generic_named (self: checker) = (id: declaration_id): ?declaration_id {
     let found = self.stood_for(id)
 
     if (self.generic_literal(found) == #none) #none else #some(found)
+}
+
+/** Notes the declaration a name is of, when the name refers to a function that stands for. */
+private note_named (var self: checker) = (id: node_id, found: declaration_id) {
+    if (self.is_kept and self.stood_for(found) != found) self.unit.names.set(id, [#some(found)])
 }
 
 /** The function a declaration is another name of, or the declaration itself. */
@@ -13440,6 +13476,8 @@ const built_by (var self: checker) = (
                 self.store.set_fields(named, self.store.fields_of(inner))
                 self.add_home(named)
 
+                if (is_written_type(self.unit.tree, last)) self.note_written(last, named)
+
                 return named
             }
 
@@ -13458,6 +13496,8 @@ const built_by (var self: checker) = (
                 self.store.set_tags(named, definition.tags, definition.backing)
                 self.add_home(named)
 
+                if (is_written_type(self.unit.tree, last)) self.note_written(last, named)
+
                 return named
             }
 
@@ -13468,6 +13508,14 @@ const built_by (var self: checker) = (
             inner
         },
         else => inner
+    }
+}
+
+/** Whether a node is a record or a variant, written out. */
+private is_written_type = (home: tree.t, id: node_id): bool {
+    match (home.nodes[id]) {
+        #record_type or #variant_type => true,
+        else => false
     }
 }
 
@@ -15043,13 +15091,13 @@ const type_from (var self: checker) = (id: node_id): type_id {
         },
         #var_parameter_type(inner) => self.store.add(type_kind.var_parameter(self.type_from(inner))),
         #move_parameter_type(inner) => self.store.add(type_kind.move_parameter(self.type_from(inner))),
-        #record_type(fields) => self.store.inline_record(self.build_fields(fields)),
+        #record_type(fields) => self.note_written(id, self.store.inline_record(self.build_fields(fields))),
         #variant_type(parts) => {
             let backing = self.backing_type(parts.backing)
 
-            self.store.inline_variant(self.build_tags(parts.tags, backing), backing)
+            self.note_written(id, self.store.inline_variant(self.build_tags(parts.tags, backing), backing))
         },
-        #interface_type(members) => self.store.inline_interface(self.build_members(members)),
+        #interface_type(members) => self.note_written(id, self.store.inline_interface(self.build_members(members))),
         #joined_type(parts) => {
             let left = self.type_from(parts.left)
             let right = self.type_from(parts.right)
@@ -15257,11 +15305,16 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
     let text = self.text_of(first)
     var found_type = types.unknown_type
 
+    // What each of the names refers to.
+    var named: []?declaration_id = []
+
     if (#some(found) = self.lookup(self.store.tables.names.intern(text))) {
         found_type = self.resolve(self.type_of_declaration(id, found))
         self.unit.references[id] = #some(self.stood_for(found))
+        named.push(#some(found))
     } else if (#some(found) = self.prelude_type(text)) {
         found_type = self.store.add(type_kind.meta(found))
+        named.push(#none)
     } else {
         self.fail(id, "there is no type named {text}")
 
@@ -15272,6 +15325,8 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
 
     for (place in 1..count) {
         last = self.text_of(first + place * 2)
+
+        if (self.is_kept) named.push(self.declared_in(found_type, last))
 
         found_type = match (self.store.kind_of(found_type)) {
             #module(home) => self.resolve(self.module_member(id, home, last)),
@@ -15286,7 +15341,20 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
         }
     }
 
+    if (self.is_kept) self.unit.names.set(id, named)
+
     found_type
+}
+
+/** The declaration that a name after a dot is of, when what is before it is a file or a type. */
+private declared_in (var self: checker) = (owner: type_id, text: strand): ?declaration_id {
+    let name = self.store.tables.names.intern(text)
+
+    match (self.store.kind_of(owner)) {
+        #module(home) => self.units[home].file_names.get(name),
+        #meta(inner) => #some(self.find_member(self.resolve(inner), name)?.declaration),
+        else => #none
+    }
 }
 
 /** An array type: `[]T` is dynamic, `[n]T` has a length, and `[&]T` is a view. */
@@ -15313,8 +15381,17 @@ const array_type (var self: checker) = (
     }
 }
 
+/** Notes that a type is the one written at a node, and gives it. */
+private note_written (var self: checker) = (id: node_id, made: type_id): type_id {
+    self.unit.node_types[id] = self.store.add(type_kind.meta(made))
+
+    made
+}
+
 /** Gives the record or variant `made` the fields or tags written at `id`. */
 const define (var self: checker) = (id: node_id, made: type_id) {
+    self.note_written(id, made)
+
     match (self.unit.tree.nodes[id]) {
         #record_type(fields) => self.store.set_fields(made, self.build_fields(fields)),
         #variant_type(parts) => {
@@ -19230,6 +19307,7 @@ const module_member (var self: checker) = (id: node_id, home: file_id, text: str
     let declared = self.type_of_declaration(id, found)
 
     self.unit.references[id] = #some(self.stood_for(found))
+    self.note_named(id, found)
 
     declared
 }

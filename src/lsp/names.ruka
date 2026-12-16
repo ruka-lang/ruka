@@ -1,0 +1,1304 @@
+/*!
+ * Where each thing a checked program names is named, for the language server to find the
+ * references of one and to rename it.
+ *
+ * A thing is known by the token that declares it, whatever it is: a declaration, a parameter,
+ * a field, a tag or a member of an interface. A function with a `const` parameter is checked
+ * as a copy for each call, and a copy has the tokens of what it was copied from, so what a
+ * copy names is found at the place it is written.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const answer = $import("answer.ruka")
+const check = $import("../compiler/check.ruka")
+const package = $import("../package/find.ruka")
+const scan = $import("../compiler/scan.ruka")
+const tree = $import("../compiler/tree.ruka")
+const types = $import("../compiler/types.ruka")
+
+/** A thing that has a name: the token that declares it, and the file that is in. */
+const symbol = record {
+    file: int,
+    token: tree.token_id
+}
+
+/**
+ * How a token names a thing. `\{ x \}` names two at once: in a pattern, the field and the
+ * name that takes it, and in a literal, the field and the value it is given.
+ */
+const role = variant {
+    plain,
+    pattern_name,
+    pattern_part,
+    literal_value,
+    literal_field
+}
+
+/** A token that names a thing. */
+const naming = record {
+    file: int,
+    token: tree.token_id,
+    of: symbol,
+    role: role
+}
+
+/** A node, and the file it is in. */
+private place = record {
+    file: int,
+    node: tree.node_id
+}
+
+/** A token, and the file it is in. */
+private token_place = record {
+    file: int,
+    token: tree.token_id
+}
+
+/** What goes through the files of a program for the tokens with one text. */
+private finder = record {
+    every: []check.t,
+    text: string,
+    /** Where each record, variant and interface is written, by its place in the table of types. */
+    records: std.map(u32, place) = std.map(u32, place).empty(),
+    variants: std.map(u32, place) = std.map(u32, place).empty(),
+    found: []naming = [],
+    noted: std.set(naming) = std.set(naming).empty(),
+    /** The tokens that code as it is written says the meaning of, which no copy of it changes. */
+    settled: std.set(token_place) = std.set(token_place).empty(),
+    /** Whether the copies of code are being gone through. */
+    is_in_copies: bool = false
+}
+
+/** Every token with a text that names something in a checked program, with what it names. */
+const named = (every: []check.t, text: string): []naming {
+    var state: finder = { every, text }
+
+    for (file in 0..every.len()) state.note_types(file)
+
+    for (file in 0..every.len()) {
+        for (node in 0..=every[file].unit.tree.root) state.visit(file, node)
+    }
+
+    for (one in state.found) state.settled.add({ file = one.file, token = one.token })
+
+    state.is_in_copies = true
+
+    for (file in 0..every.len()) {
+        let parsed = every[file].unit.tree
+
+        for (node in parsed.root + 1..$cast(tree.node_id, parsed.nodes.len())) state.visit(file, node)
+    }
+
+    for (one in state.found) state.settled.add({ file = one.file, token = one.token })
+
+    // Code that is not checked, as what a `const if` leaves out or a function with a `const`
+    // parameter that nothing calls, still names the declarations of the file and of those it imports.
+    for (file in 0..every.len()) {
+        for (node in 0..=every[file].unit.tree.root) state.visit_unchecked(file, node)
+    }
+
+    state.found
+}
+
+/** Notes where each record and variant of a file is written. One written twice is known by the first. */
+private note_types (var self: finder) = (file: int) {
+    let checked = self.every[file]
+
+    for (node in 0..checked.unit.tree.nodes.len()) {
+        match (checked.unit.tree.nodes[node]) {
+            #record_type or #variant_type => {},
+            else => continue
+        }
+
+        let written = inner_type(checked.types, checked.unit.node_types[node]) or continue
+
+        match (checked.types.kind_of(written)) {
+            #record_of(number) => {
+                if (not self.records.has(number)) self.records.set(number, { file, node = $cast(node) })
+            },
+            #variant_of(number) => {
+                if (not self.variants.has(number)) self.variants.set(number, { file, node = $cast(node) })
+            },
+            else => {}
+        }
+    }
+}
+
+/** The type that a type as a value is. */
+private inner_type = (store: types.t, found: types.type_id): ?types.type_id {
+    match (store.kind_of(found)) {
+        #meta(inner) => #some(inner),
+        else => #none
+    }
+}
+
+/** Whether a token has the text that is looked for, and code as it is written does not say its meaning. */
+private wants (self: finder) = (file: int, token: tree.token_id): bool {
+    if (self.every[file].unit.tree.token_text(token) != self.text) return false
+
+    not self.is_in_copies or not self.settled.has({ file, token })
+}
+
+/** Notes what a token names, if it is known, once. */
+private note (var self: finder) = (file: int, token: tree.token_id, named: ?symbol, role: role) {
+    let of = named or return
+    let made: naming = { file, token, of, role }
+
+    if (self.noted.has(made)) return
+
+    self.noted.add(made)
+    self.found.push(made)
+}
+
+/** Says that a token that was noted as a plain name is one part of `\{ x \}`. */
+private change_role (var self: finder) = (file: int, token: tree.token_id, changed: role) {
+    for (index in 0..self.found.len()) {
+        let one = self.found[index]
+        let is_plain = match (one.role) {
+            #plain => true,
+            else => false
+        }
+
+        if (one.file != file or one.token != token or not is_plain) continue
+
+        self.found[index].role = changed
+        self.noted.add(self.found[index])
+    }
+}
+
+/** The token a declaration's name was read from. */
+private name_token = (parsed: tree.t, node: tree.node_id): ?tree.token_id {
+    match (parsed.nodes[node]) {
+        #bind_pattern(parts) => #some(parts.name),
+        #parameter(parts) => #some(parts.name),
+        #catch_expression(parts) => parts.binding,
+        #errdefer_statement(parts) => parts.binding,
+        else => #none
+    }
+}
+
+/** What a declaration declares. */
+private symbol_of (self: finder) = (declared: ?check.declaration_id): ?symbol {
+    let made = self.every[0].program.declarations[declared?]
+    let file: int = $cast(made.file)
+    let token = name_token(self.every[file].unit.tree, made.name_node)?
+
+    #some({ file, token })
+}
+
+/** The declaration that the name at a place among those of a node refers to. */
+private declared_at (self: finder) = (file: int, node: tree.node_id, index: int): ?check.declaration_id {
+    let unit = self.every[file].unit
+
+    if (#some(all) = unit.names.get(node)) {
+        return if (index < all.len()) all[index] else #none
+    }
+
+    if (index == 0) unit.references[node] else #none
+}
+
+/** The field, the tag or the interface member with the text looked for among those a type is written with. */
+private part_at (self: finder) = (written: place): ?symbol {
+    let parsed = self.every[written.file].unit.tree
+
+    let parts = match (parsed.nodes[written.node]) {
+        #record_type(fields) => fields,
+        #variant_type(held) => held.tags,
+        else => return #none
+    }
+
+    for (one in parsed.children(parts)) {
+        let token = part_token(parsed, one) or continue
+
+        if (parsed.token_text(token) == self.text) return #some({ file = written.file, token })
+    }
+
+    #none
+}
+
+/** The name of a field, a tag or an interface member, where it is declared. */
+private part_token = (parsed: tree.t, node: tree.node_id): ?tree.token_id {
+    match (parsed.nodes[node]) {
+        #field_definition(parts) => #some(parts.name),
+        #tag_definition(parts) => #some(parts.name),
+        #interface_member(parts) => #some(parts.name),
+        else => #none
+    }
+}
+
+/** The field of a type with the text looked for, or what the file it stands for declares by it. */
+private field_of (self: finder) = (file: int, owner: types.type_id): ?symbol {
+    let store = self.every[file].types
+
+    match (store.kind_of(owner)) {
+        #reference(held) or #option(held) => self.field_of(file, held),
+        #result(parts) => self.field_of(file, parts.value),
+        #record_of(number) => self.part_at(self.records.get(number)?),
+        #module(home) => self.declared_by($cast(home)),
+        else => #none
+    }
+}
+
+/** What a file declares at its top by the text looked for. */
+private declared_by (self: finder) = (file: int): ?symbol {
+    let name = self.every[file].types.tables.names.find(self.text)?
+
+    self.symbol_of(self.every[file].unit.file_names.get(name))
+}
+
+/** The tag with the text looked for, of a type or of what makes a value of it. */
+private tag_of (self: finder) = (file: int, owner: types.type_id): ?symbol {
+    let store = self.every[file].types
+
+    match (store.kind_of(owner)) {
+        #variant_of(number) => self.part_at(self.variants.get(number)?),
+        #function(parts) => self.tag_of(file, parts.result),
+        #reference(held) or #option(held) => self.tag_of(file, held),
+        #result(parts) => match (self.tag_of(file, parts.value)) {
+            #some(found) => #some(found),
+            #none => self.tag_of(file, parts.error)
+        },
+        else => #none
+    }
+}
+
+/** Notes what the tokens of a node name, where they have the text that is looked for. */
+private visit (var self: finder) = (file: int, node: tree.node_id) {
+    let checked = self.every[file]
+    let parsed = checked.unit.tree
+
+    match (parsed.nodes[node]) {
+        #name(token) => {
+            if (self.wants(file, token)) {
+                self.note(file, token, self.symbol_of(self.declared_at(file, node, 0)), #plain)
+            }
+        },
+        #bind_pattern or #parameter or #catch_expression or #errdefer_statement => {
+            let token = name_token(parsed, node) or return
+
+            if (self.wants(file, token)) {
+                self.note(file, token, self.symbol_of(checked.unit.references[node]), #plain)
+            }
+        },
+        #bare_tag(token) => {
+            if (self.wants(file, token)) self.note(file, token, self.tag_at(file, node), #plain)
+        },
+        // The type of a tag that is given what it holds is that of the call.
+        #call(parts) => match (parsed.nodes[parts.callee]) {
+            #bare_tag(token) => {
+                if (self.wants(file, token)) self.note(file, token, self.tag_at(file, node), #plain)
+            },
+            else => {}
+        },
+        #field(parts) => {
+            if (self.wants(file, parts.name)) {
+                self.note(file, parts.name, self.member_named(file, node), #plain)
+            }
+        },
+        #member_type(parts) => {
+            if (self.wants(file, parts.name)) {
+                self.note(file, parts.name, self.symbol_of(checked.unit.references[node]), #plain)
+            }
+        },
+        #named_type(path) => self.visit_path(file, node, path, path.names),
+        #tag_pattern(parts) => {
+            let last = parts.path.first + (parts.path.names - 1) * 2
+
+            self.visit_path(file, node, parts.path, parts.path.names - 1)
+
+            if (self.wants(file, last)) {
+                self.note(file, last, self.tag_of(file, checked.unit.node_types[node]), #plain)
+            }
+        },
+        #data_literal(parts) => {
+            if (not parts.is_array) self.visit_literal(file, node, parts.items)
+        },
+        #collection_pattern(parts) => {
+            if (not parts.is_array) self.visit_parts(file, parts.items, checked.unit.node_types[node])
+        },
+        #declaration(parts) => match (parsed.nodes[parts.pattern]) {
+            // What a pattern at the top of a file takes apart is known by its value.
+            #collection_pattern(written) => {
+                if (not written.is_array) {
+                    self.visit_parts(file, written.items, checked.unit.node_types[parts.value])
+                }
+            },
+            else => {}
+        },
+        #record_type or #variant_type => self.visit_written(file, node),
+        #interface_member(parts) => {
+            if (self.wants(file, parts.name)) {
+                self.note(file, parts.name, #some({ file, token = parts.name }), #plain)
+            }
+        },
+        else => {}
+    }
+}
+
+/** The tag with the text looked for of the type a node has, of itself or where it goes. */
+private tag_at (self: finder) = (file: int, node: tree.node_id): ?symbol {
+    let unit = self.every[file].unit
+
+    if (#some(found) = self.tag_of(file, unit.found_types[node])) return #some(found)
+
+    self.tag_of(file, unit.node_types[node])
+}
+
+/** Notes what the first `count` names of a name with dots refer to. */
+private visit_path (var self: finder) = (file: int, node: tree.node_id, path: tree.token_path, count: u32) {
+    for (index in 0..count) {
+        let token = path.first + index * 2
+
+        if (self.wants(file, token)) {
+            self.note(file, token, self.symbol_of(self.declared_at(file, node, index)), #plain)
+        }
+    }
+}
+
+/** What `value.name` names: a declaration, a field, a tag, or what an interface lists. */
+private member_named (self: finder) = (file: int, node: tree.node_id): ?symbol {
+    let checked = self.every[file]
+    let parsed = checked.unit.tree
+
+    if (#some(found) = self.symbol_of(self.declared_at(file, node, 0))) return #some(found)
+
+    let target = match (parsed.nodes[node]) {
+        #field(parts) => parts.target,
+        else => return #none
+    }
+
+    let owner = checked.unit.node_types[target]
+
+    if (#some(parameter) = answer.constrained_name(checked.types, owner)) {
+        let constraint = answer.constraint_of(parsed, parameter, $cast(parsed.spans[node].start))?
+        var seen = std.set(check.declaration_id).empty()
+        let listed = answer.member_listed(self.every, checked, constraint, self.text, var seen)?
+
+        for (home in 0..self.every.len()) {
+            if (self.every[home].path == listed.path) return #some({ file = home, token = listed.name })
+        }
+
+        return #none
+    }
+
+    if (#some(inner) = inner_type(checked.types, owner)) return self.tag_of(file, inner)
+
+    self.field_of(file, owner)
+}
+
+/** Notes the fields a record literal gives, and the values it gives by a field's name alone. */
+private visit_literal (var self: finder) = (file: int, node: tree.node_id, items: tree.node_range) {
+    let checked = self.every[file]
+    let parsed = checked.unit.tree
+
+    for (item in parsed.children(items)) {
+        let parts = match (parsed.nodes[item]) {
+            #item(found) => found,
+            else => continue
+        }
+
+        let token = parts.name or match (parsed.nodes[parts.value]) {
+            #name(literal) => literal,
+            else => continue
+        }
+
+        if (not self.wants(file, token)) continue
+
+        let own = self.field_of(file, checked.unit.found_types[node])
+        let field = if (own == #none) self.field_of(file, checked.unit.node_types[node]) else own
+
+        if (parts.name != #none) {
+            self.note(file, token, field, #plain)
+        } else {
+            self.change_role(file, token, #literal_value)
+            self.note(file, token, field, #literal_field)
+        }
+    }
+}
+
+/** Notes the parts a pattern in braces takes out of a value of a type, and the names it gives them. */
+private visit_parts (var self: finder) = (file: int, items: tree.node_range, owner: types.type_id) {
+    let parsed = self.every[file].unit.tree
+
+    for (item in parsed.children(items)) {
+        match (parsed.nodes[item]) {
+            #bind_pattern(parts) => {
+                let part = if (self.wants(file, parts.name)) self.field_of(file, owner) else #none
+
+                if (part == #none) continue
+
+                self.change_role(file, parts.name, #pattern_name)
+                self.note(file, parts.name, part, #pattern_part)
+            },
+            #as_pattern(parts) => match (parsed.nodes[parts.left]) {
+                #bind_pattern(left) => {
+                    if (self.wants(file, left.name)) {
+                        self.note(file, left.name, self.field_of(file, owner), #plain)
+                    }
+                },
+                else => {}
+            },
+            else => {}
+        }
+    }
+}
+
+/** Notes the fields or the tags of a type where they are declared. */
+private visit_written (var self: finder) = (file: int, node: tree.node_id) {
+    let checked = self.every[file]
+    let parsed = checked.unit.tree
+    let own = self.part_at({ file, node }) or return
+
+    if (not self.wants(file, own.token)) return
+
+    // Two written inline with the same fields are one type, which is known by the first.
+    let written = inner_type(checked.types, checked.unit.node_types[node]) or types.unknown_type
+
+    let found = match (parsed.nodes[node]) {
+        #record_type => self.field_of(file, written),
+        else => self.tag_of(file, written)
+    }
+
+    self.note(file, own.token, #some(found or own), #plain)
+}
+
+/** Notes what code that was not checked names among the declarations of files. */
+private visit_unchecked (var self: finder) = (file: int, node: tree.node_id) {
+    let parsed = self.every[file].unit.tree
+
+    match (parsed.nodes[node]) {
+        #name(token) => {
+            if (self.is_unsettled(file, token)) {
+                self.note(file, token, self.in_file(file, node, self.text), #plain)
+            }
+        },
+        #field(parts) => {
+            if (not self.is_unsettled(file, parts.name)) return
+
+            match (parsed.nodes[parts.target]) {
+                #name(token) => self.note(file, parts.name, self.in_import(file, node, token), #plain),
+                else => {}
+            }
+        },
+        #named_type(path) => {
+            if (self.is_unsettled(file, path.first)) {
+                self.note(file, path.first, self.in_file(file, node, self.text), #plain)
+            }
+
+            if (path.names > 1 and self.is_unsettled(file, path.first + 2)) {
+                self.note(file, path.first + 2, self.in_import(file, node, path.first), #plain)
+            }
+        },
+        else => {}
+    }
+}
+
+/** Whether a token has the text looked for, and nothing says yet what it names. */
+private is_unsettled (self: finder) = (file: int, token: tree.token_id): bool {
+    self.every[file].unit.tree.token_text(token) == self.text and not self.settled.has({ file, token })
+}
+
+/** What a name in code that was not checked is at the top of its file, unless something nearer may have it. */
+private in_file (self: finder) = (file: int, node: tree.node_id, text: strand): ?symbol {
+    self.symbol_of(self.declared_near(file, node, text))
+}
+
+/** The declaration at the top of a file with a name, unless the item a node is in binds that name itself. */
+private declared_near (self: finder) = (file: int, node: tree.node_id, text: strand): ?check.declaration_id {
+    let checked = self.every[file]
+    let parsed = checked.unit.tree
+    var first: tree.node_id = 0
+
+    for (item in checked.unit.items) {
+        if (item < node) {
+            first = item + 1
+
+            continue
+        }
+
+        let own = match (parsed.nodes[item]) {
+            #declaration(parts) => parts.pattern,
+            else => item
+        }
+
+        for (inside in first..item) {
+            let token = name_token(parsed, inside) or continue
+
+            if (inside != own and parsed.token_text(token) == text) return #none
+        }
+
+        break
+    }
+
+    checked.unit.file_names.get(checked.types.tables.names.find(text)?)
+}
+
+/** What a name after a dot is, in code that was not checked, when the name before it is an import. */
+private in_import (self: finder) = (file: int, node: tree.node_id, before: tree.token_id): ?symbol {
+    let checked = self.every[file]
+    let imported = self.declared_near(file, node, checked.unit.tree.token_text(before))?
+
+    match (checked.types.kind_of(checked.program.declarations[imported].declared_type)) {
+        #module(home) => self.declared_by($cast(home)),
+        else => #none
+    }
+}
+
+/** The thing a cursor is on, with its name and the token the cursor is at. */
+const pointed = record {
+    of: symbol,
+    name: string,
+    token: tree.token_id,
+    /** Every token that names something with that name. */
+    all: []naming
+}
+
+/**
+ * What the name at a byte of a file names. A byte just after a name counts as in it. Where a
+ * name is two things at once, as in `\{ x \}`, it is the name in scope, and not the field.
+ */
+const pointed_at = (every: []check.t, file: int, byte: int): ?pointed {
+    let parsed = every[file].unit.tree
+
+    for (index in 0..parsed.tokens.len()) {
+        let token = parsed.tokens[index]
+        let start: int = token.start
+        let is_name = token.kind == #name
+
+        if (start > byte) break
+        if (not is_name or byte > start + token.length) continue
+
+        let name = parsed.token_text($cast(index)).to_string()
+        let all = named(every, name)
+        var found: ?symbol = #none
+
+        for (one in all) {
+            if (one.file != file or one.token != index) continue
+
+            let is_field = match (one.role) {
+                #pattern_part or #literal_field => true,
+                else => false
+            }
+
+            if (found == #none or not is_field) {
+                found = #some(one.of)
+            }
+
+            if (not is_field) break
+        }
+
+        return #some({ of = found?, name, token = $cast(index), all })
+    }
+
+    #none
+}
+
+/** Where a token is. */
+private location_of = (every: [&]check.t, file: int, token: tree.token_id): answer.location {
+    let home = every[file]
+    let found = home.unit.tree.tokens[token]
+    let start: int = found.start
+
+    { path = home.path, source = home.unit.tree.source, start, end = start + found.length }
+}
+
+/** Where the thing a cursor is on is declared. */
+const declared = (every: [&]check.t, found: pointed): answer.location {
+    location_of(every, found.of.file, found.of.token)
+}
+
+/** Where the token a cursor is on is. */
+const pointed_place = (every: [&]check.t, file: int, found: pointed): answer.location {
+    location_of(every, file, found.token)
+}
+
+/** Everywhere the thing a cursor is on is named, by file and then in order. */
+const references = (every: [&]check.t, found: pointed, has_declaration: bool): []answer.location {
+    var tokens: []token_place = []
+
+    for (one in found.all) {
+        if (one.of != found.of) continue
+        if (not has_declaration and one.file == found.of.file and one.token == found.of.token) continue
+
+        tokens.push({ file = one.file, token = one.token })
+    }
+
+    var places: []answer.location = []
+
+    for (one in in_order(tokens)) places.push(location_of(every, one.file, one.token))
+
+    places
+}
+
+/** Tokens by file and then in order, each once. */
+private in_order = (tokens: [&]token_place): []token_place {
+    var sorted: []token_place = []
+
+    for (one in tokens) {
+        var index = sorted.len()
+        var is_there = false
+
+        while (index > 0) {
+            let before = sorted[index - 1]
+
+            if (before == one) {
+                is_there = true
+            }
+
+            if (before.file < one.file or (before.file == one.file and before.token <= one.token)) break
+
+            index = index - 1
+        }
+
+        if (is_there) continue
+
+        sorted.push(one)
+
+        var last = sorted.len() - 1
+
+        while (last > index) {
+            sorted[last] = sorted[last - 1]
+            last = last - 1
+        }
+
+        sorted[index] = one
+    }
+
+    sorted
+}
+
+/** A change to the text of a file. */
+const edit = record {
+    file: int,
+    start: int,
+    end: int,
+    text: string,
+    /** How far into the new text the new name is. */
+    name_at: int
+}
+
+/** What is wrong with a new name for the thing a cursor is on, before anything is changed. */
+const refused_name = (every: [&]check.t, found: pointed, new: string): ?string {
+    let scanned = scan.scan(new)
+    let is_one = scanned.errors.len() == 0 and scanned.tokens.len() == 2
+    let is_name = is_one and scanned.tokens[0].kind == #name and scanned.tokens[0].length == new.len()
+
+    if (not is_name) {
+        let is_word = is_one and new.len() > 0 and is_letter(new[0]) and scanned.tokens[0].length == new.len()
+
+        return #some(
+            if (is_word) "{new} is a word of the language, and cannot be a name"
+            else "\"{new}\" is not a name: one is made of letters, digits and _, and does not start with a digit"
+        )
+    }
+
+    // Looking a name up among the types may add one, so it is asked of a name for the table.
+    var store = every[0].types
+
+    if (store.is_reserved(new)) return #some("{new} is a name of the prelude, and cannot be declared again")
+
+    taken(every, found.of, new)
+}
+
+/** Whether a byte is a letter. */
+private is_letter = (byte: u8): bool {
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+}
+
+/** Why a name is not free beside the one that is declared, if another there has it. */
+private taken = (every: [&]check.t, of: symbol, new: string): ?string {
+    let home = every[of.file]
+    let parsed = home.unit.tree
+
+    // A field, a tag or a member of an interface is beside the others of its type.
+    for (node in 0..=parsed.root) {
+        let parts = match (parsed.nodes[node]) {
+            #record_type(fields) => fields,
+            #variant_type(held) => held.tags,
+            #interface_type(members) => members,
+            else => continue
+        }
+
+        var is_here = false
+        var is_taken = false
+
+        for (one in parsed.children(parts)) {
+            let token = part_token(parsed, one) or continue
+
+            if (token == of.token) {
+                is_here = true
+            }
+
+            if (parsed.token_text(token) == new) {
+                is_taken = true
+            }
+        }
+
+        if (not is_here) continue
+
+        let owner = inner_type(home.types, home.unit.node_types[node]) or types.unknown_type
+
+        return if (is_taken or has_member(home, owner, new)) #some(already_named(home, owner, new)) else #none
+    }
+
+    let name = home.types.tables.names.find(new) or return #none
+
+    // So is a method, or anything else a type has.
+    for (member in home.program.members) {
+        let made = home.program.declarations[member.declaration]
+
+        if (made.file != of.file or name_token(parsed, made.name_node) != #some(of.token)) continue
+
+        let is_taken =
+            has_member(home, member.owner, new) or home.types.find_field(member.owner, name) != #none or
+            home.types.find_tag(member.owner, name) != #none
+
+        return if (is_taken) #some(already_named(home, member.owner, new)) else #none
+    }
+
+    for (id in home.unit.file_level) {
+        let made = home.program.declarations[id]
+
+        if (name_token(parsed, made.name_node) != #some(of.token)) continue
+
+        return if (home.unit.file_names.has(name)) #some("{new} is already declared in this file") else #none
+    }
+
+    #none
+}
+
+/** Whether a type has a method, or anything else declared on it, with a name. */
+private has_member = (home: check.t, owner: types.type_id, text: string): bool {
+    let name = home.types.tables.names.find(text) or return false
+
+    for (member in home.program.members) {
+        if (member.owner == owner and member.name == name) return true
+    }
+
+    false
+}
+
+/** The message for a name that something a type has is given already. */
+private already_named = (home: check.t, owner: types.type_id, new: string): string {
+    let shown = if (owner == types.unknown_type) "its type" else home.types.print(owner)
+
+    "{shown} already has something named {new}"
+}
+
+/**
+ * The changes that give the thing a cursor is on another name, by file and then in order.
+ * Where a name is two things at once, the other keeps its own. A token in a function with a
+ * `const` parameter that is this thing for one call and another for the next is left.
+ */
+const edits = (every: [&]check.t, found: pointed, new: string): []edit {
+    var tokens: []token_place = []
+
+    for (one in found.all) {
+        if (one.of != found.of or is_shared(found.all, one)) continue
+
+        tokens.push({ file = one.file, token = one.token })
+    }
+
+    var made: []edit = []
+
+    for (one in in_order(tokens)) {
+        for (naming in found.all) {
+            if (naming.of != found.of or naming.file != one.file or naming.token != one.token) continue
+
+            made.push(edit_of(every[one.file].unit.tree, naming, found.name, new))
+
+            break
+        }
+    }
+
+    made
+}
+
+/** Whether a token that plainly names one thing names another as well, in another copy of its code. */
+private is_shared = (all: [&]naming, wanted: naming): bool {
+    for (one in all) {
+        let is_same_token = one.file == wanted.file and one.token == wanted.token and one.role == wanted.role
+
+        if (is_same_token and one.of != wanted.of) return true
+    }
+
+    false
+}
+
+/** The change that gives a token the new name. */
+private edit_of = (parsed: tree.t, one: naming, old: string, new: string): edit {
+    let token = parsed.tokens[one.token]
+    var start: int = token.start
+    let end = start + token.length
+    var word = ""
+
+    let is_pattern = match (one.role) {
+        #pattern_name or #pattern_part => true,
+        else => false
+    }
+
+    // In `\{ var x \}` the `var` goes with the name in scope.
+    if (is_pattern and parsed.token_text(one.token - 1) == "var") {
+        start = parsed.tokens[one.token - 1].start
+        word = "var "
+    }
+
+    let before = match (one.role) {
+        #pattern_name => "{old} as {word}",
+        #literal_value => "{old} = ",
+        else => ""
+    }
+
+    let after = match (one.role) {
+        #pattern_part => " as {word}{old}",
+        #literal_field => " = {old}",
+        else => ""
+    }
+
+    { file = one.file, start, end, text = before + new + after, name_at = before.len() }
+}
+
+/** The text of a file with the changes to it made. `changes` are in order, and may be to other files too. */
+const with_edits = (source: string, file: int, changes: [&]edit): string {
+    var made = ""
+    var start = 0
+
+    for (one in changes) {
+        if (one.file != file) continue
+
+        made = made + source[start..one.start] + one.text
+        start = one.end
+    }
+
+    made + source[start..source.len()]
+}
+
+/** A new name in a program where the changes were made. */
+private renamed = record {
+    file: int,
+    byte: int,
+    /** Whether it is where the thing is declared. */
+    is_declaration: bool
+}
+
+/**
+ * What the program `after`, which is `before` with the changes made and checked again, no
+ * longer means as it did: the file and the byte of a name that is another thing's now, or
+ * that was another's and is now this one's. One that is nothing's is an error, and is said
+ * as that.
+ */
+const mistaken_at = (
+    before: [&]check.t,
+    after: []check.t,
+    found: pointed,
+    changes: [&]edit,
+    new: string
+): ?answer.location {
+    var expected: []renamed = []
+    var shift = 0
+
+    for (index in 0..changes.len()) {
+        let one = changes[index]
+
+        if (index == 0 or changes[index - 1].file != one.file) {
+            shift = 0
+        }
+
+        let token = before[one.file].unit.tree.tokens[found.of.token]
+        let start: int = token.start
+
+        expected.push({
+            file = one.file,
+            byte = one.start + shift + one.name_at,
+            is_declaration = one.file == found.of.file and one.start <= start and start < one.end
+        })
+
+        shift = shift + one.text.len() - (one.end - one.start)
+    }
+
+    let all = named(after, new)
+    var now: ?symbol = #none
+
+    for (one in all) {
+        for (wanted in expected) {
+            if (wanted.is_declaration and one.file == wanted.file and byte_of(after, one) == wanted.byte) {
+                now = #some(one.of)
+            }
+        }
+    }
+
+    let of = now or return #none
+
+    for (one in all) {
+        var is_expected = false
+
+        for (wanted in expected) {
+            if (one.file == wanted.file and byte_of(after, one) == wanted.byte) {
+                is_expected = true
+            }
+        }
+
+        let is_field = match (one.role) {
+            #pattern_part or #literal_field => true,
+            else => false
+        }
+
+        if (is_expected == (one.of == of) or (is_expected and is_field)) continue
+
+        return #some(location_of(after, one.file, one.token))
+    }
+
+    #none
+}
+
+/** The byte a token that names something starts at. */
+private byte_of = (every: [&]check.t, one: naming): int {
+    every[one.file].unit.tree.tokens[one.token].start
+}
+
+/** The files of the tests: each a path and its text. */
+private written_file = record {
+    path: string,
+    source: string
+}
+
+/** The files, the first of them the start of the program, checked. */
+private checked_files = (files: []written_file): []check.t {
+    var held = answer.nothing_kept()
+    var starts: []string = []
+
+    for (one in files) starts.push(one.path)
+
+    answer.checked(starts, package.alone("a.ruka"), (path: string): ?string {
+        for (one in files) {
+            if (one.path == path) return #some(one.source)
+        }
+
+        #none
+    }, var held)
+}
+
+/** Where a cursor is in a text. */
+private cursor = record {
+    source: string,
+    byte: int
+}
+
+/** Takes the `|` that marks the cursor out of a text. */
+private with_cursor = (marked: string): cursor {
+    for (byte in 0..marked.len()) {
+        if (marked[byte] == '|') return { source = marked[0..byte] + marked[byte + 1..marked.len()], byte }
+    }
+
+    { source = marked, byte = 0 }
+}
+
+/**
+ * The files after the name at the `|` in the first is given another, each after a line with
+ * its path, when there are several, or why it is not.
+ */
+private after_renaming = (files: []written_file, new: string): string {
+    let marked = with_cursor(files[0].source)
+    var own = files
+
+    own[0].source = marked.source
+
+    let every = checked_files(own)
+    let found = pointed_at(every, 0, marked.byte) or return "nothing is named here"
+
+    if (#some(why) = refused_name(every, found, new)) return why
+
+    let changes = edits(every, found, new)
+    var changed = own
+
+    for (index in 0..own.len()) {
+        changed[index].source = with_edits(own[index].source, index, changes)
+    }
+
+    if (#some(where) = mistaken_at(every, checked_files(changed), found, changes, new)) {
+        return "{where.path} at {where.start} would mean something else"
+    }
+
+    var shown = ""
+
+    for (one in changed) {
+        shown = shown + (if (changed.len() > 1) "-- {one.path}\n" else "") + one.source
+    }
+
+    shown
+}
+
+/** One file after a name in it is given another. */
+private renamed_in = (marked: string, new: string): string {
+    after_renaming([{ path = "a.ruka", source = marked }], new)
+}
+
+test "a local, a parameter and a function are renamed where they are used, and not where another has the name" {
+    std.check.equal(
+        renamed_in("const twice = (n|umber: int): int \{\n    let sum = number + number\n\n    sum\n\}\nconst number = 1\n", "n"),
+        "const twice = (n: int): int \{\n    let sum = n + n\n\n    sum\n\}\nconst number = 1\n"
+    )?
+    std.check.equal(
+        renamed_in("const f = (): int \{\n    let a = 1\n    let a| = a + 1\n\n    a\n\}\n", "b"),
+        "const f = (): int \{\n    let a = 1\n    let b = a + 1\n\n    b\n\}\n"
+    )?
+    std.check.equal(
+        renamed_in("const f = (): int \{ |g() \}\nconst g = (): int \{ 1 \}\nconst h = \"\{g()\} g\"\n", "one"),
+        "const f = (): int \{ one() \}\nconst one = (): int \{ 1 \}\nconst h = \"\{one()\} g\"\n"
+    )?
+}
+
+/** A record with a method, and what uses both, for the tests. */
+private point_source =
+    "const point = record \{ x: int, y: int \}\n\n" +
+        "const sum (self: point) = (): int \{ self.x + self.y \}\n\n" +
+        "const f = (p: point): int \{\n" +
+        "    let \{ x, y as other \} = p\n" +
+        "    let moved: point = \{ x, y = other \}\n\n" +
+        "    moved.x + moved.sum()\n\}\n"
+
+/** A text with the first place that another text is in it marked with a `|`, after `skipped` of its bytes. */
+private marked = (source: string, wanted: string, skipped: int): string {
+    for (place in 0..source.len() - wanted.len()) {
+        if (source[place..place + wanted.len()] == wanted) {
+            return source[0..place + skipped] + "|" + source[place + skipped..source.len()]
+        }
+    }
+
+    source
+}
+
+test "a field is renamed wherever it is read, given and taken out, and a name in scope keeps its own" {
+    std.check.equal(
+        renamed_in(marked(point_source, "x: int", 0), "left"),
+        "const point = record \{ left: int, y: int \}\n\n" +
+            "const sum (self: point) = (): int \{ self.left + self.y \}\n\n" +
+            "const f = (p: point): int \{\n" +
+            "    let \{ left as x, y as other \} = p\n" +
+            "    let moved: point = \{ left = x, y = other \}\n\n" +
+            "    moved.left + moved.sum()\n\}\n"
+    )?
+    std.check.equal(
+        renamed_in(marked(point_source, "x, y as", 0), "left"),
+        "const point = record \{ x: int, y: int \}\n\n" +
+            "const sum (self: point) = (): int \{ self.x + self.y \}\n\n" +
+            "const f = (p: point): int \{\n" +
+            "    let \{ x as left, y as other \} = p\n" +
+            "    let moved: point = \{ x = left, y = other \}\n\n" +
+            "    moved.x + moved.sum()\n\}\n"
+    )?
+    std.check.equal(
+        renamed_in("const point = record \{ x: int \}\nconst f = (p: point): int \{\n    let \{ var |x \} = p\n\n    x = 2\n\n    x\n\}\n", "n"),
+        "const point = record \{ x: int \}\nconst f = (p: point): int \{\n    let \{ x as var n \} = p\n\n    n = 2\n\n    n\n\}\n"
+    )?
+}
+
+test "a tag is renamed in values and in patterns, with its type in front and without" {
+    std.check.equal(
+        renamed_in(
+            "const shape = variant \{ |circle: int, empty \}\n\nconst f = (s: shape): shape \{\n" +
+                "    match (s) \{\n        #circle(2) => shape.circle(1),\n        shape.circle(r) => #circle(r),\n" +
+                "        #empty => #empty\n    \}\n\}\n",
+            "round"
+        ),
+        "const shape = variant \{ round: int, empty \}\n\nconst f = (s: shape): shape \{\n" +
+            "    match (s) \{\n        #round(2) => shape.round(1),\n        shape.round(r) => #round(r),\n" +
+            "        #empty => #empty\n    \}\n\}\n"
+    )?
+}
+
+test "what a file declares is renamed in the files that import it" {
+    std.check.equal(
+        after_renaming([
+            { path = "shapes.ruka", source = "const p|oint = record \{ x: int \}\nconst half = (n: int): int \{ n / 2 \}\n" },
+            {
+                path = "b.ruka",
+                source = "const shapes = $import(\"shapes.ruka\")\n\nconst f = (p: shapes.point): shapes.point \{ shapes.point \{ x = p.x \} \}\n"
+            }
+        ], "spot"),
+        "-- shapes.ruka\nconst spot = record \{ x: int \}\nconst half = (n: int): int \{ n / 2 \}\n" +
+            "-- b.ruka\nconst shapes = $import(\"shapes.ruka\")\n\nconst f = (p: shapes.spot): shapes.spot \{ shapes.spot \{ x = p.x \} \}\n"
+    )?
+
+    // The name an import is given is its own, and so is one taken out of it.
+    std.check.equal(
+        after_renaming([
+            {
+                path = "b.ruka",
+                source = "const s|hapes = $import(\"shapes.ruka\")\n\nconst f = (p: shapes.point): int \{ shapes.half(p.x) \}\n"
+            },
+            { path = "shapes.ruka", source = "const point = record \{ x: int \}\nconst half = (n: int): int \{ n / 2 \}\n" }
+        ], "s"),
+        "-- b.ruka\nconst s = $import(\"shapes.ruka\")\n\nconst f = (p: s.point): int \{ s.half(p.x) \}\n" +
+            "-- shapes.ruka\nconst point = record \{ x: int \}\nconst half = (n: int): int \{ n / 2 \}\n"
+    )?
+    std.check.equal(
+        after_renaming([
+            { path = "shapes.ruka", source = "const h|alf = (n: int): int \{ n / 2 \}\n" },
+            { path = "b.ruka", source = "const \{ half \} = $import(\"shapes.ruka\")\n\nconst f = (): int \{ half(4) \}\n" }
+        ], "halved"),
+        "-- shapes.ruka\nconst halved = (n: int): int \{ n / 2 \}\n" +
+            "-- b.ruka\nconst \{ halved as half \} = $import(\"shapes.ruka\")\n\nconst f = (): int \{ half(4) \}\n"
+    )?
+}
+
+/** An interface, two types that satisfy it, and a function over any type that does. */
+private area_source =
+    "const shape = interface \{ area: (self) () -> int \}\n" +
+        "const square = record \{ side: int \}\nconst strip = record \{ long: int \}\n" +
+        "const area (self: square) = (): int \{ self.side * self.side \}\n" +
+        "const area (self: strip) = (): int \{ self.long \}\n" +
+        "const measured = (const t: shape, item: t): int \{ item.area() \}\n" +
+        "const one = (s: square): int \{ measured(s) + s.area() \}\n"
+
+test "only the one that is picked is renamed: of an interface's member and the methods that satisfy it" {
+    std.check.equal(
+        renamed_in(marked(area_source, "area (self: square)", 0), "surface"),
+        "const shape = interface \{ area: (self) () -> int \}\n" +
+            "const square = record \{ side: int \}\nconst strip = record \{ long: int \}\n" +
+            "const surface (self: square) = (): int \{ self.side * self.side \}\n" +
+            "const area (self: strip) = (): int \{ self.long \}\n" +
+            "const measured = (const t: shape, item: t): int \{ item.area() \}\n" +
+            "const one = (s: square): int \{ measured(s) + s.surface() \}\n"
+    )?
+    std.check.equal(
+        renamed_in(marked(area_source, "item.area", 5), "surface"),
+        "const shape = interface \{ surface: (self) () -> int \}\n" +
+            "const square = record \{ side: int \}\nconst strip = record \{ long: int \}\n" +
+            "const area (self: square) = (): int \{ self.side * self.side \}\n" +
+            "const area (self: strip) = (): int \{ self.long \}\n" +
+            "const measured = (const t: shape, item: t): int \{ item.surface() \}\n" +
+            "const one = (s: square): int \{ measured(s) + s.area() \}\n"
+    )?
+}
+
+test "a name is found in a function over any type, in one that nothing calls, and in what a const if leaves out" {
+    std.check.equal(
+        renamed_in(
+            "const list = (const t: type): type \{\n    record \{ |items: []t \}\n\}\n" +
+                "const count = (const t: type, held: list(t)): int \{ held.items.len() \}\n" +
+                "const f = (a: list(int), b: list(bool)): int \{ count(int, a) + count(bool, b) + a.items.len() \}\n",
+            "held"
+        ),
+        "const list = (const t: type): type \{\n    record \{ held: []t \}\n\}\n" +
+            "const count = (const t: type, held: list(t)): int \{ held.held.len() \}\n" +
+            "const f = (a: list(int), b: list(bool)): int \{ count(int, a) + count(bool, b) + a.held.len() \}\n"
+    )?
+    std.check.equal(
+        renamed_in(
+            "const o|ne = (): int \{ 1 \}\nconst never_called = (const t: type, x: t): int \{ one() \}\n" +
+                "const f = (): int \{\n    const if (false) \{\n        one()\n    \} else \{\n        2\n    \}\n\}\n",
+            "uno"
+        ),
+        "const uno = (): int \{ 1 \}\nconst never_called = (const t: type, x: t): int \{ uno() \}\n" +
+            "const f = (): int \{\n    const if (false) \{\n        uno()\n    \} else \{\n        2\n    \}\n\}\n"
+    )?
+}
+
+test "a function over any type is renamed through the other names it is given, and through its file" {
+    let lists =
+        "const |list = (const t: type): type \{ record \{ items: []t \} \}\n" +
+            "const count = (const t: type, held: list(t)): int \{ held.items.len() \}\n"
+
+    let uses =
+        "const lists = $import(\"lists.ruka\")\nconst \{ list, count as length \} = $import(\"lists.ruka\")\n" +
+            "const size = lists.count\n\nconst f = (a: lists.list(int), b: list(int)): int \{\n" +
+            "    size(int, a) + length(int, b) + lists.count(int, a)\n\}\n"
+
+    let files: []written_file = [{ path = "lists.ruka", source = lists }, { path = "b.ruka", source = uses }]
+
+    std.check.equal(
+        after_renaming(files, "bag"),
+        "-- lists.ruka\nconst bag = (const t: type): type \{ record \{ items: []t \} \}\n" +
+            "const count = (const t: type, held: bag(t)): int \{ held.items.len() \}\n" +
+            "-- b.ruka\nconst lists = $import(\"lists.ruka\")\n" +
+            "const \{ bag as list, count as length \} = $import(\"lists.ruka\")\n" +
+            "const size = lists.count\n\nconst f = (a: lists.bag(int), b: list(int)): int \{\n" +
+            "    size(int, a) + length(int, b) + lists.count(int, a)\n\}\n"
+    )?
+
+    let plain = with_cursor(lists).source
+
+    let turned = (wanted: string, skipped: int): []written_file {
+        [{ path = "b.ruka", source = marked(uses, wanted, skipped) }, { path = "lists.ruka", source = plain }]
+    }
+
+    let after = (changed: string): string {
+        "-- b.ruka\n" + changed + "-- lists.ruka\n" + plain
+    }
+
+    std.check.equal(
+        after_renaming(turned("size =", 0), "many"),
+        after(
+            "const lists = $import(\"lists.ruka\")\nconst \{ list, count as length \} = $import(\"lists.ruka\")\n" +
+                "const many = lists.count\n\nconst f = (a: lists.list(int), b: list(int)): int \{\n" +
+                "    many(int, a) + length(int, b) + lists.count(int, a)\n\}\n"
+        )
+    )?
+    std.check.equal(
+        after_renaming(turned("lists =", 0), "l"),
+        after(
+            "const l = $import(\"lists.ruka\")\nconst \{ list, count as length \} = $import(\"lists.ruka\")\n" +
+                "const size = l.count\n\nconst f = (a: l.list(int), b: list(int)): int \{\n" +
+                "    size(int, a) + length(int, b) + l.count(int, a)\n\}\n"
+        )
+    )?
+    std.check.equal(
+        after_renaming(turned("b: list", 3), "bag"),
+        after(
+            "const lists = $import(\"lists.ruka\")\nconst \{ list as bag, count as length \} = $import(\"lists.ruka\")\n" +
+                "const size = lists.count\n\nconst f = (a: lists.list(int), b: bag(int)): int \{\n" +
+                "    size(int, a) + length(int, b) + lists.count(int, a)\n\}\n"
+        )
+    )?
+}
+
+test "a name that is no name, or that is taken, is refused" {
+    let source = marked(point_source, "x: int", 0)
+
+    std.check.equal(renamed_in(source, "match"), "match is a word of the language, and cannot be a name")?
+    std.check.equal(
+        renamed_in(source, "2nd"),
+        "\"2nd\" is not a name: one is made of letters, digits and _, and does not start with a digit"
+    )?
+    std.check.equal(renamed_in(source, "y"), "point already has something named y")?
+    std.check.equal(renamed_in(source, "sum"), "point already has something named sum")?
+    std.check.equal(renamed_in(marked(point_source, "sum", 0), "x"), "point already has something named x")?
+    std.check.equal(renamed_in(marked(point_source, "point", 0), "f"), "f is already declared in this file")?
+    std.check.equal(renamed_in(marked(point_source, "point", 0), "int"), "int is a name of the prelude, and cannot be declared again")?
+    std.check.equal(renamed_in("const a = |1\n", "b"), "nothing is named here")?
+}
+
+test "a name that would come to mean something else is refused" {
+    // The use that is renamed would be of the parameter.
+    std.check.equal(
+        renamed_in("const a| = 1\nconst f = (b: int): int \{ a + b \}\n", "b"),
+        "a.ruka at 38 would mean something else"
+    )?
+
+    // What is the `b` of the file now would be the parameter.
+    std.check.equal(
+        renamed_in("const b = 1\nconst f = (|a: int): int \{ b \}\n", "b"),
+        "a.ruka at 38 would mean something else"
+    )?
+}
+
+test "the references of a name are given by file and in order, with its declaration or without" {
+    let every = checked_files([
+        { path = "b.ruka", source = "const a = $import(\"a.ruka\")\nconst f = (): int \{ a.one + a.one \}\n" },
+        { path = "a.ruka", source = "const one = 1\n" }
+    ])
+
+    let found = pointed_at(every, 1, 8) or return #err("nothing is named there")
+    var shown = ""
+
+    for (one in references(every, found, true)) {
+        shown = shown + "{one.path} {one.start} "
+    }
+
+    std.check.equal(shown, "b.ruka 50 b.ruka 58 a.ruka 6 ")?
+    std.check.equal(references(every, found, false).len(), 2)?
+}

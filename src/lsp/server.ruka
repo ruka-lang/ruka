@@ -8,9 +8,9 @@
  * writes output, so the tests give them messages as text. `run` is the loop around them that
  * `ruka lsp` starts.
  *
- * The files of a package are checked together, as `ruka check` does, whether they are open or
- * not. An open file that none of them imports, or that is in no package, is checked as the
- * start of a program of its own.
+ * The files of a package are checked together, as one program, whether they are open or not:
+ * those of its programs and its library, and every other under its `src` and its `tests`. An
+ * open file that is in no package is checked as the start of a program of its own.
  *
  * The server is one program from the first message to the last, and keeps what it
  * knows in memory: the text of the open files, and every file it has read and parsed,
@@ -30,8 +30,10 @@ const protocol = $import("protocol.ruka")
 const load = $import("../compiler/load.ruka")
 const fetch = $import("../package/fetch.ruka")
 const manifest = $import("../package/manifest.ruka")
+const names = $import("names.ruka")
 const package = $import("../package/find.ruka")
 const position = $import("../compiler/position.ruka")
+const test_run = $import("../test/run.ruka")
 
 const json = std.json
 
@@ -39,6 +41,14 @@ const json = std.json
 const document = record {
     path: string,
     text: string
+}
+
+/** What the server reads of the files that the editor does not have open. */
+const disk = record {
+    /** The text of a file, if there is one. */
+    read: (string) -> ?string,
+    /** The Ruka files in a folder, whose path ends with a `/`, and in the folders in it. */
+    files_in: (string) -> []string
 }
 
 /** What the server knows from one message to the next. */
@@ -169,18 +179,18 @@ const real_path = (toolchain: string, path: string): string {
 }
 
 /** The text of a file as the editor has it, or as it is on disk when it is not open. */
-const text_of (self: t) = (path: string, read_disk: (string) -> ?string): ?string {
+const text_of (self: t) = (path: string, disk: disk): ?string {
     let real = real_path(self.toolchain, path)
 
     for (one in self.documents) {
         if (one.path == real) return #some(one.text)
     }
 
-    read_disk(real)
+    disk.read(real)
 }
 
 /** What reads a file as `text_of` does, for what reads more than one. */
-const reading (self: t) = (read_disk: (string) -> ?string): (string) -> ?string {
+const reading (self: t) = (disk: disk): (string) -> ?string {
     let documents = self.documents
     let toolchain = self.toolchain
 
@@ -191,13 +201,13 @@ const reading (self: t) = (read_disk: (string) -> ?string): (string) -> ?string 
             if (one.path == real) return #some(one.text)
         }
 
-        read_disk(real)
+        disk.read(real)
     }
 }
 
 /** What a file is checked with. */
 const unit = record {
-    /** The files its package starts in, which are checked together, or none when it is in none. */
+    /** The files of its package, those it starts in first, or none when it is in none. */
     starts: []string,
     set: package.settings
 }
@@ -242,6 +252,39 @@ const close (var self: t) = (path: string) {
     self.documents = kept
 }
 
+/**
+ * What a file is checked with, as `unit_of` says, and with it every file under the `src` and the
+ * `tests` of its package: those on disk, and those that are only open in the editor.
+ */
+private whole_unit (self: t) = (path: string, read: (string) -> ?string, disk: disk): unit!package.mistaken {
+    var found = unit_of(path, read)?
+
+    if (found.starts.len() == 0) return #ok(found)
+
+    var known = std.set(string).empty()
+
+    for (one in found.starts) known.add(one)
+
+    for (folder in [found.set.root + "src/", found.set.root + "tests/"]) {
+        var inside = disk.files_in(folder)
+
+        for (one in self.documents) {
+            let is_inside = one.path.len() > folder.len() and one.path[0..folder.len()] == folder
+
+            if (is_inside and test_run.is_source(one.path)) inside.push(one.path)
+        }
+
+        for (one in inside) {
+            if (known.has(one)) continue
+
+            known.add(one)
+            found.starts.push(one)
+        }
+    }
+
+    #ok(found)
+}
+
 /** A file of a checked program: every file of that, and the place of this one among them. */
 const opened = record {
     every: []check.t,
@@ -258,8 +301,8 @@ private opened_in (self: t) = (every: []check.t, path: string): ?opened {
 }
 
 /** The file at `path`, checked in its package, or in a program of its own when that has no use for it. */
-private open_at (var self: t) = (path: string, read: (string) -> ?string): ?opened {
-    let found = unit_of(path, read) catch return #none
+private open_at (var self: t) = (path: string, read: (string) -> ?string, disk: disk): ?opened {
+    let found = self.whole_unit(path, read, disk) catch return #none
 
     if (found.starts.len() > 0) {
         let every = answer.checked(found.starts, found.set, read, var self.kept)
@@ -345,9 +388,9 @@ const holds = (paths: [&]string, wanted: string): bool {
  * since they last were, and gives the messages that tell the editor their errors. The file
  * that was changed last goes last, as one that imports it covers it.
  */
-const settle (var self: t) = (read_disk: (string) -> ?string): []string {
+const settle (var self: t) = (disk: disk): []string {
     let changed = self.changed or return []
-    let read = self.reading(read_disk)
+    let read = self.reading(disk)
     var roots: []string = []
     var last: []string = []
 
@@ -363,7 +406,7 @@ const settle (var self: t) = (read_disk: (string) -> ?string): []string {
     for (root in roots) {
         if (telling.covered.has(root)) continue
 
-        let found = match (unit_of(root, read)) {
+        let found = match (self.whole_unit(root, read, disk)) {
             #ok(unit) => unit,
             #err(problem) => {
                 // No file of the package can be checked before its manifest is right.
@@ -463,6 +506,10 @@ const abilities = (): json.value {
             protocol.member("textDocumentSync", protocol.whole(whole_text)),
             protocol.member("definitionProvider", json.value.boolean(true)),
             protocol.member("hoverProvider", json.value.boolean(true)),
+            protocol.member("referencesProvider", json.value.boolean(true)),
+            protocol.member("renameProvider", json.value.object([
+                protocol.member("prepareProvider", json.value.boolean(true))
+            ])),
             protocol.member("inlayHintProvider", json.value.boolean(true))
         ])),
         protocol.member("serverInfo", json.value.object([
@@ -538,9 +585,9 @@ const settings_request (var self: t) = (): string {
 }
 
 /** The hints of the stretch of a file a request asks for, as the protocol writes them. */
-const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) -> ?string): json.value {
+const answer_hints (var self: t) = (parameters: json.value, disk: disk): json.value {
     let path = path_of(protocol.text_in(parameters.get("textDocument") or json.value.null, "uri") or "")
-    let text = self.text_of(path, read_disk) or return json.value.null
+    let text = self.text_of(path, disk) or return json.value.null
     let lines = position.of(text)
     let range = parameters.get("range") or return json.value.null
 
@@ -556,9 +603,9 @@ const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) 
     let start = byte_at("start") or return json.value.null
     let end = byte_at("end") or return json.value.null
 
-    let read = self.reading(read_disk)
+    let read = self.reading(disk)
 
-    let found = self.open_at(path, read) or return json.value.null
+    let found = self.open_at(path, read, disk) or return json.value.null
     var items: []json.value = []
 
     // The protocol's kinds of hint.
@@ -594,13 +641,13 @@ const asked_place = record {
 /** The file and the byte a request is about, or `#none` when it does not say. */
 const place_asked (self: t) = (
     parameters: json.value,
-    read_disk: (string) -> ?string
+    disk: disk
 ): ?asked_place {
     let path = path_of(protocol.text_in(parameters.get("textDocument")?, "uri")?)
     let place = parameters.get("position")?
     let line = protocol.whole_in(place, "line")?
     let character = protocol.whole_in(place, "character")?
-    let text = self.text_of(path, read_disk)?
+    let text = self.text_of(path, disk)?
 
     #some({ path, byte = position.of(text).byte_of({ line, character }) })
 }
@@ -609,22 +656,26 @@ const place_asked (self: t) = (
 const answer_place (var self: t) = (
     method: string,
     parameters: json.value,
-    read_disk: (string) -> ?string
+    disk: disk
 ): json.value {
-    let asked = match (self.place_asked(parameters, read_disk)) {
+    let asked = match (self.place_asked(parameters, disk)) {
         #some(found) => found,
         #none => return json.value.null
     }
 
     let toolchain = self.toolchain
-    let read = self.reading(read_disk)
+    let read = self.reading(disk)
 
-    let place = self.open_at(asked.path, read) or return json.value.null
+    let place = self.open_at(asked.path, read, disk) or return json.value.null
 
     if (method == "textDocument/definition") {
+        // A field and a tag have no declaration of their own, but are named by a token all the same.
         let found = match (answer.definition(place.every, place.file, asked.byte)) {
             #some(held) => held,
-            #none => return json.value.null
+            #none => names.declared(
+                place.every,
+                names.pointed_at(place.every, place.file, asked.byte) or return json.value.null
+            )
         }
 
         return json.value.object([
@@ -652,6 +703,161 @@ const answer_place (var self: t) = (
     ])
 }
 
+/** A stretch of a file with the address of that file, as the protocol writes one. */
+private location_value (self: t) = (found: answer.location, lines: position.lines): json.value {
+    json.value.object([
+        protocol.member("uri", json.value.text(address_of(real_path(self.toolchain, found.path)))),
+        protocol.member("range", range_value(lines, found.start, found.end))
+    ])
+}
+
+/** Everywhere that what is at a place is named, as `textDocument/references` asks. */
+private answer_references (var self: t) = (parameters: json.value, disk: disk): json.value {
+    let asked = self.place_asked(parameters, disk) or return json.value.null
+    let place = self.open_at(asked.path, self.reading(disk), disk) or return json.value.null
+    let found = names.pointed_at(place.every, place.file, asked.byte) or return json.value.null
+    let has_declaration = is_true_at(parameters, ["context", "includeDeclaration"])
+    var items: []json.value = []
+    var path = ""
+    var lines = position.of("")
+
+    for (one in names.references(place.every, found, has_declaration)) {
+        // Those of a file are together, and its lines are found once.
+        if (one.path != path) {
+            path = one.path
+            lines = position.of(one.source)
+        }
+
+        items.push(self.location_value(one, lines))
+    }
+
+    json.value.list(items)
+}
+
+/**
+ * Whether a file may be changed for a package in the folder `root`: one of its own,
+ * and not one fetched for it. With no package `root` is empty, and any file but the
+ * toolchain's may be.
+ */
+private is_own (self: t) = (path: string, root: string): bool {
+    if (real_path(self.toolchain, path) != path) return false
+
+    let fetched = root + fetch.packages_folder
+    let is_fetched = path.len() > fetched.len() and path[0..fetched.len()] == fetched
+
+    path.len() > root.len() and path[0..root.len()] == root and not is_fetched
+}
+
+/** What is to be renamed: the checked program, and what the cursor is on. */
+private renaming = record {
+    place: opened,
+    found: names.pointed,
+    /** The folder of the package, which is the only one whose files are changed. */
+    root: string
+}
+
+/** What is at a place that can be renamed, or why nothing there can. */
+private renaming_at (var self: t) = (parameters: json.value, disk: disk): renaming!string {
+    let asked = self.place_asked(parameters, disk) or return #err("there is no file there")
+    let read = self.reading(disk)
+
+    let unit = unit_of(asked.path, read) catch (why) {
+        return #err("nothing can be renamed before {why.path} is right: {why.errors[0].message}")
+    }
+
+    let place = self.open_at(asked.path, read, disk) or return #err("there is no file at {asked.path}")
+
+    let found = names.pointed_at(place.every, place.file, asked.byte) or return #err(
+        "there is no name here that the package declares"
+    )
+
+    let home = names.declared(place.every, found)
+
+    if (not self.is_own(home.path, unit.set.root)) {
+        return #err("{found.name} is declared in {home.path}, which is not a file of this package")
+    }
+
+    #ok({ place, found, root = unit.set.root })
+}
+
+/** The stretch that is renamed and what is there now, as `textDocument/prepareRename` asks. */
+private answer_prepared (var self: t) = (parameters: json.value, disk: disk): json.value!string {
+    let wanted = self.renaming_at(parameters, disk)?
+    let at = names.pointed_place(wanted.place.every, wanted.place.file, wanted.found)
+
+    #ok(json.value.object([
+        protocol.member("range", range_value(position.of(at.source), at.start, at.end)),
+        protocol.member("placeholder", json.value.text(wanted.found.name))
+    ]))
+}
+
+/**
+ * The changes that give a thing another name, as `textDocument/rename` asks, or why it is not
+ * given it. The package is checked with the changes made: code that no longer builds is for
+ * its writer to mend, but a name that would be another thing's is not found by its errors.
+ */
+private answer_rename (var self: t) = (parameters: json.value, disk: disk): json.value!string {
+    let new = protocol.text_in(parameters, "newName") or ""
+    let wanted = self.renaming_at(parameters, disk)?
+    let every = wanted.place.every
+    let found = wanted.found
+
+    if (new == found.name) return #ok(json.value.object([protocol.member("changes", json.value.object([]))]))
+    if (#some(why) = names.refused_name(every, found, new)) return #err(why)
+
+    let changes = names.edits(every, found, new)
+
+    // The text that each file that is changed would have.
+    var after = std.map(string, string).empty()
+    var items: []json.member = []
+
+    for (file in 0..every.len()) {
+        var edits: []json.value = []
+        let source = every[file].unit.tree.source
+        let path = every[file].path
+        let lines = position.of(source)
+
+        for (one in changes) {
+            if (one.file != file) continue
+
+            edits.push(json.value.object([
+                protocol.member("range", range_value(lines, one.start, one.end)),
+                protocol.member("newText", json.value.text(one.text))
+            ]))
+        }
+
+        if (edits.len() == 0) continue
+
+        if (not self.is_own(path, wanted.root)) {
+            return #err("{found.name} is used in {path}, which is not a file of this package")
+        }
+
+        after.set(path, names.with_edits(source, file, changes))
+        items.push(protocol.member(address_of(path), json.value.list(edits)))
+    }
+
+    let path = every[wanted.place.file].path
+    let read = self.reading(disk)
+
+
+    let read_changed = (asked: string): ?string {
+        if (after.has(asked)) after.get(asked) else read(asked)
+    }
+
+    let changed = self.open_at(path, read_changed, disk)
+
+    if (#some(made) = changed) {
+        if (#some(where) = names.mistaken_at(every, made.every, found, changes, new)) {
+            let line = position.of(where.source).place_of(where.start).line + 1
+            let shown = where.path[wanted.root.len()..where.path.len()]
+
+            return #err("{new} is another name already, and line {line} of {shown} would mean the wrong one of the two")
+        }
+    }
+
+    #ok(json.value.object([protocol.member("changes", json.value.object(items))]))
+}
+
 /** The text a change of a file gives it: that of the last change the message lists. */
 const changed_text = (parameters: json.value): ?string {
     match (parameters.get("contentChanges")?) {
@@ -666,10 +872,10 @@ const changed_text = (parameters: json.value): ?string {
 
 /**
  * Handles the messages from the editor that have arrived, each given as its text, and gives
- * those to send back. `read_disk` reads a file that the editor does not have open. A request
+ * those to send back. `disk` reads a file that the editor does not have open. A request
  * that a later one of them makes useless is refused, and not worked out.
  */
-const handle (var self: t) = (bodies: [&]string, read_disk: (string) -> ?string): outcome {
+const handle (var self: t) = (bodies: [&]string, disk: disk): outcome {
     var sent: []string = []
     var messages: []protocol.message = []
 
@@ -687,7 +893,7 @@ const handle (var self: t) = (bodies: [&]string, read_disk: (string) -> ?string)
             continue
         }
 
-        let ending = self.handle_one(var sent, messages[place], read_disk)
+        let ending = self.handle_one(var sent, messages[place], disk)
 
         if (ending != #none) return { sent, ending }
     }
@@ -735,7 +941,7 @@ private refusal_of = (messages: [&]protocol.message, place: int): ?string {
 private handle_one (var self: t) = (
     var sent: []string,
     message: protocol.message,
-    read_disk: (string) -> ?string
+    disk: disk
 ): ?int {
     let parameters = message.parameters
     let method = message.method
@@ -823,9 +1029,15 @@ private handle_one (var self: t) = (
         self.is_stopping = true
         sent.push(protocol.answer(id, json.value.null))
     } else if (method == "textDocument/inlayHint") {
-        sent.push(protocol.answer(id, self.answer_hints(parameters, read_disk)))
+        sent.push(protocol.answer(id, self.answer_hints(parameters, disk)))
     } else if (method == "textDocument/definition" or method == "textDocument/hover") {
-        sent.push(protocol.answer(id, self.answer_place(method, parameters, read_disk)))
+        sent.push(protocol.answer(id, self.answer_place(method, parameters, disk)))
+    } else if (method == "textDocument/references") {
+        sent.push(protocol.answer(id, self.answer_references(parameters, disk)))
+    } else if (method == "textDocument/prepareRename") {
+        sent.push(answer_or_failure(id, self.answer_prepared(parameters, disk)))
+    } else if (method == "textDocument/rename") {
+        sent.push(answer_or_failure(id, self.answer_rename(parameters, disk)))
     } else if (method.len() > 0) {
         sent.push(protocol.failure(
             id,
@@ -835,6 +1047,27 @@ private handle_one (var self: t) = (
     }
 
     #none
+}
+
+/** The answer to a request that may be refused, with why. */
+private answer_or_failure = (id: json.value, found: json.value!string): string {
+    match (found) {
+        #ok(result) => protocol.answer(id, result),
+        #err(why) => protocol.failure(id, protocol.request_failed, why)
+    }
+}
+
+/** The Ruka files in a folder on disk, whose path ends with a `/`, and in those in it. */
+private files_in = (folder: string): []string {
+    var found: []test_run.listed = []
+
+    test_run.find(var found, folder[0..folder.len() - 1].to_string(), "", folder, [])
+
+    var paths: []string = []
+
+    for (one in found) paths.push(one.path)
+
+    paths
 }
 
 /** The text of a file on disk, or `#none` if it cannot be read. */
@@ -853,11 +1086,12 @@ const read_file = (path: string): ?string {
 const run = (): u8 {
     let bin = load.folder_of(std.process.path())
     let toolchain = load.folder_of(bin[0..bin.len() - 1])
+    let disk: disk = { read = read_file, files_in }
     var state = new(toolchain)
 
     while (true) {
         // What was changed is checked once the editor has nothing more to say of it.
-        if (not protocol.is_waiting()) send(state.settle(read_file))
+        if (not protocol.is_waiting()) send(state.settle(disk))
 
         var bodies: []string = [protocol.read(std.console.input) or return 1]
         var has_ended = false
@@ -871,7 +1105,7 @@ const run = (): u8 {
             }
         }
 
-        let result = state.handle(bodies, read_file)
+        let result = state.handle(bodies, disk)
 
         send(result.sent)
 
@@ -888,7 +1122,7 @@ private send = (messages: [&]string) {
 }
 
 /** The files on disk in the tests: one that an open file imports. */
-const on_disk = (path: string): ?string {
+private read_test = (path: string): ?string {
     if (path == "/work/shapes.ruka") {
         return #some("/** How far along. */\nconst along = (x: int): int \{\n    x\n\}\n")
     }
@@ -899,6 +1133,13 @@ const on_disk = (path: string): ?string {
     }
 
     if (path == "/packages/pair/src/side.ruka") return #some("const two = 2\n")
+
+    if (path == "/tools/std/root.ruka") return #some("const largest = 9\n")
+
+    // Nothing imports the tests of a package.
+    if (path == "/packages/pair/tests/pair.ruka") {
+        return #some("const side = $import(\"../src/side.ruka\")\n\ntest \"two\" \{\n    $println(side.two)\n\}\n")
+    }
 
     if (path == "/packages/pair/package.ruka") {
         return #some(
@@ -919,6 +1160,18 @@ const on_disk = (path: string): ?string {
     }
 
     #none
+}
+
+/** The disk of the tests. Only the folder of the package `pair` is listed. */
+const on_disk = disk {
+    read = read_test,
+    files_in = (folder: string): []string {
+        match (folder) {
+            "/packages/pair/src/" => ["/packages/pair/src/pair.ruka", "/packages/pair/src/side.ruka"],
+            "/packages/pair/tests/" => ["/packages/pair/tests/pair.ruka"],
+            else => []
+        }
+    }
 }
 
 /** A request as an editor writes it. */
@@ -993,7 +1246,7 @@ test "the server says what it can do, and ends as it is told to" {
     std.check.equal(
         server.sent_for(request(1, "initialize", "\{\}")),
         "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"capabilities\":\{\"textDoc" +
-            "umentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"inl" +
+            "umentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"renameProvider\":\{\"prepareProvider\":true\},\"inl" +
             "ayHintProvider\":true\},\"ser" +
             "verInfo\":\{\"name\":\"ruka\"\}\}\}\n"
     )?
@@ -1010,9 +1263,9 @@ test "what the server does not do is refused, and what is not JSON is said to be
     var server = new("/tools/")
 
     std.check.equal(
-        server.sent_for(request(4, "textDocument/rename", "\{\}")),
+        server.sent_for(request(4, "textDocument/formatting", "\{\}")),
         "\{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":\{\"code\":-32601,\"message\":\"" +
-            "the ruka language server does not do textDocument/rename\"\}\}\n"
+            "the ruka language server does not do textDocument/formatting\"\}\}\n"
     )?
     std.check.equal(server.sent_for(told("$/setTrace", "\{\}")), "")?
     std.check.equal(
@@ -1137,12 +1390,16 @@ test "a file of a package imports another by its name, as the open manifest list
 test "a change that breaks a file that is not open shows its error, until it is mended or let go" {
     var server = new("/tools/")
     let address = "file:///packages/pair/src/side.ruka"
-    let error_in_pair =
+    let error_in = (path: string): string {
         "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
-            "arams\":\{\"uri\":\"file:///packages/pair/src/pair.ruka\",\"diagnostics\":[\{\"range\"" +
+            "arams\":\{\"uri\":\"file://{path}\",\"diagnostics\":[\{\"range\"" +
             ":\{\"start\":\{\"line\":3,\"character\":13\},\"end\":\{\"line\":3,\"char" +
             "acter\":21\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"" +
             "/packages/pair/src/side.ruka declares nothing named two\"\}]\}\}\n"
+    }
+
+    let source = "/packages/pair/src/pair.ruka"
+    let tests = "/packages/pair/tests/pair.ruka"
 
     // A file that is right and is not open is not spoken of.
     std.check.equal(
@@ -1152,18 +1409,18 @@ test "a change that breaks a file that is not open shows its error, until it is 
 
     std.check.equal(
         server.sent_for(told("textDocument/didChange", changing(address, "const three = 3\n"))),
-        error_in_pair + none_in("/packages/pair/src/side.ruka")
+        error_in(source) + none_in("/packages/pair/src/side.ruka") + error_in(tests)
     )?
     std.check.equal(
         server.sent_for(told("textDocument/didChange", changing(address, "const two = 3\n"))),
-        none_in("/packages/pair/src/pair.ruka") + none_in("/packages/pair/src/side.ruka")
+        none_in(source) + none_in("/packages/pair/src/side.ruka") + none_in(tests)
     )?
 
     let _ = server.sent_for(told("textDocument/didChange", changing(address, "const three = 3\n")))
 
     std.check.equal(
         server.sent_for(told("textDocument/didClose", "\{\"textDocument\":\{\"uri\":\"{address}\"\}\}")),
-        none_in("/packages/pair/src/pair.ruka")
+        none_in(source) + none_in(tests)
     )?
 
     // The package is one program, whichever of its files is asked about.
@@ -1208,6 +1465,141 @@ test "of several changes that arrive together only the last is checked" {
     std.check.equal(settled.len(), 1)?
     std.check.equal(settled[0] + "\n", none_in("/work/main.ruka"))?
     std.check.equal(server.settle(on_disk).len(), 0)?
+}
+
+/** The answer to the first request, when it is refused with a reason. */
+private refused = (why: string): string {
+    "\{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":\{\"code\":-32803,\"message\":\"{why}\"\}\}\n"
+}
+
+/** A stretch of a line, as the protocol writes one. */
+private stretch = (line: int, start: int, end: int): string {
+    "\{\"start\":\{\"line\":{line},\"character\":{start}\}," +
+        "\"end\":\{\"line\":{line},\"character\":{end}\}\}"
+}
+
+/** The parameters that ask for what is at a place to be given another name. */
+private renaming_to = (address: string, line: int, character: int, new: string): string {
+    let place = at(address, line, character)
+
+    place[0..place.len() - 1] + ",\"newName\":\"{new}\"\}"
+}
+
+test "the references of a name are found in the whole package, its tests among them" {
+    var server = new("/tools/")
+    let folder = "file:///packages/pair/"
+    let side = folder + "src/side.ruka"
+    let _ = server.sent_for(told("textDocument/didOpen", opening(side, "const two = 2\n")))
+    let asked = at(side, 0, 7)
+
+    let used =
+        "\{\"uri\":\"{folder}src/pair.ruka\",\"range\":{stretch(3, 18, 21)}\}"
+
+    let tested =
+        "\{\"uri\":\"{folder}tests/pair.ruka\",\"range\":{stretch(3, 18, 21)}\}"
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/references", asked)),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{used},{tested}]\}\n"
+    )?
+    std.check.equal(
+        server.sent_for(request(
+            1,
+            "textDocument/references",
+            asked[0..asked.len() - 1] + ",\"context\":\{\"includeDeclaration\":true\}\}"
+        )),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{used}," +
+            "\{\"uri\":\"{side}\",\"range\":{stretch(0, 6, 9)}\},{tested}]\}\n"
+    )?
+}
+
+test "a name is given another in every file of the package, or the reason why not is said" {
+    var server = new("/tools/")
+    let folder = "file:///packages/pair/"
+    let side = folder + "src/side.ruka"
+    let _ = server.sent_for(told("textDocument/didOpen", opening(side, "const two = 2\nconst three = 3\n")))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/prepareRename", at(side, 0, 7))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"range\":{stretch(0, 6, 9)},\"placeholder\":\"two\"\}\}\n"
+    )?
+
+    let used = "[\{\"range\":{stretch(3, 18, 21)},\"newText\":\"pair\"\}]"
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/rename", renaming_to(side, 0, 7, "pair"))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"changes\":\{" +
+            "\"{folder}src/pair.ruka\":{used}," +
+            "\"{side}\":[\{\"range\":{stretch(0, 6, 9)},\"newText\":\"pair\"\}]," +
+            "\"{folder}tests/pair.ruka\":{used}\}\}\}\n"
+    )?
+
+    // Trying the new name leaves nothing behind.
+    std.check.equal(server.settle(on_disk).len(), 0)?
+    std.check.equal(
+        server.sent_for(told("textDocument/didChange", changing(side, "const two = 2\n"))),
+        none_in("/packages/pair/src/side.ruka")
+    )?
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/prepareRename", at(side, 0, 1))),
+        refused("there is no name here that the package declares")
+    )?
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/rename", renaming_to(side, 0, 7, "const"))),
+        refused("const is a word of the language, and cannot be a name")
+    )?
+
+    let clashing = "const two = 2\nconst f = (b: int): int \{ b + two \}\n"
+    let _ = server.sent_for(told("textDocument/didChange", changing(side, clashing)))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/rename", renaming_to(side, 0, 7, "b"))),
+        refused("b is another name already, and line 2 of src/side.ruka would mean the wrong one of the two")
+    )?
+}
+
+test "a field and a tag lead to where they are declared" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+
+    let source =
+        "const shape = variant \{ circle: int, empty \}\nconst point = record \{ x: shape \}\n" +
+            "const f = (p: point): int \{\n    match (p.x) \{\n        shape.circle(r) => r,\n" +
+            "        #empty => 0\n    \}\n\}\n"
+
+    let _ = server.sent_for(told("textDocument/didOpen", opening(address, source)))
+
+    let leads_to = (line: int, start: int, end: int): string {
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"uri\":\"{address}\",\"range\":{stretch(line, start, end)}\}\}\n"
+    }
+
+    std.check.equal(server.sent_for(request(1, "textDocument/definition", at(address, 3, 13))), leads_to(1, 23, 24))?
+    std.check.equal(server.sent_for(request(1, "textDocument/definition", at(address, 4, 15))), leads_to(0, 24, 30))?
+    std.check.equal(server.sent_for(request(1, "textDocument/definition", at(address, 5, 10))), leads_to(0, 37, 42))?
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/hover", at(address, 4, 15))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"contents\":\{\"kind\":\"markdown\"," +
+            "\"value\":\"```ruka\\ncircle: int\\n```\"\}\}\}\n"
+    )?
+}
+
+test "a file in no package is renamed in, and what the standard library declares is not" {
+    var server = new("/tools/")
+    let address = "file:///work/lone.ruka"
+    let source = "const std = $import(\"std\")\nconst one = 1\nconst f = (): int \{ one + std.largest \}\n"
+    let _ = server.sent_for(told("textDocument/didOpen", opening(address, source)))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/rename", renaming_to(address, 1, 7, "uno"))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"changes\":\{\"{address}\":[" +
+            "\{\"range\":{stretch(1, 6, 9)},\"newText\":\"uno\"\}," +
+            "\{\"range\":{stretch(2, 20, 23)},\"newText\":\"uno\"\}]\}\}\}\n"
+    )?
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/prepareRename", at(address, 2, 32))),
+        refused("largest is declared in std:root.ruka, which is not a file of this package")
+    )?
 }
 
 test "a package that was not fetched is an error in the manifest that lists it, and is not fetched" {

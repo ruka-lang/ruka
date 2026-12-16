@@ -67,3 +67,85 @@ test "what a function that stays captured with one that outlives it is kept" {
     std.check.equal(said, made("b") + made("a"))?
     std.check.equal(outlives(), made("a"))?
 }
+
+/** A value whose tags hold pointers in different places, or none. */
+private part = variant {
+    nothing,
+    number: int,
+    named: record { number: int, flag: bool, name: string },
+    wide: record { numbers: [12]int, first: []int, second: []int, more: [12]?[]int }
+}
+
+private counted = record {
+    count: int,
+    items: []int
+}
+
+private failing = counted!int
+
+/** 80 KB that only what is given it holds. */
+private heavy = (): []int {
+    [number for (number in 0..10000)]
+}
+
+/** Leaves the addresses of arrays where the next call keeps its own values. */
+private leave_addresses = (): int {
+    let wide: part = #wide({
+        numbers = [1 for (number in 0..12)],
+        first = heavy(),
+        second = heavy(),
+        more = [#some(heavy()) for (number in 0..12)]
+    })
+
+    let found: ?counted = #some({ count = 1, items = heavy() })
+
+    match (wide) {
+        #wide(parts) => parts.first.len() + found!.count,
+        else => 0
+    }
+}
+
+private small_part = (number: int): part {
+    if (number % 3 == 0) return #nothing
+    if (number % 3 == 1) return #number(number)
+
+    #named({ number, flag = true, name = "a" })
+}
+
+private no_count = (number: int): ?counted {
+    if (number < 0) #some({ count = number, items = [] }) else #none
+}
+
+private failed = (number: int): failing {
+    #err(number)
+}
+
+test "a tag that holds less than another keeps nothing that was in its memory before" {
+    var parts: []part = []
+    var options: []?counted = []
+    var results: []failing = []
+
+    std.memory.collect()
+
+    let before = std.memory.in_use()
+
+    for (number in 0..20) {
+        let _ = leave_addresses()
+
+        parts.push(small_part(number))
+
+        let _ = leave_addresses()
+
+        options.push(no_count(number))
+
+        let _ = leave_addresses()
+
+        results.push(failed(number))
+    }
+
+    std.memory.collect()
+
+    // One of the arrays is 80 KB, and a few may still be in what this function keeps.
+    std.check.equal(std.memory.in_use() - before < 1000000, true)?
+    std.check.equal(parts.len() + options.len() + results.len(), 60)?
+}

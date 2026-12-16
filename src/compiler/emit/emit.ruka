@@ -203,6 +203,9 @@ const fourth = register.fourth
 /** The most bytes that are copied without a loop. */
 const most_copied_singly: u64 = 64
 
+/** How many words of a value are cleared one by one, and not in a loop. */
+const most_cleared_singly = 8
+
 /** How many bytes a value may be and still be passed in registers. */
 const largest_in_registers = layout.largest_in_registers
 
@@ -1340,6 +1343,48 @@ const put_value (var self: emitter) = (value: operand, to: location, held_as: ty
     }
 
     self.copy_bytes(self.source_of(value), to, size)
+}
+
+/**
+ * Clears each word of a variant, an option or a result that may be a pointer under
+ * another tag and that what the tag at `place` holds does not fill. Such a word has
+ * what was in that memory before, and the collector, which does not read tags, would
+ * keep the block it points to for as long as the value is kept.
+ */
+const clear_unfilled (var self: emitter) = (owner: type_id, place: u32, to: location) {
+    let filled = self.layouts.payload_at(owner, place)
+    let filled_end = filled.offset + filled.size
+    var unfilled: []u64 = []
+
+    for (word in self.pointer_words(owner)) {
+        let start = word * layout.word
+
+        if (start < filled.offset or start + layout.word > filled_end) unfilled.push(start)
+    }
+
+    if (unfilled.len() <= most_cleared_singly) {
+        for (start in unfilled) {
+            self.add(step.store_zero({ base = to.base, offset = to.offset + start, size = layout.word }))
+        }
+
+        return
+    }
+
+    // All from the first to the last, in a loop. What the tag holds is written after this.
+    let again = self.new_label()
+    let end = unfilled[unfilled.len() - 1] + layout.word
+
+    self.add(step.address({ target = register.copy_to, base = to.base, offset = to.offset + unfilled[0] }))
+    self.add(step.address({ target = register.copy_end, base = to.base, offset = to.offset + end }))
+    self.lines.push(steps.line.label(again))
+    self.add(step.store_zero({ base = register.copy_to, offset = 0, size = layout.word }))
+    self.add(step.address({ target = register.copy_to, base = register.copy_to, offset = layout.word }))
+    self.add(step.compare_jump({
+        condition = condition.not_equal,
+        left = register.copy_to,
+        right = steps.compared.register(register.copy_end),
+        to = again
+    }))
 }
 
 /** Puts what an instruction reads in a temporary. */
@@ -2508,6 +2553,8 @@ const make_none (var self: emitter) = (kept: temporary) {
     let size = if (shape.tag_size == 0) layout.word else shape.tag_size
 
     self.add(step.store_zero({ base = to.base, offset = to.offset, size }))
+
+    if (shape.tag_size > 0) self.clear_unfilled(self.current.temporaries[kept], 0, to)
 }
 
 /**
@@ -2739,6 +2786,8 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 offset = to.offset,
                 size = shape.tag_size
             }))
+
+            self.clear_unfilled(parts.owner, parts.place, to)
 
             if (self.layouts.part_of(parts.owner, held_as).is_boxed) {
                 self.put_address(parts.payload, further(to, shape.payload_offset))

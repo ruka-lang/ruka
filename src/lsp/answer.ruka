@@ -137,6 +137,14 @@ const name_at = (checked: check.t, byte: int): ?reference {
 
         if (byte < start or byte > end) continue
 
+        // What a pattern such as `shape.circle(r)` refers to is `shape`, and not its tag.
+        let is_at_tag = match (checked.unit.tree.nodes[node]) {
+            #tag_pattern(parts) => is_on(checked.unit.tree, parts.path.first + (parts.path.names - 1) * 2, byte),
+            else => false
+        }
+
+        if (is_at_tag) continue
+
         let is_first = match (best) {
             #some(held) => false,
             #none => true
@@ -630,7 +638,7 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
             text_of(parsed, node).to_string()
         },
         #tag_pattern(parts) => {
-            let last: tree.token_id = parts.path.first + parts.path.names - 1
+            let last: tree.token_id = parts.path.first + (parts.path.names - 1) * 2
 
             if (not is_on(parsed, last, byte)) return #none
 
