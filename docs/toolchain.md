@@ -19,6 +19,7 @@ One binary, `ruka`, with four jobs. Each has its own folder under `src/`.
 | Package management | `src/package/` | `ruka new`, `ruka add`, `ruka remove` |
 | Testing | `src/test/` | `ruka test` |
 | Language server | `src/lsp/` | `ruka lsp` |
+| Versions of the tool | `src/self/` | `ruka self` |
 
 The language server is part of the same binary, so it is always the same version as the compiler and uses the compiler's front end directly.
 
@@ -34,6 +35,7 @@ The language server is part of the same binary, so it is always the same version
 | `ruka add --git address` | Adds a dependency to the manifest and fetches it. `--path folder` adds one on this machine. |
 | `ruka remove name` | Takes a dependency out of the manifest. |
 | `ruka lsp` | Runs the language server, speaking to an editor over standard input and output. |
+| `ruka self` | Installs versions of Ruka and says which one is in use, as [Versions of the tool](#versions-of-the-tool) says. |
 | `ruka version` | Prints the version of the toolchain, as `ruka 0.1.0`. |
 | `ruka help` | Prints the commands. `ruka` alone does the same. |
 
@@ -81,54 +83,53 @@ runtime/
 - **`std` is a library, and is not in the binary.** It is ordinary Ruka source that a program imports, that a reader can open, and that the language server can jump into.
 - **What the language needs in order to work comes with the compiler.** The prelude is part of the binary. The runtime is Ruka source in the `runtime` folder beside `std`, which the tool compiles into every program it builds; it is to be built into the binary. No program has to import anything to get either, and a program that imports nothing still compiles and runs.
 - **A toolchain is one version of both.** The binary and the `std` beside it are released together and are never mixed with those of another version. `std` stays in the same repository as the tool for the same reason.
-- **A separate tool manages toolchains:** `rukaup`, described next. A release holds only the toolchain folder, so installing one never fetches the repository.
+- **The tool installs its own versions,** with `ruka self`, described next. A release holds only the toolchain folder, so installing one never fetches the repository.
 
-## The toolchain manager
+## Versions of the tool
 
-`rukaup` installs toolchains, keeps several versions side by side, and says which one `ruka` is, as rustup does for Rust. It is a program of its own, written in Ruka in `rukaup/`, and is released with the toolchain.
+`ruka self` installs versions of Ruka, keeps several side by side, and says which one `ruka` is. It is in `src/self/`.
 
 | Command | Does |
 | --- | --- |
-| `rukaup install [version]` | Fetches a version, or the newest when none is named, checks it against the SHA-256 published with it, and unpacks it. The first version installed becomes the one in use. |
-| `rukaup default <version>` | Makes an installed version the one in use. |
-| `rukaup list` | Shows the installed versions, oldest first, and marks the one in use. |
-| `rukaup update` | Installs the newest version if it is not installed, and makes it the one in use. |
-| `rukaup remove <version>` | Removes an installed version. When it was the one in use, none is until another is chosen. |
-| `rukaup version`, `rukaup help` | Print the version of `rukaup`, and the commands. |
+| `ruka self install` | Lists the versions that can be installed, the newest first, and marks those that are installed and the one in use. It installs nothing. |
+| `ruka self install <version>` | Fetches a version, checks it against the SHA-256 published with it, and unpacks it. When none is in use, it becomes the one that is. |
+| `ruka self use <version>` | Makes an installed version the one in use. |
+| `ruka self list` | Shows the installed versions, the newest first, and marks the one in use. |
+| `ruka self update` | Installs the newest version if it is not installed, and makes it the one in use. |
+| `ruka self remove <version>` | Removes an installed version, which is not the one in use. |
 
 Everything it keeps is under `~/.ruka`, or the folder `RUKA_HOME` names:
 
 ```
-bin/
-    rukaup
 toolchains/
-    0.1.0/          a toolchain: bin/ruka, std/ and runtime/
+    0.6.0/          a toolchain: bin/ruka, std/ and runtime/
 current             a link to the toolchain in use
 default             the version in use, as text
 ```
 
-- **One version is in use for the user.** `current` is a link to its toolchain, and `current/bin` is on the `PATH`, so `ruka` is that toolchain's and finds the `std` beside it as any `ruka` does. The link is written from the folder it is in, so the folder may be moved. A version for one package is not chosen yet: that waits for packages.
-- **Only versions are released.** There is no nightly. A version is three numbers, as in `0.1.0`, and `rukaup` takes it with or without a `v`.
-- **It fetches with `curl` and unpacks with `tar`,** since `std` has no networking. Each is looked for along the `PATH`, as a shell looks for it, since each system keeps them in its own folders; an empty folder in the `PATH` is passed over, and a place that holds no such program is too, whether the system says so when it starts it or by the exit code 127 after. The newest version is read from GitHub's description of the latest release, with `std.json`.
-- **It fetches the toolchains of the machine it was built for,** from `$target()`, so there is a `rukaup` for each target.
+- **One version is in use for the user.** `current` is a link to its toolchain, and `current/bin` is on the `PATH`, so `ruka` is that toolchain's and finds the `std` beside it as any `ruka` does. The link is written from the folder it is in, so the folder may be moved.
+- **A package that another version builds is handed to it.** The manifest's [`ruka`](#the-manifest) says which versions build the package. When the one in use does not, it starts the newest installed one that does, with the same words, and ends with its exit code. It does so before it reads the words, since the other may know more of them, and says nothing of it. With none installed it is an error that gives the `ruka self install` to run: nothing is fetched by a build. Every command does this but `new`, `self`, `version` and `help`. `ruka lsp` goes by the folder the editor starts it in, and starts the other once, so after a manifest's `ruka` changes the editor has to start it again.
+- **Versions before 0.6.0 are neither installed nor used,** since they have no `ruka self` to change back with. One that is there already can be removed.
+- **What can be installed** is each release that GitHub lists, of the newest hundred, that is tagged with a version, is not marked as a pre-release, and has a toolchain for this machine. Marking a release as a pre-release takes it off the list. One that is named is fetched without looking at the list.
+- **Only versions are released.** There is no nightly. A version is three numbers, as in `0.1.0`, and `ruka self` takes it with or without a `v`.
+- **It fetches with `curl` and unpacks with `tar`,** since `std` has no networking. Each is looked for as a shell looks for it, through `/usr/bin/env`.
 - **A toolchain that does not match its checksum is not installed,** and a step that fails leaves nothing behind.
-- **`RUKAUP_LATEST` and `RUKAUP_DOWNLOADS`** name other addresses to fetch from: a copy of the releases kept elsewhere, or a folder of them as `file://` addresses, which is how `rukaup` is tried without the network.
+- **`RUKA_RELEASES` and `RUKA_DOWNLOADS`** name other addresses to fetch the list and the files from: a copy of the releases kept elsewhere, or a folder of them as `file://` addresses, which is how this is tried without the network.
 
 ### Releases
 
-The version is in `src/version.ruka`, and nowhere else. A release is a GitHub release of the repository tagged with the version and a `v`, as in `v0.1.0`, that holds three files for each target, `aarch64-macos`, `aarch64-linux` and `x86_64-linux`:
+The version is in `src/version.ruka`, and nowhere else. A release is a GitHub release of the repository tagged with the version and a `v`, as in `v0.1.0`, that holds two files for each target, `aarch64-macos`, `aarch64-linux` and `x86_64-linux`:
 
 | File | Holds |
 | --- | --- |
 | `ruka-0.1.0-aarch64-linux.tar.gz` | the toolchain: `bin/ruka`, `std/` and `runtime/`, with no folder above them |
 | `ruka-0.1.0-aarch64-linux.tar.gz.sha256` | its SHA-256, as `shasum` writes one |
-| `rukaup-aarch64-linux` | the toolchain manager |
 
-- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool and `rukaup` for each as a release, with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka` and `rukaup` from `rukaup/main.ruka`, written so: a path to the source is put in the program, so every machine names them the same way and packs the same bytes. What macOS keeps beside a file is left out of the archives.
-- **`scripts/check-release.sh`** has the `rukaup` for this machine install what was packed for it into a folder of its own, builds and runs a program with the `ruka` it installed, and removes it again.
-- **The pull request check** (`.github/workflows/test.yml`) and the release share their jobs (`.github/workflows/check.yml`). On macOS and on each of GitHub's Linux runners, `ubuntu-24.04-arm` and `ubuntu-24.04`, side by side, the tool is built from the seed for that machine and tested, everything is packed, and the release for that machine is checked. Then `scripts/compare-packs.sh` checks that the three machines packed the same `ruka` and `rukaup` for every target, byte for byte; the archives are not compared, since they keep when each file was written. What each machine packs is kept for a day, since only the comparison and a release's publishing read it, in the same run.
-- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tag is checked against `src/version.ruka`, every target is checked as a pull request is, and only then are the nine files that macOS packed published.
-- **`install.sh`** at the top of the repository is the first install: it picks the `rukaup` for the machine by `uname`, fetches it from the latest release into `~/.ruka/bin`, and runs `rukaup install`. It refuses a machine there is no release for. Running it again fetches a newer `rukaup`; `rukaup` does not update itself yet.
+- **`scripts/package.sh`** packs these into `dist/` for every target, with the `bin/ruka` that was built: it builds the tool for each as a release, with `--target`, on any machine, since the compiler gives the same bytes on every one. The tool is built from `src/main.ruka`, written so: a path to the source is put in the program, so every machine names it the same way and packs the same bytes. What macOS keeps beside a file is left out of the archives.
+- **`scripts/check-release.sh`** has `install.sh` install what was packed for this machine into a folder of its own, builds and runs a program with the `ruka` it installed, and has `ruka self` install, use and remove another version, which a package that needs it is handed to.
+- **The pull request check** (`.github/workflows/test.yml`) and the release share their jobs (`.github/workflows/check.yml`). On macOS and on each of GitHub's Linux runners, `ubuntu-24.04-arm` and `ubuntu-24.04`, side by side, the tool is built from the seed for that machine and tested, everything is packed, and the release for that machine is checked. Then `scripts/compare-packs.sh` checks that the three machines packed the same `ruka` for every target, byte for byte; the archives are not compared, since they keep when each file was written. What each machine packs is kept for a day, since only the comparison and a release's publishing read it, in the same run.
+- **Pushing the tag makes the release** (`.github/workflows/release.yml`): the tag is checked against `src/version.ruka`, every target is checked as a pull request is, and only then are the six files that macOS packed published.
+- **`install.sh`** at the top of the repository is the first install. It picks the toolchain for the machine by `uname`, and refuses a machine there is no release for. It asks which version to install, the latest unless another is given, then fetches it, checks it, sees that it starts, and has its `ruka self use` make it the one in use. Then it asks whether to add the line that puts `ruka` on the `PATH`, with a comment, to the start file of the user's shell: `.zshrc`, `config.fish`, the first of `.bash_profile`, `.bash_login` and `.profile` for `bash` on macOS, or of `.bashrc`, `.bash_profile` and `.profile` on Linux, and `.profile` for any other. When there is no such file, it asks whether to create it, the first of those named, and does not unless told yes. It prints the line when the answer is no, and asks nothing when the file has it. When what it prints does not go to a terminal, it installs the latest and only prints the line. Running it again installs a version anew, which mends one that does not start. It removes a `rukaup`, which did all this before 0.6.0.
 
 ## Packages
 
@@ -142,7 +143,7 @@ The manifest is a Ruka file of `const` declarations, each a literal: a string, a
 const package = {
     name = "shapes",
     version = "0.1.0",
-    ruka = "0.6.0"
+    ruka = #min("0.6.0")
 }
 
 const build = {
@@ -165,7 +166,7 @@ Settings that belong together are the fields of one record: `package` says what 
 | **`package`** | |
 | `name` | The package's name, which is the name it is imported by and the name of its executable. Required. |
 | `version` | Three numbers, `major.minor.patch`. Required. |
-| `ruka` | The oldest version of Ruka that builds the package. Required. An older tool stops and says which version is needed; a newer one builds it. |
+| `ruka` | The versions of Ruka that build the package: `#min("0.6.0")` for that one and any newer, or `#exact("0.6.0")` for that one alone. Required. Another version [hands the package over](#versions-of-the-tool) to one that does. The package being built chooses, so a dependency that the version chosen does not build is an error. |
 | **`build`** | |
 | `program` | The file a program starts in, which declares `main`. |
 | `programs` | For more than one program, in place of `program`: `[{ name = "shapes", file = "src/main.ruka" }, { name = "shapes_check", file = "src/check.ruka" }]`. |
@@ -284,15 +285,15 @@ The server is tested by giving `handle` whole messages as text, and calling `set
 ## Repository layout
 
 ```
-install.sh      the first install: fetches rukaup, which installs a toolchain
+install.sh      the first install: fetches a toolchain and puts it on the PATH
 scripts/        the scripts that build the tool from the tool, and pack a release
-rukaup/         the toolchain manager, in Ruka
 src/            the tool, in Ruka
     main.ruka   the command line
     compiler/
     package/
     test/
     lsp/
+    self/
 std/            the standard library, in Ruka; installed beside the tool
 runtime/        what every compiled program includes, in Ruka; built into the tool
 tests/
@@ -314,7 +315,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 **On Linux,** the seed is the release's toolchain for the machine, as on macOS; the first was 0.3.0's. A tool that the macOS one built for Linux with `ruka build --target` builds the same as one built there, and `scripts/test-linux.sh` checks this in Docker: from a copy of the source with that tool at `bin/ruka`, `scripts/build.sh` builds the tool twice to the same bytes. The tool then builds itself once more from `src/main.ruka`, as the macOS tool built it, and the two must be the same byte for byte, since the compiler gives the same output on any machine. A path to the source is written into the program as it is given, so the two builds name it the same way.
 
-**Releases are the chain.** Each release is built from the one before it, so every `ruka` can be built again from the first seed forward. That first seed is the release `seed-1`, a lone `ruka` published before there were versions, which built 0.1.0. A seed between versions is published by the Release workflow as a version is, from a tag such as `seed-2`, but as a pre-release, which GitHub never gives as the latest release, so `rukaup` and the install script never install one. No release is ever deleted.
+**Releases are the chain.** Each release is built from the one before it, so every `ruka` can be built again from the first seed forward. That first seed is the release `seed-1`, a lone `ruka` published before there were versions, which built 0.1.0. A seed between versions is published by the Release workflow as a version is, from a tag such as `seed-2`, but as a pre-release, which GitHub never gives as the latest release, so the install script never installs one, and `ruka self` does not list one. No release is ever deleted.
 
 **The source keeps to what the seed compiles.** A language feature the compiler has just learned cannot be used in the tool's own source, or in the parts of `std` and the runtime it uses, until a release that knows it is the seed. A new part of `std` that the tool does not use may use it at once, since the seed is given its own `std`. So a feature lands in two steps: the compiler learns it and is released, the seed in the script is raised to that release, and only then does the tool's source use it. A change that breaks the tool's own source, so that no source builds with both the seed and the new compiler, lands within a release through a seed between versions: the compiler first accepts the old form and the new, that build is published as the next `seed-N` and the seed is raised to it, and then the source moves to the new form and the compiler drops the old. The form that takes both is only ever in a seed. A release is therefore always cut from a commit that builds from the seed before it, which the release's own build checks.
 
@@ -324,10 +325,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-4` as the seed, these are:
-
-- `std.process.output` and `std.files.remove_folder`, which `src/package/fetch.ruka` does without: it has `git` write to a file through the shell, and removes folders itself.
-- A closure's parameter with no type written that is passed to a function over any type, as in `(text) { std.console.out.println(text) }`, and a value passed to one before the line that decides its type. The tool writes those types.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-5` as the seed, it is one thing: `#min` in a manifest, which the seed does not read, so `scripts/build.sh` gives it a copy of this package's with a plain version. The next seed reads it, and the copy goes.
 
 **Not used until the compiler has them:**
 
@@ -934,7 +932,7 @@ lsp/server
 212 passed, 1 failed, 0.4 s
 ```
 
-`ruka test src/compiler` runs the tests under that folder, and `ruka test src/compiler/scan.ruka` those of one file. A path is all the tool takes: it knows no names for parts of a project. A file reached by two paths, as through a link, is one file of the program, since a file is known by where it really is; and a file of the toolchain's own `std` or runtime is known by its name there, however it is reached, so `ruka test` given the folder of a standard library is given the same files the library's users import. This repository's tests are under `src` and `tests`, and also under `std`, `runtime` and `rukaup`, which `scripts/test.sh` runs as well.
+`ruka test src/compiler` runs the tests under that folder, and `ruka test src/compiler/scan.ruka` those of one file. A path is all the tool takes: it knows no names for parts of a project. A file reached by two paths, as through a link, is one file of the program, since a file is known by where it really is; and a file of the toolchain's own `std` or runtime is known by its name there, however it is reached, so `ruka test` given the folder of a standard library is given the same files the library's users import. This repository's tests are under `src` and `tests`, and also under `std` and `runtime`, which `scripts/test.sh` runs as well.
 
 **On Linux,** `scripts/test-linux.sh target [path]`, for `aarch64-linux` or `x86_64-linux`, runs them in Docker: `bin/ruka` builds the tool for the target into `.ruka/toolchains/` and the target's name, beside links to this source's `std` and runtime, and that tool runs `scripts/test.sh`, or the tests the path names, on glibc 2.35 and on a current glibc. With no path it then builds itself there (see [Building the tool](#building-the-tool)). There is no `ruka test --target`. The tests are the same on every target, and one that depends on the system asks it, as the test of `$target()` asks whether `/proc` is there.
 

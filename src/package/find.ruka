@@ -594,6 +594,20 @@ private dependency_in = (
             return #err(user.mistake(listed, "there is no package in {root}, which has no package.ruka", #none))
         }
 
+        let source = read(root + manifest.file_name) or ""
+
+        // One tool builds every package of a build, and the first of them says which.
+        if (#some(needed) = manifest.unmet(source, version.number)) {
+            return #err(user.mistake(
+                listed,
+                "{listed.name} needs {needed.said()}, and this is ruka {version.number}",
+                #some(
+                    "the package that is built says which ruka builds it and what it imports: " +
+                        "write ruka = {needed.written()} in its package.ruka"
+                )
+            ))
+        }
+
         found = #some(open(root, read)?)
     }
 
@@ -688,7 +702,7 @@ private texts = (files: [][2]string): reader {
 
 /** A manifest of a package with a library, which lists these dependencies. */
 private library_manifest = (name: string, dependencies: string): string {
-    "const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = \"0.1.0\" \}\n" +
+    "const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = #min(\"0.1.0\") \}\n" +
         "const build = \{ library = \"src/all.ruka\" \}\n" +
         "const dependencies = [{dependencies}]\n"
 }
@@ -756,7 +770,7 @@ test "a dependency that is not what the manifest says is an error in that manife
     )?
 
     let program =
-        "const package = \{ name = \"units\", version = \"0.1.0\", ruka = \"0.1.0\" \}\n" +
+        "const package = \{ name = \"units\", version = \"0.1.0\", ruka = #min(\"0.1.0\") \}\n" +
             "const build = \{ program = \"src/all.ruka\" \}"
 
     std.check.equal(
@@ -768,6 +782,15 @@ test "a dependency that is not what the manifest says is an error in that manife
     std.check.equal(
         shown_packages([lists_units, own, ["../units/package.ruka", library_manifest("units", "")]]),
         "../units/package.ruka: there is no file at src/all.ruka"
+    )?
+
+    let newer =
+        "const package = \{ name = \"units\", version = \"0.1.0\", ruka = #min(\"99.0.0\") \}\n" +
+            "const later = 1"
+
+    std.check.equal(
+        shown_packages([lists_units, own, ["../units/package.ruka", newer], units_source]),
+        "package.ruka: units needs ruka 99.0.0 or newer, and this is ruka {version.number}"
     )?
 
     std.check.equal(

@@ -4,15 +4,13 @@
 #
 #     ruka-<version>-<target>.tar.gz          the toolchain: bin/ruka, std/, runtime/
 #     ruka-<version>-<target>.tar.gz.sha256   its SHA-256, as `shasum` writes one
-#     rukaup-<target>                         the toolchain manager
 #
 # The targets are aarch64-macos, aarch64-linux and x86_64-linux. `bin/ruka` builds
 # every one of them, on whatever machine this runs on, since the compiler gives the
-# same bytes on any machine. The tool is built from `src/main.ruka` and `rukaup`
-# from `rukaup/main.ruka`, written so: a path to the source is put in the program,
-# so every machine names them the same way and builds the same bytes. The version
-# is the one in `src/version.ruka`, so build `bin/ruka` first with
-# `scripts/build.sh`.
+# same bytes on any machine. The tool is built from `src/main.ruka`, written so: a
+# path to the source is put in the program, so every machine names it the same way
+# and builds the same bytes. The version is the one in `src/version.ruka`, so build
+# `bin/ruka` first with `scripts/build.sh`.
 #
 # Usage: scripts/package.sh
 #
@@ -80,10 +78,6 @@ for target in $targets; do
     COPYFILE_DISABLE=1 tar --no-xattrs -czf "$distribution/$archive" -C "$toolchain" bin std runtime
 
     (cd "$distribution" && $checksum "$archive" > "$archive.sha256")
-
-    # Both are called `main`, so each is copied out before the next is built.
-    (cd "$repository" && bin/ruka build --release --target "$target" rukaup/main.ruka)
-    cp "$repository/.ruka/build/$target/release/main" "$distribution/rukaup-$target"
 done
 
 echo "packed ruka $version for $targets into $distribution:"

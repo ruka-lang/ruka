@@ -3,7 +3,8 @@
  *
  * The commands are those in docs/toolchain.md. `ruka new` makes a package, and `ruka add` and
  * `ruka remove` change what it depends on. `ruka build`, `ruka run`, `ruka check` and
- * `ruka test` work on the package of the folder they are run in, or on a file.
+ * `ruka test` work on the package of the folder they are run in, or on a file. `ruka self`
+ * installs versions of the tool, and one that a package needs is handed the command.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
@@ -23,9 +24,11 @@ const new = $import("package/new.ruka")
 const package = $import("package/find.ruka")
 const position = $import("compiler/position.ruka")
 const progress = $import("progress.ruka")
+const self_commands = $import("self/commands.ruka")
 const server = $import("lsp/server.ruka")
 const targets = $import("compiler/target.ruka")
 const testing = $import("test/run.ruka")
+const toolchains = $import("self/toolchains.ruka")
 const tree = $import("compiler/tree.ruka")
 const types = $import("compiler/types.ruka")
 const version = $import("version.ruka")
@@ -36,6 +39,9 @@ const build_folder = ".ruka/build/"
 
 const main = (): !void {
     let arguments = std.process.arguments()
+
+    // This is before the words are read, since the other tool may know more of them.
+    hand_over(arguments)
 
     // `ruka test` may be given a folder or a file, and need not be.
     if (arguments.len() >= 1 and arguments.len() <= 2 and arguments[0] == "test") {
@@ -54,6 +60,12 @@ const main = (): !void {
 
     if (arguments.len() == 1 and arguments[0] == "lsp") {
         std.process.exit(server.run())
+
+        return
+    }
+
+    if (arguments.len() > 0 and arguments[0] == "self") {
+        keep_tool(arguments[1..])
 
         return
     }
@@ -126,9 +138,77 @@ const main = (): !void {
 /** Whether a word is one of the tool's commands. */
 private is_command = (word: string): bool {
     match (word) {
-        "new" or "add" or "remove" or "build" or "run" or "check" or "test" or "lsp" or "version" or "help" => true,
+        "new" or "add" or "remove" or "build" or "run" or "check" or "test" or "lsp" or "self" or "version" or "help" => true,
         else => false
     }
+}
+
+/** Does what the words after `ruka self` ask for. */
+private keep_tool = (arguments: [&]string) {
+    let outcome = self_commands.run(arguments) or refuse(self_commands.usage)
+
+    outcome catch (why) {
+        std.console.error.println(why)
+        std.process.exit(1)
+    }
+}
+
+/**
+ * Whether a command is the same whatever package it is run in, as one is that works on the
+ * tool itself or makes a package. An unknown one is not, since a newer tool may have it.
+ */
+private is_of_no_package = (command: string): bool {
+    match (command) {
+        "new" or "self" or "version" or "help" => true,
+        else => false
+    }
+}
+
+/**
+ * The folder of the package that a command works on: that of the file or folder it is given,
+ * or the one it runs in. `folder` is the full path of that one. The words are only looked
+ * through for a path, since it may be another tool that reads them.
+ */
+private package_of = (arguments: [&]string, folder: string, read: package.reader): ?string {
+    for (place in 1..arguments.len()) {
+        let word = arguments[place]
+
+        if (word == "--") break
+        if (manifest.is_manifest(word)) return #some(load.folder_of(word))
+
+        // `ruka test` takes a folder too.
+        let is_path = has_ending(word) or (arguments[0] == "test" and word.len() > 0 and word[0] != '-')
+
+        if (is_path) return package.root_of(word, folder, read)
+    }
+
+    let here = package.here(read)
+
+    // An editor starts the server in the folder it has open, which may be below the package's.
+    if (here == #none and arguments[0] == "lsp") return package.root_of(".", folder, read)
+
+    here
+}
+
+/**
+ * Has another version of the tool run the command, when the package it works on says that
+ * this one does not build it and one that does is installed, and ends with its exit code.
+ * With none installed, reading the manifest is what says which to install.
+ */
+private hand_over = (arguments: [&]string) {
+    if (arguments.len() == 0 or is_of_no_package(arguments[0])) return
+
+    let root = package_of(arguments, current_folder(), read_text) or return
+    let needed = manifest.unmet(read_text(root + manifest.file_name) or "", version.number) or return
+    let kept = toolchains.found() catch (why) return
+    let program = kept.program_for(needed) or return
+
+    let code = std.process.run(program, arguments) catch (problem) {
+        std.console.error.println("{program}, which this package needs, could not be run: {problem}")
+        std.process.exit(1)
+    }
+
+    std.process.exit(code.truncate(u8))
 }
 
 /** Makes the package that the words after `ruka new` ask for, and says how to start with it. */
@@ -836,6 +916,11 @@ private usage =
     |        ruka check [file]
     |        ruka test [path]
     |        ruka lsp
+    |        ruka self install [version]
+    |        ruka self use <version>
+    |        ruka self list
+    |        ruka self update
+    |        ruka self remove <version>
     |        ruka version
     |        ruka help
     |"
@@ -1098,4 +1183,29 @@ test "what ruka run does not take is said" {
         run_ordered(["--target", "x86_64-linux", "a.ruka"]),
         "ruka run runs the program on this machine, and takes no --target"
     )?
+}
+
+test "the package a command works on is that of the path it is given, or of the folder it runs in" {
+    let read = (path: string): ?string {
+        match (path) {
+            "package.ruka" or "../shapes/package.ruka" or "../package.ruka" => #some(""),
+            else => #none
+        }
+    }
+
+    let found = (arguments: [&]string): string {
+        package_of(arguments, "/work/app/src", read) or "none"
+    }
+
+    std.check.equal(found(["build"]), "")?
+    std.check.equal(found(["build", "--target", "x86_64-linux"]), "")?
+    std.check.equal(found(["build", "--new-option", "../shapes/src/main.ruka"]), "../shapes/")?
+    std.check.equal(found(["run", "shapes", "--", "../shapes/src/main.ruka"]), "")?
+    std.check.equal(found(["run", "/notes.ruka"]), "none")?
+    std.check.equal(found(["test", "../shapes/tests"]), "../shapes/")?
+    std.check.equal(found(["check", "../shapes/package.ruka"]), "../shapes/")?
+    std.check.equal(found(["lsp"]), "")?
+    std.check.equal(package_of(["lsp"], "/work/app/src", (path: string): ?string {
+        if (path == "../package.ruka") #some("") else #none
+    }) or "none", "../")?
 }

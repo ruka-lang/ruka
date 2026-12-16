@@ -11,9 +11,10 @@
 #
 # With no `bin/ruka`, the seed is fetched: the toolchain of a release, named
 # below, which is a version or a seed published between versions. Each release
-# is built from the one before it, so the releases are the chain. The seed builds the first program with the `std` and the runtime it was
-# released with, since this source's `std` may use what only a newer compiler
-# knows; the programs after it use this source's.
+# is built from the one before it, so the releases are the chain. The seed builds
+# the first program with the `std` and the runtime it was released with, since this
+# source's `std` may use what only a newer compiler knows; the programs after it use
+# this source's.
 #
 # With `--from-seed` the seed is fetched and builds the first program even when
 # there is a `bin/ruka`. That is how a fresh clone and the pull request check
@@ -30,7 +31,7 @@ set -eu
 # The release whose `ruka` is the seed, by its tag: `v` and a version, or `seed-`
 # and a number for a seed published between versions. It is raised once that
 # release is published, so the source may use what its compiler knows.
-seed_release="seed-4"
+seed_release="seed-5"
 
 # The version the seed's archives are named with. A seed between versions is
 # named with the version it was built toward.
@@ -133,8 +134,15 @@ build_stage() {
     stage=$2
 
     mkdir -p "$work/$stage/build" "$work/$stage/toolchain/bin"
-    ln -s "$repository/package.ruka" "$work/$stage/build/package.ruka"
     ln -s "$repository/src" "$work/$stage/build/src"
+
+    # seed-5 reads `ruka = "0.6.0"` in a manifest, and not yet `#min("0.6.0")`, so it is
+    # given a copy in that form. The next seed reads the manifest as it is.
+    if [ "$compiler" = "$work/seed/bin/ruka" ]; then
+        sed 's/ruka = #min(\(".*"\))/ruka = \1/' "$repository/package.ruka" > "$work/$stage/build/package.ruka"
+    else
+        ln -s "$repository/package.ruka" "$work/$stage/build/package.ruka"
+    fi
 
     if ! (cd "$work/$stage/build" && "$compiler" build src/main.ruka); then
         echo "$stage did not build, so bin/ruka is left as it was" >&2

@@ -12,21 +12,22 @@ The command line tool for the `Ruka` programming language: compiling, testing, p
 
 # Installation
 
-Ruka is released for macOS on Apple silicon, and for Linux on aarch64 and x86-64 with glibc 2.35 or newer. This installs the `rukaup` for your machine, the toolchain manager, which then installs the newest toolchain:
+Ruka is released for macOS on Apple silicon, and for Linux on aarch64 and x86-64 with glibc 2.35 or newer. This installs it, and asks which version you want and whether to put `ruka` on your `PATH`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ruka-lang/ruka/main/install.sh | sh
 ```
 
-Everything goes under `~/.ruka`, or the folder `RUKA_HOME` names. The installer prints the line that puts `ruka` on your `PATH`.
+Everything goes under `~/.ruka`, or the folder `RUKA_HOME` names. After that, `ruka` installs its own versions:
 
 | Command | Does |
 | --- | --- |
-| `rukaup install [version]` | installs a version, or the newest |
-| `rukaup update` | installs the newest version and uses it |
-| `rukaup default <version>` | makes an installed version the one in use |
-| `rukaup list` | shows the installed versions |
-| `rukaup remove <version>` | removes an installed version |
+| `ruka self update` | installs the newest version and uses it |
+| `ruka self install` | lists the versions you can install |
+| `ruka self install <version>` | installs a version |
+| `ruka self use <version>` | makes an installed version the one in use |
+| `ruka self list` | shows the installed versions |
+| `ruka self remove <version>` | removes an installed version |
 
 To take Ruka off a machine, delete `~/.ruka` and the `PATH` line.
 

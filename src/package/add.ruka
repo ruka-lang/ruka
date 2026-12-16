@@ -13,6 +13,7 @@ const fetch = $import("fetch.ruka")
 const lock = $import("lock.ruka")
 const manifest = $import("manifest.ruka")
 const package = $import("find.ruka")
+const toolchain = $import("../version.ruka")
 
 /** What `ruka add` is asked to add. */
 const order = variant {
@@ -38,8 +39,8 @@ const changed = record {
     set: package.settings
 }
 
-/** What finds the newest version of a package, from the folder for fetched ones, its name and its address. */
-const finder = (string, string, string) -> (string!manifest.refusal)
+/** What finds the newest version of a package, from its name and its address. */
+const finder = (string, string) -> (string!manifest.refusal)
 
 /** Reads what is written after `ruka add`. */
 const read_order = (arguments: [&]string): order!string {
@@ -160,7 +161,7 @@ const added = (
     get: package.getter,
     newest: finder
 ): changed!problem {
-    let home = home_of(user, wanted, newest)?
+    let home = home_of(wanted, newest)?
     let other = package_at(user, home, read, get)?
     let name = other.manifest.name
 
@@ -225,7 +226,7 @@ const settings_with = (
 }
 
 /** Where what is to be added lives, with the version of it that is meant. */
-private home_of = (user: package.package, wanted: order, newest: finder): manifest.home!problem {
+private home_of = (wanted: order, newest: finder): manifest.home!problem {
     let parts = match (wanted) {
         #path(way) => return #ok(manifest.home.path(way)),
         #git(written) => written
@@ -233,9 +234,7 @@ private home_of = (user: package.package, wanted: order, newest: finder): manife
 
     if (#some(version) = parts.version) return #ok(manifest.home.git({ url = parts.url, version }))
 
-    let packages = user.root + fetch.packages_folder
-
-    let version = newest(packages, fetch.name_in(parts.url), parts.url) catch (why) {
+    let version = newest(fetch.name_in(parts.url), parts.url) catch (why) {
         return #err(problem.refused(why))
     }
 
@@ -269,6 +268,13 @@ private package_at = (
 
     if (read(root + manifest.file_name) == #none) {
         return #err(refused("there is no package in {origin(home)}, which has no package.ruka", #none))
+    }
+
+    if (#some(needed) = manifest.unmet(read(root + manifest.file_name) or "", toolchain.number)) {
+        return #err(refused(
+            "the package in {origin(home)} needs {needed.said()}, and this is ruka {toolchain.number}",
+            #some("write ruka = {needed.written()} in package.ruka to have that one build this package too")
+        ))
     }
 
     let found = package.open(root, read) catch (why) return #err(problem.mistaken(why))
@@ -377,7 +383,7 @@ test "what ruka add does not take is said, with what it does" {
 
 /** A manifest of a package with a library, for the tests, with what follows its `build`. */
 private manifest_of = (name: string, rest: string): string {
-    "const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = \"0.1.0\" \}\n" +
+    "const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = #min(\"0.1.0\") \}\n" +
         "const build = \{ library = \"src/all.ruka\" \}\n" + rest
 }
 
@@ -391,6 +397,7 @@ private shown_adding = (wanted: order, rest: string): string {
             "package.ruka" => #some(manifest_of("app", rest)),
             "../units/package.ruka" => #some(manifest_of("units", "")),
             "../app/package.ruka" => #some(manifest_of("app", "")),
+            "../newer/package.ruka" => #some("const package = \{ name = \"newer\", ruka = #exact(\"99.0.0\") \}"),
             ".ruka/packages/geo/package.ruka" => #some(manifest_of("geometry", "")),
             ".ruka/packages/geometry/package.ruka" => #some(manifest_of("geometry", "")),
             "src/all.ruka" or "../units/src/all.ruka" or "../app/src/all.ruka" => #some(""),
@@ -403,7 +410,7 @@ private shown_adding = (wanted: order, rest: string): string {
         #ok({ name = one.name, url = one.url, version = one.version, commit = "c", checksum = "s" })
     }
 
-    let newest = (folder: string, name: string, url: string): string!manifest.refusal { #ok("1.3.0") }
+    let newest = (name: string, url: string): string!manifest.refusal { #ok("1.3.0") }
     let user = package.open("", read) catch (why) return why.errors[0].message
 
     match (added(user, wanted, "/work/app", read, get, newest)) {
@@ -458,6 +465,10 @@ test "what is no package to import is not added" {
     std.check.equal(
         shown_adding(order.path("../app"), ""),
         "that is app itself, which does not import itself by name"
+    )?
+    std.check.equal(
+        shown_adding(order.path("../newer"), ""),
+        "the package in ../newer needs ruka 99.0.0 and no other, and this is ruka {toolchain.number}"
     )?
 }
 

@@ -1,0 +1,204 @@
+/*!
+ * What `ruka self` knows of the releases of Ruka without reaching for one: what their files
+ * are called and where they are, and how the answers it fetches are read.
+ *
+ * Nothing here fetches or writes anything, so all of it is tested as it is.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-08
+ */
+
+const std = $import("std")
+const manifest = $import("../package/manifest.ruka")
+const targets = $import("../compiler/target.ruka")
+
+const numbered = manifest.numbered
+
+/** The first version with `ruka self`. With one before it in use, there would be no way back. */
+const first: numbered = { major = 0, minor = 6, patch = 0 }
+
+/** Where the releases are described, as JSON that lists the newest hundred. */
+const list_address = "https://api.github.com/repos/ruka-lang/ruka/releases?per_page=100"
+
+/** Where the files of every release are, each release under its tag. */
+const downloads_address = "https://github.com/ruka-lang/ruka/releases/download"
+
+/** The version a text names, which may have a `v` before it, as the tag of a release does. */
+const version_in = (text: strand): ?numbered {
+    manifest.numbered_of(if (text.len() > 0 and text[0] == 'v') text[1..text.len()] else text)
+}
+
+/** The name of the file that holds a version's toolchain for this machine. */
+const archive_name = (version: numbered): string {
+    "ruka-{version.show()}-{targets.this_machine().name()}.tar.gz"
+}
+
+/** Where a file of a version's release is fetched from, below `downloads`. */
+const address_of = (downloads: string, version: numbered, file: string): string {
+    "{downloads}/v{version.show()}/{file}"
+}
+
+/** Puts a version among others, which are in order with the newest first. */
+const place_among = (var versions: []numbered, added: numbered) {
+    var place = versions.len()
+
+    versions.push(added)
+
+    while (place > 0 and versions[place - 1].is_before(added)) {
+        versions[place] = versions[place - 1]
+        place = place - 1
+    }
+
+    versions[place] = added
+}
+
+/**
+ * The versions that may be installed, the newest first, by the description of the releases
+ * that GitHub gives: those that have `ruka self` and a toolchain for this machine. A seed is
+ * not a version, and a release that is marked as a pre-release is not offered.
+ */
+const offered_in = (description: string): []numbered!string {
+    let found = std.json.decode(description) catch (why) {
+        return #err("the list of releases is not JSON: {why.message}")
+    }
+
+    let every = match (found) {
+        #list(items) => items,
+        else => return #err("the list of releases is not a list")
+    }
+
+    var versions: []numbered = []
+
+    for (one in every) {
+        let version = version_in(text_in(one, "tag_name")) or continue
+
+        if (version.is_before(first) or is_true(one, "prerelease")) continue
+        if (has_file(one, archive_name(version))) place_among(var versions, version)
+    }
+
+    #ok(versions)
+}
+
+/** The text a member of a JSON object is, or an empty one. */
+private text_in = (object: std.json.value, name: string): string {
+    let held = object.get(name) or return ""
+
+    match (held) {
+        #text(found) => found,
+        else => ""
+    }
+}
+
+/** Whether a member of a JSON object is `true`. */
+private is_true = (object: std.json.value, name: string): bool {
+    let held = object.get(name) or return false
+
+    match (held) {
+        #boolean(found) => found,
+        else => false
+    }
+}
+
+/** Whether a release that GitHub describes has a file of this name. */
+private has_file = (release: std.json.value, name: string): bool {
+    let held = release.get("assets") or return false
+
+    let files = match (held) {
+        #list(items) => items,
+        else => return false
+    }
+
+    for (one in files) {
+        if (text_in(one, "name") == name) return true
+    }
+
+    false
+}
+
+/**
+ * The SHA-256 a checksum file gives: the 64 hex digits it starts with, in lower case, which
+ * is how `shasum` writes one. `#none` when it starts with anything else.
+ */
+const checksum_in = (text: string): ?string {
+    if (text.len() < 64) return #none
+
+    for (place in 0..64) {
+        let byte = text[place]
+        let is_digit = (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')
+
+        if (not is_digit) return #none
+    }
+
+    #some(text[0..64].to_string())
+}
+
+/** Versions as they are listed in a sentence, for the tests. */
+private shown = (found: []numbered!string): string {
+    let versions = found catch (why) return why
+    var text = ""
+
+    for (one in versions) {
+        text = text + (if (text == "") "" else " ") + one.show()
+    }
+
+    text
+}
+
+test "a version may have the v of a tag before it" {
+    std.check.equal(version_in("0.6.0")!.show(), "0.6.0")?
+    std.check.equal(version_in("v12.3.45")!.show(), "12.3.45")?
+    std.check.equal(version_in("vv0.6.0") == #none, true)?
+    std.check.equal(version_in("latest") == #none, true)?
+    std.check.equal(version_in("") == #none, true)?
+}
+
+test "the files of a release are named by its version and the machine, and found under its tag" {
+    let machine = targets.this_machine().name()
+
+    std.check.equal(
+        address_of(downloads_address, first, archive_name(first)),
+        "https://github.com/ruka-lang/ruka/releases/download/v0.6.0/ruka-0.6.0-{machine}.tar.gz"
+    )?
+}
+
+/** A release as GitHub describes one, with a toolchain for `machine`, for the tests. */
+private described = (tag: string, machine: string, is_early: bool): string {
+    let version = if (#some(found) = version_in(tag)) found.show() else "0.6.0"
+
+    "\{\"tag_name\": \"{tag}\", \"prerelease\": {is_early}, \"assets\": [\{\"name\": \"ruka-{version}-{machine}.tar.gz\"\}]\}"
+}
+
+test "the versions offered are releases with ruka self and a toolchain for this machine, newest first" {
+    let here = targets.this_machine().name()
+
+    let every = [
+        described("v0.6.1", here, false),
+        described("v0.10.0", here, false),
+        described("v0.9.0", "pdp11-unix", false),
+        described("v0.8.0", here, true),
+        described("seed-5", here, true),
+        described("seed-6", here, false),
+        described("v0.7.0", here, false),
+        described("v0.6.0", here, false),
+        described("v0.5.0", here, false)
+    ]
+    var listed = ""
+
+    for (one in every) {
+        listed = listed + (if (listed == "") "" else ", ") + one
+    }
+
+    std.check.equal(shown(offered_in("[{listed}]")), "0.10.0 0.7.0 0.6.1 0.6.0")?
+    std.check.equal(shown(offered_in("[]")), "")?
+    std.check.equal(shown(offered_in("\{\"message\": \"Not Found\"\}")), "the list of releases is not a list")?
+    std.check.equal(shown(offered_in("<html>")), "the list of releases is not JSON: a value is expected here")?
+}
+
+test "a checksum file starts with the 64 hex digits of the checksum" {
+    let digits = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    std.check.equal(checksum_in(digits + "  ruka-0.6.0-aarch64-macos.tar.gz\n"), #some(digits))?
+    std.check.equal(checksum_in(digits), #some(digits))?
+    std.check.equal(checksum_in("Not Found"), #none)?
+    std.check.equal(checksum_in("E3B0" + digits), #none)?
+}

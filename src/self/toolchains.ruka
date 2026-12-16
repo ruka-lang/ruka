@@ -1,0 +1,340 @@
+/*!
+ * The toolchains that are installed, side by side, and the one that is in use.
+ *
+ * Everything is kept under one folder, `~/.ruka` unless `RUKA_HOME` names another:
+ *
+ *     toolchains/0.6.0/      a toolchain: bin/ruka, std/ and runtime/
+ *     current                a link to the toolchain in use
+ *     default                the version in use, as text
+ *
+ * `current/bin` is on the `PATH`, so `ruka` is the one of the toolchain in use, and finds
+ * the `std` beside it as any `ruka` does.
+ *
+ * A release is fetched with `curl` and unpacked with `tar`, since `std` has no networking.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const fetch = $import("../package/fetch.ruka")
+const manifest = $import("../package/manifest.ruka")
+const releases = $import("releases.ruka")
+const sha256 = $import("../compiler/sha256.ruka")
+
+const numbered = manifest.numbered
+
+/** Where toolchains are kept, and where they are fetched from. */
+const t = record {
+    /** The folder everything is kept under, with no `/` at its end. */
+    home: string,
+    /** The address that lists the releases. */
+    list: string,
+    /** The address the files of every release are below. */
+    downloads: string
+}
+
+/**
+ * The toolchains of whoever runs the tool. `RUKA_HOME` names the folder they are kept in, and
+ * `RUKA_RELEASES` and `RUKA_DOWNLOADS` name other addresses to fetch from, for a copy of the
+ * releases kept elsewhere and for trying this without the network.
+ */
+const found = (): t!string {
+    let home = match (std.process.variable("RUKA_HOME")) {
+        #some(named) => named,
+        #none => match (std.process.variable("HOME")) {
+            #some(user) => user + "/.ruka",
+            #none => return #err("neither RUKA_HOME nor HOME is set, so there is nowhere to keep toolchains")
+        }
+    }
+
+    #ok({
+        home,
+        list = std.process.variable("RUKA_RELEASES") or releases.list_address,
+        downloads = std.process.variable("RUKA_DOWNLOADS") or releases.downloads_address
+    })
+}
+
+/** The folder a version's toolchain is kept in. */
+const folder_of (self: t) = (version: numbered): string {
+    "{self.home}/toolchains/{version.show()}"
+}
+
+/** The `ruka` of a version's toolchain. */
+const program_of (self: t) = (version: numbered): string {
+    self.folder_of(version) + "/bin/ruka"
+}
+
+/** Whether a version is installed: whether its toolchain has a `ruka`. */
+const is_installed (self: t) = (version: numbered): bool {
+    match (std.files.real_path(self.program_of(version))) {
+        #ok(place) => true,
+        #err(why) => false
+    }
+}
+
+/** The versions that are installed, the newest first. */
+const installed (self: t) = (): []numbered {
+    var versions: []numbered = []
+
+    let entries = std.files.list(self.home + "/toolchains") catch (why) return versions
+
+    for (one in entries) {
+        let version = manifest.numbered_of(one.name) or continue
+
+        if (self.is_installed(version)) releases.place_among(var versions, version)
+    }
+
+    versions
+}
+
+/** The version in use, or `#none` when none has been chosen or it is no longer installed. */
+const in_use (self: t) = (): ?numbered {
+    let text = match (std.files.read(self.home + "/default")) {
+        #ok(written) => written.trim(),
+        #err(why) => return #none
+    }
+
+    let version = manifest.numbered_of(text)?
+
+    if (self.is_installed(version)) #some(version) else #none
+}
+
+/** The newest of some versions, the newest first, that meets a requirement. */
+private newest_for = (versions: [&]numbered, needed: manifest.requirement): ?numbered {
+    for (one in versions) {
+        if (needed.takes(one)) return #some(one)
+    }
+
+    #none
+}
+
+/**
+ * The `ruka` to hand a package over to, which this one does not build: the newest that is
+ * installed and does. It is never this one, so a toolchain in the folder of another version
+ * does not hand over to itself without end.
+ */
+const program_for (self: t) = (needed: manifest.requirement): ?string {
+    let program = self.program_of(newest_for(self.installed(), needed)?)
+
+    if (std.files.real_path(program) == std.files.real_path(std.process.path())) return #none
+
+    #some(program)
+}
+
+/** Makes a version the one in use: `current` is linked to it, and `default` names it. */
+const use (self: t) = (version: numbered): void!string {
+    let link = self.home + "/current"
+    let _ = std.files.remove(link)
+
+    // The link is written from the folder it is in, so the folder can be moved.
+    std.files.link("toolchains/" + version.show(), link) catch (why) {
+        return #err("the link {link} could not be made: {reason(why)}")
+    }
+
+    std.files.write(self.home + "/default", version.show() + "\n") catch (why) {
+        return #err("{self.home}/default could not be written: {reason(why)}")
+    }
+
+    #ok(void)
+}
+
+/** Removes a version's toolchain. */
+const remove (self: t) = (version: numbered): void!string {
+    let folder = self.folder_of(version)
+
+    std.files.remove_folder(folder) catch (why) {
+        return #err("{folder} could not be removed: {reason(why)}")
+    }
+
+    #ok(void)
+}
+
+/** The versions that may be installed, the newest first. */
+const offered (self: t) = (): []numbered!string {
+    let file = self.downloads_folder()? + "/releases.json"
+
+    fetch_into(self.list, file)?
+
+    let description = std.files.read(file) catch (why) {
+        return #err("{file} could not be read: {reason(why)}")
+    }
+
+    let _ = std.files.remove(file)
+
+    releases.offered_in(description)
+}
+
+/** The folder that what is fetched goes in until it is used, which is made if it is not there. */
+private downloads_folder (self: t) = (): string!string {
+    let folder = self.home + "/downloads"
+
+    std.files.make_folder(folder) catch (why) {
+        return #err("the folder {folder} could not be made: {reason(why)}")
+    }
+
+    #ok(folder)
+}
+
+/**
+ * Installs a version: fetches its toolchain, checks it against the checksum that is published
+ * with it, and unpacks it. Nothing is left behind when a step fails.
+ */
+const install (self: t) = (version: numbered): void!string {
+    let name = releases.archive_name(version)
+    let archive = self.downloads_folder()? + "/" + name
+    let sum_file = archive + ".sha256"
+
+    fetch_into(releases.address_of(self.downloads, version, name), archive) catch (why) {
+        return #err("{why}\n`ruka self install` lists the versions there are for this machine")
+    }
+
+    let outcome = self.unpack(version, archive, sum_file)
+
+    for (one in [archive, sum_file]) {
+        let _ = std.files.remove(one)
+    }
+
+    if (#err(why) = outcome) {
+        let _ = std.files.remove_folder(self.folder_of(version))
+
+        return #err(why)
+    }
+
+    #ok(void)
+}
+
+/** Unpacks the toolchain that was fetched into `archive`, once it is found to be what was published. */
+private unpack (self: t) = (version: numbered, archive: string, sum_file: string): void!string {
+    let name = releases.archive_name(version)
+
+    fetch_into(releases.address_of(self.downloads, version, name + ".sha256"), sum_file)?
+
+    let sum_text = std.files.read(sum_file) catch (why) {
+        return #err("{sum_file} could not be read: {reason(why)}")
+    }
+
+    let expected = releases.checksum_in(sum_text) or return #err(
+        "the checksum published for {name} is not a SHA-256"
+    )
+
+    let bytes = std.files.read_bytes(archive) catch (why) {
+        return #err("{archive} could not be read: {reason(why)}")
+    }
+
+    let actual = sha256.hex(sha256.digest(bytes))
+
+    if (actual != expected) {
+        return #err(
+            "{name} is not the file that was published: its SHA-256 is {actual}, and the one published is {expected}"
+        )
+    }
+
+    let folder = self.folder_of(version)
+    let _ = std.files.remove_folder(folder)
+
+    std.files.make_folder(folder) catch (why) {
+        return #err("the folder {folder} could not be made: {reason(why)}")
+    }
+
+    if (run("tar", ["-xzf", archive, "-C", folder])? != 0 or not self.is_installed(version)) {
+        return #err("{name} could not be unpacked into a toolchain")
+    }
+
+    #ok(void)
+}
+
+/** Fetches what is at an address into a file. */
+private fetch_into = (address: string, path: string): void!string {
+    let words: []string = ["--fail", "--silent", "--show-error", "--location", "--output", path, address]
+
+    if (run("curl", words)? != 0) return #err("{address} could not be fetched")
+
+    #ok(void)
+}
+
+/** Runs a program, which is looked for as a shell looks for it, and gives its exit code. */
+private run = (name: string, words: [&]string): int!string {
+    var given: []string = [name]
+
+    for (one in words) given.push(one)
+
+    let code = std.process.run(fetch.program_finder, given) catch fetch.not_found_code
+
+    if (code == fetch.not_found_code) {
+        return #err("{name} was not found, and ruka self needs it: install it, and run the command again")
+    }
+
+    #ok(code)
+}
+
+/** Why a file operation failed, in words. */
+private reason = (why: std.files.error): string {
+    match (why) {
+        #not_found => "it is not there",
+        #permission_denied => "permission was denied",
+        #is_directory => "it is a folder",
+        #other(said) => said
+    }
+}
+
+/** Versions as text, for the tests. */
+private shown = (versions: [&]numbered): string {
+    var text = ""
+
+    for (one in versions) {
+        text = text + one.show() + " "
+    }
+
+    text
+}
+
+test "the newest version that a package takes is the one it is handed to" {
+    let versions = [manifest.numbered_of(text)! for (text in ["0.10.0", "0.7.1", "0.7.0", "0.6.0"])]
+
+    let chosen = (needed: manifest.requirement): string {
+        if (#some(version) = newest_for(versions, needed)) version.show() else "none"
+    }
+
+    std.check.equal(chosen(#min("0.7.0")), "0.10.0")?
+    std.check.equal(chosen(#min("0.11.0")), "none")?
+    std.check.equal(chosen(#exact("0.7.0")), "0.7.0")?
+    std.check.equal(chosen(#exact("0.8.0")), "none")?
+}
+
+test "toolchains are listed newest first, and one of them is in use until it is gone" {
+    let home = "/tmp/ruka-self-test"
+    let kept: t = { home, list = "", downloads = "" }
+    let old = manifest.numbered_of("0.6.0")!
+    let new = manifest.numbered_of("0.10.0")!
+
+    let _ = std.files.remove_folder(home)
+
+    std.check.equal(shown(kept.installed()), "")?
+    std.check.equal(kept.in_use() == #none, true)?
+
+    for (one in [old, new]) {
+        std.check.equal(std.files.make_folder(kept.folder_of(one) + "/bin"), #ok(void))?
+        std.check.equal(std.files.write(kept.program_of(one), ""), #ok(void))?
+    }
+
+    // A folder with no ruka in it is not a toolchain, nor is one that no version names.
+    std.check.equal(std.files.make_folder(home + "/toolchains/0.7.0/bin"), #ok(void))?
+    std.check.equal(std.files.make_folder(home + "/toolchains/mine/bin"), #ok(void))?
+
+    std.check.equal(shown(kept.installed()), "0.10.0 0.6.0 ")?
+    std.check.equal(kept.use(old), #ok(void))?
+    std.check.equal(kept.use(new), #ok(void))?
+    std.check.equal(kept.in_use()!.show(), "0.10.0")?
+    std.check.equal(
+        std.files.real_path(home + "/current/bin/ruka") == std.files.real_path(kept.program_of(new)),
+        true
+    )?
+    std.check.equal(kept.program_for(#exact("0.6.0")), #some(kept.program_of(old)))?
+    std.check.equal(kept.program_for(#min("0.11.0")), #none)?
+
+    std.check.equal(kept.remove(new), #ok(void))?
+    std.check.equal(kept.in_use() == #none, true)?
+    std.check.equal(shown(kept.installed()), "0.6.0 ")?
+    std.check.equal(std.files.remove_folder(home), #ok(void))?
+}

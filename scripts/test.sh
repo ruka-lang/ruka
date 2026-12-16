@@ -1,9 +1,9 @@
 #!/bin/sh
 #
 # Runs every test of this repository: the tool's own, under `src` and `tests`, which
-# `ruka test` runs when it is given nothing, then those of `std`, the runtime and
-# `rukaup`, which it runs when it is given their folders. A run that fails does not
-# stop the ones after it.
+# `ruka test` runs when it is given nothing, then those of `std` and the runtime,
+# which it runs when it is given their folders. A run that fails does not stop the
+# ones after it.
 #
 # Usage: scripts/test.sh [ruka]
 #
@@ -27,7 +27,7 @@ failed=0
 
 "$ruka" test || failed=1
 
-for folder in std runtime rukaup; do
+for folder in std runtime; do
     "$ruka" test "$folder" || failed=1
 done
 

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Checks that what `scripts/package.sh` packed on several machines is the same: for
-# each target, the `ruka` in its archive and its `rukaup`, byte for byte, since the
-# compiler gives the same output on any machine. The archives themselves are not
-# compared, since they keep when each file in them was written.
+# each target, the `ruka` in its archive, byte for byte, since the compiler gives the
+# same output on any machine. The archives themselves are not compared, since they keep
+# when each file in them was written.
 #
 # Usage: scripts/compare-packs.sh <dist> <dist> [dist…]
 #
@@ -56,16 +56,11 @@ for target in $targets; do
             echo "the ruka for $target in $folder is not the one in $first" >&2
             failed=1
         fi
-
-        if ! cmp -s "$first/rukaup-$target" "$folder/rukaup-$target"; then
-            echo "the rukaup for $target in $folder is not the one in $first" >&2
-            failed=1
-        fi
     done
 done
 
 if [ "$failed" -eq 0 ]; then
-    echo "every folder packed the same ruka and rukaup for $targets"
+    echo "every folder packed the same ruka for $targets"
 fi
 
 exit "$failed"

@@ -55,12 +55,52 @@ const dependency = record {
     place: tree.span
 }
 
+/** The versions of Ruka that build a package: one and all newer, or one alone. */
+const requirement = variant {
+    min: string,
+    exact: string
+}
+
+/** The version a requirement names. */
+const named (self: requirement) = (): string {
+    match (self) {
+        #min(version) => version,
+        #exact(version) => version
+    }
+}
+
+/** A requirement as a manifest has it. */
+const written (self: requirement) = (): string {
+    match (self) {
+        #min(version) => "#min(\"{version}\")",
+        #exact(version) => "#exact(\"{version}\")"
+    }
+}
+
+/** A requirement as it is said in a sentence, after `needs`. */
+const said (self: requirement) = (): string {
+    match (self) {
+        #min(version) => "ruka {version} or newer",
+        #exact(version) => "ruka {version} and no other"
+    }
+}
+
+/** Whether a version of Ruka builds what has this requirement. */
+const takes (self: requirement) = (version: numbered): bool {
+    let wanted = numbered_of(self.named()) or return false
+
+    match (self) {
+        #min(_) => not version.is_before(wanted),
+        #exact(_) => not version.is_before(wanted) and not wanted.is_before(version)
+    }
+}
+
 /** What a manifest says. A setting that is left out has what it is without it. */
 const t = record {
     name: string = "",
     version: string = "",
-    /** The oldest version of Ruka that builds the package. */
-    ruka: string = "",
+    /** The versions of Ruka that build the package. */
+    ruka: ?requirement = #none,
     programs: []start_file = [],
     library: ?start_file = #none,
     /** What `ruka build` builds for, or nothing for the machine it runs on. */
@@ -115,15 +155,42 @@ const read = (source: string, tool_version: string): outcome {
     var reading: reader = { tree = parsed }
     let declared = reading.declarations()
 
-    // What an older tool does not know may be what the package needs a newer one for, so
-    // that is said alone.
-    if (#some(newer) = reading.needs_newer(declared, tool_version)) {
-        return { manifest = {}, source, errors = [newer] }
+    // What this tool does not know may be what the package needs another one for, so that is
+    // said alone.
+    if (#some(found) = reading.unmet_in(declared, tool_version)) {
+        let needed = found.needed
+        let place = reading.tree.spans[found.value]
+
+        let error: error.t = {
+            message = "this package needs {needed.said()}, and this is {tool_version}",
+            start = place.start,
+            length = place.end - place.start,
+            help = #some(
+                "install it with `ruka self install {needed.named()}`: ruka uses it for this package once it is there"
+            )
+        }
+
+        return { manifest = {}, source, errors = [error] }
     }
 
     let manifest = reading.manifest_of(declared)
 
     { manifest, source, errors = reading.errors }
+}
+
+/**
+ * What the package whose manifest this is needs, when the tool whose version is
+ * `tool_version` is not what builds it. Nothing else in the manifest is looked at.
+ */
+const unmet = (source: string, tool_version: string): ?requirement {
+    let parsed = parse.file(source)
+
+    if (parsed.errors.len() > 0) return #none
+
+    var reading: reader = { tree = parsed }
+    let found = reading.unmet_in(reading.declarations(), tool_version)?
+
+    #some(found.needed)
 }
 
 /** Notes a mistake in what is written at a place. */
@@ -215,11 +282,17 @@ const value_of = (settings: [&]setting, name: strand): ?node_id {
     #none
 }
 
+/** What a package needs of the tool, and where its manifest says so. */
+private need = record {
+    needed: requirement,
+    value: node_id
+}
+
 /**
- * The error of a package that needs a newer Ruka than this tool, if it does. What is not
- * written as it should be is left for the reading of the whole manifest to report.
+ * What a package needs, if this tool is not what builds it. What is not written as it should
+ * be is left for the reading of the whole manifest to report.
  */
-const needs_newer (self: reader) = (declared: [&]setting, tool_version: string): ?error.t {
+private unmet_in (self: reader) = (declared: [&]setting, tool_version: string): ?need {
     let package = value_of(declared, "package")?
 
     for (one in self.items_of(package, false)?) {
@@ -227,21 +300,93 @@ const needs_newer (self: reader) = (declared: [&]setting, tool_version: string):
 
         if (field.name != "ruka") continue
 
-        let written = self.plain_text(field.value)?
-        let needed = numbered_of(written)?
-        let here = numbered_of(tool_version)?
+        let needed = self.requirement_in(field.value)?
 
-        if (not here.is_before(needed)) return #none
+        if (needed.is_too_old() or needed.takes(numbered_of(tool_version)?)) return #none
 
-        let place = self.tree.spans[field.value]
-
-        return #some({
-            message = "this package needs ruka {written} or newer, and this is {tool_version}",
-            start = place.start,
-            length = place.end - place.start,
-            help = #some("`rukaup install` installs the newest")
-        })
+        return #some({ needed, value = field.value })
     }
+
+    #none
+}
+
+/** A tag and the one value it is given, as `#min("0.6.0")` is. */
+private tagged = record {
+    tag: string,
+    value: node_id
+}
+
+/** A value as a tag that is given one value, when it is that. */
+private tagged_value (self: reader) = (id: node_id): ?tagged {
+    let parts = match (self.tree.nodes[id]) {
+        #call(found) => found,
+        else => return #none
+    }
+
+    let tag = match (self.tree.nodes[parts.callee]) {
+        #bare_tag(token) => self.tree.token_text(token).to_string(),
+        else => return #none
+    }
+
+    let given = self.tree.children(parts.arguments)
+
+    if (given.len() != 1) return #none
+
+    let value = match (self.tree.nodes[given[0]]) {
+        #argument(written) => written.value,
+        else => given[0]
+    }
+
+    #some({ tag, value })
+}
+
+/** The requirement a value is, when it is one and names a version. */
+private requirement_in (self: reader) = (id: node_id): ?requirement {
+    let found = self.tagged_value(id)?
+    let version = self.plain_text(found.value)?
+
+    if (numbered_of(version) == #none) return #none
+    if (found.tag == "min") return #some(requirement.min(version))
+    if (found.tag == "exact") return #some(requirement.exact(version))
+
+    #none
+}
+
+/** The first version of Ruka that builds packages. */
+private first_with_packages: numbered = { major = 0, minor = 6, patch = 0 }
+
+/** Whether a requirement is for one version alone that came before there were packages. */
+private is_too_old (self: requirement) = (): bool {
+    match (self) {
+        #min(_) => false,
+        #exact(version) => numbered_of(version)!.is_before(first_with_packages)
+    }
+}
+
+/** The versions of Ruka a package says build it. What does not say any is reported. */
+private requirement_of (var self: reader) = (id: node_id): ?requirement {
+    if (#some(needed) = self.requirement_in(id)) {
+        if (not needed.is_too_old()) return #some(needed)
+
+        self.fail(
+            id,
+            "ruka {needed.named()} builds no packages: {first_with_packages.show()} is the first that does",
+            #none
+        )
+
+        return #none
+    }
+
+    // A version on its own is what one would write first, so what is shown is for that one.
+    let inside = if (#some(found) = self.tagged_value(id)) found.value else id
+    let text = self.plain_text(inside) or ""
+    let version = if (numbered_of(text) == #none) "0.6.0" else text
+
+    self.fail(
+        id,
+        "`ruka` is the versions of Ruka that build the package, as `#min(…)` or `#exact(…)` of three numbers",
+        #some("write #min(\"{version}\") for that one or any newer, or #exact(\"{version}\") for that one alone")
+    )
 
     #none
 }
@@ -268,7 +413,7 @@ const manifest_of (var self: reader) = (declared: [&]setting): t {
         self.fail_at(
             { start = 0, end = 0 },
             "a manifest declares its `package`",
-            #some("write const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}")
+            #some("write const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = #min(\"0.6.0\") \}")
         )
     }
 
@@ -327,6 +472,12 @@ const read_package (var self: reader) = (id: node_id, var found: t) {
     }
 
     for (one in fields) {
+        if (one.name == "ruka") {
+            found.ruka = self.requirement_of(one.value)
+
+            continue
+        }
+
         let text = self.text_of(one.value, "`{one.name}`") or continue
 
         if (one.name == "name") {
@@ -347,11 +498,7 @@ const read_package (var self: reader) = (id: node_id, var found: t) {
             continue
         }
 
-        if (one.name == "version") {
-            found.version = text
-        } else {
-            found.ruka = text
-        }
+        found.version = text
     }
 }
 
@@ -360,7 +507,7 @@ private needs = (name: string): string {
     if (name == "name") return "it is the name the package is imported by, as name = \"shapes\""
     if (name == "version") return "it is the package's own version, as version = \"0.1.0\""
 
-    "it is the oldest version of Ruka that builds the package, as ruka = \"0.6.0\""
+    "it is the versions of Ruka that build the package, as ruka = #min(\"0.6.0\")"
 }
 
 /** Reads the record `build`. */
@@ -495,26 +642,10 @@ const dependencies_of (var self: reader) = (id: node_id): []dependency {
 
 /** One package this one imports, as `#git(…)` or `#path(…)`. */
 const dependency_of (var self: reader) = (id: node_id): ?dependency {
-    let parts = match (self.tree.nodes[id]) {
-        #call(found) => #some(found),
-        else => #none
-    }
+    let written = self.tagged_value(id)
+    let kind = if (#some(found) = written) found.tag else ""
 
-    var kind = ""
-    var given: []node_id = []
-
-    if (#some(written) = parts) {
-        given = self.tree.children(written.arguments).to_array()
-
-        match (self.tree.nodes[written.callee]) {
-            #bare_tag(token) => {
-                kind = self.tree.token_text(token).to_string()
-            },
-            else => {}
-        }
-    }
-
-    if ((kind != "git" and kind != "path") or given.len() != 1) {
+    if (kind != "git" and kind != "path") {
         self.fail(
             id,
             "a dependency is `#git(…)` or `#path(…)`, which says where the package lives",
@@ -526,11 +657,7 @@ const dependency_of (var self: reader) = (id: node_id): ?dependency {
 
     let wanted: [&]string = if (kind == "git") git_fields else path_fields
 
-    let record_at = match (self.tree.nodes[given[0]]) {
-        #argument(written) => written.value,
-        else => given[0]
-    }
-
+    let record_at = written!.value
     let fields = self.fields_of(record_at, "`#{kind}(…)`", wanted)?
     var texts: []string = []
 
@@ -929,6 +1056,11 @@ const numbered_of = (text: strand): ?numbered {
     #some({ major = numbers[0], minor = numbers[1], patch = numbers[2] })
 }
 
+/** A version as it is written: `0.1.0`. */
+const show (self: numbered) = (): string {
+    "{self.major}.{self.minor}.{self.patch}"
+}
+
 /** Whether a version came before another. */
 const is_before (self: numbered) = (other: numbered): bool {
     if (self.major != other.major) return self.major < other.major
@@ -960,7 +1092,7 @@ private faults = (source: string): string {
 
 /** A manifest whose `build` has these fields, and a `package` with nothing wrong. */
 private with_build = (fields: string): string {
-    "const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}\nconst build = \{ {fields} \}"
+    "const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = #min(\"0.6.0\") \}\nconst build = \{ {fields} \}"
 }
 
 test "a manifest is read without running it" {
@@ -969,7 +1101,7 @@ test "a manifest is read without running it" {
         | const package = \{
         |     name = "shapes",
         |     version = "0.1.0",
-        |     ruka = "0.6.0"
+        |     ruka = #min("0.6.0")
         | \}
         |
         | const build = \{
@@ -991,7 +1123,7 @@ test "a manifest is read without running it" {
 
     let found = read(source, "0.6.0").manifest
 
-    std.check.equal("{found.name} {found.version} {found.ruka}", "shapes 0.1.0 0.6.0")?
+    std.check.equal("{found.name} {found.version} {found.ruka!.written()}", "shapes 0.1.0 #min(\"0.6.0\")")?
     std.check.equal(found.programs.len(), 1)?
     std.check.equal("{found.programs[0].name} {found.programs[0].path}", "shapes src/main.ruka")?
     std.check.equal(found.library!.path, "src/shapes.ruka")?
@@ -1034,28 +1166,75 @@ test "a package may have several programs, each with a name" {
     )?
 }
 
-test "a package that needs a newer ruka says only that" {
-    let source = "const package = \{ name = \"shapes\", ruka = \"0.7.0\" \}\nconst later = 1"
+/** What is wrong with a manifest whose `ruka` is this. */
+private ruka_faults = (written: string): string {
+    faults(
+        "const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = {written} \}\n" +
+            "const build = \{ program = \"src/main.ruka\" \}"
+    )
+}
+
+test "a package that needs another ruka says only that" {
+    let source = (needed: string): string {
+        "const package = \{ name = \"shapes\", ruka = {needed} \}\nconst later = 1"
+    }
+
+    let help = "install it with `ruka self install 0.7.0`: ruka uses it for this package once it is there"
 
     std.check.equal(
-        faults(source),
-        "1: this package needs ruka 0.7.0 or newer, and this is 0.6.0\n   `rukaup install` installs the newest"
+        faults(source("#min(\"0.7.0\")")),
+        "1: this package needs ruka 0.7.0 or newer, and this is 0.6.0\n   {help}"
+    )?
+    std.check.equal(
+        faults(source("#exact(\"0.7.0\")")),
+        "1: this package needs ruka 0.7.0 and no other, and this is 0.6.0\n   {help}"
+    )?
+
+    let needed = (written: string, tool_version: string): string {
+        if (#some(found) = unmet(source(written), tool_version)) found.written() else "nothing"
+    }
+
+    std.check.equal(needed("#min(\"0.7.0\")", "0.6.9"), "#min(\"0.7.0\")")?
+    std.check.equal(needed("#min(\"0.7.0\")", "0.7.0"), "nothing")?
+    std.check.equal(needed("#min(\"0.7.0\")", "0.10.0"), "nothing")?
+    std.check.equal(needed("#exact(\"0.7.0\")", "0.7.0"), "nothing")?
+    std.check.equal(needed("#exact(\"0.7.0\")", "0.7.1"), "#exact(\"0.7.0\")")?
+    std.check.equal(needed("#exact(\"0.7.0\")", "0.6.0"), "#exact(\"0.7.0\")")?
+    std.check.equal(needed("\"0.7.0\"", "0.6.0"), "nothing")?
+}
+
+test "ruka is #min or #exact of a version" {
+    let message = "1: `ruka` is the versions of Ruka that build the package, as `#min(…)` or `#exact(…)` of three numbers\n"
+    let help = (version: string): string {
+        "   write #min(\"{version}\") for that one or any newer, or #exact(\"{version}\") for that one alone"
+    }
+
+    std.check.equal(ruka_faults("#min(\"0.1.0\")"), "")?
+    std.check.equal(ruka_faults("#exact(\"0.6.0\")"), "")?
+    std.check.equal(ruka_faults("\"0.6.1\""), message + help("0.6.1"))?
+    std.check.equal(ruka_faults("#max(\"0.6.1\")"), message + help("0.6.1"))?
+    std.check.equal(ruka_faults("#min(\"0.6\")"), message + help("0.6.0"))?
+    std.check.equal(ruka_faults("#min"), message + help("0.6.0"))?
+    std.check.equal(ruka_faults("6"), message + help("0.6.0"))?
+    std.check.equal(
+        ruka_faults("#exact(\"0.5.0\")"),
+        "1: ruka 0.5.0 builds no packages: 0.6.0 is the first that does"
     )?
 }
 
 test "what is missing from a manifest is said" {
     std.check.equal(
         faults("const build = \{ program = \"src/main.ruka\" \}"),
-        "1: a manifest declares its `package`\n   write const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}"
+        "1: a manifest declares its `package`\n   write const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = #min(\"0.6.0\") \}"
     )?
 
     std.check.equal(
         faults("const package = \{ name = \"shapes\", version = \"0.1.0\" \}\nconst build = \{ library = \"src/shapes.ruka\" \}"),
-        "1: `package` has no `ruka`\n   it is the oldest version of Ruka that builds the package, as ruka = \"0.6.0\""
+        "1: `package` has no `ruka`\n   it is the versions of Ruka that build the package, as ruka = #min(\"0.6.0\")"
     )?
 
     std.check.equal(
-        faults("const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}"),
+        faults("const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = #min(\"0.6.0\") \}"),
         "1: a manifest says what to `build`: a program, a library, or both\n   write const build = \{ program = \"src/main.ruka\" \}"
     )?
 
@@ -1133,7 +1312,7 @@ test "a value of a manifest that is not what it should be is said" {
 
 test "a name is one that a program's file and an import may have" {
     let named = (name: string): string {
-        faults("const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = \"0.6.0\" \}\nconst build = \{ library = \"src/a.ruka\" \}")
+        faults("const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = #min(\"0.6.0\") \}\nconst build = \{ library = \"src/a.ruka\" \}")
     }
 
     std.check.equal(named("two_shapes-2"), "")?
@@ -1154,7 +1333,7 @@ test "a name is one that a program's file and an import may have" {
 test "the lists of a manifest are arrays in brackets, and a dependency a tag with a #" {
     let source =
         |"
-        | const package = \{ name = "shapes", version = "0.1.0", ruka = "0.6.0" \}
+        | const package = \{ name = "shapes", version = "0.1.0", ruka = #min("0.6.0") \}
         | const build = \{ program = "src/main.ruka", targets = ["aarch64-macos"] \}
         | const dependencies = [#path(\{ name = "units", folder = "../units" \})]
         |"
@@ -1226,7 +1405,7 @@ test "a git repository is given by its address, and not as a folder or a program
 
     std.check.equal(
         faults(
-            "const package = \{ name = \"a\", version = \"0.1.0\", ruka = \"0.6.0\" \}\n" +
+            "const package = \{ name = \"a\", version = \"0.1.0\", ruka = #min(\"0.6.0\") \}\n" +
                 "const build = \{ library = \"src/a.ruka\" \}\n" +
                 "const dependencies = [#git(\{ name = \"units\", url = \"../units\", version = \"1.0.0\" \})]"
         ),

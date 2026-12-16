@@ -158,18 +158,20 @@ const fetched = (
 /** Fetches a package into its folder, in place of what is there, and notes that it did. */
 private fetch = (folder: string, package: wanted, entries: [&]lock.entry): lock.entry!manifest.refusal {
     let place = folder + package.name
-    let tag = tag_of(folder, package)?
+    let tag = tag_of(package)?
     var others: []lock.entry = []
 
     for (one in entries) {
         if (one.name != package.name) others.push(one)
     }
 
+    std.files.make_folder(folder) catch (problem) return #err(unwritable(folder, problem))
+
     // Until the package is whole, nothing says that it is there.
     std.files.write(folder + lock.file_name, lock.written(others)) catch (problem) {
         return #err(unwritable(folder, problem))
     }
-    remove_folder(place) catch (problem) return #err(unwritable(place, problem))
+    std.files.remove_folder(place) catch (problem) return #err(unwritable(place, problem))
 
     let words = git_words([
         "clone", "--quiet", "--depth", "1", "--no-recurse-submodules",
@@ -195,7 +197,7 @@ private fetch = (folder: string, package: wanted, entries: [&]lock.entry): lock.
         })
     }
 
-    remove_folder(place + "/.git") catch (problem) return #err(unwritable(place, problem))
+    std.files.remove_folder(place + "/.git") catch (problem) return #err(unwritable(place, problem))
 
     let checksum = checksum_of(place) catch (problem) return #err(unreadable(place, problem))
 
@@ -225,64 +227,26 @@ private fetch = (folder: string, package: wanted, entries: [&]lock.entry): lock.
     #ok(made)
 }
 
-/**
- * Removes a folder and everything in it. A link is removed itself, and what it stands for is
- * left. `std.files` has this too, for the tool to use once its seed has it.
- */
-private remove_folder = (path: string): void!std.files.error {
-    // This is all there is to do for a link, and for a folder that holds nothing.
-    match (std.files.remove(path)) {
-        #ok => return #ok(void),
-        #err(problem) => if (problem == std.files.error.not_found) return #ok(void)
-    }
+/** The tags of the repository at `url`, of the package `name`. */
+private tags_of = (name: string, url: string): []tagged!manifest.refusal {
+    let words = git_words(["ls-remote", "--tags", "--", url])
+    let listed = std.process.output(program_finder, words) catch (problem) return #err(no_git())
 
-    for (one in std.files.list(path)?) {
-        let inside = path + "/" + one.name
+    if (listed.code == not_found_code) return #err(no_git())
 
-        if (one.is_folder) remove_folder(inside)? else std.files.remove(inside)?
-    }
-
-    std.files.remove(path)
-}
-
-/**
- * Runs `git` with what it prints written to the file at `path`, and gives its exit code.
- * `std.process.output` gives what a program prints, for the tool to use once its seed has it.
- */
-private git_into = (path: string, words: [&]string): int!std.files.error {
-    // The shell is given the path and the words as they are, and reads nothing in them.
-    var given: []string = ["-c", "out=$1; shift; exec {program_finder} \"$@\" > \"$out\"", "sh", path]
-
-    for (one in git_words(words)) given.push(one)
-
-    std.process.run("/bin/sh", given)
-}
-
-/** The tags of the repository at `url`, of the package `name`. `folder` is the one fetched packages are in. */
-private tags_of = (folder: string, name: string, url: string): []tagged!manifest.refusal {
-    std.files.make_folder(folder) catch (problem) return #err(unwritable(folder, problem))
-
-    // No package has a dot in its name, so none has a folder of this one.
-    let list_path = folder + "tags.txt"
-    let code = git_into(list_path, ["ls-remote", "--tags", "--", url]) catch (problem) return #err(no_git())
-    let listed = read_text(list_path) or ""
-    let _ = std.files.remove(list_path)
-
-    if (code == not_found_code) return #err(no_git())
-
-    if (code != 0) {
+    if (listed.code != 0) {
         return #err({
             message = "{name} could not be fetched: git cannot read {url}",
             help = #some("what git said of it is above")
         })
     }
 
-    #ok(tags_in(listed))
+    #ok(tags_in(listed.text))
 }
 
 /** The newest version that the repository at `url` has, of the package `name`. */
-const newest = (folder: string, name: string, url: string): string!manifest.refusal {
-    let tags = tags_of(folder, name, url)?
+const newest = (name: string, url: string): string!manifest.refusal {
+    let tags = tags_of(name, url)?
 
     let found = newest_among(tags) or return #err({
         message = "{name} has no version to add, in {url}",
@@ -319,12 +283,9 @@ private version_in = (name: string): string {
     name[start..name.len()].to_string()
 }
 
-/**
- * The tag of the version that is wanted, which is to be where the lock file says it was.
- * `folder` is the one fetched packages are in.
- */
-private tag_of = (folder: string, package: wanted): tagged!manifest.refusal {
-    let tags = tags_of(folder, package.name, package.url)?
+/** The tag of the version that is wanted, which is to be where the lock file says it was. */
+private tag_of = (package: wanted): tagged!manifest.refusal {
+    let tags = tags_of(package.name, package.url)?
 
     let tag = version_among(tags, package.version) or return #err({
         message = "{package.name} has no version {package.version} in {package.url}",
@@ -438,7 +399,7 @@ const forget_others = (folder: string, kept: [&]lock.entry) {
             left.push(one)
         } else {
             // One that stays does no harm, and is fetched anew if it is asked for again.
-            let _ = remove_folder(folder + one.name)
+            let _ = std.files.remove_folder(folder + one.name)
         }
     }
 
@@ -561,7 +522,7 @@ test "a package is fetched at its version, looked at when it is there, and held 
     let folder = work + "/packages/"
     let url = "file://" + work + "/geometry"
 
-    std.check.equal(remove_folder(work), #ok(void))?
+    std.check.equal(std.files.remove_folder(work), #ok(void))?
     std.check.equal(std.files.make_folder(work + "/geometry/src"), #ok(void))?
 
     // One process makes the repository, with a link out of it and two versions.
@@ -596,7 +557,7 @@ test "a package is fetched at its version, looked at when it is there, and held 
     std.check.equal(said, "fetching geometry 1.0.0\nfetching geometry 1.1.0\n")?
 
     // What is there is not asked for again, so its repository need not be reached.
-    std.check.equal(remove_folder(work + "/geometry"), #ok(void))?
+    std.check.equal(std.files.remove_folder(work + "/geometry"), #ok(void))?
 
     let locked: wanted = { name = "geometry", url, version = "1.1.0", locked = #some(entry) }
 
@@ -607,5 +568,5 @@ test "a package is fetched at its version, looked at when it is there, and held 
         shown(fetched(folder, locked, say)),
         "the files of geometry in {folder}geometry were changed since it was fetched"
     )?
-    std.check.equal(remove_folder(work), #ok(void))?
+    std.check.equal(std.files.remove_folder(work), #ok(void))?
 }

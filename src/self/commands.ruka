@@ -1,0 +1,252 @@
+/*!
+ * The commands of `ruka self`, which keep the tool itself: they install versions of Ruka
+ * side by side, and say which one `ruka` is.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const manifest = $import("../package/manifest.ruka")
+const releases = $import("releases.ruka")
+const targets = $import("../compiler/target.ruka")
+const toolchains = $import("toolchains.ruka")
+
+const numbered = manifest.numbered
+
+/** How each command is written. */
+const usage =
+    |"
+    | usage: ruka self install              list the versions that can be installed
+    |        ruka self install <version>    install a version
+    |        ruka self use <version>        make an installed version the one in use
+    |        ruka self list                 list the installed versions
+    |        ruka self update               install the newest version and use it
+    |        ruka self remove <version>     remove an installed version
+    |"
+
+/**
+ * Does what the words after `ruka self` ask for, or gives why it could not, or `#none` when
+ * they ask for nothing that it does.
+ */
+const run = (arguments: [&]string): ?(void!string) {
+    if (arguments.len() == 0) return #none
+
+    let command = arguments[0]
+    let count = arguments.len()
+
+    // The words are looked at before anything is, so a wrong command is said to be one.
+    let is_right = match (command) {
+        "install" => count <= 2,
+        "use" or "remove" => count == 2,
+        "list" or "update" => count == 1,
+        else => false
+    }
+
+    if (not is_right) return #none
+
+    let kept = toolchains.found() catch (why) return #some(#err(why))
+
+    #some(match (command) {
+        "install" => if (count == 1) list_offered(kept) else install(kept, arguments[1]),
+        "use" => use(kept, arguments[1]),
+        "list" => list_installed(kept),
+        "update" => update(kept),
+        else => remove(kept, arguments[1])
+    })
+}
+
+/** The version an argument names, or an error that says how one is written. */
+private version_named = (text: string): numbered!string {
+    let version = releases.version_in(text) or return #err(
+        "{text} is not a version: one is written as three numbers, as in {releases.first.show()}"
+    )
+
+    #ok(version)
+}
+
+/** The version an argument names, when it may be in use. */
+private usable_named = (text: string): numbered!string {
+    let version = version_named(text)?
+
+    if (version.is_before(releases.first)) {
+        return #err(
+            "ruka {version.show()} has no `ruka self`, so there would be no way back from it: " +
+                "{releases.first.show()} is the first that has it"
+        )
+    }
+
+    #ok(version)
+}
+
+/** Whether two versions are the same one. */
+private is_same = (first: ?numbered, second: numbered): bool {
+    let found = first or return false
+
+    found.show() == second.show()
+}
+
+/** A version on a line of a list, with whether it is in use, or is only there. */
+private listed = (version: numbered, in_use: ?numbered, is_installed: bool): string {
+    if (is_same(in_use, version)) return version.show() + "  (in use)"
+
+    version.show() + (if (is_installed) "  (installed)" else "")
+}
+
+/** `ruka self install`, which installs nothing until it is told what. */
+private list_offered = (kept: toolchains.t): void!string {
+    let versions = kept.offered()?
+
+    if (versions.len() == 0) return #err(none_offered())
+
+    let in_use = kept.in_use()
+
+    for (one in versions) {
+        std.console.out.println(listed(one, in_use, kept.is_installed(one)))
+    }
+
+    std.console.out.println("\ninstall one with ruka self install <version>")
+
+    #ok(void)
+}
+
+/** What to say when no release is for this machine. */
+private none_offered = (): string {
+    "there is no version to install for {targets.this_machine().name()}"
+}
+
+/** Fetches a version, and says so. */
+private fetch_version = (kept: toolchains.t, version: numbered): void!string {
+    std.console.out.println("fetching ruka {version.show()}")
+    kept.install(version)?
+    std.console.out.println("installed ruka {version.show()}")
+
+    #ok(void)
+}
+
+/** Has a version be the one in use, and says so. */
+private start_using = (kept: toolchains.t, version: numbered): void!string {
+    kept.use(version)?
+    std.console.out.println("ruka {version.show()} is now the version in use")
+
+    #ok(void)
+}
+
+/** `ruka self install <version>`. */
+private install = (kept: toolchains.t, text: string): void!string {
+    let version = usable_named(text)?
+
+    if (kept.is_installed(version)) {
+        std.console.out.println("ruka {version.show()} is already installed")
+    } else {
+        fetch_version(kept, version)?
+    }
+
+    let in_use = kept.in_use()
+
+    if (in_use == #none) return start_using(kept, version)
+
+    if (not is_same(in_use, version)) {
+        std.console.out.println("use it with ruka self use {version.show()}")
+    }
+
+    #ok(void)
+}
+
+/** `ruka self use <version>`. */
+private use = (kept: toolchains.t, text: string): void!string {
+    let version = usable_named(text)?
+
+    if (not kept.is_installed(version)) {
+        return #err("ruka {version.show()} is not installed: install it with ruka self install {version.show()}")
+    }
+
+    start_using(kept, version)
+}
+
+/** `ruka self list`. */
+private list_installed = (kept: toolchains.t): void!string {
+    let versions = kept.installed()
+    let in_use = kept.in_use()
+
+    if (versions.len() == 0) {
+        std.console.out.println("no version is installed in {kept.home}: install the newest with ruka self update")
+    }
+
+    for (one in versions) {
+        std.console.out.println(listed(one, in_use, false))
+    }
+
+    #ok(void)
+}
+
+/** `ruka self update`. */
+private update = (kept: toolchains.t): void!string {
+    let versions = kept.offered()?
+
+    if (versions.len() == 0) return #err(none_offered())
+
+    let newest = versions[0]
+
+    if (#some(version) = kept.in_use()) {
+        if (not version.is_before(newest)) {
+            std.console.out.println("ruka {version.show()} is the version in use, and there is none newer")
+
+            return #ok(void)
+        }
+    }
+
+    if (not kept.is_installed(newest)) fetch_version(kept, newest)?
+
+    start_using(kept, newest)
+}
+
+/** `ruka self remove <version>`. */
+private remove = (kept: toolchains.t, text: string): void!string {
+    let version = version_named(text)?
+
+    if (not kept.is_installed(version)) return #err("ruka {version.show()} is not installed")
+
+    if (is_same(kept.in_use(), version)) {
+        return #err("ruka {version.show()} is the version in use: use another first, with ruka self use <version>")
+    }
+
+    kept.remove(version)?
+    std.console.out.println("removed ruka {version.show()}")
+
+    #ok(void)
+}
+
+/** What is wrong with a version that is to be used, for the tests. */
+private refused = (text: string): string {
+    match (usable_named(text)) {
+        #ok(version) => version.show(),
+        #err(why) => why
+    }
+}
+
+test "a version to use has ruka self" {
+    std.check.equal(refused("0.6.0"), "0.6.0")?
+    std.check.equal(refused("v1.2.3"), "1.2.3")?
+    std.check.equal(
+        refused("0.5.0"),
+        "ruka 0.5.0 has no `ruka self`, so there would be no way back from it: 0.6.0 is the first that has it"
+    )?
+    std.check.equal(refused("new"), "new is not a version: one is written as three numbers, as in 0.6.0")?
+}
+
+test "a list says which version is in use and which are only installed" {
+    let old = manifest.numbered_of("0.6.0")!
+    let new = manifest.numbered_of("0.7.0")!
+
+    std.check.equal(listed(new, #some(new), true), "0.7.0  (in use)")?
+    std.check.equal(listed(old, #some(new), true), "0.6.0  (installed)")?
+    std.check.equal(listed(old, #some(new), false), "0.6.0")?
+    std.check.equal(listed(old, #none, true), "0.6.0  (installed)")?
+}
+
+test "what ruka self does not do is not a command of it" {
+    for (words in [[], ["upgrade"], ["list", "all"], ["use"], ["remove"], ["update", "0.6.0"]]) {
+        std.check.equal(run(words) == #none, true)?
+    }
+}
