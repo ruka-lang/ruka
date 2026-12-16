@@ -3,8 +3,8 @@
  * runs it.
  *
  * The files are those under `src` and `tests` in the folder the command is run
- * in, which is a package's or any other, or those under the folder a path names, or the one file it names. A test is
- * reported under the folders its file is in, below the folder searched:
+ * in, which is a package's or any other, or those under the folder a path names, or
+ * the one file it names. A test is reported under the folders its file is in, below the folder searched:
  * `src/compiler/scan.ruka` is reported as `compiler`, then `scan`.
  *
  * The report itself is printed by the program that is built, as its tests run:
@@ -280,6 +280,173 @@ const lay_to_file = (
     #some(problem)
 }
 
+/** A declaration or a test at the top of a file, by its place among them. */
+private top_item = record {
+    file: int,
+    place: int
+}
+
+/** That the source of one item names another. */
+private item_use = record {
+    user: top_item,
+    used: top_item
+}
+
+/** The nodes at the top of a file, in order. */
+private top_of = (checked: check.t): []u32 {
+    match (checked.unit.tree.nodes[checked.unit.tree.root]) {
+        #file(found) => checked.unit.tree.children(found).to_array(),
+        else => []
+    }
+}
+
+/** The declaration or the test at the top of a file that a byte is in, by its place in `top`. */
+private item_at = (checked: check.t, top: [&]u32, byte: u32): ?int {
+    var low = 0
+    var high = top.len()
+
+    while (low < high) {
+        let middle = (low + high) / 2
+
+        if (checked.unit.tree.spans[top[middle]].end <= byte) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+
+    if (low < top.len() and checked.unit.tree.spans[top[low]].start <= byte) #some(low) else #none
+}
+
+/**
+ * Lays what is wrong with each declaration that does not check to the functions and the
+ * tests that use it, in any file and through any others. One that only runs while the
+ * program is built, for a constant, a `const if` or the length of an array, is called by
+ * nothing in the program, so the calls do not show what was worked out with it.
+ */
+const lay_to_users = (every: [&]check.t, lowered: lower.t, var faults: []?string) {
+    var has_errors = false
+
+    for (checked in every) {
+        if (checked.unit.errors.len() > 0 or checked.unit.tree.errors.len() > 0) {
+            has_errors = true
+        }
+    }
+
+    if (not has_errors) return
+
+    var tops: [][]u32 = []
+
+    for (checked in every) tops.push(top_of(checked))
+
+    let declarations = every[0].program.declarations
+
+    // The item each declaration is in. A name taken out of a file is the one that file declares.
+    let item_of = (id: check.declaration_id): ?top_item {
+        var found = id
+
+        while (declarations[found].whole != #none) {
+            let whole = declarations[declarations[found].whole!].declared_type
+
+            let home = match (every[0].types.kind_of(whole)) {
+                #module(place) => place,
+                else => break
+            }
+
+            found = every[home].unit.file_names.get(declarations[found].part) or break
+        }
+
+        let file: int = $cast(declarations[found].file)
+        let start = every[file].unit.tree.spans[declarations[found].node].start
+
+        #some({ file, place = item_at(every[file], tops[file], start)? })
+    }
+
+    // What is wrong with each item, starting from those with an error of their own.
+    var wrong = std.map(top_item, string).empty()
+    var waiting: []top_item = []
+
+    for (id in 0..declarations.len()) {
+        let declared = declarations[id]
+        let name = every[0].types.tables.names.text(declared.name)
+
+        if (not declared.is_file_level or name.len() == 0 or declared.whole != #none) continue
+
+        let item = item_of($cast(id)) or continue
+
+        if (wrong.has(item)) continue
+
+        let message = error_in(every[item.file], tops[item.file][item.place]) or continue
+
+        wrong.set(item, "it uses {name}, which {message}")
+        waiting.push(item)
+    }
+
+    // What uses each item, by what the names in its source refer to.
+    var users = std.map(top_item, []top_item).empty()
+    var noted = std.set(item_use).empty()
+
+    for (file in 0..every.len()) {
+        let unit = every[file].unit
+
+        for (node in 0..unit.references.len()) {
+            let used = item_of(unit.references[node] or continue) or continue
+            let place = item_at(every[file], tops[file], unit.tree.spans[node].start) or continue
+            let user: top_item = { file, place }
+
+            let use: item_use = { user, used }
+
+            if (user == used or noted.has(use)) continue
+
+            noted.add(use)
+
+            var held = users.get(used) or []
+
+            held.push(user)
+            users.set(used, held)
+        }
+    }
+
+    var next = 0
+
+    while (next < waiting.len()) {
+        let used = waiting[next]
+
+        next = next + 1
+
+        for (user in users.get(used) or []) {
+            if (wrong.has(user)) continue
+
+            wrong.set(user, wrong.get(used)!)
+            waiting.push(user)
+        }
+    }
+
+    for (place in 0..faults.len()) {
+        if (faults[place] != #none) continue
+
+        let file: int = $cast(lowered.homes[place])
+        let item = item_at(every[file], tops[file], lowered.starts[place]) or continue
+
+        faults[place] = wrong.get({ file, place = item })
+    }
+}
+
+/** What is wrong with the source of an item at the top of a file, if anything in it is. */
+private error_in = (checked: check.t, item: u32): ?string {
+    let parsed = checked.unit.tree
+
+    if (parsed.errors.len() > 0) return #some("is in a file that does not parse: {parsed.errors[0].message}")
+
+    for (found in checked.unit.errors) {
+        if (found.start >= parsed.spans[item].start and found.start < parsed.spans[item].end) {
+            return #some("does not check: {found.message}")
+        }
+    }
+
+    #none
+}
+
 /** Says that a run has no tests, and ends the tool with the code for failure. */
 const no_tests = (path: ?string): never {
     let place = path or "this folder"
@@ -329,9 +496,13 @@ const run = (
 
     for (one in lowered.program.functions) faults.push(#none)
 
-    for (place in 0..every.len()) {
-        let problem = find_faults(every, $cast(place), lowered, var faults)
+    var problems: []?runner.file_problem = []
 
+    for (place in 0..every.len()) problems.push(find_faults(every, $cast(place), lowered, var faults))
+
+    lay_to_users(every, lowered, var faults)
+
+    for (place in 0..every.len()) {
         for (one in wanted) {
             // A file of the toolchain is known by the toolchain's name, not the path given.
             var is_it = false
@@ -349,7 +520,7 @@ const run = (
                 shown = one.shown,
                 sections = one.sections,
                 source = every[place].unit.tree.source,
-                problem
+                problem = problems[place]
             })
         }
     }
@@ -442,6 +613,61 @@ test "a test that uses a function that does not check says what is wrong with th
         "it uses a, which does not check: the type of n cannot be told from how it is used",
         "nothing"
     ]
+
+    std.check.equal(listed, expected)?
+}
+
+test "a test that uses a value worked out by a function that does not check is not run" {
+    let sizes =
+        |"
+        | const size = (n: int): int \{
+        |     let wrong: string = n
+        |
+        |     n
+        | \}
+        |
+        | const through = (): int \{ size(1) \}
+        |
+        | const counted = size(1)
+        | const later = through() * 2 + 1
+        | const fine = 3
+        |"
+
+    let main =
+        |"
+        | const a = $import("a.ruka")
+        | const \{ later as after, fine \} = $import("a.ruka")
+        |
+        | const helper = (): int \{ after \}
+        |
+        | test "a constant" \{ $println(a.counted) \}
+        | test "through a function and a constant" \{ $println(after) \}
+        | test "in a function it calls" \{ $println(helper()) \}
+        | test "nothing of it" \{ $println(a.fine + fine) \}
+        |"
+
+    let every = check.program([
+        { path = "a.ruka", tree = parse.file(sizes) },
+        { path = "main.ruka", tree = parse.file(main) }
+    ])
+
+    let lowered = lower.program(every)
+    var faults: []?string = []
+
+    for (one in lowered.program.functions) faults.push(#none)
+
+    for (file in 0..every.len()) {
+        let _ = find_faults(every, $cast(file), lowered, var faults)
+    }
+
+    lay_to_users(every, lowered, var faults)
+
+    var listed: []string = []
+
+    for (block in lowered.tests) listed.push(faults[block.function] or "nothing")
+
+    let wrong = "it uses size, which does not check: expected a string, found an int"
+    let expected: []string = [wrong, wrong, wrong, "nothing"]
 
     std.check.equal(listed, expected)?
 }

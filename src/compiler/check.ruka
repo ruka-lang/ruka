@@ -3198,6 +3198,17 @@ const unknown_name (self: checker) = (id: node_id): ?string {
         },
         #field(parts) => match (self.store.kind_of(self.resolve(self.unit.node_types[parts.target]))) {
             #meta(inner) => #none,
+            // What is not known is what the file declares, and not the file.
+            #module => {
+                let declared = self.program.declarations[self.unit.references[id]?]
+
+                if (declared.value != #none or declared.folded != #none) return #none
+
+                match (self.store.kind_of(self.resolve(declared.declared_type))) {
+                    #meta or #function => #none,
+                    else => #some(self.source_of(id).to_string())
+                }
+            },
             else => self.unknown_name(parts.target)
         },
         #call(parts) => {
@@ -18386,18 +18397,39 @@ const written_length (var self: checker) = (written: node_id): ?u64 {
         else => {}
     }
 
-    match (self.known_whole(written)) {
-        #some(found) => if (found >= 0) #some($cast(found)) else {
-            self.not_handled(written)
+    let errors_before = self.unit.errors.len()
 
-            #none
-        },
-        #none => {
-            self.not_handled(written)
+    if (#some(found) = self.known_whole(written)) {
+        if (found >= 0) return #some($cast(found))
 
-            #none
-        }
+        self.fail(written, "the length of an array cannot be below zero, and this is {found}")
+
+        return #none
     }
+
+    let held_as = self.resolve(self.unit.node_types[written])
+
+    // Why it is not known may have been said already.
+    if (held_as == types.unknown_type or self.unit.errors.len() > errors_before) return #none
+
+    let is_whole = match (self.store.kind_of(held_as)) {
+        #integer or #variable => true,
+        else => false
+    }
+
+    if (not is_whole) {
+        self.fail(written, "the length of an array is a whole number, and this is {self.describe(held_as)}")
+    } else if (#some(name) = self.unknown_name(written)) {
+        self.fail_with_help(
+            written,
+            "{name} is not known when the program is built, so it cannot be the length of an array",
+            "write []T for an array whose length is known only as the program runs"
+        )
+    } else {
+        self.fail(written, "the length of an array has to be known when the program is built")
+    }
+
+    #none
 }
 
 /**
@@ -27567,6 +27599,33 @@ private again_files = (): []load.source_file {
         { path = "main.ruka", tree = parse.file(again_main) },
         { path = "shapes.ruka", tree = parse.file(again_shapes) }
     ]
+}
+
+test "the length of an array that is no whole number known when the program is built says why" {
+    std.check.equal(
+        messages("const less = -1\nconst f = (xs: [less]int) \{\}"),
+        "the length of an array cannot be below zero, and this is -1\n"
+    )?
+    std.check.equal(
+        messages("const f = (n: int) \{\n    let xs: [n]int = [1]\n\}"),
+        "n is not known when the program is built, so it cannot be the length of an array\n"
+    )?
+    std.check.equal(
+        messages("const f = (xs: [\"a\"]int) \{\}"),
+        "the length of an array is a whole number, and this is a string\n"
+    )?
+    std.check.equal(messages("const f = (xs: [missing]int) \{\}"), "nothing here is named missing\n")?
+
+    let every = program([
+        { path = "main.ruka", tree = parse.file("const a = $import(\"a.ruka\")\nconst f = (xs: [a.size]int) \{\}") },
+        { path = "a.ruka", tree = parse.file("var size = 3") }
+    ])
+
+    std.check.equal(every[0].unit.errors.len(), 1)?
+    std.check.equal(
+        every[0].unit.errors[0].message,
+        "a value worked out when the program is built cannot read size, a variable of a file, which changes as the program runs"
+    )?
 }
 
 test "each declaration checked again is as a check of the whole program finds it" {
