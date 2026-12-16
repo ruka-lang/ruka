@@ -859,14 +859,24 @@ const add_stack_maps = (
 
 /**
  * The code of the function the system calls as C's `main`, which calls the
- * program's own. It is at `place` and the program's at `main_start`, both in bytes.
+ * program's own. It is at `place` and the program's at `main_start`, both in bytes. With
+ * the function that reserves a stack at `stack_start`, it calls that first and runs the
+ * program on the stack it gives.
  */
-const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
+const main_code = (place: int, main_start: int, stack_start: ?int, gives_code: bool): []u8 {
     var words: []u32 = {}
 
     words.push(arm.encode(code.push_frame, 0))
     words.push(arm.encode(code.frame_pointer, 0))
-    words.push(arm.encode(code.call(""), (main_start - (place + 8)) / 4))
+
+    if (some(start) = stack_start) {
+        words.push(arm.encode(code.call(""), (start - (place + 8)) / 4))
+        words.push(arm.encode(stack_from(0), 0))
+    }
+
+    let call_place = place + words.len() * 4
+
+    words.push(arm.encode(code.call(""), (main_start - call_place) / 4))
 
     // A `main` that gives nothing ends the program with the code for success.
     if (not gives_code) {
@@ -875,10 +885,24 @@ const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
         words.push(arm.encode(clear, 0))
     }
 
+    // The frame is on the stack the system gave, where the frame pointer still says it is.
+    if (stack_start != none) words.push(arm.encode(stack_from(frame_register), 0))
+
     words.push(arm.encode(code.pop_frame, 0))
     words.push(arm.encode(code.give, 0))
 
     bytes_of(words)
+}
+
+/** The register that holds where a frame starts. */
+const frame_register: arm.register = 29
+
+/** The number of the stack pointer, where an instruction takes it as a register. */
+const stack_register: arm.register = 31
+
+/** Makes the stack pointer the address a register holds. */
+const stack_from = (source: arm.register): code {
+    code.by_number({ operation = operation.add, target = stack_register, source, amount = 0 })
 }
 
 /** Instructions as the bytes they are held in. */
@@ -1055,4 +1079,16 @@ test "a program for Linux starts by handing itself to glibc" {
     for (place in 0..expected.len()) {
         std.check.equal(assembled.word_at(made, place * 4), expected[place])?
     }
+}
+
+test "a program is started on the stack it reserves, and ends on the system's" {
+    let made = main_code(100, 0, some(40), true)
+
+    std.check.equal(made.len(), 32)?
+    std.check.equal(assembled.word_at(made, 8), arm.encode(code.call(""), (40 - 108) / 4))?
+
+    // `add sp, x0, #0`, the call of `main`, and `add sp, x29, #0`.
+    std.check.equal(assembled.word_at(made, 12), 0x9100001F)?
+    std.check.equal(assembled.word_at(made, 16), arm.encode(code.call(""), (0 - 116) / 4))?
+    std.check.equal(assembled.word_at(made, 20), 0x910003BF)?
 }

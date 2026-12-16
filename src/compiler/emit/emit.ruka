@@ -562,6 +562,9 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
         }
     }
 
+    // The code a program starts with calls this before any of its own.
+    if (some(callee) = state.known.get("runtime.start_stack")) state.reach(callee)
+
     var next = 0
 
     while (next < state.waiting.len()) {
@@ -1707,14 +1710,19 @@ const opposite = (found: condition): condition {
  * Gives the body of a function of the runtime that the collector needs and Ruka
  * cannot say, in place of the body the runtime writes for it, which is never run:
  * `stack_maps` gives where the table of the program's stack maps is,
- * `frame_start` where the frame of the function that called it starts, and
- * `variables_start` where the program's variables are, or zero when it has none.
+ * `frame_start` where the frame of the function that called it starts,
+ * `variables_start` where the program's variables are, or zero when it has none, and
+ * `stack_fault_place` where `stack_fault` is, which the system calls.
  * Says whether the function is one of those.
  */
 const emit_filled (var self: emitter) = (name: string): bool {
     let given = register.given(0)
 
-    let made = if (name == "runtime.stack_maps") {
+    let made = if (name == "runtime.stack_fault_place") {
+        let called = self.known.get("runtime.stack_fault") or return false
+
+        step.function_address({ target = given, name = self.symbol_of(called) })
+    } else if (name == "runtime.stack_maps") {
         step.function_address({ target = given, name = assembled.stack_maps_symbol })
     } else if (name == "runtime.frame_start") {
         // The frame pointer the function's own frame saved is its caller's.

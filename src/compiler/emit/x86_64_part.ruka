@@ -572,6 +572,27 @@ const write_whole_from_unsigned (var self: writer) = (
     self.place_label(done)
 }
 
+/** The most the stack grows by without being touched: less than the guard below it, in `runtime/stack.ruka`. */
+const untouched: u64 = 0x80_0000
+
+/**
+ * Moves the stack pointer down for a frame. A large one is touched on the way, with a push
+ * that is taken back, so that it does not step over the guard below the stack.
+ */
+const make_room (var self: writer) = (frame: u64) {
+    var rest = frame
+
+    while (rest > untouched) {
+        self.add(code.adjust_stack({ amount = untouched, makes_room = true }))
+        self.add(code.push(rax))
+        self.add(code.pop(rax))
+
+        rest = rest - untouched
+    }
+
+    if (rest > 0) self.add(code.adjust_stack({ amount = rest, makes_room = true }))
+}
+
 /** Writes the instructions of one step. */
 const write (var self: writer) = (found: steps.step) {
     match (found) {
@@ -579,7 +600,7 @@ const write (var self: writer) = (found: steps.step) {
             self.add(code.push_frame)
             self.add(code.frame_pointer)
 
-            if (frame > 0) self.add(code.adjust_stack({ amount = frame, makes_room = true }))
+            self.make_room(frame)
         },
         leave(frame) => {
             if (frame > 0) self.add(code.adjust_stack({ amount = frame, makes_room = false }))
@@ -1023,13 +1044,17 @@ const bytes_of = (instructions: [&]code): []u8 {
 /** The registers C's `main` must give back as it found them, which Ruka's functions work in. */
 const kept_for_c: [5]x86.register = { 3, 12, 13, 14, 15 }
 
+/** The register the code that starts a program keeps the system's stack pointer in: `rbx`. */
+const old_stack: x86.register = 3
+
 /**
  * The code of the function the system calls as C's `main`, which calls the
  * program's own. It is at `place` and the program's at `main_start`, both in bytes.
  * The registers C expects back are kept on the stack, with eight bytes more so that
- * the stack is on 16 at the call.
+ * the stack is on 16 at the call. With the function that reserves a stack at
+ * `stack_start`, it calls that first and runs the program on the stack it gives.
  */
-const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
+const main_code = (place: int, main_start: int, stack_start: ?int, gives_code: bool): []u8 {
     var before: []code = { code.push_frame, code.frame_pointer }
 
     for (kept in kept_for_c) before.push(code.push(kept))
@@ -1037,8 +1062,23 @@ const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
     before.push(code.adjust_stack({ amount = 8, makes_room = true }))
 
     var bytes = bytes_of(before)
-    let call = x86.encode(code.call(""), 0)
-    let call_end = place + bytes.len() + call.len()
+    let call_size = x86.encode(code.call(""), 0).len()
+
+    if (some(start) = stack_start) {
+        let call_end = place + bytes.len() + call_size
+
+        for (byte in x86.encode(code.call(""), start - call_end)) bytes.push(byte)
+
+        // Where the stack was is in a register every function keeps.
+        let move_over = bytes_of({
+            code.copy({ target = old_stack, source = x86.rsp }),
+            code.copy({ target = x86.rsp, source = rax })
+        })
+
+        for (byte in move_over) bytes.push(byte)
+    }
+
+    let call_end = place + bytes.len() + call_size
 
     for (byte in x86.encode(code.call(""), main_start - call_end)) bytes.push(byte)
 
@@ -1046,6 +1086,7 @@ const main_code = (place: int, main_start: int, gives_code: bool): []u8 {
 
     // A `main` that gives nothing ends the program with the code for success.
     if (not gives_code) after.push(code.move_number({ target = rax, value = 0 }))
+    if (stack_start != none) after.push(code.copy({ target = x86.rsp, source = old_stack }))
 
     after.push(code.adjust_stack({ amount = 8, makes_room = false }))
 
@@ -1409,8 +1450,43 @@ test "what reaches out of its function is finished with how far on what it reach
     std.check.equal(assembled.word_at(made, 14), 0x200 - 0x112)?
 }
 
+test "a frame larger than the guard below the stack is touched on the way down" {
+    let printed = print_routine(routine_of({ steps.step.enter(0x100_0010) }))
+
+    std.check.equal(
+        printed,
+        "_f:\n" +
+            "    push rbp\n" +
+            "    mov rbp, rsp\n" +
+            "    sub rsp, 8388608\n" +
+            "    push rax\n" +
+            "    pop rax\n" +
+            "    sub rsp, 8388608\n" +
+            "    push rax\n" +
+            "    pop rax\n" +
+            "    sub rsp, 16"
+    )?
+}
+
+test "a program is started on the stack it reserves, and ends on the system's" {
+    let made = main_code(100, 0, some(40), true)
+
+    // The first call is of what reserves the stack, then the stack pointer is kept and moved.
+    let call_end = 100 + 1 + 3 + 1 + 2 + 2 + 2 + 2 + 7 + 5
+    let moved = call_end - 100
+
+    std.check.equal(assembled.word_at(made, moved - 4), x86.distance_bits(40 - call_end).truncate(u32))?
+    std.check.equal(made[moved..moved + 6], { 0x48, 0x89, 0xE3, 0x48, 0x89, 0xC4 })?
+
+    // Then `main` is called, and the stack pointer is put back.
+    let main_end = call_end + 11
+
+    std.check.equal(assembled.word_at(made, moved + 7), x86.distance_bits(0 - main_end).truncate(u32))?
+    std.check.equal(made[moved + 11..moved + 14], { 0x48, 0x89, 0xDC })?
+}
+
 test "C's main keeps the registers C expects back, and calls the program's own" {
-    let made = main_code(100, 0, false)
+    let made = main_code(100, 0, none, false)
 
     // The call ends after two bytes of frame, seven of pushes and seven of room.
     let call_end = 100 + 1 + 3 + 1 + 2 + 2 + 2 + 2 + 7 + 5

@@ -40,6 +40,7 @@ const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
 const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
 const system_fork: () -> i32 = raw.extern("fork")
+const system_signal_stack: (?raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaltstack")
 const system_link: (raw.ptr(u8), raw.ptr(u8)) -> i32 = raw.extern("symlink")
 const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
 const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
@@ -586,11 +587,16 @@ const read_line = (handle: int): ?string {
  * it ends.
  */
 const in_copy = (work: () -> void): int!string {
+    // The stack the runtime says that the stack ran out on, which macOS does not give the copy.
+    var signal_stack: [3]uint = $fill(0)
+    let _ = system_signal_stack(none, some(raw.items(signal_stack)))
     let copy = system_fork()
 
     if (copy < 0) return err(reason())
 
     if (copy == 0) {
+        let _ = system_signal_stack(some(raw.items(signal_stack)), none)
+
         work()
 
         system_exit(0)

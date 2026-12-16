@@ -1,0 +1,209 @@
+/*!
+ * The stack a program runs on, which it reserves for itself as it starts, so that it has
+ * the same room on every system and can say when it runs out.
+ *
+ * The system gives the room no memory until the stack first grows into it. Below it is a
+ * guard that nothing may read or write: a stack that grows into that stops the program
+ * there, and the system calls `stack_fault`, on a small stack of its own below the guard,
+ * which says what happened.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const raw = $import("raw")
+const { frame_start } = $import("memory.ruka")
+
+const system_map: (?raw.ptr(u8), uint, i32, i32, i32, int) -> uint = raw.extern("mmap")
+const system_unmap: (uint, uint) -> i32 = raw.extern("munmap")
+const system_protect: (uint, uint, i32) -> i32 = raw.extern("mprotect")
+const system_advise: (uint, uint, i32) -> i32 = raw.extern("madvise")
+const system_write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+const system_signal_stack: (?raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaltstack")
+const system_signal_action: (i32, raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaction")
+const system_signal: (i32, uint) -> uint = raw.extern("signal")
+const system_fork: () -> i32 = raw.extern("fork")
+
+/** Ends the program at once, without the work C's library does, which the place it stopped at may be in the middle of. */
+const system_leave: (i32) -> never = raw.extern("_exit")
+
+/** How much room a program's stack has: 256 MB. */
+const stack_size: uint = 268435456
+
+/**
+ * The room asked for when the system does not give `stack_size`: 8 MB, as systems most often
+ * give.
+ */
+const small_stack_size: uint = 8388608
+
+/**
+ * How much room must be left for the heap once the stack has its own, or a program that
+ * may use few addresses would have a stack and no heap: 64 MB.
+ */
+const heap_room: uint = 67108864
+
+/**
+ * How much room the guard below the stack has: 16 MB. No frame on aarch64 is larger, and on
+ * x86-64 a function with a larger one touches it on the way down, so none steps over it.
+ */
+const guard_size: uint = 16777216
+
+/** How much room `stack_fault` has to run in. */
+const signal_stack_size: uint = 65536
+
+/** The signals a program is sent when it reads or writes where it may not. */
+const segment_signal: i32 = 11
+const macos_bus_signal: i32 = 10
+const linux_bus_signal: i32 = 7
+
+/**
+ * Where `stack_fault` is. The compiler gives this function's body, and the one written here
+ * is never run.
+ */
+private stack_fault_place = (): uint {
+    0
+}
+
+/**
+ * Reserves the program's stack and gives the address it grows down from. The compiler calls
+ * this first when a program starts, and then moves to that stack. When the system does not
+ * give the room, as one that limits the addresses a program may use, `small_stack_size` is
+ * asked for; when it gives neither, with room for the heap beside it, the program stays on
+ * the stack it is on.
+ *
+ * Nothing here may use the heap. This runs before the variables of the program's files have
+ * their first values, the heap's own among them, which would start the heap again.
+ */
+const start_stack = (): uint {
+    let top = reserve(stack_size)
+
+    if (top != 0) return top
+
+    let small_top = reserve(small_stack_size)
+
+    if (small_top != 0) small_top else frame_start()
+}
+
+/**
+ * Reserves a stack of `room` bytes and its guard, and gives the address it grows down from,
+ * or zero when the system does not give it with room for the heap beside it.
+ */
+private reserve = (room: uint): uint {
+    let flags: i32 = const if ($target().os == linux) 0x24022 else 0x1042
+    let read_and_write: i32 = 3
+    let size = signal_stack_size + guard_size + room
+    let found = system_map(none, size + heap_room, read_and_write, flags, -1, 0)
+
+    if (found == 18446744073709551615) return 0
+
+    let _ = system_unmap(found + size, heap_room)
+
+    guard_stack(found, room)
+
+    found + size
+}
+
+/** Makes the guard of a stack of `room` bytes whose memory starts at `start`, and says what to call when it is reached. */
+private guard_stack = (start: uint, room: uint) {
+    let guard = start + signal_stack_size
+
+    if (system_protect(guard, guard_size, 0) != 0) return
+
+    // Linux may otherwise give the first bytes the stack uses 2 MB of memory at once.
+    const if ($target().os == linux) {
+        let _ = system_advise(guard + guard_size, room, 15)
+    }
+
+    // The place of the stack, its size, and flags, in the order each system has them.
+    var signal_stack: [3]uint = { start, 0, 0 }
+    let size_place = const if ($target().os == linux) 2 else 1
+
+    signal_stack[size_place] = signal_stack_size
+
+    if (system_signal_stack(some(raw.items(signal_stack)), none) != 0) return
+
+    // What to call, then which signals wait meanwhile, and flags: to call it with where the
+    // program stopped, and on the stack above.
+    var action: [19]uint = $fill(0)
+
+    action[0] = stack_fault_place()
+
+    const if ($target().os == linux) {
+        action[17] = 0x0800_0004
+    } else {
+        action[1] = 0x41 << 32
+    }
+
+    let bus_signal = const if ($target().os == linux) linux_bus_signal else macos_bus_signal
+    let _ = system_signal_action(segment_signal, raw.items(action), none)
+    let _ = system_signal_action(bus_signal, raw.items(action), none)
+}
+
+/**
+ * What the system calls when the program reads or writes where it may not, with what it
+ * says of that at `information`. In the guard, the stack ran out, which is a panic. Anywhere
+ * else it is a fault of the program's own use of memory, and the program is let go on to it
+ * again, with nothing to call this time, so that the system ends it as it would have.
+ */
+private stack_fault = (signal: i32, information: uint, context: uint) {
+    let address_place: uint = const if ($target().os == linux) 16 else 24
+    let address: raw.ptr(uint) = raw.from_address(information + address_place)
+    let stopped_at = address.value
+
+    // This runs just below the guard. A variable would not say where that is: the stack is
+    // made before the program's variables have their first values, which would take its place.
+    let here = frame_start()
+
+    if (stopped_at < here or stopped_at - here >= signal_stack_size + guard_size) {
+        let _ = system_signal(signal, 0)
+
+        return
+    }
+
+    let message = "panic: the program ran out of stack, most often since a function calls itself without end\n"
+    let _ = system_write(2, raw.bytes(message), $cast(message.len()))
+
+    system_leave(1)
+}
+
+/**
+ * Makes a copy of the program, as `fork` does: gives 0 in the copy, and in the program the
+ * number of the copy, or one below 0 when there is none.
+ */
+const copy_program = (): i32 {
+    // macOS does not give the copy the stack that `stack_fault` runs on, so it is given here.
+    var signal_stack: [3]uint = $fill(0)
+    let _ = system_signal_stack(none, some(raw.items(signal_stack)))
+    let copy = system_fork()
+
+    if (copy == 0) {
+        let _ = system_signal_stack(some(raw.items(signal_stack)), none)
+    }
+
+    copy
+}
+
+const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
+const system_close: (i32) -> i32 = raw.extern("close")
+
+/** Calls itself without end, with a little of its frame used. */
+private endless = (count: int): int {
+    endless(count + 1) + 1
+}
+
+test "a program that runs out of stack ends with the code of a panic, and not by a signal" {
+    let copy = copy_program()
+
+    if (copy == 0) {
+        // What it says is not part of the report.
+        let _ = system_close(2)
+        let _ = endless(0)
+
+        system_leave(0)
+    }
+
+    var status: i32 = 0
+    let _ = system_wait(copy, raw.address_of(var status), 0)
+
+    if (status != 256) return err("it ended with the status {status}")
+}
