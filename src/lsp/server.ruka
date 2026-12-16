@@ -25,6 +25,7 @@ const std = $import("std")
 const raw = $import("raw")
 const answer = $import("answer.ruka")
 const check = $import("../compiler/check.ruka")
+const complete = $import("complete.ruka")
 const error = $import("../compiler/error.ruka")
 const protocol = $import("protocol.ruka")
 const load = $import("../compiler/load.ruka")
@@ -70,6 +71,8 @@ const t = record {
     asks_settings: bool,
     /** Whether the editor shows its hints again when it is asked to. */
     refreshes_hints: bool,
+    /** Whether the editor can be given text with stops in it to type over. */
+    takes_stops: bool = false,
     /** How many requests the server has made of the editor, which number their ids. */
     requests_made: int
 }
@@ -510,7 +513,10 @@ const abilities = (): json.value {
             protocol.member("renameProvider", json.value.object([
                 protocol.member("prepareProvider", json.value.boolean(true))
             ])),
-            protocol.member("inlayHintProvider", json.value.boolean(true))
+            protocol.member("inlayHintProvider", json.value.boolean(true)),
+            protocol.member("completionProvider", json.value.object([
+                protocol.member("triggerCharacters", json.value.list([json.value.text("."), json.value.text("#")]))
+            ]))
         ])),
         protocol.member("serverInfo", json.value.object([
             protocol.member("name", json.value.text("ruka"))
@@ -858,6 +864,93 @@ private answer_rename (var self: t) = (parameters: json.value, disk: disk): json
     #ok(json.value.object([protocol.member("changes", json.value.object(items))]))
 }
 
+/** What may be written at a place, as `textDocument/completion` asks. */
+private answer_completion (var self: t) = (parameters: json.value, disk: disk): json.value {
+    let asked = self.place_asked(parameters, disk) or return json.value.null
+    let read = self.reading(disk)
+    let source = read(asked.path) or return json.value.null
+    let word = complete.word_at(source, asked.byte) or return json.value.null
+    let found = self.whole_unit(asked.path, read, disk) catch return json.value.null
+    var offered: ?[]complete.entry = #none
+
+    if (found.starts.len() > 0) {
+        offered = complete.offered(found.starts, found.set, read, var self.kept, asked.path, word)
+    }
+
+    // A file that its package has no use for is the start of a program of its own.
+    if (offered == #none) {
+        offered = complete.offered([asked.path], found.set, read, var self.kept, asked.path, word)
+    }
+
+    let lines = position.of(source)
+    var items: []json.value = []
+
+    for (one in offered or return json.value.null) {
+        items.push(self.completion_value(one, word, lines, items.len()))
+    }
+
+    json.value.list(items)
+}
+
+/** The number the protocol gives each kind of entry. */
+private completion_kind = (kind: complete.entry_kind): int {
+    match (kind) {
+        #method => 2,
+        #function => 3,
+        #field => 5,
+        #variable => 6,
+        #module => 9,
+        #tag => 20,
+        #constant => 21,
+        #type_name => 22
+    }
+}
+
+/** An entry as the protocol writes it, which takes the place of the word being written. */
+private completion_value (self: t) = (
+    one: complete.entry,
+    word: complete.word,
+    lines: position.lines,
+    place: int
+): json.value {
+    let stops = 2
+
+    // A tag takes the place of its `#` too, which is in its label, so an editor compares the two.
+    let start = if (word.has_hash) word.start - 1 else word.start
+
+    var members: []json.member = [
+        protocol.member("label", json.value.text(one.label)),
+        protocol.member("kind", protocol.whole(completion_kind(one.kind))),
+        // An editor sorts by this, which keeps the order things are declared in.
+        protocol.member("sortText", json.value.text("{10000 + place}"))
+    ]
+
+    if (one.detail.len() > 0) members.push(protocol.member("detail", json.value.text(one.detail)))
+
+    if (one.documentation.len() > 0) {
+        members.push(protocol.member("documentation", json.value.object([
+            protocol.member("kind", json.value.text("markdown")),
+            protocol.member("value", json.value.text(one.documentation))
+        ])))
+    }
+
+    var written = one.plain
+
+    if (self.takes_stops) {
+        if (#some(with_stops) = one.with_stops) {
+            written = with_stops
+            members.push(protocol.member("insertTextFormat", protocol.whole(stops)))
+        }
+    }
+
+    members.push(protocol.member("textEdit", json.value.object([
+        protocol.member("range", range_value(lines, start, word.end)),
+        protocol.member("newText", json.value.text(written))
+    ])))
+
+    json.value.object(members)
+}
+
 /** The text a change of a file gives it: that of the last change the message lists. */
 const changed_text = (parameters: json.value): ?string {
     match (parameters.get("contentChanges")?) {
@@ -1022,6 +1115,7 @@ private handle_one (var self: t) = (
 
         self.asks_settings = is_true_at(wants, ["workspace", "configuration"])
         self.refreshes_hints = is_true_at(wants, ["workspace", "inlayHint", "refreshSupport"])
+        self.takes_stops = is_true_at(wants, ["textDocument", "completion", "completionItem", "snippetSupport"])
         self.settings = self.settings_from(parameters.get("initializationOptions") or json.value.null)
 
         sent.push(protocol.answer(id, abilities()))
@@ -1034,6 +1128,8 @@ private handle_one (var self: t) = (
         sent.push(protocol.answer(id, self.answer_place(method, parameters, disk)))
     } else if (method == "textDocument/references") {
         sent.push(protocol.answer(id, self.answer_references(parameters, disk)))
+    } else if (method == "textDocument/completion") {
+        sent.push(protocol.answer(id, self.answer_completion(parameters, disk)))
     } else if (method == "textDocument/prepareRename") {
         sent.push(answer_or_failure(id, self.answer_prepared(parameters, disk)))
     } else if (method == "textDocument/rename") {
@@ -1247,7 +1343,7 @@ test "the server says what it can do, and ends as it is told to" {
         server.sent_for(request(1, "initialize", "\{\}")),
         "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"capabilities\":\{\"textDoc" +
             "umentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"renameProvider\":\{\"prepareProvider\":true\},\"inl" +
-            "ayHintProvider\":true\},\"ser" +
+            "ayHintProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\",\"#\"]\}\},\"ser" +
             "verInfo\":\{\"name\":\"ruka\"\}\}\}\n"
     )?
     std.check.equal(server.sent_for(told("initialized", "\{\}")), "")?
@@ -1556,6 +1652,86 @@ test "a name is given another in every file of the package, or the reason why no
     std.check.equal(
         server.sent_for(request(1, "textDocument/rename", renaming_to(side, 0, 7, "b"))),
         refused("b is another name already, and line 2 of src/side.ruka would mean the wrong one of the two")
+    )?
+}
+
+test "what may be written after a dot is offered, as a call with stops where the editor takes them" {
+    var server = new("/tools/")
+    let address = "file:///packages/pair/src/pair.ruka"
+
+    let source =
+        "const side = $import(\"side.ruka\")\n\nconst point = record \{ x: int \}\n\n/** Adds. */\n" +
+            "const add (self: point) = (a: int): int \{ self.x + a \}\n\n" +
+            "const main = () \{\n    let p = point \{ x = 1 \}\n\n    p.ad\n\}\n"
+
+    let able = "\{\"capabilities\":\{\"textDocument\":\{\"completion\":\{\"completionItem\":\{\"snippetSupport\":true\}\}\}\}\}"
+    let asking = at(address, 10, 8)
+
+    let offered = (method: string): string {
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[" +
+            "\{\"label\":\"x\",\"kind\":5,\"sortText\":\"10000\",\"detail\":\"x: int\"," +
+            "\"textEdit\":\{\"range\":{stretch(10, 6, 8)},\"newText\":\"x\"\}\}," +
+            "\{\"label\":\"add\",\"kind\":2,\"sortText\":\"10001\",\"detail\":\"add: (int) -> int\"," +
+            "\"documentation\":\{\"kind\":\"markdown\",\"value\":\"Adds.\"\},{method}\}]\}\n"
+    }
+
+    let shown = server.sent_for(told("textDocument/didOpen", opening(address, source)))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", asking)),
+        offered("\"textEdit\":\{\"range\":{stretch(10, 6, 8)},\"newText\":\"add\"\}")
+    )?
+
+    let _ = server.sent_for(request(2, "initialize", able))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", asking)),
+        offered(
+            "\"insertTextFormat\":2,\"textEdit\":\{\"range\":{stretch(10, 6, 8)},\"newText\":\"add($\{1:a\})\"\}"
+        )
+    )?
+
+    // The errors that are shown are those of the file as it is, and not of what was tried.
+    std.check.equal(server.sent_for(told("textDocument/didChange", changing(address, source))), shown)?
+
+    // Where nothing can be written, nothing is offered.
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", at(address, 8, 25))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null\}\n"
+    )?
+}
+
+test "a tag is offered once its hash is written, and takes the place of that" {
+    var server = new("/tools/")
+    let address = "file:///work/main.ruka"
+    let source = "const shape = variant \{ empty \}\nconst a: shape = #\nconst b: shape = e\n"
+    let _ = server.sent_for(told("textDocument/didOpen", opening(address, source)))
+
+    let offered = (range: string): string {
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\{\"label\":\"#empty\",\"kind\":20," +
+            "\"sortText\":\"10000\",\"textEdit\":\{\"range\":{range},\"newText\":\"#empty\"\}\}]\}\n"
+    }
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", at(address, 1, 18))),
+        offered(stretch(1, 17, 18))
+    )?
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", at(address, 2, 18))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]\}\n"
+    )?
+}
+
+test "a record literal of a file that others import is offered its fields" {
+    var server = new("/tools/")
+    let address = "file:///packages/pair/src/side.ruka"
+    let source = "const two = 2\nconst point = record \{ x: int, y: int \}\nconst p: point = \{ x = 1, \}\n"
+    let _ = server.sent_for(told("textDocument/didOpen", opening(address, source)))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", at(address, 2, 26))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\{\"label\":\"y\",\"kind\":5,\"sortText\":\"10000\"," +
+            "\"detail\":\"y: int\",\"textEdit\":\{\"range\":{stretch(2, 26, 26)},\"newText\":\"y = \"\}\}]\}\n"
     )?
 }
 

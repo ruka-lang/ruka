@@ -98,6 +98,65 @@ const checked = (
 }
 
 /**
+ * Checks a program with the text of one file as `read_changed` gives it, where `stand_in`
+ * is written for a name, and gives the checker, which has noted what it found there, or
+ * `#none` when the program has no such file. The next check of the program checks the file
+ * again as it is.
+ */
+const checked_asking = (
+    starts: [&]string,
+    set: package.settings,
+    read: (string) -> ?string,
+    read_changed: (string) -> ?string,
+    var held: kept,
+    path: string,
+    stand_in: string
+): ?&check.checker {
+    let entry = starts[0]
+    var also = starts[1..starts.len()].to_array()
+
+    also.push(load.runtime_root)
+
+    let files = load.program_keeping(entry, also, set.around, load.read_by_name(read_changed), var held.trees)
+    var asked_in: ?int = #none
+
+    for (place in 0..files.len()) {
+        if (files[place].path == path) {
+            asked_in = #some(place)
+        }
+    }
+
+    let file = asked_in?
+
+    let is_usable = (): bool {
+        let found = held.programs.get(entry) or return false
+
+        not found.is_worn() and found.is_set_as(set.around, set.step_limit) and found.has_files(files)
+    }
+
+    // What is asked is noted as the change to the file is checked, so the program is there before it.
+    if (not is_usable()) {
+        let _ = checked(starts, set, read, var held)
+
+        if (not is_usable()) return #none
+    }
+
+    var state = held.programs.get(entry)?
+
+    // The same question again is not checked again, and has the same answer.
+    if (files[file].tree.source == state.units[file].tree.source) return #some(state)
+
+    state.asked = #some({ name = stand_in, file = $cast(file) })
+    state.is_asking = true
+
+    let _ = state.check_files(files)
+
+    state.is_asking = false
+
+    #some(state)
+}
+
+/**
  * The errors of every file of a checked program: those of reading each file, then
  * those of checking it. A file with none is given too, so that an editor can take
  * away the errors it showed before.

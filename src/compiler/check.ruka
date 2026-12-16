@@ -574,6 +574,10 @@ const checker = record {
      * were declared.
      */
     is_kept: bool = false,
+    /** The name an editor asks about, if it does. */
+    asked: ?asked_name = #none,
+    /** Whether an editor asks about one, which is looked at for every name that is checked. */
+    is_asking: bool = false,
     /** How many type variables the program was checked with whole, before anything was checked again. */
     whole_variables: int = 0,
     /** What Escape found, kept so that finishing again finds again only what changed. */
@@ -666,6 +670,41 @@ const name_key = record {
     count: int,
     /** How many arrays and options it is in: none for the name itself, one for what it holds. */
     depth: int = 0
+}
+
+/** How a tag is used where the name asked about may be one. */
+const tag_use = variant {
+    /** It is the value that is wanted, which an option or a result may wrap. */
+    given,
+    /** It is compared with a value, or a value is matched with it: it is of that value's own type. */
+    compared,
+    matched
+}
+
+/** What was found where the name asked about is written. */
+const asked_use = variant {
+    /** It is after a dot: what is before it, a value, a type or a file. */
+    member_of: type_id,
+    /** It is after a dot where a type is written. */
+    type_in: type_id,
+    /** It is a tag, or a value or a pattern where one may be, of a value of this type. */
+    tag_of: record { owner: type_id, used: tag_use },
+    /** It is a field of a record literal. */
+    field_of: record { owner: type_id, literal: node_id }
+}
+
+/**
+ * A name that stands in for one that is being written, which the checker notes what it
+ * finds for, so that an editor can offer what may be written there.
+ */
+const asked_name = record {
+    name: string,
+    file: file_id,
+    found: ?asked_use = #none,
+    /** The type wanted of what is named after a dot. */
+    wanted: ?type_id = #none,
+    /** The records and variants declared in the functions around a tag. */
+    types_around: []type_id = []
 }
 
 /** A name, or a function's result, whose type is found from how it is used. */
@@ -9643,6 +9682,51 @@ const check (var self: checker) = (id: node_id, wanted: expectation): type_id {
     checked
 }
 
+/**
+ * Whether a name is the one asked about. Every name is checked, so `is_asking` is looked at
+ * before this is called.
+ */
+private is_asked (self: checker) = (text: strand): bool {
+    match (self.asked) {
+        #some(asked) => asked.name == text,
+        #none => false
+    }
+}
+
+/**
+ * Notes what was found where the name asked about is. The code around it may be checked
+ * several times, so one whose type is not known never takes the place of one that is.
+ */
+private note_asked (var self: checker) = (owner: type_id, found: asked_use) {
+    var asked = self.asked or return
+
+    if (asked.found != #none and (owner == types.unknown_type or self.is_undecided(owner))) return
+
+    asked.found = #some(found)
+    asked.file = self.current
+    self.asked = #some(asked)
+}
+
+/** Notes the type wanted of what is named after a dot, where one is. */
+private note_asked_wanted (var self: checker) = (wanted: expectation) {
+    var asked = self.asked or return
+
+    asked.wanted = #some(self.wanted_type(wanted) or return)
+    self.asked = #some(asked)
+}
+
+/** Notes the type wanted where the name asked about may be a tag. */
+private note_asked_tag (var self: checker) = (wanted: expectation, used: tag_use) {
+    var asked = self.asked or return
+
+    asked.types_around = self.types_in_functions()
+    self.asked = #some(asked)
+
+    let owner = self.wanted_type(wanted) or return
+
+    self.note_asked(owner, #tag_of({ owner, used }))
+}
+
 /** Works out the type of an expression from what it is and what it is made of. */
 const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
     match (self.unit.tree.nodes[id]) {
@@ -9690,7 +9774,14 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
 
             signature
         },
-        #field(parts) => self.check_field(id, parts.target, parts.name),
+        #field(parts) => {
+            let found = self.check_field(id, parts.target, parts.name)
+
+            // A function that is wanted itself is offered by its name, and not as a call.
+            if (self.is_asking and self.is_asked(self.text_of(parts.name))) self.note_asked_wanted(wanted)
+
+            found
+        },
         #data_literal(parts) => self.check_literal(id, parts.is_array, parts.prefix, parts.items, wanted),
         #comprehension(parts) => self.check_comprehension(id, parts, wanted),
         #propagate(operand) => self.check_propagate(id, operand),
@@ -9790,6 +9881,12 @@ const check_name (var self: checker) = (
     wanted: expectation
 ): type_id {
     let text = self.text_of(literal)
+
+    if (self.is_asking and self.is_asked(text)) {
+        self.note_asked_tag(wanted, #given)
+
+        return types.unknown_type
+    }
 
     // A name in scope is always that name, even where a tag of the same name is wanted.
     if (#some(found) = self.lookup(self.store.tables.names.intern(text))) {
@@ -9895,6 +9992,12 @@ const check_written_tag (var self: checker) = (
     wanted: expectation
 ): type_id {
     let text = self.text_of(literal)
+
+    if (self.is_asking and self.is_asked(text)) {
+        self.note_asked_tag(wanted, #given)
+
+        return types.unknown_type
+    }
 
     if (text == "none") return self.check_none(id, wanted)
     if (#some(found) = self.check_bare_tag(id, text, wanted)) return found
@@ -10217,13 +10320,13 @@ const check_compared (var self: checker) = (left: node_id, right: node_id): oper
     if (self.may_be_bare_tag(right) and not self.may_be_bare_tag(left)) {
         let left_type = self.check(left, expectation.anything)
 
-        return { left = left_type, right = self.check(right, self.beside_variant(left_type)) }
+        return { left = left_type, right = self.check_tag_beside(right, left_type) }
     }
 
     if (self.may_be_bare_tag(left)) {
         let right_type = self.check(right, expectation.anything)
 
-        return { left = self.check(left, self.beside_variant(right_type)), right = right_type }
+        return { left = self.check_tag_beside(left, right_type), right = right_type }
     }
 
     self.check_operands(left, right, expectation.anything)
@@ -10236,6 +10339,22 @@ const may_be_bare_tag (var self: checker) = (id: node_id): bool {
         #name(literal) => self.lookup(self.store.tables.names.intern(self.text_of(literal))) == #none,
         else => false
     }
+}
+
+/** Checks what may be a bare tag, written beside a value of the type `other`. */
+private check_tag_beside (var self: checker) = (id: node_id, other: type_id): type_id {
+    let found = self.check(id, self.beside_variant(other))
+
+    let literal = match (self.unit.tree.nodes[id]) {
+        #bare_tag(held) => held,
+        #name(held) => held,
+        else => return found
+    }
+
+    // It may be a tag of an option or a result too, of which nothing was wanted above.
+    if (self.is_asking and self.is_asked(self.text_of(literal))) self.note_asked_tag(expectation.exactly(other), #compared)
+
+    found
 }
 
 /** What is wanted of a bare tag written beside a value of the type `other`. */
@@ -11001,6 +11120,12 @@ const check_called_tag (var self: checker) = (
             "a tag is not a function, so it takes no function after it",
             "write the function in the parentheses, as what the tag holds"
         )
+
+        return types.unknown_type
+    }
+
+    if (self.is_asking and self.is_asked(text)) {
+        self.note_asked_tag(wanted, #given)
 
         return types.unknown_type
     }
@@ -15451,6 +15576,12 @@ const named_value (var self: checker) = (id: node_id, first: token_id, count: u3
     for (place in 1..count) {
         last = self.text_of(first + place * 2)
 
+        if (self.is_asking and self.is_asked(last)) {
+            self.note_asked(found_type, #type_in(found_type))
+
+            return types.unknown_type
+        }
+
         if (self.is_kept) named.push(self.declared_in(found_type, last))
 
         found_type = match (self.store.kind_of(found_type)) {
@@ -16932,6 +17063,10 @@ const check_pattern (var self: checker) = (
     match (self.unit.tree.nodes[id]) {
         node.wildcard_pattern => true,
         #bind_pattern(parts) => {
+            if (self.is_asking and self.is_asked(self.text_of(parts.name))) {
+                self.note_asked_tag(expectation.exactly(target), #matched)
+            }
+
             if (self.refuse_unmarked_tag(id, parts.name, target, is_top)) return false
 
             let is_var = is_mutable or self.has_var(parts.name, parts.qualifiers)
@@ -17252,6 +17387,13 @@ const check_tag_pattern (var self: checker) = (
     let target = self.resolve(subject)
 
     let text = self.text_of(first + (count - 1) * 2)
+
+    if (self.is_asking and self.is_asked(text)) {
+        if (count == 1) self.note_asked_tag(expectation.exactly(target), #matched)
+        else self.note_asked(target, #member_of(self.store.add(type_kind.meta(target))))
+
+        return false
+    }
 
     if (count == 1 and not self.unit.tree.follows_hash(first)) {
         self.fail_with_help(
@@ -18272,6 +18414,12 @@ const field_of_type (var self: checker) = (
         else => {}
     }
 
+    if (self.is_asking and self.is_asked(text)) {
+        self.note_asked(target_type, #member_of(target_type))
+
+        return types.unknown_type
+    }
+
     match (self.store.kind_of(target_type)) {
         #meta(inner) => return self.check_type_member(id, self.resolve(inner), text),
         #constrained(parts) => return self.constrained_member(id, target, target_type, parts.constraint, text, true),
@@ -18954,6 +19102,16 @@ const check_record_literal (var self: checker) = (
 
         let text = self.text_of(literal)
         let name = self.store.tables.names.intern(text)
+
+        if (self.is_asking and self.is_asked(text)) {
+            if (target != types.unknown_type) self.note_asked(target, #field_of({ owner = target, literal = id }))
+
+            // The stand-in has no value of its own, but what is written after it is checked.
+            if (parts.name != #none) self.check(parts.value, expectation.anything)
+
+            continue
+        }
+
         if (seen.has(name)) {
             self.fail(one, "the field {text} is given twice")
         }
@@ -20210,6 +20368,28 @@ test "a function that gives !T and no error has never for the type of its error"
                 "const h = (): string \{\n    match (g(1)) \{\n        #ok(n) => \"\",\n        #err(e) => e\n    \}\n\}"
         ),
         ""
+    )?
+}
+
+test "a function without its body and a match without its arms are no more errors than the one" {
+    std.check.equal(
+        messages("const f = (a: int, b: wrong): int\nconst g = () \{\n    let a: string = f(1, 2)\n\}"),
+        "there is no type named wrong\nexpected a string, found an int\n"
+    )?
+    std.check.equal(messages("const f = (a: int)\nconst g = () \{\n    f(1)\n    f(2)\n\}"), "")?
+    std.check.equal(
+        messages("const f = (a: int): string \{\n    let b = match (a)\n    let c: int = b\n    match (a)\n\}"),
+        ""
+    )?
+}
+
+test "an arm that is half written is not said to be left out, and the others are checked" {
+    std.check.equal(
+        messages(
+            "const shape = variant \{ circle: int, box, empty \}\n\nconst f = (s: shape): int \{\n" +
+                "    match (s) \{\n        #box => 1,\n        #circle(n)\n        #empty => \"a\"\n    \}\n\}"
+        ),
+        "expected an int, found a string\n"
     )?
 }
 

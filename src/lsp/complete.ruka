@@ -1,0 +1,979 @@
+/*!
+ * What an editor offers to write at a place: the fields and methods after a dot, or what a
+ * file or a type declares; the tags after a `#`; and the fields a record literal does not
+ * give yet. Names in scope are not offered.
+ *
+ * The file is checked with a stand-in for the name that is being written, which makes what
+ * is half written whole: `point.` reads as a field of `point`. The checker notes what it
+ * finds where the stand-in is, and what is offered is read from that.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const answer = $import("answer.ruka")
+const check = $import("../compiler/check.ruka")
+const package = $import("../package/find.ruka")
+const prelude = $import("prelude.ruka")
+const scan = $import("../compiler/scan.ruka")
+const tree = $import("../compiler/tree.ruka")
+const types = $import("../compiler/types.ruka")
+
+const type_id = types.type_id
+const type_kind = types.kind
+
+/** The name that stands in for the one being written. */
+const stand_in = "ruka_name_being_written"
+
+/** What an entry is, which an editor shows as a small picture. */
+const entry_kind = variant {
+    field,
+    method,
+    function,
+    tag,
+    constant,
+    variable,
+    type_name,
+    module
+}
+
+/** Something that is offered. */
+const entry = record {
+    /** What is listed, and what the word that is typed is compared with. */
+    label: string,
+    kind: entry_kind,
+    detail: string,
+    documentation: string,
+    /** What is written for it. */
+    plain: string,
+    /** The same with stops to type over, as the protocol writes a snippet, when there are any. */
+    with_stops: ?string = #none
+}
+
+/** The word being written: the bytes it is at, and what is around it. */
+const word = record {
+    start: int,
+    end: int,
+    /** Whether a `#` is in front of it. */
+    has_hash: bool,
+    /** Whether a `(` is right after it, so that a call is written already. */
+    is_called: bool,
+    /** Whether a `=` is after it, so that a field is given a value already. */
+    is_given: bool
+}
+
+/** Whether a byte may be in a name. */
+private is_in_name = (byte: u8): bool {
+    let is_letter = (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+
+    is_letter or (byte >= '0' and byte <= '9') or byte == '_'
+}
+
+/** The word at a byte of a text, which may be empty, or `#none` where no name can be written. */
+const word_at = (source: string, byte: int): ?word {
+    var start = byte
+    var end = byte
+
+    while (start > 0 and is_in_name(source[start - 1])) {
+        start = start - 1
+    }
+
+    while (end < source.len() and is_in_name(source[end])) {
+        end = end + 1
+    }
+
+    if (start < end and source[start] >= '0' and source[start] <= '9') return #none
+    if (start > 0 and source[start - 1] == '$') return #none
+
+    var next = end
+
+    while (next < source.len() and source[next] == ' ') {
+        next = next + 1
+    }
+
+    let is_compared = next + 1 < source.len() and source[next + 1] == '='
+
+    #some({
+        start,
+        end,
+        has_hash = start > 0 and source[start - 1] == '#',
+        is_called = end < source.len() and source[end] == '(',
+        is_given = next < source.len() and source[next] == '=' and not is_compared
+    })
+}
+
+/** The text of a file with the stand-in for a word. */
+private with_stand_in = (source: string, at: word): string {
+    source[0..at.start] + stand_in + source[at.end..source.len()]
+}
+
+/** Whether the stand-in is read as a name, which it is not in a comment or a string. */
+private is_name_there = (source: string, at: word): bool {
+    for (found in scan.scan(source).tokens) {
+        let start: int = found.start
+
+        if (start == at.start) return true
+        if (start > at.start) return false
+    }
+
+    false
+}
+
+/**
+ * What is offered for a word of the file at `path`, of the program that starts in `starts`, or
+ * `#none` when the program has no such file. The program is left checked with the stand-in,
+ * which the next check of it finds and puts right.
+ */
+const offered = (
+    starts: [&]string,
+    set: package.settings,
+    read: (string) -> ?string,
+    var held: answer.kept,
+    path: string,
+    at: word
+): ?[]entry {
+    let source = read(path)?
+    let changed = with_stand_in(source, at)
+
+    if (not is_name_there(changed, at)) return #some([])
+
+    let read_changed = (asked: string): ?string {
+        if (asked == path) #some(changed) else read(asked)
+    }
+
+    var state = answer.checked_asking(starts, set, read, read_changed, var held, path, stand_in)?
+    let asked = state.asked or return #some([])
+
+    // What is private to a file is offered in that file alone.
+    var listing: lister = { state, file = asked.file, at, wants_function = wants_function(state, asked.wanted) }
+
+    if (#some(found) = asked.found) {
+        match (found) {
+            #member_of(owner) => listing.add_members(owner),
+            #type_in(owner) => listing.add_types(owner),
+            // Any name may be written where a tag is wanted, so one is offered only after its `#`.
+            #tag_of(parts) => if (at.has_hash) listing.add_tags(parts.owner, parts.used),
+            #field_of(parts) => listing.add_missing_fields(parts.owner, parts.literal)
+        }
+    }
+
+    if (at.has_hash and listing.found.len() == 0) listing.add_tags_in_scope(asked.types_around)
+
+    #some(listing.found)
+}
+
+/** Whether a function is wanted where the word is, and not what one gives. */
+private wants_function = (state: &check.checker, wanted: ?type_id): bool {
+    match (state.store.kind_of(wanted or return false)) {
+        #function => true,
+        else => false
+    }
+}
+
+/** What gathers the entries. */
+private lister = record {
+    state: &check.checker,
+    file: check.file_id,
+    at: word,
+    wants_function: bool,
+    found: []entry = []
+}
+
+/** A type as it is shown. */
+private shown (self: lister) = (held_as: type_id): string {
+    var state = self.state
+
+    state.store.print(state.settled(held_as))
+}
+
+/** Adds an entry that is written as its name. */
+private add_named (var self: lister) = (name: string, kind: entry_kind, detail: string, documentation: string) {
+    self.found.push({ label = name, kind, detail, documentation, plain = name })
+}
+
+/** Adds a function, which is written as a call with a stop for each of `arguments`. */
+private add_call (var self: lister) = (
+    name: string,
+    kind: entry_kind,
+    detail: string,
+    documentation: string,
+    arguments: [&]argument
+) {
+    if (self.at.is_called or self.wants_function) return self.add_named(name, kind, detail, documentation)
+
+    self.found.push({
+        label = name,
+        kind,
+        detail,
+        documentation,
+        plain = name,
+        with_stops = #some("{name}({stops(arguments)})")
+    })
+}
+
+/** An argument to be written: what goes in front of it, as `var`, and what its stop says. */
+private argument = record {
+    before: string = "",
+    shown: string
+}
+
+/** The stops for arguments, numbered from one. */
+private stops = (arguments: [&]argument): string {
+    var written = ""
+
+    for (place in 0..arguments.len()) {
+        let one = arguments[place]
+
+        if (place > 0) {
+            written = written + ", "
+        }
+
+        written = written + one.before + "$\{{place + 1}:{escaped(one.shown)}\}"
+    }
+
+    written
+}
+
+/** A text as a snippet writes it, where three characters mean something else. */
+private escaped = (text: string): string {
+    var written = ""
+
+    for (place in 0..text.len()) {
+        if (text[place] == '$' or text[place] == '}' or text[place] == '\\') {
+            written = written + "\\"
+        }
+
+        written = written + text[place..place + 1]
+    }
+
+    written
+}
+
+/** The arguments of a function that only its type is known of, which are shown by their types. */
+private arguments_of_type (self: lister) = (parameters: [&]type_id): []argument {
+    var found: []argument = []
+
+    for (one in parameters) found.push(self.argument_of_type(one))
+
+    found
+}
+
+/** The argument of a type, with the word that a `var` or a `move` parameter asks for. */
+private argument_of_type (self: lister) = (parameter: type_id): argument {
+    match (self.state.store.kind_of(parameter)) {
+        #var_parameter(inner) => { before = "var ", shown = self.shown(inner) },
+        #move_parameter(inner) => { before = "move ", shown = self.shown(inner) },
+        else => argument { shown = self.shown(parameter) }
+    }
+}
+
+/** Adds a value or a function that a type or a file has, known by its type alone. */
+private add_typed (var self: lister) = (
+    name: string,
+    held_as: type_id,
+    kind: entry_kind,
+    documentation: string
+) {
+    var state = self.state
+    let settled = state.settled(held_as)
+    let detail = "{name}: {self.shown(settled)}"
+
+    match (state.store.kind_of(settled)) {
+        #function(parts) => {
+            let parameters = state.store.parameters_of(parts.parameters)
+
+            let called = match (kind) {
+                #field => entry_kind.field,
+                #constant => entry_kind.function,
+                else => kind
+            }
+
+            self.add_call(name, called, detail, documentation, self.arguments_of_type(parameters))
+        },
+        else => self.add_named(name, kind, detail, documentation)
+    }
+}
+
+/** Adds what follows the dot after a value, a type or a file. */
+private add_members (var self: lister) = (owner: type_id) {
+    var state = self.state
+
+    match (state.store.kind_of(owner)) {
+        #meta(inner) => return self.add_type_members(state.resolve(inner)),
+        #module(home) => return self.add_declared(home, false),
+        #constrained(parts) => return self.add_listed(owner, parts.constraint, true),
+        type_kind.raw_module => {
+            for (one in types.raw_members) self.add_named(types.raw_name(one), #function, "", "")
+
+            return
+        },
+        #pointer(held) => {
+            let offset = state.store.function([types.int_type], owner)
+
+            self.add_typed("value", held, #field, "")
+            self.add_typed("offset", offset, #method, "")
+            self.add_typed("address", state.store.function([], types.uint_type), #method, "")
+            self.add_named("cast", #method, "", "")
+
+            return
+        },
+        else => {}
+    }
+
+    for (one in state.store.fields_of(owner)) {
+        if (self.is_hidden(owner, one.is_private)) continue
+
+        self.add_typed(state.store.tables.names.text(one.name), one.field_type, #field, "")
+    }
+
+    self.add_declared_members(owner, true)
+
+    // The prelude has a list of methods for each kind of type that has any.
+    let methods: [&]prelude.method = match (state.store.kind_of(owner)) {
+        type_kind.text or type_kind.text_view => prelude.string_methods,
+        #dynamic_array or #fixed_array or #view => prelude.array_methods,
+        #integer => prelude.integer_methods,
+        else => return
+    }
+
+    for (one in methods) {
+        let member = state.prelude_member(owner, one.name) or continue
+
+        self.add_typed(one.name, member.signature, #method, one.documentation)
+    }
+}
+
+/** Whether a private field of a type is another file's. */
+private is_hidden (self: lister) = (owner: type_id, is_private: bool): bool {
+    if (not is_private) return false
+
+    match (self.state.homes.get(owner)) {
+        #some(home) => home != self.file,
+        #none => false
+    }
+}
+
+/** Adds the methods a type has, or with `is_on_value` false what is named through the type. */
+private add_declared_members (var self: lister) = (owner: type_id, is_on_value: bool) {
+    let state = self.state
+    var seen = std.set(check.name_id).empty()
+    var holder: ?type_id = #some(owner)
+
+    // A copy of a type has what its original has, but for what it declares itself.
+    while (#some(one) = holder) {
+        for (member in state.program.members) {
+            if (member.owner != one or seen.has(member.name)) continue
+            if (state.program.is_removed(member.declaration)) continue
+
+            seen.add(member.name)
+
+            if (member.takes_self != is_on_value) continue
+
+            self.add_declaration(member.declaration, if (is_on_value) #method else #function)
+        }
+
+        holder = state.store.original_of(one)
+    }
+}
+
+/** Adds what is named through a type: its tags, and what is declared on it that takes no value. */
+private add_type_members (var self: lister) = (owner: type_id) {
+    var state = self.state
+
+    match (state.store.kind_of(owner)) {
+        #constrained(parts) => return self.add_listed(owner, parts.constraint, false),
+        #variant_of => {
+            for (one in state.store.tags_of(owner)) self.add_tag(one.name, one.payload, "", #given)
+        },
+        else => {}
+    }
+
+    self.add_declared_members(owner, false)
+
+    for (name in ["bits", "is_signed", "min", "max", "item", "length", "value", "result"]) {
+        match (check.prelude_associated(state.store, owner, name) or continue) {
+            #of_type(inner) => self.add_named(name, #type_name, "{name}: {self.shown(inner)}", ""),
+            #of_value(known) => self.add_typed(name, known.held_as, #constant, "")
+        }
+    }
+}
+
+/** Adds the members an interface lists, which are all that a value or a type known only by it has. */
+private add_listed (var self: lister) = (owner: type_id, constraint: type_id, is_on_value: bool) {
+    var state = self.state
+    let definition = state.store.interface_definition_of(constraint) or return
+
+    for (member in definition.members) {
+        if ((member.takes_self != #none) != is_on_value) continue
+
+        let signature = state.store.substituted(member.signature, owner)
+
+        self.add_typed(state.store.tables.names.text(member.name), signature, if (is_on_value) #method else #function, "")
+    }
+}
+
+/** Adds what a file declares, its own imports last. `only_types` leaves out what is no type. */
+private add_declared (var self: lister) = (home: check.file_id, only_types: bool) {
+    let state = self.state
+    let unit = state.units[home]
+    var imports: []check.declaration_id = []
+
+    for (id in unit.file_level) {
+        let declared = state.program.declarations[id]
+        let name = state.store.tables.names.text(declared.name)
+
+        if (name.len() == 0 or unit.file_names.get(declared.name) != #some(id)) continue
+        if (declared.is_private and home != self.file) continue
+
+        match (state.store.kind_of(state.resolve(declared.declared_type))) {
+            #module => imports.push(id),
+            #meta => self.add_declaration(id, #constant),
+            else => {
+                let original = state.program.declarations[state.stood_for(id)]
+
+                // A function that gives a type is called where a type is written.
+                if (not only_types or builds_type(state.units[original.file].tree, original.node)) {
+                    self.add_declaration(id, #constant)
+                }
+            }
+        }
+    }
+
+    for (id in imports) self.add_declaration(id, #module)
+}
+
+/** Whether a declaration is a function that gives a type. */
+private builds_type = (parsed: tree.t, declared: tree.node_id): bool {
+    check.gives_type(parsed, function_in(parsed, declared) or return false)
+}
+
+/** Adds a declaration, as what it is found to be. */
+private add_declaration (var self: lister) = (id: check.declaration_id, kind: entry_kind) {
+    var state = self.state
+    let declared = state.program.declarations[id]
+    let home = state.units[declared.file]
+
+    if (declared.is_private and declared.file != self.file) return
+
+    let name = state.store.tables.names.text(declared.name)
+    let documentation = answer.comment_above(home.tree.source, home.tree.spans[declared.name_node].start)
+    let found = state.resolve(declared.declared_type)
+
+    match (state.store.kind_of(found)) {
+        #module => return self.add_named(name, #module, "", documentation),
+        #meta => {
+            let shown = answer.shortened(answer.text_of(home.tree, declared.node))
+
+            return self.add_named(name, #type_name, shown, documentation)
+        },
+        else => {}
+    }
+
+    // The names of the parameters say more than their types, where a function is written out.
+    let original = state.program.declarations[state.stood_for(id)]
+    let written = state.units[original.file].tree
+
+    let literal = match (function_in(written, original.node)) {
+        #some(one) => one,
+        #none => return self.add_typed(name, found, if (declared.is_mutable) #variable else kind, documentation)
+    }
+
+    let function = match (written.nodes[literal]) {
+        #function_literal(parts) => parts,
+        else => return
+    }
+
+    // One with a `const` parameter has no type of its own until it is called.
+    let body = written.spans[function.body].start
+    let start = written.spans[literal].start
+
+    let detail =
+        if (found == types.unknown_type) name + " = " + written.source[start..body].trim()
+        else "{name}: {self.shown(found)}"
+
+    let called = match (kind) {
+        #constant => entry_kind.function,
+        else => kind
+    }
+
+    self.add_call(name, called, detail, documentation, written_arguments(written, function.parameters))
+}
+
+/** The function that a declaration's value is, where it is written out. */
+private function_in = (parsed: tree.t, declared: tree.node_id): ?tree.node_id {
+    let value = match (parsed.nodes[declared]) {
+        #declaration(parts) => parts.value,
+        else => return #none
+    }
+
+    match (parsed.nodes[value]) {
+        #function_literal => #some(value),
+        else => #none
+    }
+}
+
+/**
+ * The arguments for the parameters of a function as they are written. A `const` parameter
+ * that the type of a later one names is left out, since the call finds what it is.
+ */
+private written_arguments = (parsed: tree.t, parameters: tree.node_range): []argument {
+    let listed = parsed.children(parameters)
+    var found: []argument = []
+
+    for (place in 0..listed.len()) {
+        let parts = match (parsed.nodes[listed[place]]) {
+            #parameter(written) => written,
+            else => continue
+        }
+
+        let name = parsed.token_text(parts.name).to_string()
+
+        if (check.is_const_parameter(parsed, listed[place])) {
+            var is_found = false
+
+            for (later in place + 1..listed.len()) {
+                if (names_type(parsed, listed[later], name)) {
+                    is_found = true
+                }
+            }
+
+            if (is_found) continue
+        }
+
+        let before = match (parsed.token_text(parts.name - 1)) {
+            "var" => "var ",
+            "move" => "move ",
+            else => ""
+        }
+
+        found.push({ before, shown = name })
+    }
+
+    found
+}
+
+/** Whether the type a parameter is written with names something. */
+private names_type = (parsed: tree.t, parameter: tree.node_id, name: string): bool {
+    let written = match (parsed.nodes[parameter]) {
+        #parameter(parts) => parts.declared_type or return false,
+        else => return false
+    }
+
+    for (place in 0..parsed.tokens.len()) {
+        let start: u32 = parsed.tokens[place].start
+
+        if (start < parsed.spans[written].start) continue
+        if (start >= parsed.spans[written].end) break
+        if (parsed.token_text($cast(place)) == name) return true
+    }
+
+    false
+}
+
+/** Adds the types that a file or a type declares, for where a type is written. */
+private add_types (var self: lister) = (owner: type_id) {
+    match (self.state.store.kind_of(owner)) {
+        #module(home) => self.add_declared(home, true),
+        else => {}
+    }
+}
+
+/** Adds a tag, written after `before`, with a stop for what it holds. */
+private add_tag (var self: lister) = (
+    name: check.name_id,
+    payload: type_id,
+    before: string,
+    used: check.tag_use
+) {
+    let held = match (used) {
+        #matched => "held",
+        else => "value"
+    }
+
+    let written = before + self.state.store.tables.names.text(name)
+
+    if (payload == types.void_type) return self.add_named(written, #tag, "", "")
+
+    let shown = if (payload == types.unknown_type) "" else "{written}: {self.shown(payload)}"
+
+    if (self.at.is_called) return self.add_named(written, #tag, shown, "")
+
+    self.found.push({
+        label = written,
+        kind = #tag,
+        detail = shown,
+        documentation = "",
+        plain = written,
+        with_stops = #some("{written}($\{1:{held}\})")
+    })
+}
+
+/**
+ * Adds the tags of what is wanted, and where a value is given, which an option or a result
+ * wraps, those of what it holds.
+ */
+private add_tags (var self: lister) = (owner: type_id, used: check.tag_use) {
+    var state = self.state
+    let wanted = state.resolve(owner)
+
+    let is_given = match (used) {
+        #given => true,
+        else => false
+    }
+
+    match (state.store.kind_of(wanted)) {
+        #variant_of => {
+            for (one in state.store.tags_of(wanted)) {
+                if (not self.has("#" + state.store.tables.names.text(one.name))) {
+                    self.add_tag(one.name, one.payload, "#", used)
+                }
+            }
+        },
+        #option(inner) => {
+            self.add_tag(state.store.tables.names.intern("some"), inner, "#", used)
+            self.add_tag(state.store.tables.names.intern("none"), types.void_type, "#", used)
+
+            if (is_given) self.add_tags(inner, used)
+        },
+        #result(parts) => {
+            self.add_tag(state.store.tables.names.intern("ok"), parts.value, "#", used)
+            self.add_tag(state.store.tables.names.intern("err"), parts.error, "#", used)
+
+            if (not is_given) return
+
+            self.add_tags(parts.value, used)
+            self.add_tags(parts.error, used)
+        },
+        else => {}
+    }
+}
+
+/**
+ * Adds the tags that one may be where nothing says which variant is wanted, as after `if (#`:
+ * those of options and results, then those of the variants declared in the functions around it,
+ * `types_around`, and of those its file names.
+ */
+private add_tags_in_scope (var self: lister) = (types_around: [&]type_id) {
+    var state = self.state
+    let unknown = types.unknown_type
+
+    self.add_tags(state.store.add(type_kind.option(unknown)), #given)
+    self.add_tags(state.store.add(type_kind.result({ value = unknown, error = unknown })), #given)
+
+    for (one in types_around) self.add_tags_of_variant(one)
+
+    state.enter(self.file)
+
+    for (id in state.names_of_types()) {
+        match (state.store.kind_of(state.resolve(state.program.declarations[id].declared_type))) {
+            #meta(inner) => self.add_tags_of_variant(inner),
+            else => {}
+        }
+    }
+}
+
+/** Adds the tags of a type in scope, if it is a variant. */
+private add_tags_of_variant (var self: lister) = (one: type_id) {
+    match (self.state.store.kind_of(self.state.resolve(one))) {
+        #variant_of => self.add_tags(one, #given),
+        else => {}
+    }
+}
+
+/** Whether something is offered already. */
+private has (self: lister) = (label: string): bool {
+    for (one in self.found) {
+        if (one.label == label) return true
+    }
+
+    false
+}
+
+/** Adds the fields of a record that a literal of it does not give. */
+private add_missing_fields (var self: lister) = (owner: type_id, literal: tree.node_id) {
+    var state = self.state
+    let parsed = state.units[self.file].tree
+
+    state.enter(self.file)
+
+    var given = std.set(string).empty()
+
+    let items = match (parsed.nodes[literal]) {
+        #data_literal(parts) => parts.items,
+        else => return
+    }
+
+    for (item in parsed.children(items)) {
+        let parts = match (parsed.nodes[item]) {
+            #item(found) => found,
+            else => continue
+        }
+
+        let name = state.item_name(parts.name, parts.value) or continue
+
+        given.add(parsed.token_text(name).to_string())
+    }
+
+    for (one in state.store.fields_of(owner)) {
+        let name = state.store.tables.names.text(one.name)
+
+        if (given.has(name) or self.is_hidden(owner, one.is_private)) continue
+
+        self.found.push({
+            label = name,
+            kind = #field,
+            detail = "{name}: {self.shown(one.field_type)}",
+            documentation = "",
+            plain = if (self.at.is_given) name else name + " = "
+        })
+    }
+}
+
+/** A file beside the one that is asked about. */
+private other_file = record {
+    path: string,
+    source: string
+}
+
+/** What is offered at the `|` in a text, one entry a line, as it is written with its stops. */
+private offered_in = (others: [&]other_file, marked: string): string {
+    var byte = 0
+
+    while (marked[byte] != '|') {
+        byte = byte + 1
+    }
+
+    let source = marked[0..byte] + marked[byte + 1..marked.len()]
+    var held = answer.nothing_kept()
+
+    let read = (path: string): ?string {
+        if (path == "a.ruka") return #some(source)
+
+        for (one in others) {
+            if (one.path == path) return #some(one.source)
+        }
+
+        #none
+    }
+
+    let at = word_at(source, byte) or return "nothing can be written here"
+    var shown = ""
+
+    for (one in offered(["a.ruka"], package.alone("a.ruka"), read, var held, "a.ruka", at) or []) {
+        shown = shown + (one.with_stops or one.plain) + "\n"
+    }
+
+    shown
+}
+
+/** What is offered in one file. */
+private offered_at = (marked: string): string {
+    let others: []other_file = []
+
+    offered_in(others, marked)
+}
+
+/** Types with fields, methods and tags, for the tests. */
+private shapes_source =
+    |"
+    | const point = record \{ x: int, private y: int \}
+    | const shape = variant \{ circle: int, box: point, empty \}
+    |
+    | /** Moves it. */
+    | const shift (var self: point) = (by: int, var count: int) \{
+    |     self.x = self.x + by
+    | \}
+    |
+    | const sum (self: point) = (): int \{ self.x + self.y \}
+    | const new (point) = (x: int): point \{ \{ x, y = 0 \} \}
+    | private hidden (self: point) = (): int \{ 1 \}
+    | const last = (const t: type, items: [&]t): ?t \{ items.get(items.len() - 1) \}
+    | const empty_of = (const t: type, size: int): []t \{ [] \}
+    | private own = 1
+    | const largest = 9
+    |
+    |"
+
+test "after a dot are the fields and the methods, with a stop for each argument" {
+    let all = "x\ny\nshift($\{1:by\}, var $\{2:count\})\nsum()\nhidden()\n"
+
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    p.|\n\}\n"), all)?
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    let a = p.su|\n    let b = 1\n\}\n"), all)?
+    std.check.equal(offered_at(shapes_source + "const f = (p: &point): int \{\n    g(1, p.|\n\}\n\nconst g = (a: int, b: int): int \{ a \}\n"), all)?
+
+    // A call that is there has its parentheses, and a function that is wanted is not called.
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{ p.s|(1) \}"), "x\ny\nshift\nsum\nhidden\n")?
+    std.check.equal(
+        offered_at(shapes_source + "const run = (f: (int) -> point) \{\}\nconst f = () \{ run(point.|) \}"),
+        "new\n"
+    )?
+}
+
+test "the type of a value is found though what is written is not whole" {
+    std.check.equal(
+        offered_at(shapes_source + "const f = (p: point) \{\n    if (p.|\n\}\n\nconst g = () \{\}\n"),
+        offered_at(shapes_source + "const f = (p: point) \{ p.| \}")
+    )?
+    std.check.equal(
+        offered_at(shapes_source + "const f = (p) \{\n    p.shift(1, var 2)\n    p.|\n\}\n"),
+        offered_at(shapes_source + "const f = (p: point) \{ p.| \}")
+    )?
+
+    for (start in ["match (", "if (", "while (", "for (n in ", "$println(", "let a = [", "f("]) {
+        for (rest in ["", ")", "\n    let b = 1\n\}\n"]) {
+            std.check.equal(
+                offered_at(shapes_source + "const f = (p: point) \{\n    " + start + "p.|" + rest),
+                offered_at(shapes_source + "const f = (p: point) \{ p.| \}")
+            )?
+        }
+    }
+
+    std.check.equal(offered_at("const f = () \{\n    let text = \"a\"\n\n    text.|"), "len()\nrune_count()\nis_empty()\ntrim()\nrunes()\nappend($\{1:strand\})\npush($\{1:rune\})\nclear()\n")?
+}
+
+test "after a type are its tags and what is declared on it, and after a file what it declares" {
+    std.check.equal(offered_at(shapes_source + "const f = () \{ point.| \}"), "new($\{1:x\})\n")?
+    std.check.equal(
+        offered_at(shapes_source + "const f = () \{ shape.| \}"),
+        "circle($\{1:value\})\nbox($\{1:value\})\nempty\n"
+    )?
+    std.check.equal(offered_at("const a = u8.|"), "bits\nis_signed\nmin\nmax\n")?
+
+    let others = [_]other_file [{ path = "shapes.ruka", source = shapes_source }]
+    let import = "const shapes = $import(\"shapes.ruka\")\n"
+
+    std.check.equal(
+        offered_in(others, import + "const f = () \{ shapes.| \}"),
+        "point\nshape\nlast($\{1:items\})\nempty_of($\{1:t\}, $\{2:size\})\nlargest\n"
+    )?
+
+    // A file that another takes in is gone through, and one of its functions may give a type.
+    let outer = "const shapes = $import(\"shapes.ruka\")\nconst list = (const t: type): type \{ []t \}\nconst many = list\nconst one = 1\n"
+    let both = [_]other_file [{ path = "shapes.ruka", source = shapes_source }, { path = "outer.ruka", source = outer }]
+
+    std.check.equal(
+        offered_in(both, "const outer = $import(\"outer.ruka\")\nconst f = (a: outer.|) \{\}"),
+        "list($\{1:t\})\nmany($\{1:t\})\nshapes\n"
+    )?
+
+    // The same where nothing is written yet after the name.
+    for (rest in ["", ")", "\nconst g = 1\n"]) {
+        std.check.equal(offered_in(others, import + "const f = (a: shapes.|" + rest), "point\nshape\n")?
+    }
+
+    // Where a type is written only types are offered, and what is private is left out.
+    std.check.equal(offered_in(others, import + "const f = (a: shapes.|) \{\}"), "point\nshape\n")?
+    std.check.equal(
+        offered_in(others, import + "const f = (a: shapes.point) \{ a.| \}"),
+        "x\nshift($\{1:by\}, var $\{2:count\})\nsum()\n"
+    )?
+}
+
+test "the tags are offered where a variant is wanted" {
+    let tags = "#circle($\{1:value\})\n#box($\{1:value\})\n#empty\n"
+    let held = "#circle($\{1:held\})\n#box($\{1:held\})\n#empty\n"
+
+    std.check.equal(offered_at(shapes_source + "const f = (): shape \{ #| \}"), tags)?
+    std.check.equal(offered_at(shapes_source + "const f = (): shape \{ #ci|(1) \}"), "#circle\n#box\n#empty\n")?
+    std.check.equal(offered_at(shapes_source + "const f = () \{\n    let a: shape = #|\n\}"), tags)?
+    std.check.equal(offered_at(shapes_source + "const f = (s: shape): bool \{ s == #| \}"), tags)?
+    std.check.equal(
+        offered_at(shapes_source + "const f = (s: ?shape): bool \{ s == #| \}"),
+        "#some($\{1:value\})\n#none\n"
+    )?
+    std.check.equal(
+        offered_at(shapes_source + "const f = (s: ?shape) \{\n    if (s == #no|\n\}"),
+        "#some($\{1:value\})\n#none\n"
+    )?
+    // A line that is being added to a literal or to a match has no comma yet.
+    std.check.equal(
+        offered_at(
+            "const pair = record \{ a: ?int, b: int \}\nconst f = (b: int): pair \{\n    \{\n        a = #no|\n        b\n    \}\n\}"
+        ),
+        "#some($\{1:value\})\n#none\n"
+    )?
+    std.check.equal(
+        offered_at(
+            shapes_source + "const f = (n: int): shape \{\n    match (n) \{\n        1 => #|\n        else => #empty\n    \}\n\}"
+        ),
+        tags
+    )?
+    std.check.equal(offered_at(shapes_source + "const f = (): ?shape \{ #| \}"), "#some($\{1:value\})\n#none\n" + tags)?
+    std.check.equal(
+        offered_at(shapes_source + "const f = (s: shape): int \{\n    match (s) \{\n        #empty => 1,\n        #|\n    \}\n\}"),
+        held
+    )?
+    std.check.equal(
+        offered_at(shapes_source + "const f = (s: ?shape) \{\n    if (#| = s) \{\}\n\}"),
+        "#some($\{1:held\})\n#none\n"
+    )?
+}
+
+test "a tag is offered only once its hash is written" {
+    for (written in ["let a: shape = |", "let a: shape = ci|", "g(|)", "g(e|)", "if (s == e|) \{\}"]) {
+        std.check.equal(
+            offered_at(shapes_source + "const g = (s: shape) \{\}\nconst f = (s: shape) \{\n    {written}\n\}"),
+            ""
+        )?
+    }
+
+    std.check.equal(
+        offered_at(shapes_source + "const f = (s: shape): int \{\n    match (s) \{\n        e|\n    \}\n\}"),
+        ""
+    )?
+}
+
+test "where nothing says which variant is wanted, a hash is offered the tags of those in scope" {
+    let any = "#some($\{1:value\})\n#none\n#ok($\{1:value\})\n#err($\{1:value\})\n"
+    let tags = any + "#circle($\{1:value\})\n#box($\{1:value\})\n#empty\n"
+
+    for (written in ["if (#|", "if (#|) \{\}", "let a = #|", "let a = #ci|", "for (#|"]) {
+        std.check.equal(offered_at(shapes_source + "const f = (s: ?shape) \{\n    {written}\n\}"), tags)?
+    }
+
+    // One declared in the function is in scope there, and comes first.
+    std.check.equal(
+        offered_at(shapes_source + "const f = () \{\n    const near = variant \{ left \}\n    let a = #|\n\}"),
+        any + "#left\n#circle($\{1:value\})\n#box($\{1:value\})\n#empty\n"
+    )?
+
+    // So is one of another file that this one gives a name.
+    let others = [_]other_file [{ path = "shapes.ruka", source = shapes_source }]
+
+    std.check.equal(
+        offered_in(
+            others,
+            "const shapes = $import(\"shapes.ruka\")\nconst shape = shapes.shape\nconst f = () \{\n    let a = #|\n\}"
+        ),
+        tags
+    )?
+}
+
+test "a record literal is offered the fields it does not give yet" {
+    std.check.equal(offered_at(shapes_source + "const f = (): point \{ \{ | \} \}"), "x = \ny = \n")?
+    std.check.equal(offered_at(shapes_source + "const a: point = \{ x = 1, |"), "y = \n")?
+    std.check.equal(offered_at(shapes_source + "const a = point \{ | = 1 \}"), "x\ny\n")?
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\}\nconst g = () \{ f(\{ x = 1, y| \}) \}"), "y = \n")?
+
+    let others = [_]other_file [{ path = "shapes.ruka", source = shapes_source }]
+
+    std.check.equal(offered_in(others, "const shapes = $import(\"shapes.ruka\")\nconst a: shapes.point = \{ | \}"), "x = \n")?
+}
+
+test "a value known by an interface has what that lists" {
+    let source =
+        "const sized = interface \{ size: (self) () -> int, grow: (var self) (int) -> void, of: (int) -> int \}\n" +
+            "const f = (const t: sized, item: t): int \{\n    "
+
+    std.check.equal(offered_at(source + "item.|\n\}\n"), "size()\ngrow($\{1:int\})\n")?
+    std.check.equal(offered_at(source + "t.|\n\}\n"), "of($\{1:int\})\n")?
+}
+
+test "a name in scope is not offered, nor anything in a comment, a string or a number" {
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    p|\n\}"), "")?
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    // p.|\n\}"), "")?
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    $println(\"p.|\")\n\}"), "")?
+    std.check.equal(offered_at("const a = 12|"), "nothing can be written here")?
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    $println(\"\{p.|\}\")\n\}").len() > 0, true)?
+}
