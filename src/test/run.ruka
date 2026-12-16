@@ -125,36 +125,59 @@ const files_of = (path: ?string): []listed {
 }
 
 /**
- * Notes which functions of a file have an error in their source, so that only the
- * tests that reach one of those are left out of the run. An error is laid to the
- * function or the test it is in. An error that is in neither, or a file that does
- * not parse, is laid to every function of the file, and is given back as what is
- * wrong with the file as a whole.
+ * Notes why each function cannot be built, so that only the tests that reach one of those
+ * are left out of the run: an error in its source, then what it uses that has one, then
+ * what Lower could not handle. Gives what is wrong with each file as a whole, for an error
+ * that is in no function or a file that does not parse, which is laid to all its functions.
  */
-const find_faults = (
-    every: [&]check.t,
+const find_faults = (every: [&]check.t, lowered: lower.t, var faults: []?string): []?runner.file_problem {
+    var problems: []?runner.file_problem = []
+
+    for (file in 0..every.len()) problems.push(source_problem(every[file], $cast(file), lowered, var faults))
+
+    let wrong = lay_to_users(every, lowered, var faults)
+
+    // What Lower could not handle is left out too: a function it gave up on part
+    // of the way would be built to do something other than what is written.
+    for (problem in lowered.errors) {
+        let file: int = $cast(problem.file)
+        let checked = every[file]
+        let found = problem.found
+        let top = top_of(checked)
+
+        // What uses something that does not check cannot be lowered, and that is said already.
+        if (#some(place) = item_at(checked, top, found.start)) {
+            if (wrong.has({ file, place })) continue
+        }
+
+        if (lay_to_functions(checked, top, found.start, found.message, problem.file, lowered, var faults)) continue
+
+        if (problems[file] == #none) {
+            problems[file] = #some({ stage = "build", message = found.message, start = found.start })
+        }
+    }
+
+    for (file in 0..every.len()) {
+        if (#some(problem) = problems[file]) lay_to_file(problem, $cast(file), lowered, var faults)
+    }
+
+    problems
+}
+
+/** Lays each error in the source of a file to its functions, and gives one that is in none of them. */
+private source_problem = (
+    checked: check.t,
     file: u32,
     lowered: lower.t,
     var faults: []?string
 ): ?runner.file_problem {
-    let checked = every[file]
-
     if (checked.unit.tree.errors.len() > 0) {
         let first = checked.unit.tree.errors[0]
 
-        return lay_to_file(
-            { stage = "parse", message = first.message, start = first.start },
-            file,
-            lowered,
-            var faults
-        )
+        return #some({ stage = "parse", message = first.message, start = first.start })
     }
 
-    let top = match (checked.unit.tree.nodes[checked.unit.tree.root]) {
-        #file(found) => checked.unit.tree.children(found),
-        else => return #none
-    }
-
+    let top = top_of(checked)
     var whole: ?runner.file_problem = #none
 
     for (found in checked.unit.errors) {
@@ -167,64 +190,7 @@ const find_faults = (
         }
     }
 
-    // What Lower could not handle is left out too: a function it gave up on part
-    // of the way would be built to do something other than what is written.
-    for (problem in lowered.errors) {
-        if (problem.file != file) continue
-
-        let found = problem.found
-        // What uses something that does not check cannot be lowered, and that is what is wrong.
-        let reason = error_used(every, checked, top, found.start) or found.message
-
-        if (lay_to_functions(checked, top, found.start, reason, file, lowered, var faults)) {
-            continue
-        }
-
-        if (whole == #none) {
-            whole = #some({ stage = "build", message = found.message, start = found.start })
-        }
-    }
-
-    let problem = whole or return #none
-
-    lay_to_file(problem, file, lowered, var faults)
-}
-
-/**
- * What is wrong with the first declaration that the one around `start` uses and that
- * does not check, if it uses one.
- */
-const error_used = (every: [&]check.t, checked: check.t, top: [&]u32, start: u32): ?string {
-    var first = 0
-
-    for (declared in top) {
-        let span = checked.unit.tree.spans[declared]
-
-        if (start >= span.end) {
-            first = $cast(declared + 1)
-
-            continue
-        }
-
-        for (node in first..$cast(int, declared)) {
-            let used = checked.unit.references[node] or continue
-            let declaration = checked.program.declarations[used]
-            let home = every[declaration.file].unit
-            let place = home.tree.spans[declaration.node]
-
-            for (found in home.errors) {
-                if (found.start < place.start or found.start >= place.end) continue
-
-                let name = checked.types.tables.names.text(declaration.name)
-
-                return #some("it uses {name}, which does not check: {found.message}")
-            }
-        }
-
-        return #none
-    }
-
-    #none
+    whole
 }
 
 /**
@@ -264,20 +230,18 @@ const lay_to_functions = (
     is_placed
 }
 
-/** Lays what is wrong with a file as a whole to each of its functions, and gives it back. */
+/** Lays what is wrong with a file as a whole to each of its functions. */
 const lay_to_file = (
     problem: runner.file_problem,
     file: u32,
     lowered: lower.t,
     var faults: []?string
-): ?runner.file_problem {
+) {
     for (place in 0..faults.len()) {
         if (lowered.homes[place] == file and faults[place] == #none) {
             faults[place] = #some("its file does not {problem.stage}: {problem.message}")
         }
     }
-
-    #some(problem)
 }
 
 /** A declaration or a test at the top of a file, by its place among them. */
@@ -322,9 +286,16 @@ private item_at = (checked: check.t, top: [&]u32, byte: u32): ?int {
  * Lays what is wrong with each declaration that does not check to the functions and the
  * tests that use it, in any file and through any others. One that only runs while the
  * program is built, for a constant, a `const if` or the length of an array, is called by
- * nothing in the program, so the calls do not show what was worked out with it.
+ * nothing in the program, so the calls do not show what was worked out with it. Gives
+ * what is wrong with each of the declarations and the tests.
  */
-const lay_to_users = (every: [&]check.t, lowered: lower.t, var faults: []?string) {
+private lay_to_users = (
+    every: [&]check.t,
+    lowered: lower.t,
+    var faults: []?string
+): std.map(top_item, string) {
+    // What is wrong with each item, starting from those with an error of their own.
+    var wrong = std.map(top_item, string).empty()
     var has_errors = false
 
     for (checked in every) {
@@ -333,7 +304,7 @@ const lay_to_users = (every: [&]check.t, lowered: lower.t, var faults: []?string
         }
     }
 
-    if (not has_errors) return
+    if (not has_errors) return wrong
 
     var tops: [][]u32 = []
 
@@ -362,8 +333,6 @@ const lay_to_users = (every: [&]check.t, lowered: lower.t, var faults: []?string
         #some({ file, place = item_at(every[file], tops[file], start)? })
     }
 
-    // What is wrong with each item, starting from those with an error of their own.
-    var wrong = std.map(top_item, string).empty()
     var waiting: []top_item = []
 
     for (id in 0..declarations.len()) {
@@ -430,6 +399,8 @@ const lay_to_users = (every: [&]check.t, lowered: lower.t, var faults: []?string
 
         faults[place] = wrong.get({ file, place = item })
     }
+
+    wrong
 }
 
 /** What is wrong with the source of an item at the top of a file, if anything in it is. */
@@ -496,11 +467,7 @@ const run = (
 
     for (one in lowered.program.functions) faults.push(#none)
 
-    var problems: []?runner.file_problem = []
-
-    for (place in 0..every.len()) problems.push(find_faults(every, $cast(place), lowered, var faults))
-
-    lay_to_users(every, lowered, var faults)
+    let problems = find_faults(every, lowered, var faults)
 
     for (place in 0..every.len()) {
         for (one in wanted) {
@@ -604,7 +571,7 @@ test "a test that uses a function that does not check says what is wrong with th
 
     for (one in lowered.program.functions) faults.push(#none)
 
-    let whole = find_faults(every, 0, lowered, var faults)
+    let problems = find_faults(every, lowered, var faults)
     var listed: []string = []
 
     for (block in lowered.tests) listed.push(faults[block.function] or "nothing")
@@ -643,6 +610,16 @@ test "a test that uses a value worked out by a function that does not check is n
         | test "a constant" \{ $println(a.counted) \}
         | test "through a function and a constant" \{ $println(after) \}
         | test "in a function it calls" \{ $println(helper()) \}
+        | test "a const if" \{
+        |     const if (a.size(1) == 1) \{
+        |         $println(1)
+        |     \}
+        | \}
+        | test "a length" \{
+        |     let xs: [a.counted]int = [1]
+        |
+        |     $println(xs.len())
+        | \}
         | test "nothing of it" \{ $println(a.fine + fine) \}
         |"
 
@@ -656,18 +633,14 @@ test "a test that uses a value worked out by a function that does not check is n
 
     for (one in lowered.program.functions) faults.push(#none)
 
-    for (file in 0..every.len()) {
-        let _ = find_faults(every, $cast(file), lowered, var faults)
-    }
-
-    lay_to_users(every, lowered, var faults)
+    let problems = find_faults(every, lowered, var faults)
 
     var listed: []string = []
 
     for (block in lowered.tests) listed.push(faults[block.function] or "nothing")
 
     let wrong = "it uses size, which does not check: expected a string, found an int"
-    let expected: []string = [wrong, wrong, wrong, "nothing"]
+    let expected: []string = [wrong, wrong, wrong, wrong, wrong, "nothing"]
 
     std.check.equal(listed, expected)?
 }

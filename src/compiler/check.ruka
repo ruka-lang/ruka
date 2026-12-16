@@ -3164,6 +3164,8 @@ const known_items (var self: checker) = (iterable: node_id): ?[]compile_time_arg
  * program is built: the first name in it that is not, or the whole of it.
  */
 const not_known (var self: checker) = (id: node_id, word: string): ?[]compile_time_argument {
+    if (self.rests_on_error(id)) return #none
+
     match (self.unknown_name(id)) {
         #some(name) => self.fail(id, "{name} is not known when the program is built, so a const {word} cannot read it"),
         #none => {
@@ -3959,6 +3961,8 @@ const shared_lowerer (var self: checker) = (checked: [&]t): &lower.lowerer {
  * be made, as one that reads a local, gives `#none` and nothing is reported.
  */
 const run_value (var self: checker) = (id: node_id, held_as: type_id): ?evaluate.value {
+    if (self.rests_on_error(id)) return #none
+
     self.settle_subtree(id)
     self.require_runtime()
 
@@ -3986,6 +3990,89 @@ const run_value (var self: checker) = (id: node_id, held_as: type_id): ?evaluate
         },
         evaluate.outcome.left_out => #none
     }
+}
+
+/**
+ * Whether an expression of the file being checked uses something with an error in its
+ * source, itself or through what that uses. Such code is not run while the program is
+ * built, since what it does is not known, and what it would have given is not reported
+ * as missing, since the error already is.
+ */
+const rests_on_error (self: checker) = (id: node_id): bool {
+    var has_errors = false
+
+    for (unit in self.units) {
+        if (unit.errors.len() > 0) {
+            has_errors = true
+        }
+    }
+
+    if (not has_errors) return false
+
+    var waiting: []node_place = [{ file = self.current, node = id }]
+    var seen = std.set(declaration_id).empty()
+    var next = 0
+
+    while (next < waiting.len()) {
+        let place = waiting[next]
+        let unit = self.units[place.file]
+        let whole = unit.tree.spans[place.node]
+
+        next = next + 1
+
+        // The nodes under a node come just before it, and are within its stretch of source.
+        var node = place.node
+
+        while (unit.tree.spans[node].start >= whole.start and unit.tree.spans[node].end <= whole.end) {
+            if (#some(named) = unit.references[node]) {
+                let used = self.declared_by_file(named)
+
+                if (not seen.has(used)) {
+                    seen.add(used)
+
+                    let declared = self.program.declarations[used]
+
+                    if (self.has_error_in(declared.file, declared.node)) return true
+
+                    waiting.push({ file = declared.file, node = declared.node })
+                }
+            }
+
+            if (node == 0) break
+
+            node = node - 1
+        }
+    }
+
+    false
+}
+
+/** Whether an error was found in the source of a node of a file. */
+private has_error_in (self: checker) = (file: file_id, node: node_id): bool {
+    let unit = self.units[file]
+    let place = unit.tree.spans[node]
+
+    for (found in unit.errors) {
+        if (found.start >= place.start and found.start < place.end) return true
+    }
+
+    false
+}
+
+/** What the file that declares it has for a name taken out of that file, or the declaration itself. */
+private declared_by_file (self: checker) = (id: declaration_id): declaration_id {
+    var found = self.stood_for(id)
+
+    while (#some(whole) = self.program.declarations[found].whole) {
+        let home = match (self.store.kind_of(self.resolve(self.program.declarations[whole].declared_type))) {
+            #module(place) => place,
+            else => break
+        }
+
+        found = self.stood_for(self.units[home].file_names.get(self.program.declarations[found].part) or break)
+    }
+
+    found
 }
 
 /**
@@ -5926,6 +6013,8 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
             return self.keep_value(id, evaluate.from_whole(self.store, held_as, number))
         }
     }
+
+    if (self.rests_on_error(value)) return self.left_to_program(id, value)
 
     self.require_runtime()
 
@@ -13434,8 +13523,9 @@ const chooses_type (self: checker) = (statements: [&]node_id): bool {
  * The type an instance of a function that gives a type built: the type its body
  * ends with. A record or a variant the instance made is the type built, named by
  * the instance, as `list(int)` is, so that two functions that build types with the
- * same fields build two types. One written inline is copied to be named. A type
- * made elsewhere, or built by another instance, is given as it is.
+ * same fields build two types. One written inline in the body is copied to be named. A
+ * type made elsewhere, as one the function was given, or built by another instance, is
+ * given as it is.
  */
 const built_by (var self: checker) = (
     made: declaration_id,
@@ -13478,16 +13568,17 @@ const built_by (var self: checker) = (
     }
 
     let name = self.program.declarations[made].name
+    let written = self.written_in(body, inner)
 
     match (self.store.kind_of(inner)) {
         #record_of(place) => {
             if (self.store.tables.records[place].name == #none) {
+                let place_written = written or return inner
                 let named = self.store.new_record(name)
 
                 self.store.set_fields(named, self.store.fields_of(inner))
                 self.add_home(named)
-
-                if (is_written_type(self.unit.tree, last)) self.note_written(last, named)
+                self.note_written(place_written, named)
 
                 return named
             }
@@ -13502,12 +13593,12 @@ const built_by (var self: checker) = (
             let definition = self.store.tables.variants[place]
 
             if (definition.name == #none) {
+                let place_written = written or return inner
                 let named = self.store.new_variant(name)
 
                 self.store.set_tags(named, definition.tags, definition.backing)
                 self.add_home(named)
-
-                if (is_written_type(self.unit.tree, last)) self.note_written(last, named)
+                self.note_written(place_written, named)
 
                 return named
             }
@@ -13522,12 +13613,35 @@ const built_by (var self: checker) = (
     }
 }
 
-/** Whether a node is a record or a variant, written out. */
-private is_written_type = (home: tree.t, id: node_id): bool {
-    match (home.nodes[id]) {
-        #record_type or #variant_type => true,
-        else => false
+/** Where in a body a record or a variant is written out that is a type, if it is there. */
+private written_in (self: checker) = (body: node_id, wanted: type_id): ?node_id {
+    let whole = self.unit.tree.spans[body]
+    var node = body
+
+    while (self.unit.tree.spans[node].start >= whole.start and self.unit.tree.spans[node].end <= whole.end) {
+        let is_written = match (self.unit.tree.nodes[node]) {
+            #record_type or #variant_type => true,
+            else => false
+        }
+
+        if (is_written) {
+            // Where a `type` is wanted, the type that is written is the one it was found as.
+            for (held in [self.unit.node_types[node], self.unit.found_types[node]]) {
+                match (self.store.kind_of(held)) {
+                    #meta(found) => {
+                        if (self.resolve(found) == self.resolve(wanted)) return #some(node)
+                    },
+                    else => {}
+                }
+            }
+        }
+
+        if (node == 0) break
+
+        node = node - 1
     }
+
+    #none
 }
 
 /** The name of an instance: its function's name, then its `const` arguments, as `swap(int)`. */
@@ -18411,6 +18525,7 @@ const written_length (var self: checker) = (written: node_id): ?u64 {
 
     // Why it is not known may have been said already.
     if (held_as == types.unknown_type or self.unit.errors.len() > errors_before) return #none
+    if (self.rests_on_error(written)) return #none
 
     let is_whole = match (self.store.kind_of(held_as)) {
         #integer or #variable => true,
@@ -27599,6 +27714,91 @@ private again_files = (): []load.source_file {
         { path = "main.ruka", tree = parse.file(again_main) },
         { path = "shapes.ruka", tree = parse.file(again_shapes) }
     ]
+}
+
+test "what needs a function that does not check to run says nothing of its own" {
+    let sizes =
+        |"
+        | const size = (n: int): int \{
+        |     let wrong: string = n
+        |
+        |     n
+        | \}
+        |
+        | const through = (n: int): int \{ size(n) \}
+        |
+        | const counted = through(1)
+        |"
+
+    let main =
+        |"
+        | const a = $import("a.ruka")
+        |
+        | const f = (n: int) \{
+        |     let xs: [a.counted]int = [1]
+        |
+        |     const if (a.through(1) == 1) \{
+        |         $println(xs.len())
+        |     \}
+        |
+        |     const for (place in 0..a.counted) \{
+        |         $println(place)
+        |     \}
+        |
+        |     const if (n == 1) \{\}
+        | \}
+        |"
+
+    let every = program([
+        { path = "main.ruka", tree = parse.file(main) },
+        { path = "a.ruka", tree = parse.file(sizes) }
+    ])
+
+    var found = ""
+
+    for (checked in every) {
+        for (one in checked.unit.errors) {
+            found = found + "{checked.path}: {one.message}\n"
+        }
+    }
+
+    std.check.equal(
+        found,
+        "main.ruka: n is not known when the program is built, so a const if cannot read it\n" +
+            "a.ruka: expected a string, found an int\n"
+    )?
+}
+
+test "a function that gives a type it was given gives that type, with a name or without" {
+    let source =
+        |"
+        | const same = (const t: type): type \{ t \}
+        | const item = (const t: type): type \{ t.item \}
+        | const chosen = (const t: type): type \{ if (t == string) strand else t \}
+        |
+        | const f = (a: record \{ x: int \}): record \{ x: int \} \{
+        |     let b: same(record \{ x: int \}) = a
+        |     let c: item([]record \{ x: int \}) = b
+        |     let d: chosen(record \{ x: int \}) = c
+        |
+        |     d
+        | \}
+        |
+        | const g = (a: variant \{ one, two \}): chosen(variant \{ one, two \}) \{ a \}
+        |"
+
+    std.check.equal(messages(source), "")?
+
+    // One that is written in the function is still a type of its own.
+    let built =
+        |"
+        | const boxed = (const t: type): type \{ record \{ x: t \} \}
+        | const wrapped = (const t: type): type \{ if (t == int) record \{ x: t \} else t \}
+        |
+        | const f = (a: boxed(int)): wrapped(int) \{ a \}
+        |"
+
+    std.check.equal(messages(built), "expected a wrapped(int), found a boxed(int)\n")?
 }
 
 test "the length of an array that is no whole number known when the program is built says why" {
