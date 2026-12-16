@@ -48,17 +48,17 @@ const reader = record {
     depth: int
 }
 
-/** The member of an object with a name, or `none` when it has none or is no object. */
+/** The member of an object with a name, or `#none` when it has none or is no object. */
 const get (self: value) = (name: string): ?value {
     match (self) {
-        object(members) => {
+        #object(members) => {
             for (one in members) {
-                if (one.name == name) return some(one.value)
+                if (one.name == name) return #some(one.value)
             }
 
-            none
+            #none
         },
-        else => none
+        else => #none
     }
 }
 
@@ -71,10 +71,10 @@ const decode = (text: string): value!error {
     state.skip_blanks()
 
     if (state.place < text.len()) {
-        return err(state.problem("there is more text after the value"))
+        return #err(state.problem("there is more text after the value"))
     }
 
-    ok(found)
+    #ok(found)
 }
 
 /** An error at the place the reader has come to. */
@@ -102,25 +102,25 @@ const skip_blanks (var self: reader) = () {
 const read_value (var self: reader) = (): value!error {
     self.skip_blanks()
 
-    if (self.place >= self.text.len()) return err(self.problem("a value is expected here"))
+    if (self.place >= self.text.len()) return #err(self.problem("a value is expected here"))
 
     let byte = self.text[self.place]
 
     if (byte == '"') {
         let found = self.read_text()?
 
-        return ok(value.text(found))
+        return #ok(value.text(found))
     }
 
     if (byte == '{') return self.read_object()
     if (byte == '[') return self.read_list()
     if (byte == '-' or (byte >= '0' and byte <= '9')) return self.read_number()
 
-    if (self.takes_word("true")) return ok(value.boolean(true))
-    if (self.takes_word("false")) return ok(value.boolean(false))
-    if (self.takes_word("null")) return ok(value.null)
+    if (self.takes_word("true")) return #ok(value.boolean(true))
+    if (self.takes_word("false")) return #ok(value.boolean(false))
+    if (self.takes_word("null")) return #ok(value.null)
 
-    err(self.problem("a value is expected here"))
+    #err(self.problem("a value is expected here"))
 }
 
 /** Passes a word when the reader is at it, and says whether it was. */
@@ -138,17 +138,17 @@ const takes_word (var self: reader) = (word: string): bool {
 /** Goes one list or object deeper, which is an error past the deepest allowed. */
 const go_deeper (var self: reader) = (): void!error {
     if (self.depth >= deepest) {
-        return err(self.problem("lists and objects are more than {deepest} deep"))
+        return #err(self.problem("lists and objects are more than {deepest} deep"))
     }
 
     self.depth = self.depth + 1
 
-    ok(void)
+    #ok(void)
 }
 
 /** Reads a list, from its `[` to its `]`. */
 const read_list (var self: reader) = (): value!error {
-    var items: []value = {}
+    var items: []value = []
 
     self.go_deeper()?
     self.place = self.place + 1
@@ -158,7 +158,7 @@ const read_list (var self: reader) = (): value!error {
         self.place = self.place + 1
         self.depth = self.depth - 1
 
-        return ok(value.list(items))
+        return #ok(value.list(items))
     }
 
     while (true) {
@@ -173,20 +173,20 @@ const read_list (var self: reader) = (): value!error {
             continue
         }
 
-        if (not self.is_at(']')) return err(self.problem("a , or a ] is expected here"))
+        if (not self.is_at(']')) return #err(self.problem("a , or a ] is expected here"))
 
         self.place = self.place + 1
         self.depth = self.depth - 1
 
-        return ok(value.list(items))
+        return #ok(value.list(items))
     }
 
-    ok(value.list(items))
+    #ok(value.list(items))
 }
 
 /** Reads an object, from its `{` to its `}`. */
 const read_object (var self: reader) = (): value!error {
-    var members: []member = {}
+    var members: []member = []
 
     self.go_deeper()?
     self.place = self.place + 1
@@ -196,19 +196,19 @@ const read_object (var self: reader) = (): value!error {
         self.place = self.place + 1
         self.depth = self.depth - 1
 
-        return ok(value.object(members))
+        return #ok(value.object(members))
     }
 
     while (true) {
         self.skip_blanks()
 
-        if (not self.is_at('"')) return err(self.problem("the name of a member is expected here"))
+        if (not self.is_at('"')) return #err(self.problem("the name of a member is expected here"))
 
         let name = self.read_text()?
 
         self.skip_blanks()
 
-        if (not self.is_at(':')) return err(self.problem("a : is expected after the name"))
+        if (not self.is_at(':')) return #err(self.problem("a : is expected after the name"))
 
         self.place = self.place + 1
 
@@ -223,15 +223,15 @@ const read_object (var self: reader) = (): value!error {
             continue
         }
 
-        if (not self.is_at('}')) return err(self.problem("a , or a \} is expected here"))
+        if (not self.is_at('}')) return #err(self.problem("a , or a \} is expected here"))
 
         self.place = self.place + 1
         self.depth = self.depth - 1
 
-        return ok(value.object(members))
+        return #ok(value.object(members))
     }
 
-    ok(value.object(members))
+    #ok(value.object(members))
 }
 
 /** Passes digits, and says how many there were. */
@@ -263,18 +263,18 @@ const read_number (var self: reader) = (): value!error {
     let first_is_zero = self.is_at('0')
     let whole_digits = self.skip_digits()
 
-    if (whole_digits == 0) return err(self.problem("a digit is expected here"))
+    if (whole_digits == 0) return #err(self.problem("a digit is expected here"))
 
     if (first_is_zero and whole_digits > 1) {
         self.place = start
 
-        return err(self.problem("a number does not start with a 0 that is followed by digits"))
+        return #err(self.problem("a number does not start with a 0 that is followed by digits"))
     }
 
     if (self.is_at('.')) {
         self.place = self.place + 1
 
-        if (self.skip_digits() == 0) return err(self.problem("a digit is expected after the ."))
+        if (self.skip_digits() == 0) return #err(self.problem("a digit is expected after the ."))
     }
 
     if (self.is_at('e') or self.is_at('E')) {
@@ -284,7 +284,7 @@ const read_number (var self: reader) = (): value!error {
             self.place = self.place + 1
         }
 
-        if (self.skip_digits() == 0) return err(self.problem("a digit is expected in the exponent"))
+        if (self.skip_digits() == 0) return #err(self.problem("a digit is expected in the exponent"))
     }
 
     // The system reads a number from text that ends with a zero byte.
@@ -295,37 +295,37 @@ const read_number (var self: reader) = (): value!error {
 
     block.offset(length).value = 0
 
-    ok(value.number(system_number(block, none)))
+    #ok(value.number(system_number(block, #none)))
 }
 
-/** What a hex digit counts for, or `none` for a byte that is not one. */
+/** What a hex digit counts for, or `#none` for a byte that is not one. */
 const hex_value = (byte: u8): ?u32 {
-    if (byte >= '0' and byte <= '9') return some(byte - '0')
-    if (byte >= 'a' and byte <= 'f') return some(byte - 'a' + 10)
-    if (byte >= 'A' and byte <= 'F') return some(byte - 'A' + 10)
+    if (byte >= '0' and byte <= '9') return #some(byte - '0')
+    if (byte >= 'a' and byte <= 'f') return #some(byte - 'a' + 10)
+    if (byte >= 'A' and byte <= 'F') return #some(byte - 'A' + 10)
 
-    none
+    #none
 }
 
 /** Reads the four hex digits of a `\u` escape, with the reader at the first of them. */
 const read_hex (var self: reader) = (): u32!error {
     if (self.place + 4 > self.text.len()) {
-        return err(self.problem("four hex digits are expected after \\u"))
+        return #err(self.problem("four hex digits are expected after \\u"))
     }
 
     var code: u32 = 0
 
     for (step in 0..4) {
         let digit = match (hex_value(self.text[self.place])) {
-            some(found) => found,
-            none => return err(self.problem("four hex digits are expected after \\u"))
+            #some(found) => found,
+            #none => return #err(self.problem("four hex digits are expected after \\u"))
         }
 
         code = code * 16 + digit
         self.place = self.place + 1
     }
 
-    ok(code)
+    #ok(code)
 }
 
 /** Writes a character as UTF-8 at `out`, and gives how many bytes that took. */
@@ -368,22 +368,22 @@ const read_escaped_character (var self: reader) = (): u32!error {
     let is_low_half = first >= 0xDC00 and first < 0xE000
 
     if (is_low_half) {
-        return err(self.problem("the low half of a character has no high half before it"))
+        return #err(self.problem("the low half of a character has no high half before it"))
     }
 
-    if (not is_high_half) return ok(first)
+    if (not is_high_half) return #ok(first)
 
     if (not self.takes_word("\\u")) {
-        return err(self.problem("the high half of a character has no low half after it"))
+        return #err(self.problem("the high half of a character has no low half after it"))
     }
 
     let second = self.read_hex()?
 
     if (second < 0xDC00 or second >= 0xE000) {
-        return err(self.problem("the high half of a character has no low half after it"))
+        return #err(self.problem("the high half of a character has no low half after it"))
     }
 
-    ok(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00))
+    #ok(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00))
 }
 
 /**
@@ -409,14 +409,14 @@ const read_text (var self: reader) = (): string!error {
     var length = 0
 
     while (true) {
-        if (self.place >= self.text.len()) return err(self.problem("a string is not closed"))
+        if (self.place >= self.text.len()) return #err(self.problem("a string is not closed"))
 
         let byte = self.text[self.place]
 
         if (byte == '"') break
 
         if (byte < 0x20) {
-            return err(self.problem("a string holds a line end or a tab that is not escaped"))
+            return #err(self.problem("a string holds a line end or a tab that is not escaped"))
         }
 
         self.place = self.place + 1
@@ -428,7 +428,7 @@ const read_text (var self: reader) = (): string!error {
             continue
         }
 
-        if (self.place >= self.text.len()) return err(self.problem("a string is not closed"))
+        if (self.place >= self.text.len()) return #err(self.problem("a string is not closed"))
 
         let escape = self.text[self.place]
 
@@ -454,7 +454,7 @@ const read_text (var self: reader) = (): string!error {
         if (plain == 0) {
             self.place = self.place - 1
 
-            return err(self.problem("this is not an escape JSON has"))
+            return #err(self.problem("this is not an escape JSON has"))
         }
 
         out.offset(length).value = plain
@@ -465,7 +465,7 @@ const read_text (var self: reader) = (): string!error {
 
     let text: strand = raw.text(out, length)
 
-    ok(text.to_string())
+    #ok(text.to_string())
 }
 
 /** Adds the bytes of a text to what is being written. */
@@ -543,10 +543,10 @@ const add_number = (var out: []u8, found: float) {
 const add_value = (var out: []u8, found: value) {
     match (found) {
         value.null => add_text(var out, "null"),
-        boolean(held) => add_text(var out, if (held) "true" else "false"),
-        number(held) => add_number(var out, held),
-        text(held) => add_quoted(var out, held),
-        list(items) => {
+        #boolean(held) => add_text(var out, if (held) "true" else "false"),
+        #number(held) => add_number(var out, held),
+        #text(held) => add_quoted(var out, held),
+        #list(items) => {
             out.push('[')
 
             for (place in 0..items.len()) {
@@ -557,7 +557,7 @@ const add_value = (var out: []u8, found: value) {
 
             out.push(']')
         },
-        object(members) => {
+        #object(members) => {
             out.push('{')
 
             for (place in 0..members.len()) {
@@ -575,7 +575,7 @@ const add_value = (var out: []u8, found: value) {
 
 /** A value as JSON text, with no blanks in it. */
 const encode = (found: value): string {
-    var out: []u8 = {}
+    var out: []u8 = []
 
     add_value(var out, found)
 
@@ -587,8 +587,8 @@ const encode = (found: value): string {
 /** What a text decodes to, written again, or the error and its place. */
 const round_trip = (text: string): string {
     match (decode(text)) {
-        ok(found) => encode(found),
-        err(why) => "{why.place}: {why.message}"
+        #ok(found) => encode(found),
+        #err(why) => "{why.place}: {why.message}"
     }
 }
 
@@ -614,27 +614,27 @@ test "numbers keep their value, and whole ones are written with no fraction" {
     check.equal(round_trip("2.5"), "2.5")?
     check.equal(round_trip("-0.125"), "-0.125")?
     check.equal(round_trip("25E-1"), "2.5")?
-    check.equal(decode("4503599627370497"), ok(value.number(4503599627370497.0)))?
+    check.equal(decode("4503599627370497"), #ok(value.number(4503599627370497.0)))?
 }
 
 test "strings are unescaped when decoded and escaped when written" {
-    check.equal(decode("\"a\\n\\t\\\"b\\\\ \\/\""), ok(value.text("a\n\t\"b\\ /")))?
-    check.equal(decode("\"\\u0041\\u00e9\\u20AC\""), ok(value.text("Aé€")))?
-    check.equal(decode("\"\\ud83d\\ude00\""), ok(value.text("😀")))?
-    check.equal(decode("\"é€😀\""), ok(value.text("é€😀")))?
+    check.equal(decode("\"a\\n\\t\\\"b\\\\ \\/\""), #ok(value.text("a\n\t\"b\\ /")))?
+    check.equal(decode("\"\\u0041\\u00e9\\u20AC\""), #ok(value.text("Aé€")))?
+    check.equal(decode("\"\\ud83d\\ude00\""), #ok(value.text("😀")))?
+    check.equal(decode("\"é€😀\""), #ok(value.text("é€😀")))?
     check.equal(encode(value.text("a\n\"b\"\\\t")), "\"a\\n\\\"b\\\"\\\\\\t\"")?
     check.equal(encode(value.text("\u{1}é")), "\"\\u0001é\"")?
 }
 
 test "a member of an object is found by its name" {
     let found = decode("\{\"name\": \"ruka\", \"size\": 3\}") catch (why) {
-        return err(why.message)
+        return #err(why.message)
     }
 
-    check.equal(found.get("name"), some(value.text("ruka")))?
-    check.equal(found.get("size"), some(value.number(3.0)))?
-    check.equal(found.get("other"), none)?
-    check.equal(value.null.get("name"), none)?
+    check.equal(found.get("name"), #some(value.text("ruka")))?
+    check.equal(found.get("size"), #some(value.number(3.0)))?
+    check.equal(found.get("other"), #none)?
+    check.equal(value.null.get("name"), #none)?
 }
 
 test "what is not JSON is an error at the place it goes wrong" {

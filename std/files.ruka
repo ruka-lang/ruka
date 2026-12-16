@@ -19,20 +19,20 @@ const error = variant {
 /** The error that the host's `code` for a failure stands for. */
 const failure = (code: string): error {
     match (code) {
-        "not_found" => not_found,
-        "permission_denied" => permission_denied,
-        "is_directory" => is_directory,
-        else => other(code)
+        "not_found" => #not_found,
+        "permission_denied" => #permission_denied,
+        "is_directory" => #is_directory,
+        else => #other(code)
     }
 }
 
 /** What the host gives, with the code of its failure as the error it stands for. */
 const converted = (const t: type, outcome: t!string): t!error {
     let value = outcome catch (code) {
-        return err(failure(code))
+        return #err(failure(code))
     }
 
-    ok(value)
+    #ok(value)
 }
 
 /** The text of the file at `path`, which must be UTF-8. */
@@ -116,7 +116,7 @@ private comes_before = (left: string, right: string): bool {
 const list = (path: string): []entry!error {
     let names = converted(host.list_folder(path))?
 
-    var found: []entry = {}
+    var found: []entry = []
 
     // The host marks a folder with a `/` after its name.
     for (name in names) {
@@ -139,7 +139,7 @@ const list = (path: string): []entry!error {
         found[gap] = moved
     }
 
-    ok(found)
+    #ok(found)
 }
 
 test "a failure the host names becomes its tag" {
@@ -153,19 +153,19 @@ test "any other failure keeps what the host said" {
 }
 
 test "what the host gives is passed on, with its failure as a tag" {
-    let found: int!string = ok(3)
-    let missing: int!string = err("not_found")
-    let nothing: void!string = ok(void)
+    let found: int!string = #ok(3)
+    let missing: int!string = #err("not_found")
+    let nothing: void!string = #ok(void)
 
-    check.equal(converted(found), ok(3))?
-    check.equal(converted(missing), err(error.not_found))?
-    check.equal(converted(nothing), ok(void))?
+    check.equal(converted(found), #ok(3))?
+    check.equal(converted(missing), #err(error.not_found))?
+    check.equal(converted(nothing), #ok(void))?
 }
 
 test "reading a file that is not there fails" {
     let is_error = match (read("no/such/file.txt")) {
-        ok(text) => false,
-        err(problem) => true
+        #ok(text) => false,
+        #err(problem) => true
     }
 
     check.equal(is_error, true)?

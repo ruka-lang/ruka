@@ -72,8 +72,8 @@ const t = record {
     data_size: u64,
     errors: []failure,
     /** The values worked out while the program was built, one after another, as `constant` in an image. */
-    constant: []u8 = {},
-    constant_pointers: []u64 = {},
+    constant: []u8 = [],
+    constant_pointers: []u64 = [],
     /**
      * Whether the program has a collector, which it has when its runtime has
      * `allocate`. Only then do its calls have maps.
@@ -84,9 +84,9 @@ const t = record {
      * names: the words of a frame the collector scans while the call has not come
      * back, each as how many words below where the frame starts it is.
      */
-    maps: [][]u32 = {},
+    maps: [][]u32 = [],
     /** The words of the program's variables that may be pointers, counted from the first. */
-    variable_map: []u32 = {}
+    variable_map: []u32 = []
 }
 
 /**
@@ -175,7 +175,7 @@ const emitter = record {
     pointer_masks: []?u64,
     /**
      * The instruction being emitted, counted through the function's blocks, whose
-     * roots are kept at its calls, or `none` where nothing the function holds is kept.
+     * roots are kept at its calls, or `#none` where nothing the function holds is kept.
      */
     kept_at: ?int
 }
@@ -185,11 +185,11 @@ const emitter = record {
  * the arguments of a function from outside that vary.
  */
 const machine_of = (built_for: targets.t): steps.machine {
-    if (built_for.arch == x86_64) return x86_64_part.machine
+    if (built_for.arch == #x86_64) return x86_64_part.machine
 
     var made = aarch64_part.machine
 
-    made.varying_on_stack = built_for.os == macos
+    made.varying_on_stack = built_for.os == #macos
 
     made
 }
@@ -219,7 +219,7 @@ const location = record {
  */
 const symbols_of = (lowered: linear.program): []string {
     var taken = std.set(string).empty()
-    var symbols: []string = {}
+    var symbols: []string = []
 
     for (place in 0..lowered.functions.len()) {
         var made = "_" + lowered.functions[place].name
@@ -247,36 +247,36 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
             name = "",
             is_test = false,
             parameter_count = 0,
-            temporaries = {},
+            temporaries = [],
             result = types.void_type,
-            blocks = {}
+            blocks = []
         },
-        lines = {},
-        slots = {},
-        kept_in = { homes = {}, fused = {}, used = 0 },
+        lines = [],
+        slots = [],
+        kept_in = { homes = [], fused = [], used = 0 },
         saves_at = 0,
         frame = 0,
         result_slot = 0,
         next_label = 0,
         known = std.map(string, linear.function_id).empty(),
         failing = overflow_message,
-        stops = {},
-        is_reached = {},
-        waiting = {},
-        called = {},
-        problem = none,
-        variable_places = {},
+        stops = [],
+        is_reached = [],
+        waiting = [],
+        called = [],
+        problem = #none,
+        variable_places = [],
         data_size = 0,
-        constant = {},
-        constant_pointers = {},
-        constant_starts = {},
+        constant = [],
+        constant_pointers = [],
+        constant_starts = [],
         has_collector = false,
-        maps = {},
+        maps = [],
         map_numbers = std.map(u64, u32).empty(),
-        roots = { temporaries = {}, starts = {} },
-        pointer_words_known = {},
-        pointer_masks = {},
-        kept_at = none
+        roots = { temporaries = [], starts = [] },
+        pointer_words_known = [],
+        pointer_masks = [],
+        kept_at = #none
     }
 
     // The values worked out while the program was built are one after another, each
@@ -328,14 +328,14 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
         state.is_reached.push(false)
     }
 
-    state.has_collector = state.runtime_function("allocate") != none
+    state.has_collector = state.runtime_function("allocate") != #none
 
     state
 }
 
 /** The words of the program's variables that may be pointers, counted from the first. */
 const variable_map (var self: emitter) = (): []u32 {
-    var words: []u32 = {}
+    var words: []u32 = []
 
     for (place in 0..self.program.variables.len()) {
         let start = self.variable_places[place] / layout.word
@@ -351,13 +351,13 @@ const variable_map (var self: emitter) = (): []u32 {
 /** Which words of a value of a type may be pointers, from its first word. */
 const pointer_words (var self: emitter) = (held_as: type_id): []u64 {
     while (self.pointer_words_known.len() <= held_as) {
-        self.pointer_words_known.push(none)
+        self.pointer_words_known.push(#none)
     }
 
-    if (some(known) = self.pointer_words_known[held_as]) return known
+    if (#some(known) = self.pointer_words_known[held_as]) return known
 
     let size = self.layouts.of(held_as).size
-    var pointers: []bool = {}
+    var pointers: []bool = []
 
     for (0..(size + layout.word - 1) / layout.word) {
         pointers.push(false)
@@ -365,13 +365,13 @@ const pointer_words (var self: emitter) = (held_as: type_id): []u64 {
 
     self.layouts.note_pointers(held_as, 0, var pointers)
 
-    var words: []u64 = {}
+    var words: []u64 = []
 
     for (place in 0..pointers.len()) {
         if (pointers[place]) words.push($cast(place))
     }
 
-    self.pointer_words_known[held_as] = some(words)
+    self.pointer_words_known[held_as] = #some(words)
 
     words
 }
@@ -387,10 +387,10 @@ const many_words: u64 = 9223372036854775808
  */
 const pointer_mask (var self: emitter) = (held_as: type_id): u64 {
     while (self.pointer_masks.len() <= held_as) {
-        self.pointer_masks.push(none)
+        self.pointer_masks.push(#none)
     }
 
-    if (some(known) = self.pointer_masks[held_as]) return known
+    if (#some(known) = self.pointer_masks[held_as]) return known
 
     var mask: u64 = 0
 
@@ -402,7 +402,7 @@ const pointer_mask (var self: emitter) = (held_as: type_id): u64 {
         }
     }
 
-    self.pointer_masks[held_as] = some(mask)
+    self.pointer_masks[held_as] = #some(mask)
 
     mask
 }
@@ -411,7 +411,7 @@ const pointer_mask (var self: emitter) = (held_as: type_id): u64 {
 const may_point (var self: emitter) = (held_as: type_id): bool {
     // Most values are numbers, which are known at once.
     match (self.program.types.kind_of(held_as)) {
-        integer or boolean or character or floating => return false,
+        #integer or #boolean or #character or #floating => return false,
         else => {}
     }
 
@@ -424,8 +424,8 @@ const may_point (var self: emitter) = (held_as: type_id): bool {
  * where the frame starts it is, from the nearest.
  */
 const map_of_kept (var self: emitter) = (): u32 {
-    var places: []u64 = {}
-    let at = self.kept_at or return self.map_numbered({})
+    var places: []u64 = []
+    let at = self.kept_at or return self.map_numbered([])
 
     for (index in self.roots.starts[at]..self.roots.starts[at + 1]) {
         let held = self.roots.temporaries[index]
@@ -450,7 +450,7 @@ const map_of_kept (var self: emitter) = (): u32 {
     }
 
     // The highest place in the frame is the nearest to where it starts.
-    var words: []u32 = {}
+    var words: []u32 = []
 
     for (index in 0..places.len()) {
         words.push($cast((self.frame - places[places.len() - 1 - index]) / layout.word))
@@ -489,7 +489,7 @@ const map_numbered (var self: emitter) = (words: []u32): u32 {
         hash = (hash ^ word) *% 1099511628211
     }
 
-    if (some(known) = self.map_numbers.get(hash)) {
+    if (#some(known) = self.map_numbers.get(hash)) {
         if (self.maps[known] == words) return known
     }
 
@@ -504,14 +504,14 @@ const map_numbered (var self: emitter) = (words: []u32): u32 {
 
 /** Emits every function of a program, for aarch64 macOS. */
 const program = (lowered: linear.program): t {
-    program_for(lowered, { arch = aarch64, os = macos })
+    program_for(lowered, { arch = #aarch64, os = #macos })
 }
 
 /** Emits every function of a program, for a target. */
 const program_for = (lowered: linear.program, built_for: targets.t): t {
     var state = new_emitter(lowered, built_for)
-    var routines: []steps.routine = {}
-    var errors: []failure = {}
+    var routines: []steps.routine = []
+    var errors: []failure = []
 
     for (place in 0..lowered.functions.len()) {
         let found = lowered.functions[place]
@@ -522,8 +522,8 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
         state.emit_function(found)
 
         match (state.problem) {
-            some(message) => errors.push({ function = found.name, message }),
-            none => routines.push({ symbol = state.symbols[place], lines = state.lines })
+            #some(message) => errors.push({ function = found.name, message }),
+            #none => routines.push({ symbol = state.symbols[place], lines = state.lines })
         }
     }
 
@@ -549,8 +549,8 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
  */
 const reached_from = (lowered: linear.program, entry: string, built_for: targets.t): t {
     var state = new_emitter(lowered, built_for)
-    var routines: []steps.routine = {}
-    var errors: []failure = {}
+    var routines: []steps.routine = []
+    var errors: []failure = []
 
     for (place in 0..lowered.functions.len()) {
         let found = lowered.functions[place]
@@ -563,7 +563,7 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
     }
 
     // The code a program starts with calls this before any of its own.
-    if (some(callee) = state.known.get("runtime.start_stack")) state.reach(callee)
+    if (#some(callee) = state.known.get("runtime.start_stack")) state.reach(callee)
 
     var next = 0
 
@@ -578,8 +578,8 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
         state.emit_function(found)
 
         match (state.problem) {
-            some(message) => errors.push({ function = found.name, message }),
-            none => routines.push({ symbol = state.symbols[place], lines = state.lines })
+            #some(message) => errors.push({ function = found.name, message }),
+            #none => routines.push({ symbol = state.symbols[place], lines = state.lines })
         }
     }
 
@@ -599,7 +599,7 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
 
 /**
  * What can be built of a program, a function at a time: why each function cannot
- * be emitted, or `none`, and the functions each one calls.
+ * be emitted, or `#none`, and the functions each one calls.
  */
 const surveyed = record {
     problems: []?string,
@@ -613,16 +613,16 @@ const surveyed = record {
  */
 const survey = (lowered: linear.program, built_for: targets.t): surveyed {
     var state = new_emitter(lowered, built_for)
-    var problems: []?string = {}
-    var calls: [][]linear.function_id = {}
+    var problems: []?string = []
+    var calls: [][]linear.function_id = []
 
     for (found in lowered.functions) {
-        state.called = {}
+        state.called = []
 
         // A function with no blocks is one Lower could not handle, and reported.
         if (found.blocks.len() == 0) {
-            problems.push(some("lowering does not handle something in it yet"))
-            calls.push({})
+            problems.push(#some("lowering does not handle something in it yet"))
+            calls.push([])
 
             continue
         }
@@ -654,8 +654,8 @@ const symbol_of (var self: emitter) = (callee: linear.function_id): string {
 
 /** Notes why the function cannot be emitted. The first reason is the one kept. */
 const fail (var self: emitter) = (message: string) {
-    if (self.problem == none) {
-        self.problem = some(message)
+    if (self.problem == #none) {
+        self.problem = #some(message)
     }
 }
 
@@ -667,7 +667,7 @@ const add (var self: emitter) = (made: step) {
 
     // A call of the program's own may run the collector, which finds the frame's map where the call returns.
     match (made) {
-        call or call_value => self.lines.push(steps.line.returned(self.map_of_kept())),
+        #call or #call_value => self.lines.push(steps.line.returned(self.map_of_kept())),
         else => {}
     }
 }
@@ -691,7 +691,7 @@ const runtime_function (self: emitter) = (name: string): ?linear.function_id {
  * is one for each thing the program may say; without, there is one.
  */
 const panic_target (var self: emitter) = (): steps.label {
-    let can_say = self.runtime_function("panic_text") != none
+    let can_say = self.runtime_function("panic_text") != #none
 
     for (found in self.stops) {
         if (not can_say or found.message == self.failing) return found.label
@@ -712,7 +712,7 @@ const emit_stops (var self: emitter) = () {
     for (found in self.stops) {
         self.lines.push(steps.line.label(found.label))
 
-        if (some(callee) = self.runtime_function("panic_text")) {
+        if (#some(callee) = self.runtime_function("panic_text")) {
             let text = self.texts.intern(found.message)
             let size: u64 = $cast(found.message.len())
 
@@ -729,16 +729,16 @@ const emit_stops (var self: emitter) = () {
 /** Whether a value of a type is held in one register: a number, a truth or an address. */
 const is_scalar (self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
-        integer(parts) => true,
-        floating(bits) => true,
+        #integer(parts) => true,
+        #floating(bits) => true,
         type_kind.boolean => true,
         type_kind.character => true,
-        pointer(target) => true,
-        reference(target) => true,
+        #pointer(target) => true,
+        #reference(target) => true,
         // A value of any type is the address of the box it is in.
         type_kind.anything => true,
         // An array that grows is the address of what the runtime keeps of it.
-        dynamic_array(element) => true,
+        #dynamic_array(element) => true,
         else => false
     }
 }
@@ -749,25 +749,25 @@ const is_scalar (self: emitter) = (found: type_id): bool {
  */
 const is_handled (var self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
-        integer(parts) => parts.bits <= 64,
-        floating(bits) => true,
+        #integer(parts) => parts.bits <= 64,
+        #floating(bits) => true,
         type_kind.boolean => true,
         type_kind.character => true,
         // Neither takes any room, and there is never a value of `never`.
         type_kind.nothing or type_kind.no_return => true,
-        pointer(target) => true,
+        #pointer(target) => true,
         // What a shared reference is a handle to is elsewhere, and is handled where it is used.
-        reference(target) => true,
+        #reference(target) => true,
         type_kind.anything => true,
         // What an array holds is elsewhere, as what a view shows is.
-        dynamic_array(element) => true,
+        #dynamic_array(element) => true,
         type_kind.text or type_kind.text_view => true,
         // What a view shows is elsewhere, and is only ever reached an item at a time.
-        view(element) => true,
+        #view(element) => true,
         // A function is where its code is; what it takes and gives is its own matter.
-        function(parts) => true,
-        fixed_array(parts) => self.is_handled(parts.element),
-        record_of(number) or range_of(number) => {
+        #function(parts) => true,
+        #fixed_array(parts) => self.is_handled(parts.element),
+        #record_of(number) or #range_of(number) => {
             let fields = self.program.types.fields_of(found)
 
             for (place in 0..fields.len()) {
@@ -782,7 +782,7 @@ const is_handled (var self: emitter) = (found: type_id): bool {
 
             true
         },
-        variant_of or option or result => self.holds_handled(found),
+        #variant_of or #option or #result => self.holds_handled(found),
         else => false
     }
 }
@@ -814,7 +814,7 @@ const is_by_address (var self: emitter) = (found: type_id): bool {
  */
 const bits_of (self: emitter) = (found: type_id): u8 {
     match (self.program.types.kind_of(found)) {
-        integer(parts) => $cast(parts.bits),
+        #integer(parts) => $cast(parts.bits),
         type_kind.character => 32,
         else => 64
     }
@@ -823,7 +823,7 @@ const bits_of (self: emitter) = (found: type_id): u8 {
 /** Whether a type is a number with a fraction. */
 const is_float (self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
-        floating(bits) => true,
+        #floating(bits) => true,
         else => false
     }
 }
@@ -831,7 +831,7 @@ const is_float (self: emitter) = (found: type_id): bool {
 /** Whether a number with a fraction is an `f64`, which fills a register, and not an `f32`. */
 const is_double (self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
-        floating(bits) => bits == 64,
+        #floating(bits) => bits == 64,
         else => true
     }
 }
@@ -891,14 +891,14 @@ const emit_float_binary (var self: emitter) = (
     self.to_float(float_register.second, second, worked_on)
 
     let worked = match (what) {
-        linear.binary_operation.add => some(steps.float_operation.add),
-        linear.binary_operation.subtract => some(steps.float_operation.subtract),
-        linear.binary_operation.multiply => some(steps.float_operation.multiply),
-        linear.binary_operation.divide => some(steps.float_operation.divide),
-        else => none
+        linear.binary_operation.add => #some(steps.float_operation.add),
+        linear.binary_operation.subtract => #some(steps.float_operation.subtract),
+        linear.binary_operation.multiply => #some(steps.float_operation.multiply),
+        linear.binary_operation.divide => #some(steps.float_operation.divide),
+        else => #none
     }
 
-    if (some(found) = worked) {
+    if (#some(found) = worked) {
         self.add(step.float_arithmetic({
             operation = found,
             target = float_register.first,
@@ -986,7 +986,7 @@ const emit_float_convert (var self: emitter) = (from: type_id, to: type_id) {
 /** Whether an integer type has a sign. */
 const is_signed (self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
-        integer(parts) => parts.is_signed,
+        #integer(parts) => parts.is_signed,
         else => false
     }
 }
@@ -1006,7 +1006,7 @@ const slot_size (var self: emitter) = (found: type_id): u64 {
  * that none needs padding, and the registers the function saves a word each.
  */
 const place_slots (var self: emitter) = () {
-    self.slots = {}
+    self.slots = []
 
     for (found in self.current.temporaries) {
         self.slots.push(0)
@@ -1018,7 +1018,7 @@ const place_slots (var self: emitter) = () {
         }
     }
 
-    if (self.problem != none) return
+    if (self.problem != #none) return
 
     // The arguments its calls pass on the stack are at the bottom of the frame.
     var offset: u64 = self.room_for_passing()
@@ -1054,7 +1054,7 @@ const place_slots (var self: emitter) = () {
     // A temporary that is copied to another as it is made has that one's slot.
     for (place in 0..self.current.temporaries.len()) {
         match (self.kept_in.homes[place]) {
-            slot(owner) => {
+            #slot(owner) => {
                 self.slots[place] = self.slots[owner]
             },
             else => {}
@@ -1077,8 +1077,8 @@ const size_of (var self: emitter) = (held: temporary): u64 {
 /** The register a temporary is kept in, if it is kept in one. */
 const register_of (self: emitter) = (held: temporary): ?register {
     match (self.kept_in.homes[held]) {
-        register(place) => some(register.saved(place)),
-        else => none
+        #register(place) => #some(register.saved(place)),
+        else => #none
     }
 }
 
@@ -1096,8 +1096,8 @@ const home_or (self: emitter) = (held: temporary, other: register): register {
  */
 const operand_in (var self: emitter) = (value: operand, other: register): register {
     match (value) {
-        held(found) => {
-            if (some(kept) = self.register_of(found)) return kept
+        #held(found) => {
+            if (#some(kept) = self.register_of(found)) return kept
         },
         else => {}
     }
@@ -1110,7 +1110,7 @@ const operand_in (var self: emitter) = (value: operand, other: register): regist
 /** Whether a temporary is kept in a slot of its own. */
 const has_own_slot (self: emitter) = (held: temporary): bool {
     match (self.kept_in.homes[held]) {
-        slot(owner) => owner == held,
+        #slot(owner) => owner == held,
         else => false
     }
 }
@@ -1118,12 +1118,12 @@ const has_own_slot (self: emitter) = (held: temporary): bool {
 /** Whether two temporaries are kept in the same place, as one copied to the other as it is made is. */
 const same_home (self: emitter) = (one: temporary, other: temporary): bool {
     match (self.kept_in.homes[one]) {
-        slot(owner) => match (self.kept_in.homes[other]) {
-            slot(found) => owner == found,
+        #slot(owner) => match (self.kept_in.homes[other]) {
+            #slot(found) => owner == found,
             else => false
         },
-        register(place) => match (self.kept_in.homes[other]) {
-            register(found) => place == found,
+        #register(place) => match (self.kept_in.homes[other]) {
+            #register(found) => place == found,
             else => false
         },
         homes.home.nowhere => false
@@ -1133,7 +1133,7 @@ const same_home (self: emitter) = (one: temporary, other: temporary): bool {
 /** Loads the value of a temporary into a register, made up to 64 bits by its type. */
 const load (var self: emitter) = (held: temporary, target: register) {
     match (self.kept_in.homes[held]) {
-        register(place) => {
+        #register(place) => {
             self.add(step.copy({ target, source = register.saved(place) }))
 
             return
@@ -1191,7 +1191,7 @@ const check_fits (var self: emitter) = (held: register, worked_on: type_id) {
 /** Puts a register's value where a temporary is kept, if anything reads it. */
 const store (var self: emitter) = (source: register, held: temporary) {
     match (self.kept_in.homes[held]) {
-        register(place) => {
+        #register(place) => {
             self.add(step.copy({ target = register.saved(place), source }))
 
             return
@@ -1211,7 +1211,7 @@ const store (var self: emitter) = (source: register, held: temporary) {
 /** Where a temporary's slot is. One kept in a register has none. */
 const slot_of (var self: emitter) = (held: temporary): location {
     match (self.kept_in.homes[held]) {
-        slot(owner) => {},
+        #slot(owner) => {},
         else => self.fail("it reaches a value kept in a register through its slot, which emitting does not do")
     }
 
@@ -1226,7 +1226,7 @@ const further = (from: location, amount: u64): location {
 /** Where what an instruction reads is, which is a slot unless it is written out. */
 const source_of (var self: emitter) = (value: operand): location {
     match (value) {
-        held(found) => self.slot_of(found),
+        #held(found) => self.slot_of(found),
         else => {
             let written = linear.print_operand(value)
 
@@ -1326,7 +1326,7 @@ const put_value (var self: emitter) = (value: operand, to: location, held_as: ty
 
     if (self.is_scalar(held_as)) {
         let source = match (value) {
-            decimal(written) => {
+            #decimal(written) => {
                 self.read_written(written, held_as)
 
                 first
@@ -1359,14 +1359,14 @@ const put_in (var self: emitter) = (value: operand, target: temporary) {
     }
 
     match (value) {
-        held(found) => {
+        #held(found) => {
             if (self.same_home(found, target)) return
         },
         else => {}
     }
 
     match (value) {
-        decimal(written) => {
+        #decimal(written) => {
             self.read_written(written, held_as)
             self.store(first, target)
         },
@@ -1424,14 +1424,14 @@ const load_number (var self: emitter) = (value: u64, target: register) {
 /** Puts what an instruction reads into a register. */
 const read (var self: emitter) = (value: operand, target: register) {
     match (value) {
-        held(found) => self.load(found, target),
+        #held(found) => self.load(found, target),
         // A negative number is stored as the machine holds it.
-        whole(written) => {
+        #whole(written) => {
             let bits: u64 = if (written.is_negative) 0 -% written.magnitude else written.magnitude
 
             self.load_number(bits, target)
         },
-        truth(written) => self.load_number(if (written) 1 else 0, target),
+        #truth(written) => self.load_number(if (written) 1 else 0, target),
         else => {
             let written = linear.print_operand(value)
 
@@ -1443,12 +1443,12 @@ const read (var self: emitter) = (value: operand, target: register) {
 /** The type of the values an instruction works on, from whichever it reads from a slot. */
 const type_between (self: emitter) = (left: operand, right: operand, fallback: type_id): type_id {
     match (left) {
-        held(found) => return self.current.temporaries[found],
+        #held(found) => return self.current.temporaries[found],
         else => {}
     }
 
     match (right) {
-        held(found) => self.current.temporaries[found],
+        #held(found) => self.current.temporaries[found],
         else => fallback
     }
 }
@@ -1456,9 +1456,9 @@ const type_between (self: emitter) = (left: operand, right: operand, fallback: t
 /** Emits one function, or notes why it cannot be. */
 const emit_function (var self: emitter) = (found: linear.function) {
     self.current = found
-    self.lines = {}
-    self.problem = none
-    self.stops = {}
+    self.lines = []
+    self.problem = #none
+    self.stops = []
     self.next_label = $cast(found.blocks.len())
 
     let gives_handled = match (self.program.types.kind_of(found.result)) {
@@ -1474,7 +1474,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
     if (self.emit_filled(found.name)) return
 
-    var pointing: []bool = {}
+    var pointing: []bool = []
 
     for (held_as in found.temporaries) {
         pointing.push(self.may_point(held_as))
@@ -1483,15 +1483,15 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.kept_in = homes.of(found, self.facts_of(found, pointing))
     self.place_slots()
 
-    if (self.problem != none) return
+    if (self.problem != #none) return
 
-    self.roots = { temporaries = {}, starts = {} }
+    self.roots = { temporaries = [], starts = [] }
 
     if (self.has_collector) {
         self.roots = roots.of(found, pointing)
     }
 
-    self.kept_at = none
+    self.kept_at = #none
 
     self.add(step.enter(self.frame))
 
@@ -1513,12 +1513,12 @@ const emit_function (var self: emitter) = (found: linear.function) {
         self.lines.push(steps.line.label($cast(place)))
 
         for (index in 0..instructions.len()) {
-            self.kept_at = some(counted + index)
+            self.kept_at = #some(counted + index)
 
             // A comparison that only decides the branch after it is emitted with it.
             if (self.kept_in.fused[counted + index]) {
                 match (instructions[index]) {
-                    binary(parts) => self.emit_decided(
+                    #binary(parts) => self.emit_decided(
                         parts.operation,
                         parts.left,
                         parts.right,
@@ -1537,7 +1537,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
     }
 
     // A failed check goes on to panic, so nothing the function holds is needed again.
-    self.kept_at = none
+    self.kept_at = #none
     self.emit_stops()
     self.drop_needless_jumps()
 }
@@ -1548,18 +1548,18 @@ const emit_function (var self: emitter) = (found: linear.function) {
  * two whole numbers.
  */
 const facts_of (var self: emitter) = (found: linear.function, pointing: []bool): homes.facts {
-    var fits: []bool = {}
+    var fits: []bool = []
 
     for (held_as in found.temporaries) {
         fits.push(self.is_scalar(held_as) and self.layouts.of(held_as).size > 0)
     }
 
-    var compares: []bool = {}
+    var compares: []bool = []
 
     for (block in found.blocks) {
         for (one in block.instructions) {
             let is_whole_comparison = match (one) {
-                binary(parts) => is_comparison(parts.operation) and
+                #binary(parts) => is_comparison(parts.operation) and
                     not self.is_float(self.type_between(parts.left, parts.right, types.int_type)),
                 else => false
             }
@@ -1568,10 +1568,10 @@ const facts_of (var self: emitter) = (found: linear.function, pointing: []bool):
 
             // What is pushed on an array is passed by its address.
             match (one) {
-                call_runtime(parts) => {
+                #call_runtime(parts) => {
                     if (linear.declared_name(parts.name) == "push" and parts.arguments.len() == 2) {
                         match (parts.arguments[1]) {
-                            held(item) => {
+                            #held(item) => {
                                 fits[item] = false
                             },
                             else => {}
@@ -1593,15 +1593,15 @@ const save_of (self: emitter) = (place: u8): location {
 
 /** Leaves out each jump to the line right after it, where the code goes on by itself. */
 const drop_needless_jumps (var self: emitter) = () {
-    var kept: []steps.line = {}
+    var kept: []steps.line = []
 
     for (index in 0..self.lines.len()) {
         let one = self.lines[index]
 
         let is_needless = index + 1 < self.lines.len() and match (one) {
-            step(made) => match (made) {
-                jump(target) => match (self.lines[index + 1]) {
-                    label(next) => next == target,
+            #step(made) => match (made) {
+                #jump(target) => match (self.lines[index + 1]) {
+                    #label(next) => next == target,
                     else => false
                 },
                 else => false
@@ -1629,7 +1629,7 @@ const emit_decided (var self: emitter) = (
     decided: linear.instruction
 ) {
     let goes = match (decided) {
-        branch(parts) => parts,
+        #branch(parts) => parts,
         else => return
     }
 
@@ -1653,22 +1653,22 @@ const emit_decided (var self: emitter) = (
  */
 const compared_of (var self: emitter) = (value: operand, other: register): steps.compared {
     match (small_number(value)) {
-        some(number) => steps.compared.number(number),
-        none => steps.compared.register(self.operand_in(value, other))
+        #some(number) => steps.compared.number(number),
+        #none => steps.compared.register(self.operand_in(value, other))
     }
 }
 
 /** The number an operand is, when it is written out and small enough for an instruction to hold. */
 const small_number = (value: operand): ?int {
     match (value) {
-        whole(written) => {
-            if (written.magnitude > most_held) return none
+        #whole(written) => {
+            if (written.magnitude > most_held) return #none
 
             let amount: int = $cast(written.magnitude)
 
-            some(if (written.is_negative) 0 - amount else amount)
+            #some(if (written.is_negative) 0 - amount else amount)
         },
-        else => none
+        else => #none
     }
 }
 
@@ -1776,7 +1776,7 @@ const passed_on_stack (var self: emitter) = (arguments: []operand): u64 {
 
     for (one in arguments) {
         let held_as = match (one) {
-            held(found) => self.current.temporaries[found],
+            #held(found) => self.current.temporaries[found],
             operand.nothing => continue,
             else => types.int_type
         }
@@ -1802,8 +1802,8 @@ const varying_passed_on_stack (self: emitter) = (arguments: [&]operand, fixed: ?
     if (not self.machine.varying_on_stack) return 0
 
     let own: int = match (fixed) {
-        some(count) => $cast(count),
-        none => return 0
+        #some(count) => $cast(count),
+        #none => return 0
     }
 
     if (arguments.len() <= own) return 0
@@ -1821,10 +1821,10 @@ const room_for_passing (var self: emitter) = (): u64 {
     for (found in self.current.blocks) {
         for (one in found.instructions) {
             let passed: u64 = match (one) {
-                call(parts) => self.passed_on_stack(parts.arguments),
-                call_value(parts) => self.passed_on_stack(parts.arguments),
-                call_runtime(parts) => self.passed_on_stack(parts.arguments),
-                call_outside(parts) => self.varying_passed_on_stack(parts.arguments, parts.fixed),
+                #call(parts) => self.passed_on_stack(parts.arguments),
+                #call_value(parts) => self.passed_on_stack(parts.arguments),
+                #call_runtime(parts) => self.passed_on_stack(parts.arguments),
+                #call_outside(parts) => self.varying_passed_on_stack(parts.arguments, parts.fixed),
                 else => 0
             }
 
@@ -1845,7 +1845,7 @@ const take_environment (var self: emitter) = () {
     for (found in self.current.blocks) {
         for (one in found.instructions) {
             match (one) {
-                environment(target) => return self.store(register.environment, target),
+                #environment(target) => return self.store(register.environment, target),
                 else => {}
             }
         }
@@ -1958,20 +1958,20 @@ const emit_call (var self: emitter) = (
     var passed: u64 = 0
 
     let is_outside = match (how) {
-        outside(fixed) => true,
+        #outside(fixed) => true,
         else => false
     }
 
     let own = match (how) {
-        outside(fixed) => fixed,
-        else => none
+        #outside(fixed) => fixed,
+        else => #none
     }
 
     for (place in 0..arguments.len()) {
         let one = arguments[place]
 
         let held_as = match (one) {
-            held(found) => self.current.temporaries[found],
+            #held(found) => self.current.temporaries[found],
             operand.nothing => continue,
             // A value that is written out is a number or a truth.
             else => types.int_type
@@ -1982,8 +1982,8 @@ const emit_call (var self: emitter) = (
         if (needed == 0) continue
 
         let is_varying = match (own) {
-            some(count) => place >= count,
-            none => false
+            #some(count) => place >= count,
+            #none => false
         }
 
         // C makes an argument that varies at least an int or a double, so a value
@@ -2065,8 +2065,8 @@ const emit_call (var self: emitter) = (
 
     if (self.is_by_address(given)) {
         let found = match (target) {
-            some(kept) => kept,
-            none => {
+            #some(kept) => kept,
+            #none => {
                 self.fail("it calls for a large value and drops it, which is not handled yet")
 
                 return
@@ -2080,8 +2080,8 @@ const emit_call (var self: emitter) = (
 
     match (how) {
         reached.by_name => self.add(step.call(symbol)),
-        outside(fixed) => {
-            if (fixed != none and self.machine.counts_float_arguments) {
+        #outside(fixed) => {
+            if (fixed != #none and self.machine.counts_float_arguments) {
                 self.add(step.number({ target = register.given(0), value = $cast(next_float) }))
             }
 
@@ -2089,7 +2089,7 @@ const emit_call (var self: emitter) = (
         },
         // The arguments are in place already, since putting them there may work in
         // the registers these go in.
-        by_value(callee) => {
+        #by_value(callee) => {
             self.load_word(callee, register.callee)
             self.load_word(further(callee, layout.word), register.environment)
             self.add(step.call_value)
@@ -2097,8 +2097,8 @@ const emit_call (var self: emitter) = (
     }
 
     let kept = match (target) {
-        some(found) => found,
-        none => return
+        #some(found) => found,
+        #none => return
     }
 
     if (self.is_scalar(given)) {
@@ -2159,7 +2159,7 @@ const give_back (var self: emitter) = (value: operand) {
 /** The type a pointer is the address of, or the type itself when it is not one. */
 const pointed_at (self: emitter) = (found: type_id): type_id {
     match (self.program.types.kind_of(found)) {
-        pointer(target) or reference(target) => target,
+        #pointer(target) or #reference(target) => target,
         else => found
     }
 }
@@ -2167,7 +2167,7 @@ const pointed_at (self: emitter) = (found: type_id): type_id {
 /** Puts the address of the first item of a string, a view or a fixed array in a register. */
 const start_of (var self: emitter) = (source: operand, target: register) {
     let found = match (source) {
-        held(holder) => holder,
+        #held(holder) => holder,
         else => {
             let written = linear.print_operand(source)
 
@@ -2181,18 +2181,18 @@ const start_of (var self: emitter) = (source: operand, target: register) {
 
     match (self.program.types.kind_of(self.current.temporaries[found])) {
         // A fixed array holds its items itself.
-        fixed_array(parts) => {
+        #fixed_array(parts) => {
             let from = self.slot_of(found)
 
             self.add(step.address({ target, base = from.base, offset = from.offset }))
         },
         type_kind.text_view => self.load_word(self.slot_of(found), target),
-        view(element) => self.load_word(self.slot_of(found), target),
+        #view(element) => self.load_word(self.slot_of(found), target),
         // The address of a fixed array is the address of its first item.
-        pointer or reference => self.load(found, target),
+        #pointer or #reference => self.load(found, target),
         // The runtime keeps where the items of an array that grows are, and a
         // string is laid out as one.
-        dynamic_array(_) or type_kind.text => {
+        #dynamic_array(_) or type_kind.text => {
             let base = self.address_in(found, target)
 
             self.load_word({ base, offset = array_items }, target)
@@ -2206,7 +2206,7 @@ const start_of (var self: emitter) = (source: operand, target: register) {
  * another that it is loaded into.
  */
 const address_in (var self: emitter) = (held: temporary, other: register): register {
-    if (some(kept) = self.register_of(held)) return kept
+    if (#some(kept) = self.register_of(held)) return kept
 
     self.load_word(self.slot_of(held), other)
 
@@ -2216,7 +2216,7 @@ const address_in (var self: emitter) = (held: temporary, other: register): regis
 /** Puts how many items a string, a view or a fixed array has in a register. */
 const length_into (var self: emitter) = (source: operand, target: register) {
     let found = match (source) {
-        held(holder) => holder,
+        #held(holder) => holder,
         else => {
             let written = linear.print_operand(source)
 
@@ -2227,11 +2227,11 @@ const length_into (var self: emitter) = (source: operand, target: register) {
     }
 
     match (self.program.types.kind_of(self.current.temporaries[found])) {
-        fixed_array(parts) => self.load_number(parts.length, target),
-        type_kind.text_view or view => {
+        #fixed_array(parts) => self.load_number(parts.length, target),
+        type_kind.text_view or #view => {
             self.load_word(further(self.slot_of(found), layout.word), target)
         },
-        dynamic_array(_) or type_kind.text => {
+        #dynamic_array(_) or type_kind.text => {
             let base = self.address_in(found, target)
 
             self.load_word({ base, offset = array_length }, target)
@@ -2271,8 +2271,8 @@ const store_pair (var self: emitter) = (
 /** How many bytes one item of a string, a view or a fixed array takes. */
 const item_size (var self: emitter) = (found: type_id): u64 {
     match (self.program.types.kind_of(found)) {
-        fixed_array(parts) => self.layouts.of(parts.element).size,
-        view(element) or dynamic_array(element) => self.layouts.of(element).size,
+        #fixed_array(parts) => self.layouts.of(parts.element).size,
+        #view(element) or #dynamic_array(element) => self.layouts.of(element).size,
         else => 1
     }
 }
@@ -2282,7 +2282,7 @@ const emit_fill (var self: emitter) = (target: temporary, value: operand) {
     let owner = self.current.temporaries[target]
 
     let shape = match (self.program.types.kind_of(owner)) {
-        fixed_array(parts) => parts,
+        #fixed_array(parts) => parts,
         else => {
             self.fail("it fills an array that grows, which waits on the runtime")
 
@@ -2370,12 +2370,12 @@ const emit_in_place (var self: emitter) = (
 /** Calls a function of the runtime with what is in the registers already. */
 const call_runtime_directly (var self: emitter) = (name: string): bool {
     match (self.runtime_function(name)) {
-        some(callee) => {
+        #some(callee) => {
             self.add(step.call(self.symbol_of(callee)))
 
             true
         },
-        none => {
+        #none => {
             self.fail("it needs runtime.{name}, which the program's runtime does not have")
 
             false
@@ -2390,8 +2390,8 @@ const call_runtime_directly (var self: emitter) = (name: string): bool {
  */
 const box (var self: emitter) = (value: operand) {
     let held_as = match (value) {
-        held(found) => self.current.temporaries[found],
-        truth(written) => types.bool_type,
+        #held(found) => self.current.temporaries[found],
+        #truth(written) => types.bool_type,
         else => types.int_type
     }
 
@@ -2406,8 +2406,8 @@ const box (var self: emitter) = (value: operand) {
     }
 
     let description = match (describe.of(var self.layouts, held_as)) {
-        ok(written) => self.texts.intern(written),
-        err(problem) => {
+        #ok(written) => self.texts.intern(written),
+        #err(problem) => {
             let printed = self.program.types.print(held_as)
             let inside = self.program.types.print(problem)
 
@@ -2464,7 +2464,7 @@ const emit_with_boxes (var self: emitter) = (
     if (name == "box" and arguments.len() == 1) {
         self.box(arguments[0])
 
-        if (some(kept) = target) self.store(register.given(0), kept)
+        if (#some(kept) = target) self.store(register.given(0), kept)
 
         return true
     }
@@ -2475,7 +2475,7 @@ const emit_with_boxes (var self: emitter) = (
 
         if (not self.call_runtime_directly("text_of")) return true
 
-        if (some(kept) = target) self.store(register.given(0), kept)
+        if (#some(kept) = target) self.store(register.given(0), kept)
 
         return true
     }
@@ -2499,7 +2499,7 @@ const emit_with_boxes (var self: emitter) = (
     true
 }
 
-/** Makes the option in a temporary `none`. */
+/** Makes the option in a temporary `#none`. */
 const make_none (var self: emitter) = (kept: temporary) {
     let shape = self.layouts.tagged_layout(self.current.temporaries[kept])
     let to = self.slot_of(kept)
@@ -2511,7 +2511,7 @@ const make_none (var self: emitter) = (kept: temporary) {
 }
 
 /**
- * Makes the option in a temporary `some` of the value at the address in a register,
+ * Makes the option in a temporary `#some` of the value at the address in a register,
  * which is copied. This works in `second` and `fourth`.
  */
 const make_some_of (var self: emitter) = (kept: temporary, from: register) {
@@ -2548,7 +2548,7 @@ const emit_for_array (var self: emitter) = (
         let from = self.source_of(arguments[1])
 
         let size = match (arguments[1]) {
-            held(found) => self.layouts.of(self.current.temporaries[found]).size,
+            #held(found) => self.layouts.of(self.current.temporaries[found]).size,
             else => 0
         }
 
@@ -2563,7 +2563,7 @@ const emit_for_array (var self: emitter) = (
         self.load_number(size, register.argument(2))
 
         match (arguments[1]) {
-            held(found) => {
+            #held(found) => {
                 let shape = self.layouts.shape_of(self.current.temporaries[found])
 
                 self.load_number(shape, register.argument(3))
@@ -2577,8 +2577,8 @@ const emit_for_array (var self: emitter) = (
     }
 
     let kept = match (target) {
-        some(found) => found,
-        none => return false
+        #some(found) => found,
+        #none => return false
     }
 
     if (name != "pop" and name != "get") return false
@@ -2651,14 +2651,14 @@ const emit_runtime_call (var self: emitter) = (
 ) {
     let name = linear.declared_name(written)
 
-    if (some(kept) = target) {
+    if (#some(kept) = target) {
         if (self.emit_in_place(kept, name, arguments)) return
     }
 
     if (self.emit_with_boxes(target, name, arguments)) return
     if (self.emit_for_array(target, name, arguments)) return
 
-    if (some(callee) = self.runtime_function(name)) {
+    if (#some(callee) = self.runtime_function(name)) {
         self.emit_call(
             target,
             self.symbol_of(callee),
@@ -2670,7 +2670,7 @@ const emit_runtime_call (var self: emitter) = (
         return
     }
 
-    if (self.runtime_function("panic_text") == none) {
+    if (self.runtime_function("panic_text") == #none) {
         self.fail("it needs runtime.{name}, and the program has no runtime")
     } else {
         self.fail("it needs runtime.{name}, which the runtime does not have yet")
@@ -2680,30 +2680,30 @@ const emit_runtime_call (var self: emitter) = (
 /** Emits one instruction of the linear form. */
 const emit_instruction (var self: emitter) = (found: linear.instruction) {
     self.failing = match (found) {
-        convert(parts) => cast_message,
-        check_index(parts) => index_message,
-        check_range(parts) => range_message,
+        #convert(parts) => cast_message,
+        #check_index(parts) => index_message,
+        #check_range(parts) => range_message,
         else => overflow_message
     }
 
     match (found) {
-        constant(parts) => self.put_in(parts.value, parts.target),
-        copy(parts) => self.put_in(parts.source, parts.target),
-        binary(parts) => self.emit_binary(
+        #constant(parts) => self.put_in(parts.value, parts.target),
+        #copy(parts) => self.put_in(parts.source, parts.target),
+        #binary(parts) => self.emit_binary(
             parts.target,
             parts.operation,
             parts.mode,
             parts.left,
             parts.right
         ),
-        unary(parts) => self.emit_unary(parts.target, parts.operation, parts.mode, parts.source),
-        convert(parts) => self.emit_convert(parts.target, parts.operation, parts.source),
-        field(parts) => {
+        #unary(parts) => self.emit_unary(parts.target, parts.operation, parts.mode, parts.source),
+        #convert(parts) => self.emit_convert(parts.target, parts.operation, parts.source),
+        #field(parts) => {
             let part = self.layouts.field_at(parts.owner, parts.place)
 
             self.take_value(further(self.source_of(parts.source), part.offset), parts.target)
         },
-        set_field(parts) => {
+        #set_field(parts) => {
             let part = self.layouts.field_at(parts.owner, parts.place)
             let held_as = self.program.types.fields_of(parts.owner)[parts.place].field_type
             let to = further(self.slot_of(parts.target), part.offset)
@@ -2714,12 +2714,12 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 self.put_value(parts.value, to, held_as)
             }
         },
-        make_variant(parts) => {
+        #make_variant(parts) => {
             let shape = self.layouts.tagged_layout(parts.owner)
             let to = self.slot_of(parts.target)
             let held_as = self.layouts.payloads_of(parts.owner)[parts.place]
 
-            // An option with no flag is the pointer it holds, or zero for `none`.
+            // An option with no flag is the pointer it holds, or zero for `#none`.
             if (shape.tag_size == 0) {
                 if (parts.place == 0) {
                     self.add(step.store_zero({ base = to.base, offset = to.offset, size = layout.word }))
@@ -2746,18 +2746,18 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
                 self.put_value(parts.payload, further(to, shape.payload_offset), held_as)
             }
         },
-        tag(parts) => {
+        #tag(parts) => {
             let from = self.source_of(parts.source)
 
             let owner = match (parts.source) {
-                held(found) => self.current.temporaries[found],
+                #held(found) => self.current.temporaries[found],
                 else => types.void_type
             }
 
             let tag_size = self.layouts.tagged_layout(owner).tag_size
             let into = self.home_or(parts.target, first)
 
-            // An option with no flag is `some` when the pointer it holds is not zero.
+            // An option with no flag is `#some` when the pointer it holds is not zero.
             if (tag_size == 0) {
                 self.load_word(from, first)
 
@@ -2783,12 +2783,12 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.store(into, parts.target)
         },
-        payload(parts) => {
+        #payload(parts) => {
             let part = self.layouts.payload_at(parts.owner, parts.place)
 
             self.take_value(further(self.source_of(parts.source), part.offset), parts.target)
         },
-        constant_data(parts) => {
+        #constant_data(parts) => {
             let offset = self.constant_starts[parts.data]
 
             self.add(step.constant_address({ target = first, offset }))
@@ -2803,7 +2803,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.copy_bytes({ base = first, offset = 0 }, self.slot_of(parts.target), size)
         },
-        variable_address(parts) => {
+        #variable_address(parts) => {
             let offset = self.variable_places[parts.variable]
 
             let into = self.home_or(parts.target, first)
@@ -2811,14 +2811,14 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.add(step.variable_address({ target = into, offset }))
             self.store(into, parts.target)
         },
-        address_of(parts) => {
+        #address_of(parts) => {
             let from = self.slot_of(parts.source)
             let into = self.home_or(parts.target, first)
 
             self.add(step.address({ target = into, base = from.base, offset = from.offset }))
             self.store(into, parts.target)
         },
-        field_address(parts) => {
+        #field_address(parts) => {
             let part = self.layouts.field_at(parts.owner, parts.place)
 
             if (part.is_boxed) {
@@ -2829,7 +2829,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.reach_part(parts.source, part.offset, parts.target)
         },
-        payload_address(parts) => {
+        #payload_address(parts) => {
             let part = self.layouts.payload_at(parts.owner, parts.place)
 
             if (part.is_boxed) {
@@ -2840,14 +2840,14 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.reach_part(parts.source, part.offset, parts.target)
         },
-        load(parts) => {
+        #load(parts) => {
             let base = self.operand_in(parts.source, second)
 
             self.take_value({ base, offset = 0 }, parts.target)
         },
-        store(parts) => {
+        #store(parts) => {
             let held_as = match (parts.address) {
-                held(found) => self.pointed_at(self.current.temporaries[found]),
+                #held(found) => self.pointed_at(self.current.temporaries[found]),
                 else => types.void_type
             }
 
@@ -2855,7 +2855,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.put_value(parts.value, { base, offset = 0 }, held_as)
         },
-        text(parts) => {
+        #text(parts) => {
             let found = self.texts.intern(parts.value)
             let size: u64 = $cast(parts.value.len())
 
@@ -2863,14 +2863,14 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.load_number(size, second)
             self.store_pair(first, second, parts.target)
         },
-        length(parts) => {
+        #length(parts) => {
             let into = self.home_or(parts.target, first)
 
             self.length_into(parts.source, into)
             self.store(into, parts.target)
         },
         // The header is the word in front of the block.
-        shared(parts) => {
+        #shared(parts) => {
             self.read(parts.source, first)
             self.load_number(layout.word, second)
             self.three(operation.subtract, first, first, second)
@@ -2880,13 +2880,13 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.store(first, parts.target)
         },
         // An index below zero is a very large number when it is read without a sign.
-        check_index(parts) => {
+        #check_index(parts) => {
             let index = self.operand_in(parts.index, first)
             let length = self.operand_in(parts.length, second)
 
             self.panic_if(condition.unsigned_greater_equal, index, steps.compared.register(length))
         },
-        check_range(parts) => {
+        #check_range(parts) => {
             let from = self.operand_in(parts.from, first)
             let to = self.operand_in(parts.to, second)
 
@@ -2897,16 +2897,16 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.panic_if(condition.unsigned_greater, to, steps.compared.register(length))
         },
         // It is for the collector's maps, which `roots.ruka` works out.
-        start_items(target) => {},
-        item_address(parts) => {
+        #start_items(target) => {},
+        #item_address(parts) => {
             let held_as = self.pointed_at(self.current.temporaries[parts.target])
 
             self.start_of(parts.source, first)
             self.step_over(parts.index, self.layouts.of(held_as).size)
             self.store(first, parts.target)
         },
-        call_runtime(parts) => self.emit_runtime_call(parts.target, parts.name, parts.arguments),
-        call(parts) => self.emit_call(
+        #call_runtime(parts) => self.emit_runtime_call(parts.target, parts.name, parts.arguments),
+        #call(parts) => self.emit_call(
             parts.target,
             self.symbol_of(parts.callee),
             reached.by_name,
@@ -2915,7 +2915,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         ),
         // A function as a value is where its code is, then what it captured, which
         // is nothing so far.
-        function_value(parts) => {
+        #function_value(parts) => {
             let name = self.symbol_of(parts.callee)
 
             self.add(step.function_address({ target = first, name }))
@@ -2939,38 +2939,38 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             }
         },
         // It was stored as the function started.
-        environment(target) => {},
-        call_value(parts) => {
+        #environment(target) => {},
+        #call_value(parts) => {
             let given = match (parts.target) {
-                some(found) => self.current.temporaries[found],
-                none => types.void_type
+                #some(found) => self.current.temporaries[found],
+                #none => types.void_type
             }
 
             let callee = self.source_of(parts.callee)
 
             self.emit_call(parts.target, "", reached.by_value(callee), given, parts.arguments)
         },
-        call_outside(parts) => {
+        #call_outside(parts) => {
             let given = match (parts.target) {
-                some(found) => self.current.temporaries[found],
-                none => types.void_type
+                #some(found) => self.current.temporaries[found],
+                #none => types.void_type
             }
 
             self.emit_call(parts.target, parts.name, reached.outside(parts.fixed), given, parts.arguments)
         },
         // The runtime prints the message and does not come back.
         // The message is a strand, which the runtime's `panic_text` takes.
-        panic(message) => match (self.runtime_function("panic_text")) {
-            some(callee) => {
+        #panic(message) => match (self.runtime_function("panic_text")) {
+            #some(callee) => {
                 let gives = types.void_type
 
-                self.emit_call(none, self.symbol_of(callee), reached.by_name, gives, { message })
+                self.emit_call(#none, self.symbol_of(callee), reached.by_name, gives, [message])
                 self.add(step.stop)
             },
-            none => self.add(step.jump(self.panic_target()))
+            #none => self.add(step.jump(self.panic_target()))
         },
-        jump(target) => self.add(step.jump(target)),
-        branch(parts) => {
+        #jump(target) => self.add(step.jump(target)),
+        #branch(parts) => {
             let decides = self.operand_in(parts.condition, first)
 
             self.add(step.compare_jump({
@@ -2982,7 +2982,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             self.add(step.jump(parts.then))
         },
-        give(value) => {
+        #give(value) => {
             self.give_back(value)
 
             for (place in 0..self.kept_in.used) {
@@ -3104,7 +3104,7 @@ const emit_binary (var self: emitter) = (
         return
     }
 
-    if (some(sum) = small_sum(what, left, right)) {
+    if (#some(sum) = small_sum(what, left, right)) {
         let source = self.operand_in(sum.from, first)
         let into = self.home_or(target, first)
 
@@ -3114,7 +3114,7 @@ const emit_binary (var self: emitter) = (
             target = into,
             source,
             amount = sum.amount,
-            otherwise = if (is_checked and is_whole_register) some(self.panic_target()) else none
+            otherwise = if (is_checked and is_whole_register) #some(self.panic_target()) else #none
         }))
 
         self.finish(into, worked_on, is_checked)
@@ -3209,20 +3209,20 @@ const small_sum = (what: linear.binary_operation, left: operand, right: operand)
     let is_sum = match (what) {
         linear.binary_operation.add => true,
         linear.binary_operation.subtract => false,
-        else => return none
+        else => return #none
     }
 
     var from = left
     var number = small_number(right)
 
-    if (number == none and is_sum) {
+    if (number == #none and is_sum) {
         from = right
         number = small_number(left)
     }
 
     let amount = number?
 
-    some({ from, amount = $cast(amount.abs()), takes_away = is_sum == (amount < 0) })
+    #some({ from, amount = $cast(amount.abs()), takes_away = is_sum == (amount < 0) })
 }
 
 /**
@@ -3277,7 +3277,7 @@ const check_divisor (var self: emitter) = (checks_overflow: bool, left: register
         to = is_fine
     }))
 
-    self.add(step.negate({ target = third, source = left, otherwise = some(self.panic_target()) }))
+    self.add(step.negate({ target = third, source = left, otherwise = #some(self.panic_target()) }))
     self.lines.push(steps.line.label(is_fine))
 }
 
@@ -3336,10 +3336,10 @@ const emit_unary (var self: emitter) = (
                 self.add(step.negate({
                     target = into,
                     source = source_in,
-                    otherwise = some(self.panic_target())
+                    otherwise = #some(self.panic_target())
                 }))
             } else {
-                self.add(step.negate({ target = into, source = source_in, otherwise = none }))
+                self.add(step.negate({ target = into, source = source_in, otherwise = #none }))
                 self.finish(into, worked_on, is_checked)
             }
         },
@@ -3376,7 +3376,7 @@ const emit_convert (var self: emitter) = (
 
     // A number that is written out is a whole one.
     let from = match (source) {
-        held(found) => self.current.temporaries[found],
+        #held(found) => self.current.temporaries[found],
         else => if (self.is_float(to)) types.int_type else to
     }
 
@@ -3429,7 +3429,7 @@ const emit_convert (var self: emitter) = (
 
 /** The program as the machine reads it, with what Write needs to place and finish it. */
 const assemble (self: t) = (): assembled.t {
-    if (self.processor == x86_64) {
+    if (self.processor == #x86_64) {
         return x86_64_part.assemble(self.routines, self.texts, {
             data_size = self.data_size,
             constant = self.constant,
@@ -3460,7 +3460,7 @@ const print (self: t) = (): string {
         }
 
         let routine =
-            if (self.processor == x86_64) x86_64_part.print_routine(found)
+            if (self.processor == #x86_64) x86_64_part.print_routine(found)
             else aarch64_part.print_routine(found)
 
         printed = printed + routine
@@ -3483,7 +3483,7 @@ const print (self: t) = (): string {
 
 /** The assembly of a file on its own. */
 private emitted = (source: string): string {
-    let made = lower.program({ check.file(parse.file(source)) })
+    let made = lower.program([check.file(parse.file(source))])
 
     program(made.program).print()
 }
@@ -4007,7 +4007,7 @@ test "a function is encoded, with its branches finished and its calls left to fi
         | \}
         |"
 
-    let made = lower.program({ check.file(parse.file(source)) })
+    let made = lower.program([check.file(parse.file(source))])
 
     std.check.equal(
         program(made.program).assemble().print(),
@@ -4305,15 +4305,15 @@ test "an option is a tag and what it holds" {
     std.check.equal(
         emitted(
             "const half = (n: int): ?int \{\n" +
-                "    if (n == 0) return none\n" +
+                "    if (n == 0) return #none\n" +
                 "\n" +
-                "    some(n)\n" +
+                "    #some(n)\n" +
                 "\}\n" +
                 "\n" +
                 "const size = (found: ?int): int \{\n" +
                 "    match (found) \{\n" +
-                "        some(n) => n,\n" +
-                "        none => 0\n" +
+                "        #some(n) => n,\n" +
+                "        #none => 0\n" +
                 "    \}\n" +
                 "\}"
         ),
@@ -4487,7 +4487,7 @@ private seven_arguments = (by_runtime: bool): string {
         | \}
         |"
 
-    var made = lower.program({ check.file(parse.file(source)) }).program
+    var made = lower.program([check.file(parse.file(source))]).program
 
     made.functions[0].name = "runtime.wide"
 
@@ -4497,7 +4497,7 @@ private seven_arguments = (by_runtime: bool): string {
 
             for (index in 0..instructions.len()) {
                 match (instructions[index]) {
-                    call(parts) => {
+                    #call(parts) => {
                         instructions[index] = linear.instruction.call_runtime({
                             target = parts.target,
                             name = "wide",
@@ -4512,7 +4512,7 @@ private seven_arguments = (by_runtime: bool): string {
         }
     }
 
-    let found = program_for(made, { arch = x86_64, os = linux })
+    let found = program_for(made, { arch = #x86_64, os = #linux })
 
     x86_64_part.print_routine(found.routines[1])
 }
@@ -4533,7 +4533,7 @@ test "an argument that no register is left for is passed on the stack" {
         | \}
         |
         | const main = (): int \{
-        |     last(1, 2, 3, 4, none, none, some(40), 2)
+        |     last(1, 2, 3, 4, #none, #none, #some(40), 2)
         | \}
         |"
 
@@ -4790,7 +4790,7 @@ test "a panic stops the program, and what waits on the runtime is reported" {
 }
 
 test "an image holds the bytes of each text, and where the instructions that reach it are" {
-    let made = lower.program({check.file(parse.file(
+    let made = lower.program([check.file(parse.file(
         "const two = (): int \{\n" +
             "    let first: strand = \"ab\"\n" +
             "    let second: strand = \"cde\"\n" +
@@ -4798,7 +4798,7 @@ test "an image holds the bytes of each text, and where the instructions that rea
             "\n" +
             "    first.len() + second.len() + again.len()\n" +
             "\}"
-    ))})
+    ))])
 
     let found = program(made.program).assemble()
 
@@ -4813,18 +4813,18 @@ test "an image holds the bytes of each text, and where the instructions that rea
 }
 
 test "an image names each function from outside once, and where it is reached from" {
-    let lines: []steps.line = {
+    let lines: []steps.line = [
         steps.line.step(step.call_outside("_putchar")),
         steps.line.step(step.call_outside("_exit")),
         steps.line.step(step.call_outside("_putchar"))
-    }
+    ]
 
     let made: t = {
-        processor = aarch64,
-        routines = { { symbol = "_main", lines } },
-        texts = {},
+        processor = #aarch64,
+        routines = [{ symbol = "_main", lines }],
+        texts = [],
         data_size = 0,
-        errors = {}
+        errors = []
     }
 
     std.check.equal(
@@ -4858,7 +4858,7 @@ test "a function from outside is called through its slot, and what it gives is k
                 "const allocate: (uint) -> ?raw.ptr(u8) = raw.extern(\"malloc\")\n" +
                 "\n" +
                 "const first = (size: uint): u8 \{\n" +
-                "    if (some(block) = allocate(size)) \{\n" +
+                "    if (#some(block) = allocate(size)) \{\n" +
                 "        return block.value\n" +
                 "    \}\n" +
                 "\n" +
@@ -4922,7 +4922,7 @@ private varying_source =
 
 /** The steps of the program in `varying_source`, for a target. */
 private varying_for = (name: string): string {
-    let made = lower.program({ check.file(parse.file(varying_source)) })
+    let made = lower.program([check.file(parse.file(varying_source))])
 
     program_for(made.program, targets.named(name)!).print()
 }
@@ -5046,7 +5046,7 @@ test "a value of more than one word is not passed where the arguments of a funct
         | \}
         |"
 
-    let made = lower.program({ check.file(parse.file(source)) })
+    let made = lower.program([check.file(parse.file(source))])
     var listed = ""
 
     for (problem in program(made.program).errors) {
@@ -5066,11 +5066,11 @@ test "an option of a pointer has no flag: none is zero, and some is the pointer"
             "const raw = $import(\"raw\")\n" +
                 "\n" +
                 "const none_of = (): ?raw.ptr(i32) \{\n" +
-                "    none\n" +
+                "    #none\n" +
                 "\}\n" +
                 "\n" +
                 "const next = (block: raw.ptr(i32)): ?raw.ptr(i32) \{\n" +
-                "    some(block.offset(1))\n" +
+                "    #some(block.offset(1))\n" +
                 "\}"
         ),
         "_none_of:\n" +
@@ -5131,10 +5131,10 @@ test "with a runtime, a failed check says what failed, and what is left to it is
         | \}
         |"
 
-    let made = lower.program(check.program({
+    let made = lower.program(check.program([
         { path = "main.ruka", tree = parse.file(main) },
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
-    }))
+    ]))
 
     std.check.equal(
         program(made.program).print(),
@@ -5254,8 +5254,8 @@ test "a program is emitted from its entry: what nothing reaches is left out" {
         | \}
         |"
 
-    let made = lower.program({ check.file(parse.file(source)) })
-    let found = reached_from(made.program, "main", { arch = aarch64, os = macos })
+    let made = lower.program([check.file(parse.file(source))])
+    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos })
 
     std.check.equal(found.errors.len(), 0)?
     std.check.equal(found.routines.len(), 2)?
@@ -5290,12 +5290,12 @@ test "a value that is printed goes to the runtime in a box that says what it is"
         | \}
         |"
 
-    let made = lower.program(check.program({
+    let made = lower.program(check.program([
         { path = "main.ruka", tree = parse.file(main) },
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
-    }))
+    ]))
 
-    let found = reached_from(made.program, "main", { arch = aarch64, os = macos })
+    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos })
 
     std.check.equal(found.routines.len(), 5)?
     std.check.equal(
@@ -5347,7 +5347,7 @@ test "an array that grows is a pointer: its items and length are read through it
         | const push = (found: raw.ptr(u8), item: raw.ptr(u8), item_size: uint) \{\}
         |
         | const pop = (found: raw.ptr(u8), item_size: uint): ?raw.ptr(u8) \{
-        |     none
+        |     #none
         | \}
         |
         | const copy_array = (found: raw.ptr(u8), item_size: uint, shape: uint): raw.ptr(u8) \{
@@ -5366,12 +5366,12 @@ test "an array that grows is a pointer: its items and length are read through it
         | \}
         |"
 
-    let made = lower.program(check.program({
+    let made = lower.program(check.program([
         { path = "main.ruka", tree = parse.file(main) },
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
-    }))
+    ]))
 
-    let found = reached_from(made.program, "main", { arch = aarch64, os = macos })
+    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos })
 
     std.check.equal(found.errors.len(), 0)?
 
@@ -5591,7 +5591,7 @@ test "a function as a value is the address of its code, and is called through it
         | \}
         |"
 
-    let made = lower.program({ check.file(parse.file(source)) })
+    let made = lower.program([check.file(parse.file(source))])
     let found = program(made.program)
 
     std.check.equal(found.errors.len(), 0)?
@@ -5656,18 +5656,18 @@ test "a survey says which functions cannot be built, and what each calls" {
         | \}
         |"
 
-    let made = lower.program({ check.file(parse.file(source)) })
-    let found = survey(made.program, { arch = aarch64, os = macos })
+    let made = lower.program([check.file(parse.file(source))])
+    let found = survey(made.program, { arch = #aarch64, os = #macos })
 
     std.check.equal(
         found.problems[0],
-        some("it gives a value of type u128, which is not handled yet")
+        #some("it gives a value of type u128, which is not handled yet")
     )?
 
-    std.check.equal(found.problems[1], none)?
+    std.check.equal(found.problems[1], #none)?
     std.check.equal(found.calls[1].len(), 0)?
-    std.check.equal(found.problems[2], none)?
-    std.check.equal(found.calls[2], { 1, 1 })?
+    std.check.equal(found.problems[2], #none)?
+    std.check.equal(found.calls[2], [1, 1])?
 }
 
 test "numbers with a fraction are worked on in their own registers, from the bits in a slot" {
@@ -5846,7 +5846,7 @@ test "a variable of a file is at a place among the program's variables, found fr
         | \}
         |"
 
-    let made = lower.program({ check.file(parse.file(source)) })
+    let made = lower.program([check.file(parse.file(source))])
     let built = program(made.program)
 
     std.check.equal(built.data_size, 16)?
@@ -6010,10 +6010,10 @@ private allocating_runtime =
 
 /** A file built with a runtime that allocates, for aarch64 macOS. */
 private built_with_runtime = (source: string, runtime: string): t {
-    let made = lower.program(check.program({
+    let made = lower.program(check.program([
         { path = "main.ruka", tree = parse.file(source) },
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
-    }))
+    ]))
 
     program(made.program)
 }
@@ -6052,19 +6052,19 @@ private kept_at_calls_of = (built: t): string {
 
         for (one in routine.lines) {
             match (one) {
-                step(made) => match (made) {
-                    enter(size) => {
+                #step(made) => match (made) {
+                    #enter(size) => {
                         frame = size
                     },
-                    call(symbol) => {
+                    #call(symbol) => {
                         callee = symbol
                     },
-                    call_value => {
+                    #call_value => {
                         callee = "a function value"
                     },
                     else => {}
                 },
-                returned(map) => {
+                #returned(map) => {
                     var places = ""
 
                     let words = built.maps[map]
@@ -6079,7 +6079,7 @@ private kept_at_calls_of = (built: t): string {
 
                     printed = printed + "{routine.symbol} calls {callee}: {kept}\n"
                 },
-                label(target) => {}
+                #label(target) => {}
             }
         }
     }
@@ -6205,19 +6205,19 @@ test "the variables of the program's files have a map of the words that may be p
     let source =
         |"
         | var count = 0
-        | var names: []string = \{\}
-        | var pair: ?string = none
+        | var names: []string = []
+        | var pair: ?string = #none
         |
         | const add = (name: string) \{
         |     count = count + 1
         |     names.push(name)
-        |     pair = some(name)
+        |     pair = #some(name)
         | \}
         |"
 
     let built = built_with_runtime(source, allocating_runtime)
 
-    std.check.equal(built.variable_map, { 1, 2 })?
+    std.check.equal(built.variable_map, [1, 2])?
 }
 
 test "a program without a runtime that allocates has no collector, and so no maps" {
@@ -6316,13 +6316,13 @@ private number_in = (code: [&]u8, place: int): [2]int {
         if (byte < 128) break
     }
 
-    { number, next }
+    [number, next]
 }
 
 /** The words a map at a place names, from the nearest to where the frame starts. */
 private map_in = (code: [&]u8, place: int): []int {
     let head = number_in(code, place)
-    var words: []int = {}
+    var words: []int = []
 
     if (head[0] % 2 == 0) {
         var next = head[1]
@@ -6388,7 +6388,7 @@ private table_of = (built: t): string {
 
         // `bl` or `blr` on aarch64, and `call` with a distance or through a register on x86-64.
         let is_call =
-            if (built.processor == x86_64) code[place - 5] == 0xE8 or code[place - 2] == 0xFF
+            if (built.processor == #x86_64) code[place - 5] == 0xE8 or code[place - 2] == 0xFF
             else word_in(code, place - 4) >> 26 == 0x25 or word_in(code, place - 4) & 0xFFFFFC1F == 0xD63F0000
 
         printed = printed + "\n" + (if (is_call) "after a call:" else "not after a call:")
@@ -6404,7 +6404,7 @@ private table_of = (built: t): string {
 test "the maps are in a table after the code, each found from the place its call returns to" {
     let source =
         |"
-        | var names: []string = \{\}
+        | var names: []string = []
         |
         | const make = (): string \{
         |     "made"
@@ -6419,10 +6419,10 @@ test "the maps are in a table after the code, each found from the place its call
         | \}
         |"
 
-    let made = lower.program(check.program({
+    let made = lower.program(check.program([
         { path = "main.ruka", tree = parse.file(source) },
         { path = "runtime:root.ruka", tree = parse.file(allocating_runtime) }
-    }))
+    ]))
 
     let expected =
         "variables: 0\n" +
@@ -6431,11 +6431,11 @@ test "the maps are in a table after the code, each found from the place its call
             "after a call:\n" +
             "after a call:"
 
-    std.check.equal(table_of(program_for(made.program, { arch = aarch64, os = macos })), expected)?
-    std.check.equal(table_of(program_for(made.program, { arch = x86_64, os = linux })), expected)?
+    std.check.equal(table_of(program_for(made.program, { arch = #aarch64, os = #macos })), expected)?
+    std.check.equal(table_of(program_for(made.program, { arch = #x86_64, os = #linux })), expected)?
 
     // What Write puts after the code is code too, and starts on a whole word.
-    std.check.equal(program_for(made.program, { arch = aarch64, os = macos }).assemble().code.len() % 8, 0)?
-    std.check.equal(program_for(made.program, { arch = x86_64, os = linux }).assemble().code.len() % 8, 0)?
+    std.check.equal(program_for(made.program, { arch = #aarch64, os = #macos }).assemble().code.len() % 8, 0)?
+    std.check.equal(program_for(made.program, { arch = #x86_64, os = #linux }).assemble().code.len() % 8, 0)?
     std.check.equal(table_of(built_with_runtime(source, "const raw = $import(\"raw\")\n")), "no table")?
 }

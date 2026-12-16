@@ -54,24 +54,24 @@ const scan = (source: string): scanned {
     var state = scanner {
         source,
         position = 0,
-        tokens = {},
-        errors = {},
-        contexts = {},
+        tokens = [],
+        errors = [],
+        contexts = [],
         line_is_empty = true
     }
 
     while (state.position < source.len()) {
         match (state.innermost()) {
-            some(text) => state.scan_text(),
-            some(multiline_line) => state.scan_multiline_line(),
-            some(multiline_gap(has_line)) => state.scan_multiline_gap(has_line),
+            #some(#text) => state.scan_text(),
+            #some(#multiline_line) => state.scan_multiline_line(),
+            #some(#multiline_gap(has_line)) => state.scan_multiline_gap(has_line),
             else => state.scan_code()
         }
     }
 
     state.report_unclosed()
 
-    state.add_token(end, state.position)
+    state.add_token(#end, state.position)
 
     { tokens = state.tokens, errors = state.errors }
 }
@@ -127,20 +127,20 @@ const is_at (self: scanner) = (expected: string): bool {
     true
 }
 
-/** The innermost thing the scanner is inside, or `none` in plain code. */
+/** The innermost thing the scanner is inside, or `#none` in plain code. */
 const innermost (self: scanner) = (): ?context {
     let depth = self.contexts.len()
-    if (depth == 0) return none
+    if (depth == 0) return #none
 
-    some(self.contexts[depth - 1])
+    #some(self.contexts[depth - 1])
 }
 
 /** Reports whatever was still open when the text ran out. */
 const report_unclosed (var self: scanner) = () {
     let message = match (self.innermost()) {
-        none => return,
-        some(multiline_line) => "this multiline string is not closed",
-        some(multiline_gap(has_line)) => "this multiline string is not closed",
+        #none => return,
+        #some(#multiline_line) => "this multiline string is not closed",
+        #some(#multiline_gap(has_line)) => "this multiline string is not closed",
         else => "this string is not closed"
     }
 
@@ -187,8 +187,8 @@ const scan_code (var self: scanner) = () {
         self.scan_rune()
     } else if (byte == '"') {
         self.position = self.position + 1
-        self.add_token(string_start, start)
-        self.contexts.push(text)
+        self.add_token(#string_start, start)
+        self.contexts.push(#text)
     } else if (self.is_at("|\"")) {
         self.scan_multiline_start()
     } else {
@@ -254,7 +254,7 @@ const scan_name (var self: scanner) = () {
 
     let spelled = self.source[start..self.position]
 
-    self.add_token(token.keyword(spelled) or name, start)
+    self.add_token(token.keyword(spelled) or #name, start)
 }
 
 /**
@@ -279,11 +279,11 @@ const scan_prelude_name (var self: scanner) = () {
     if (sigil == "@") {
         var refused = error.t.new("a prelude name starts with $", start, self.position)
 
-        refused.help = some("write $" + self.source[start + 1..self.position])
+        refused.help = #some("write $" + self.source[start + 1..self.position])
         self.errors.push(refused)
     }
 
-    self.add_token(prelude_name, start)
+    self.add_token(#prelude_name, start)
 }
 
 /**
@@ -321,7 +321,7 @@ const is_at_exponent (self: scanner) = (): bool {
 const scan_number (var self: scanner) = () {
     let start = self.position
 
-    var kind: token.kind = integer_literal
+    var kind: token.kind = #integer_literal
     var is_valid = true
 
     if (self.is_at("0x")) {
@@ -339,13 +339,13 @@ const scan_number (var self: scanner) = () {
         // A dot is a fraction only with a digit after it: `0..10` is a range and
         // `1.max` is a method.
         if (self.peek(0) == '.' and is_digit(self.peek(1))) {
-            kind = float_literal
+            kind = #float_literal
             self.position = self.position + 1
             self.skip_digits(10)
         }
 
         if (self.is_at_exponent()) {
-            kind = float_literal
+            kind = #float_literal
             self.position = self.position + 1
 
             if (self.peek(0) == '+' or self.peek(0) == '-') {
@@ -370,7 +370,7 @@ const scan_number (var self: scanner) = () {
 
 /**
  * The length of the escape at the scanner's position, which holds a backslash, or
- * `none` when it is not an escape. `\{` and `\}` are escapes only inside a string.
+ * `#none` when it is not an escape. `\{` and `\}` are escapes only inside a string.
  */
 const escape_length (self: scanner) = (is_in_string: bool): ?int {
     let letter = self.peek(1)
@@ -379,9 +379,9 @@ const escape_length (self: scanner) = (is_in_string: bool): ?int {
         letter == 'n' or letter == 't' or letter == 'r' or letter == '0' or
         letter == '\\' or letter == '\'' or letter == '"'
 
-    if (is_simple) return some(2)
-    if (is_in_string and (letter == '{' or letter == '}')) return some(2)
-    if (letter != 'u' or self.peek(2) != '{') return none
+    if (is_simple) return #some(2)
+    if (is_in_string and (letter == '{' or letter == '}')) return #some(2)
+    if (letter != 'u' or self.peek(2) != '{') return #none
 
     // `\u{…}` holds one to six hex digits that name a character.
     var digits = 0
@@ -398,15 +398,15 @@ const escape_length (self: scanner) = (is_in_string: bool): ?int {
         code_point = code_point * 16 + value
         digits = digits + 1
 
-        if (digits > 6) return none
+        if (digits > 6) return #none
     }
 
-    if (digits == 0 or self.peek(3 + digits) != '}') return none
+    if (digits == 0 or self.peek(3 + digits) != '}') return #none
 
     let is_surrogate = code_point >= 0xD800 and code_point <= 0xDFFF
-    if (code_point > 0x10FFFF or is_surrogate) return none
+    if (code_point > 0x10FFFF or is_surrogate) return #none
 
-    some(digits + 4)
+    #some(digits + 4)
 }
 
 /** Reads a rune: one character or one escape between single quotes. */
@@ -427,7 +427,7 @@ const scan_rune (var self: scanner) = () {
             // so that a quote after a backslash does not end the rune early.
             let length = self.escape_length(false) or 2
 
-            if (self.escape_length(false) == none) {
+            if (self.escape_length(false) == #none) {
                 has_bad_escape = true
             }
 
@@ -441,7 +441,7 @@ const scan_rune (var self: scanner) = () {
 
     if (self.peek(0) != '\'') {
         self.add_error("this rune is not closed", start, self.position)
-        self.add_token(rune_literal, start)
+        self.add_token(#rune_literal, start)
 
         return
     }
@@ -454,7 +454,7 @@ const scan_rune (var self: scanner) = () {
         self.add_error("a rune holds exactly one character", start, self.position)
     }
 
-    self.add_token(rune_literal, start)
+    self.add_token(#rune_literal, start)
 }
 
 /** Reads an operator or a piece of punctuation, keeping count of a string's braces. */
@@ -491,23 +491,23 @@ const add_operator (var self: scanner) = (kind: token.kind, start: int) {
     }
 
     let open_braces = match (self.contexts[depth - 1]) {
-        code(count) => count,
+        #code(count) => count,
         else => 0
     }
 
-    if (kind == right_brace and open_braces == 0) {
+    if (kind == #right_brace and open_braces == 0) {
         self.contexts.pop()
-        self.add_token(interpolation_end, start)
+        self.add_token(#interpolation_end, start)
 
         return
     }
 
-    if (kind == left_brace) {
-        self.contexts[depth - 1] = code(open_braces + 1)
+    if (kind == #left_brace) {
+        self.contexts[depth - 1] = #code(open_braces + 1)
     }
 
-    if (kind == right_brace) {
-        self.contexts[depth - 1] = code(open_braces - 1)
+    if (kind == #right_brace) {
+        self.contexts[depth - 1] = #code(open_braces - 1)
     }
 
     self.add_token(kind, start)
@@ -533,7 +533,7 @@ const scan_text_run (var self: scanner) = (stops_at_quote: bool) {
         if (byte == '\\') {
             let length = self.escape_length(true) or 2
 
-            if (self.escape_length(true) == none) {
+            if (self.escape_length(true) == #none) {
                 self.add_error("this is not an escape", self.position, self.position + 2)
             }
 
@@ -554,7 +554,7 @@ const scan_text_run (var self: scanner) = (stops_at_quote: bool) {
     }
 
     if (self.position > start) {
-        self.add_token(string_text, start)
+        self.add_token(#string_text, start)
     }
 }
 
@@ -563,8 +563,8 @@ const scan_interpolation_start (var self: scanner) = () {
     let start = self.position
 
     self.position = self.position + 1
-    self.add_token(interpolation_start, start)
-    self.contexts.push(code(0))
+    self.add_token(#interpolation_start, start)
+    self.contexts.push(#code(0))
 }
 
 /** Reads the next part of an ordinary string. */
@@ -577,7 +577,7 @@ const scan_text (var self: scanner) = () {
     if (byte == '"') {
         self.position = self.position + 1
         self.contexts.pop()
-        self.add_token(string_end, start)
+        self.add_token(#string_end, start)
     } else if (byte == '{') {
         self.scan_interpolation_start()
     } else {
@@ -591,7 +591,7 @@ const scan_multiline_start (var self: scanner) = () {
     let start = self.position
 
     self.position = self.position + 2
-    self.add_token(multiline_start, start)
+    self.add_token(#multiline_start, start)
 
     let rest_start = self.position
     var has_text = false
@@ -614,7 +614,7 @@ const scan_multiline_start (var self: scanner) = () {
         )
     }
 
-    self.contexts.push(multiline_gap(false))
+    self.contexts.push(#multiline_gap(false))
 }
 
 /** Reads the next part of a line of a multiline string, in which a quote is text. */
@@ -624,7 +624,7 @@ const scan_multiline_line (var self: scanner) = () {
     if (self.peek(0) == '{') {
         self.scan_interpolation_start()
     } else {
-        self.contexts[self.contexts.len() - 1] = multiline_gap(true)
+        self.contexts[self.contexts.len() - 1] = #multiline_gap(true)
     }
 }
 
@@ -655,7 +655,7 @@ const scan_multiline_gap (var self: scanner) = (has_line: bool) {
     if (self.is_at("|\"")) {
         self.position = self.position + 2
         self.contexts.pop()
-        self.add_token(multiline_end, start)
+        self.add_token(#multiline_end, start)
 
         return
     }
@@ -669,7 +669,7 @@ const scan_multiline_gap (var self: scanner) = (has_line: bool) {
 
     if (has_line) {
         self.tokens.push({
-            kind = string_text,
+            kind = #string_text,
             start = $cast(line_break),
             length = 1,
             starts_line = false
@@ -683,7 +683,7 @@ const scan_multiline_gap (var self: scanner) = (has_line: bool) {
         self.position = self.position + 1
     }
 
-    self.contexts[self.contexts.len() - 1] = multiline_line
+    self.contexts[self.contexts.len() - 1] = #multiline_line
 }
 
 /** The kinds of the tokens of `source`, without the final `end`, as text. */
@@ -696,7 +696,10 @@ private kinds = (source: string): string {
             listed = listed + " "
         }
 
-        listed = listed + "{tokens[index].kind}"
+        let shown = "{tokens[index].kind}"
+
+        // Without the `#` a tag is shown with.
+        listed = listed + shown[1..]
     }
 
     listed
@@ -731,7 +734,7 @@ test "a prelude name starts with $, and not with @ as before 0.2.1" {
     std.check.equal(kinds("$println $cast"), "prelude_name prelude_name")?
     std.check.equal(messages("$ 1"), "a name is expected after $\n")?
     std.check.equal(messages("@println(1)"), "a prelude name starts with $\n")?
-    std.check.equal(scan("@println").errors[0].help, some("write $println"))?
+    std.check.equal(scan("@println").errors[0].help, #some("write $println"))?
     std.check.equal(kinds("@println"), "prelude_name")?
 }
 
@@ -862,7 +865,7 @@ test "an error says where it is" {
 
     std.check.equal(found.start, 4)?
     std.check.equal(found.length, 5)?
-    std.check.equal(found.help, none)?
+    std.check.equal(found.help, #none)?
 }
 
 /** The text of each token of `source`, without the final `end`, between commas. */

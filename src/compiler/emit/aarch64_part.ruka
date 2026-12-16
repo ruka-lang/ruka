@@ -50,8 +50,8 @@ const data = record {
     constant_pointers: []u64,
     /** Whether the program has a collector, and so a table of maps after its code. */
     has_collector: bool = false,
-    maps: [][]u32 = {},
-    variable_map: []u32 = {}
+    maps: [][]u32 = [],
+    variable_map: []u32 = []
 }
 
 /** The instructions of the function being turned into them, so far. */
@@ -81,11 +81,11 @@ const held_in = (found: register): arm.register {
         register.callee => callee,
         register.environment => 17,
         register.result_address => 8,
-        argument(place) => place,
-        given(place) => place,
+        #argument(place) => place,
+        #given(place) => place,
         register.stack => arm.stack,
         register.frame => arm.frame,
-        saved(place) => first_saved + place
+        #saved(place) => first_saved + place
     }
 }
 
@@ -94,7 +94,7 @@ const float_held_in = (found: steps.float_register): arm.register {
     match (found) {
         steps.float_register.first => 0,
         steps.float_register.second => 1,
-        argument(place) => place,
+        #argument(place) => place,
         steps.float_register.given => 0
     }
 }
@@ -160,13 +160,13 @@ const float_operation_of = (found: steps.float_operation): arm.float_operation {
 
 /** The instructions a function's steps become, with its labels where they were. */
 const instructions_of = (found: steps.routine): []line {
-    var made: writer = { lines = {} }
+    var made: writer = { lines = [] }
 
     for (one in found.lines) {
         match (one) {
-            label(target) => made.lines.push(line.label(target)),
-            step(wanted) => made.write(wanted),
-            returned(map) => made.lines.push(line.returned(map))
+            #label(target) => made.lines.push(line.label(target)),
+            #step(wanted) => made.write(wanted),
+            #returned(map) => made.lines.push(line.returned(map))
         }
     }
 
@@ -256,8 +256,8 @@ const write_number (var self: writer) = (target: arm.register, value: u64) {
 /** Compares two registers, or a register with a small number, which sets the flags. */
 const compare (var self: writer) = (left: arm.register, right: steps.compared) {
     match (right) {
-        register(other) => self.add(code.compare({ left, right = held_in(other) })),
-        number(value) => self.add(code.compare_immediate({
+        #register(other) => self.add(code.compare({ left, right = held_in(other) })),
+        #number(value) => self.add(code.compare_immediate({
             left,
             amount = $cast(if (value < 0) 0 - value else value),
             is_negated = value < 0
@@ -270,8 +270,8 @@ const is_test_of_zero = (found: steps.condition, right: steps.compared): bool {
     if (found != steps.condition.equal and found != steps.condition.not_equal) return false
 
     match (right) {
-        register(other) => false,
-        number(value) => value == 0
+        #register(other) => false,
+        #number(value) => value == 0
     }
 }
 
@@ -327,8 +327,8 @@ const write_adjust (var self: writer) = (
     otherwise: ?arm.label
 ) {
     let failed = match (otherwise) {
-        some(found) => found,
-        none => {
+        #some(found) => found,
+        #none => {
             let plain = if (takes_away) operation.subtract else operation.add
 
             return self.add(code.by_number({ operation = plain, target, source, amount }))
@@ -381,18 +381,18 @@ const write_whole_from_float (var self: writer) = (
 /** Writes the instructions of one step. */
 const write (var self: writer) = (found: steps.step) {
     match (found) {
-        enter(frame) => {
+        #enter(frame) => {
             self.add(code.push_frame)
             self.add(code.frame_pointer)
             self.make_room(frame)
         },
-        leave(frame) => {
+        #leave(frame) => {
             self.adjust_stack(frame, false)
             self.add(code.pop_frame)
             self.add(code.give)
         },
-        number(parts) => self.write_number(held_in(parts.target), parts.value),
-        copy(parts) => {
+        #number(parts) => self.write_number(held_in(parts.target), parts.value),
+        #copy(parts) => {
             let target = held_in(parts.target)
             let source = held_in(parts.source)
 
@@ -406,13 +406,13 @@ const write (var self: writer) = (found: steps.step) {
                 right = source
             }))
         },
-        arithmetic(parts) => self.add(code.three({
+        #arithmetic(parts) => self.add(code.three({
             operation = operation_of(parts.operation),
             target = held_in(parts.target),
             left = held_in(parts.left),
             right = held_in(parts.right)
         })),
-        checked(parts) => self.write_checked(
+        #checked(parts) => self.write_checked(
             parts.operation,
             parts.is_signed,
             held_in(parts.target),
@@ -420,7 +420,7 @@ const write (var self: writer) = (found: steps.step) {
             held_in(parts.right),
             parts.otherwise
         ),
-        adjust(parts) => self.write_adjust(
+        #adjust(parts) => self.write_adjust(
             parts.takes_away,
             parts.is_signed,
             held_in(parts.target),
@@ -429,7 +429,7 @@ const write (var self: writer) = (found: steps.step) {
             parts.otherwise
         ),
         // The processor gives only the quotient, so what is left is worked out from it.
-        remainder(parts) => {
+        #remainder(parts) => {
             let left = held_in(register.first)
             let right = held_in(register.second)
             let quotient = held_in(register.third)
@@ -450,12 +450,12 @@ const write (var self: writer) = (found: steps.step) {
                 from = left
             }))
         },
-        negate(parts) => {
+        #negate(parts) => {
             let target = held_in(parts.target)
             let right = held_in(parts.source)
 
             match (parts.otherwise) {
-                some(otherwise) => self.write_checked(
+                #some(otherwise) => self.write_checked(
                     steps.checked_operation.subtract,
                     true,
                     target,
@@ -463,7 +463,7 @@ const write (var self: writer) = (found: steps.step) {
                     right,
                     otherwise
                 ),
-                none => self.add(code.three({
+                #none => self.add(code.three({
                     operation = operation.subtract,
                     target,
                     left = arm.zero,
@@ -471,18 +471,18 @@ const write (var self: writer) = (found: steps.step) {
                 }))
             }
         },
-        invert(parts) => self.add(code.invert({
+        #invert(parts) => self.add(code.invert({
             target = held_in(parts.target),
             source = held_in(parts.source)
         })),
-        shift_right_by(parts) => self.add(code.shift_by({
+        #shift_right_by(parts) => self.add(code.shift_by({
             operation = operation.shift_right,
             target = held_in(parts.target),
             source = held_in(parts.source),
             amount = parts.amount
         })),
         // The bits that go are pushed out of the top, and what is left brought back.
-        narrow(parts) => {
+        #narrow(parts) => {
             let held = held_in(parts.held)
             let amount = 64 - parts.bits
 
@@ -502,7 +502,7 @@ const write (var self: writer) = (found: steps.step) {
                 amount
             }))
         },
-        compare_set(parts) => {
+        #compare_set(parts) => {
             self.compare(held_in(parts.left), parts.right)
 
             self.add(code.set({
@@ -510,7 +510,7 @@ const write (var self: writer) = (found: steps.step) {
                 condition = condition_of(parts.condition)
             }))
         },
-        compare_jump(parts) => {
+        #compare_jump(parts) => {
             let left = held_in(parts.left)
 
             if (is_test_of_zero(parts.condition, parts.right)) {
@@ -524,7 +524,7 @@ const write (var self: writer) = (found: steps.step) {
             self.compare(left, parts.right)
             self.add(code.jump_if({ condition = condition_of(parts.condition), target = parts.to }))
         },
-        load(parts) => {
+        #load(parts) => {
             let from = self.reached(parts.base, parts.offset, arm.far)
 
             self.add(code.load({
@@ -535,75 +535,75 @@ const write (var self: writer) = (found: steps.step) {
                 is_signed = parts.is_signed
             }))
         },
-        store(parts) => self.write_store(
+        #store(parts) => self.write_store(
             held_in(parts.source),
             parts.base,
             parts.offset,
             parts.size
         ),
-        store_zero(parts) => self.write_store(arm.zero, parts.base, parts.offset, parts.size),
-        address(parts) => {
+        #store_zero(parts) => self.write_store(arm.zero, parts.base, parts.offset, parts.size),
+        #address(parts) => {
             let target = held_in(parts.target)
             let from = self.reached(parts.base, parts.offset, target)
 
             self.add(code.address({ target, base = from.base, offset = from.offset }))
         },
-        function_address(parts) => {
+        #function_address(parts) => {
             let target = held_in(parts.target)
 
             self.add(code.function_page({ target, name = parts.name }))
             self.add(code.function_in_page({ target, name = parts.name }))
         },
-        text_address(parts) => {
+        #text_address(parts) => {
             let target = held_in(parts.target)
 
             self.add(code.text_page({ target, text = parts.text }))
             self.add(code.text_in_page({ target, text = parts.text }))
         },
-        variable_address(parts) => {
+        #variable_address(parts) => {
             let target = held_in(parts.target)
 
             self.add(code.data_page({ target, offset = parts.offset }))
             self.add(code.data_in_page({ target, offset = parts.offset }))
         },
-        constant_address(parts) => {
+        #constant_address(parts) => {
             let target = held_in(parts.target)
 
             self.add(code.constant_page({ target, offset = parts.offset }))
             self.add(code.constant_in_page({ target, offset = parts.offset }))
         },
-        call(symbol) => self.add(code.call(symbol)),
-        call_outside(symbol) => {
+        #call(symbol) => self.add(code.call(symbol)),
+        #call_outside(symbol) => {
             self.add(code.outside_page({ target = callee, name = symbol }))
             self.add(code.outside_address({ target = callee, name = symbol }))
             self.add(code.call_register(callee))
         },
         steps.step.call_value => self.add(code.call_register(callee)),
-        to_float(parts) => self.add(code.float_move({
+        #to_float(parts) => self.add(code.float_move({
             target = float_held_in(parts.target),
             source = held_in(parts.source),
             to_float = true,
             is_double = parts.is_double
         })),
-        from_float(parts) => self.add(code.float_move({
+        #from_float(parts) => self.add(code.float_move({
             target = held_in(parts.target),
             source = float_held_in(parts.source),
             to_float = false,
             is_double = parts.is_double
         })),
-        float_arithmetic(parts) => self.add(code.float_three({
+        #float_arithmetic(parts) => self.add(code.float_three({
             operation = float_operation_of(parts.operation),
             target = float_held_in(parts.target),
             left = float_held_in(parts.left),
             right = float_held_in(parts.right),
             is_double = parts.is_double
         })),
-        float_negate(parts) => self.add(code.float_negate({
+        #float_negate(parts) => self.add(code.float_negate({
             target = float_held_in(parts.target),
             source = float_held_in(parts.source),
             is_double = parts.is_double
         })),
-        float_compare_set(parts) => {
+        #float_compare_set(parts) => {
             self.add(code.float_compare({
                 left = float_held_in(parts.left),
                 right = float_held_in(parts.right),
@@ -615,25 +615,25 @@ const write (var self: writer) = (found: steps.step) {
                 condition = float_condition_of(parts.condition)
             }))
         },
-        float_resize(parts) => self.add(code.float_resize({
+        #float_resize(parts) => self.add(code.float_resize({
             target = float_held_in(parts.target),
             source = float_held_in(parts.source),
             to_double = parts.to_double
         })),
-        float_from_whole(parts) => self.add(code.float_from_whole({
+        #float_from_whole(parts) => self.add(code.float_from_whole({
             target = float_held_in(parts.target),
             source = held_in(parts.source),
             is_signed = parts.is_signed,
             is_double = parts.is_double
         })),
-        whole_from_float(parts) => self.write_whole_from_float(
+        #whole_from_float(parts) => self.write_whole_from_float(
             held_in(parts.target),
             float_held_in(parts.source),
             parts.is_signed,
             parts.is_double,
             parts.otherwise
         ),
-        jump(target) => self.add(code.jump(target)),
+        #jump(target) => self.add(code.jump(target)),
         steps.step.stop => self.add(code.trap)
     }
 }
@@ -656,17 +656,17 @@ const write_store (var self: writer) = (
  * of its ends are in the function; a call is left for Write, as a fixup.
  */
 const assemble = (routines: []steps.routine, texts: []string, held: data): assembled.t {
-    var bytes: []u8 = {}
-    var symbols: []assembled.symbol = {}
-    var fixups: []assembled.fixup = {}
-    var text: []u8 = {}
-    var text_starts: []u32 = {}
-    var text_fixups: []assembled.reach = {}
+    var bytes: []u8 = []
+    var symbols: []assembled.symbol = []
+    var fixups: []assembled.fixup = []
+    var text: []u8 = []
+    var text_starts: []u32 = []
+    var text_fixups: []assembled.reach = []
     var outside = names.t.new()
-    var outside_fixups: []assembled.outside_fixup = {}
-    var data_fixups: []assembled.reach = {}
-    var constant_fixups: []assembled.reach = {}
-    var returns: []assembled.return_place = {}
+    var outside_fixups: []assembled.outside_fixup = []
+    var data_fixups: []assembled.reach = []
+    var constant_fixups: []assembled.reach = []
+    var returns: []assembled.return_place = []
 
     for (found in texts) {
         text_starts.push($cast(text.len()))
@@ -683,22 +683,22 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
         symbols.push({ name = found.symbol, start = $cast(start) })
 
         // A label takes no room: it is the place of the instruction after it.
-        var places: []int = {}
+        var places: []int = []
         var count = 0
 
         for (one in lines) {
             match (one) {
-                label(target) => {
+                #label(target) => {
                     while (places.len() <= target) {
                         places.push(0)
                     }
 
                     places[target] = count
                 },
-                code(made) => {
+                #code(made) => {
                     count = count + 1
                 },
-                returned(map) => {}
+                #returned(map) => {}
             }
         }
 
@@ -706,9 +706,9 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
         for (one in lines) {
             let made = match (one) {
-                code(written) => written,
-                label(target) => continue,
-                returned(map) => {
+                #code(written) => written,
+                #label(target) => continue,
+                #returned(map) => {
                     returns.push({ place = $cast(start + place * 4), map })
 
                     continue
@@ -716,10 +716,10 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
             }
 
             let distance = match (made) {
-                jump(target) => places[target] - place,
-                jump_if(parts) => places[parts.target] - place,
-                jump_on_zero(parts) => places[parts.target] - place,
-                call(wanted) => {
+                #jump(target) => places[target] - place,
+                #jump_if(parts) => places[parts.target] - place,
+                #jump_on_zero(parts) => places[parts.target] - place,
+                #call(wanted) => {
                     fixups.push({
                         place = $cast(start + place * 4),
                         symbol = wanted,
@@ -728,7 +728,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                function_page(parts) => {
+                #function_page(parts) => {
                     fixups.push({
                         place = $cast(start + place * 4),
                         symbol = parts.name,
@@ -738,7 +738,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                function_in_page(parts) => {
+                #function_in_page(parts) => {
                     fixups.push({
                         place = $cast(start + place * 4),
                         symbol = parts.name,
@@ -748,7 +748,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                text_page(parts) => {
+                #text_page(parts) => {
                     text_fixups.push({
                         place = $cast(start + place * 4),
                         offset = text_starts[parts.text],
@@ -757,7 +757,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                outside_page(parts) => {
+                #outside_page(parts) => {
                     outside_fixups.push({
                         place = $cast(start + place * 4),
                         outside = outside.intern(parts.name),
@@ -766,7 +766,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                outside_address(parts) => {
+                #outside_address(parts) => {
                     outside_fixups.push({
                         place = $cast(start + place * 4),
                         outside = outside.intern(parts.name),
@@ -775,7 +775,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                text_in_page(parts) => {
+                #text_in_page(parts) => {
                     text_fixups.push({
                         place = $cast(start + place * 4),
                         offset = text_starts[parts.text],
@@ -784,7 +784,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                data_page(parts) => {
+                #data_page(parts) => {
                     data_fixups.push({
                         place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
@@ -793,7 +793,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                data_in_page(parts) => {
+                #data_in_page(parts) => {
                     data_fixups.push({
                         place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
@@ -802,7 +802,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                constant_page(parts) => {
+                #constant_page(parts) => {
                     constant_fixups.push({
                         place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
@@ -811,7 +811,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
 
                     0
                 },
-                constant_in_page(parts) => {
+                #constant_in_page(parts) => {
                     constant_fixups.push({
                         place = $cast(start + place * 4),
                         offset = $cast(parts.offset),
@@ -880,12 +880,12 @@ const add_stack_maps = (
  * call that readies a stack, it makes that first and runs the program on the stack it gives.
  */
 const main_code = (place: int, main_start: int, stack: ?assembled.stack_call, gives_code: bool): []u8 {
-    var words: []u32 = {}
+    var words: []u32 = []
 
     words.push(arm.encode(code.push_frame, 0))
     words.push(arm.encode(code.frame_pointer, 0))
 
-    if (some(ready) = stack) {
+    if (#some(ready) = stack) {
         let asked = code.move_wide({ target = 0, value = ready.megabytes, shift = 0, keeps_rest = false })
 
         words.push(arm.encode(asked, 0))
@@ -905,7 +905,7 @@ const main_code = (place: int, main_start: int, stack: ?assembled.stack_call, gi
     }
 
     // The frame is on the stack the system gave, where the frame pointer still says it is.
-    if (stack != none) words.push(arm.encode(stack_from(frame_register), 0))
+    if (stack != #none) words.push(arm.encode(stack_from(frame_register), 0))
 
     words.push(arm.encode(code.pop_frame, 0))
     words.push(arm.encode(code.give, 0))
@@ -926,7 +926,7 @@ const stack_from = (source: arm.register): code {
 
 /** Instructions as the bytes they are held in. */
 const bytes_of = (words: [&]u32): []u8 {
-    var bytes: []u8 = {}
+    var bytes: []u8 = []
 
     for (word in words) assembled.push_word(var bytes, word)
 
@@ -950,7 +950,7 @@ const start_code = (at: int, main_at: int, slot_at: int): []u8 {
     let slot_place = 10
 
     // There is no frame and no caller before this one, which zeroes say.
-    let made: []u32 = {
+    let made: []u32 = [
         arm.encode(code.move_wide({ target = 29, value = 0, shift = 0, keeps_rest = false }), 0),
         arm.encode(code.move_wide({ target = 30, value = 0, shift = 0, keeps_rest = false }), 0),
         arm.encode(code.three({
@@ -982,7 +982,7 @@ const start_code = (at: int, main_at: int, slot_at: int): []u8 {
         arm.encode(code.outside_address({ target = callee, name = "" }), slot_at % page),
         arm.encode(code.call_register(callee), 0),
         arm.encode(code.trap, 0)
-    }
+    ]
 
     bytes_of(made)
 }
@@ -993,9 +993,9 @@ const print_routine = (found: steps.routine): string {
 
     for (one in instructions_of(found)) {
         printed = printed + match (one) {
-            label(target) => "\n" + arm.print_label(target) + ":",
-            code(made) => "\n    " + arm.print(made),
-            returned(map) => ""
+            #label(target) => "\n" + arm.print_label(target) + ":",
+            #code(made) => "\n    " + arm.print(made),
+            #returned(map) => ""
         }
     }
 
@@ -1005,7 +1005,7 @@ const print_routine = (found: steps.routine): string {
 test "a step that reaches far, or of a large frame, takes an instruction more" {
     let found: steps.routine = {
         symbol = "_f",
-        lines = {
+        lines = [
             steps.line.step(steps.step.enter(4112)),
             steps.line.step(steps.step.load({
                 target = register.first,
@@ -1025,7 +1025,7 @@ test "a step that reaches far, or of a large frame, takes an instruction more" {
                 offset = 4100
             })),
             steps.line.step(steps.step.leave(4112))
-        }
+        ]
     }
 
     std.check.equal(
@@ -1051,13 +1051,13 @@ test "a step that reaches far, or of a large frame, takes an instruction more" {
 test "a copy to the register a value is already in is left out" {
     let found: steps.routine = {
         symbol = "_f",
-        lines = {
+        lines = [
             steps.line.step(steps.step.copy({
                 target = register.argument(0),
                 source = register.given(0)
             })),
             steps.line.step(steps.step.copy({ target = register.first, source = register.third }))
-        }
+        ]
     }
 
     std.check.equal(print_routine(found), "_f:\n    orr x9, xzr, x11")?
@@ -1066,14 +1066,14 @@ test "a copy to the register a value is already in is left out" {
 test "what a closure captured is stored far off without losing it" {
     let found: steps.routine = {
         symbol = "_f",
-        lines = {
+        lines = [
             steps.line.step(steps.step.store({
                 source = register.environment,
                 base = register.stack,
                 offset = 4104,
                 size = 8
             }))
-        }
+        ]
     }
 
     std.check.equal(
@@ -1090,10 +1090,10 @@ test "a program for Linux starts by handing itself to glibc" {
 
     std.check.equal(made.len(), start_size)?
 
-    let expected: []u32 = {
+    let expected: []u32 = [
         0xd280001d, 0xd280001e, 0xaa0003e5, 0xf94003e1, 0x910023e2, 0x910003e6, 0x90000000,
         0x91000000, 0xd2800003, 0xd2800004, 0xf0000010, 0xf9400e10, 0xd63f0200, 0xd4200020
-    }
+    ]
 
     for (place in 0..expected.len()) {
         std.check.equal(assembled.word_at(made, place * 4), expected[place])?
@@ -1103,7 +1103,7 @@ test "a program for Linux starts by handing itself to glibc" {
 test "a large frame is touched on the way down, so that it does not step over the guard" {
     let found: steps.routine = {
         symbol = "_f",
-        lines = { steps.line.step(steps.step.enter(0x8_0010)) }
+        lines = [steps.line.step(steps.step.enter(0x8_0010))]
     }
 
     std.check.equal(
@@ -1118,7 +1118,7 @@ test "a large frame is touched on the way down, so that it does not step over th
 }
 
 test "a program is started on the stack it reserves, and ends on the system's" {
-    let made = main_code(100, 0, some({ start = 40, megabytes = 256 }), true)
+    let made = main_code(100, 0, #some({ start = 40, megabytes = 256 }), true)
 
     // `mov x0, #256`, and the call of what reserves the stack.
     std.check.equal(made.len(), 36)?

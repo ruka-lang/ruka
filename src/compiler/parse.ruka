@@ -70,7 +70,7 @@ const mark = record {
 /** The syntax tree of a whole file: its declarations and tests. */
 const file = (source: string): tree.t {
     var state = new_parser(source)
-    var declarations: []node_id = {}
+    var declarations: []node_id = []
 
     while (not state.at(kind.end)) {
         let index_before = state.index
@@ -123,11 +123,11 @@ const new_parser = (source: string): parser {
         source,
         tokens = scanned.tokens,
         index = 0,
-        nodes = {},
-        spans = {},
-        lists = {},
+        nodes = [],
+        spans = [],
+        lists = [],
         errors = scanned.errors,
-        labels = {},
+        labels = [],
         label_floor = 0
     }
 }
@@ -322,7 +322,7 @@ const skip (var self: parser) = (expected: kind) {
 const add_error (var self: parser) = (message: string) {
     let found = self.current()
 
-    self.errors.push({ message, start = found.start, length = found.length, help = none })
+    self.errors.push({ message, start = found.start, length = found.length, help = #none })
 }
 
 /** Records an error about the token the parser is at, with a suggested fix. */
@@ -333,7 +333,7 @@ const add_error_with_help (var self: parser) = (message: string, help: string) {
         message,
         start = found.start,
         length = found.length,
-        help = some(help)
+        help = #some(help)
     })
 }
 
@@ -530,9 +530,9 @@ const parse_expression_or_assignment (var self: parser) = (): node_id {
 
     // A target that failed to parse has its own error already.
     let is_place = match (self.nodes[target]) {
-        name(found) => true,
-        field(found) => true,
-        index(found) => true,
+        #name(found) => true,
+        #field(found) => true,
+        #index(found) => true,
         node.invalid => true,
         else => false
     }
@@ -658,12 +658,12 @@ const accept_binding (var self: parser) = (): ?token_id {
         not after.starts_line and
         starts_expression(after.kind)
 
-    if (not has_binding) return none
+    if (not has_binding) return #none
 
     let binding: token_id = $cast(self.index + 1)
     self.index = self.index + 3
 
-    some(binding)
+    #some(binding)
 }
 
 /** Parses `and`. */
@@ -750,12 +750,12 @@ const at_range_operator (self: parser) = (): bool {
 const parse_range (var self: parser) = (): node_id {
     let start = self.here()
 
-    if (self.at_range_operator()) return self.finish_range(none, start)
+    if (self.at_range_operator()) return self.finish_range(#none, start)
 
     let from = self.parse_level(0)
     if (not self.at_range_operator()) return from
 
-    self.finish_range(some(from), start)
+    self.finish_range(#some(from), start)
 }
 
 /** Parses a range from its operator on. */
@@ -770,10 +770,10 @@ const finish_range (var self: parser) = (from: ?node_id, start: int): node_id {
         not self.at_range_operator() and
         starts_expression(next.kind)
 
-    var to: ?node_id = none
+    var to: ?node_id = #none
 
     if (has_end) {
-        to = some(self.parse_level(0))
+        to = #some(self.parse_level(0))
     }
 
     if (self.at_range_operator()) {
@@ -888,9 +888,9 @@ const either_follows (self: parser) = (): bool {
 /** Whether a data literal can have this node written in front of it as its type. */
 const can_prefix_literal (self: parser) = (id: node_id): bool {
     match (self.nodes[id]) {
-        name(found) => true,
-        field(found) => true,
-        call(found) => true,
+        #name(found) => true,
+        #field(found) => true,
+        #call(found) => true,
         else => false
     }
 }
@@ -918,7 +918,7 @@ const parse_postfix (var self: parser) = (): node_id {
                 self.previous_end()
             )
         } else if (self.at_same_line(kind.left_brace) and self.can_prefix_literal(made)) {
-            made = self.parse_literal(some(made), start)
+            made = self.parse_literal(#some(made), start)
         } else if (self.accept(kind.question)) {
             made = self.add(node.propagate(made), start, self.previous_end())
         } else if (self.accept(kind.bang)) {
@@ -931,7 +931,7 @@ const parse_postfix (var self: parser) = (): node_id {
             if (makes_type) {
                 let failure = self.parse_type_prefix()
 
-                made = self.add(node.result_type({ value = made, error = some(failure) }), start, self.previous_end())
+                made = self.add(node.result_type({ value = made, error = #some(failure) }), start, self.previous_end())
             } else {
                 made = self.add(node.unwrap(made), start, self.previous_end())
             }
@@ -964,7 +964,7 @@ const parse_call (var self: parser) = (callee: node_id): node_id {
     let arguments = self.parse_arguments()
 
     let trailing: ?node_id =
-        if (self.at_same_line(kind.left_parenthesis)) self.try_function() else none
+        if (self.at_same_line(kind.left_parenthesis)) self.try_function() else #none
 
     self.add(
         node.call({ callee, arguments, trailing }),
@@ -975,7 +975,7 @@ const parse_call (var self: parser) = (callee: node_id): node_id {
 
 /** Parses the arguments of a call, with the parentheses around them. */
 const parse_arguments (var self: parser) = (): node_range {
-    var found: []node_id = {}
+    var found: []node_id = []
 
     self.index = self.index + 1
 
@@ -993,7 +993,7 @@ const parse_arguments (var self: parser) = (): node_range {
 /** Parses one argument, which may be marked `var` or `move`. */
 const parse_argument (var self: parser) = (): node_id {
     let start = self.here()
-    var mode: ?token_id = none
+    var mode: ?token_id = #none
 
     // An argument is for the parameter at its place. A name and `=` is how a
     // field of a record is written, so it is reported, and the value is read on.
@@ -1005,9 +1005,9 @@ const parse_argument (var self: parser) = (): node_id {
 
         self.index = self.index + 2
     } else if (self.at(kind.keyword_var)) {
-        mode = some(self.advance())
+        mode = #some(self.advance())
     } else if (self.at(kind.keyword_move) and not self.starts_move_function()) {
-        mode = some(self.advance())
+        mode = #some(self.advance())
     }
 
     let value = self.parse_expression()
@@ -1026,7 +1026,7 @@ const starts_move_function (var self: parser) = (): bool {
 
     self.index = self.index + 1
 
-    let is_function = self.try_function() != none
+    let is_function = self.try_function() != #none
 
     self.restore(saved, false)
 
@@ -1054,14 +1054,14 @@ const parse_primary (var self: parser) = (): node_id {
         kind.keyword_if => self.parse_if(),
         kind.keyword_const => self.parse_compile_time(),
         kind.keyword_match => self.parse_match(),
-        kind.keyword_while => self.parse_while(none),
-        kind.keyword_for => self.parse_for(none),
+        kind.keyword_while => self.parse_while(#none),
+        kind.keyword_for => self.parse_for(#none),
         kind.keyword_return => self.parse_return(),
         kind.keyword_break => self.parse_break(),
         kind.keyword_continue => self.parse_continue(),
         kind.string_start or kind.multiline_start => self.parse_string(),
         kind.hash => self.parse_bare_tag(),
-        kind.left_brace => self.parse_literal(none, self.here()),
+        kind.left_brace => self.parse_literal(#none, self.here()),
         kind.left_bracket => self.parse_array_literal(),
         kind.left_parenthesis => self.parse_parenthesised(),
         else => self.fail("expected an expression")
@@ -1077,7 +1077,7 @@ const parse_parenthesised (var self: parser) = (): node_id {
         return self.parse_parenthesised_type()
     }
 
-    if (some(function) = self.try_function()) return function
+    if (#some(function) = self.try_function()) return function
 
     self.index = self.index + 1
 
@@ -1092,9 +1092,9 @@ const parse_move_function (var self: parser) = (): node_id {
     self.index = self.index + 1
 
     if (self.at(kind.left_parenthesis)) {
-        if (some(function) = self.try_function()) {
+        if (#some(function) = self.try_function()) {
             match (self.nodes[function]) {
-                function_literal(parts) => {
+                #function_literal(parts) => {
                     var made = parts
 
                     made.is_move = true
@@ -1113,7 +1113,7 @@ const parse_move_function (var self: parser) = (): node_id {
 /** Parses a string: its text and the code in its braces, in turn. */
 const parse_string (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
-    var parts: []node_id = {}
+    var parts: []node_id = []
 
     while (true) {
         if (self.at(kind.string_text)) {
@@ -1142,7 +1142,7 @@ const parse_string (var self: parser) = (): node_id {
 const parse_bare_tag (var self: parser) = (): node_id {
     let start = self.here()
 
-    if (some(name) = self.accept_tag_name()) {
+    if (#some(name) = self.accept_tag_name()) {
         return self.add(node.bare_tag(name), start, self.previous_end())
     }
 
@@ -1151,15 +1151,15 @@ const parse_bare_tag (var self: parser) = (): node_id {
 
 /** Passes a `#` and the name of the tag right after it, if that is what is next, and gives the name. */
 const accept_tag_name (var self: parser) = (): ?token_id {
-    if (not self.at(kind.hash)) return none
+    if (not self.at(kind.hash)) return #none
 
     let hash: token_id = $cast(self.index)
 
-    if (self.peek(1).kind != kind.name or self.token_start(hash + 1) != self.token_end(hash)) return none
+    if (self.peek(1).kind != kind.name or self.token_start(hash + 1) != self.token_end(hash)) return #none
 
     self.index = self.index + 1
 
-    some(self.advance())
+    #some(self.advance())
 }
 
 /**
@@ -1169,7 +1169,7 @@ const accept_tag_name (var self: parser) = (): ?token_id {
 const parse_literal (var self: parser) = (prefix: ?node_id, start: int): node_id {
     let is_array = self.at(kind.left_bracket)
     let closing = if (is_array) kind.right_bracket else kind.right_brace
-    var items: []node_id = {}
+    var items: []node_id = []
 
     self.index = self.index + 1
 
@@ -1185,7 +1185,7 @@ const parse_literal (var self: parser) = (prefix: ?node_id, start: int): node_id
 
         if (self.at(kind.keyword_for)) {
             let is_value = match (self.nodes[items[0]]) {
-                item(parts) => parts.name == none,
+                #item(parts) => parts.name == #none,
                 else => false
             }
 
@@ -1204,11 +1204,123 @@ const parse_literal (var self: parser) = (prefix: ?node_id, start: int): node_id
 
     self.expect_close(closing)
 
+    if (not is_array and (self.is_array_prefix(prefix) or self.has_nameless(items))) {
+        if (prefix == #none or self.is_array_prefix(prefix)) self.refuse_braces(prefix, start)
+        else self.refuse_nameless(start)
+
+        return self.add(node.invalid, start, self.previous_end())
+    }
+
     self.add(
         node.data_literal({ is_array, prefix, items = self.add_list(items) }),
         start,
         self.previous_end()
     )
+}
+
+/** Whether what is written in front of a literal is the type of an array. */
+const is_array_prefix (self: parser) = (prefix: ?node_id): bool {
+    match (self.nodes[prefix or return false]) {
+        #array_prefix(parts) => true,
+        else => false
+    }
+}
+
+/**
+ * Whether any of these items has no name and is not one. `\{ x \}` gives the field `x`, so
+ * such an item can only be an array's.
+ */
+const has_nameless (self: parser) = (items: [&]node_id): bool {
+    for (one in items) {
+        let parts = match (self.nodes[one]) {
+            #item(found) => found,
+            else => continue
+        }
+
+        if (parts.name != #none) continue
+
+        match (self.nodes[parts.value]) {
+            #name(found) => {},
+            node.invalid => {},
+            else => return true
+        }
+    }
+
+    false
+}
+
+/**
+ * Reports an array that was written in braces, from `start` to where the parser is, unless
+ * something in it or in front of it is reported already.
+ */
+const refuse_braces (var self: parser) = (prefix: ?node_id, start: int) {
+    let end = self.previous_end()
+
+    if (self.has_error_from(start)) return
+
+    var shown = in_brackets(self.source[start..end])
+
+    // A type in front says what the items are. With only a length, `[_]` is what is left of it.
+    if (#some(written) = prefix) {
+        match (self.nodes[written]) {
+            #array_prefix(parts) => if (parts.element == #none) {
+                let items = in_brackets(self.source[self.end_of(written)..end].trim())
+
+                shown = if (parts.is_dynamic) items else "[_] " + items
+            },
+            else => {}
+        }
+    }
+
+    self.errors.push({
+        message = "an array is written in brackets",
+        start = $cast(start),
+        length = $cast(end - start),
+        help = #some("write " + shown)
+    })
+}
+
+/** Whether something at or after a place is reported already. */
+const has_error_from (self: parser) = (start: int): bool {
+    for (one in self.errors) {
+        if (one.start >= start) return true
+    }
+
+    false
+}
+
+/** Reports values with no name in a literal that has the name of a type in front of it. */
+const refuse_nameless (var self: parser) = (start: int) {
+    if (self.has_error_from(start)) return
+
+    self.errors.push({
+        message = "each value of a record has the name of its field",
+        start = $cast(start),
+        length = $cast(self.previous_end() - start),
+        help = #some(
+            "write it as in point \{ x = 1 \}, or, where the type is an array's, as in " +
+                "let colour: rgb = [1, 2, 3]"
+        )
+    })
+}
+
+/** An array in braces as it is in brackets, or an example when it is too long to show. */
+private in_brackets = (written: strand): string {
+    var opening = -1
+
+    for (place in 0..written.len()) {
+        let byte = written[place]
+
+        if (byte == '\n' or place > 60 or (byte == '{' and opening >= 0)) return "[1, 2, 3], and braces only for a record"
+
+        if (byte == '{') {
+            opening = place
+        }
+    }
+
+    if (opening < 0 or written[written.len() - 1] != '}') return "[1, 2, 3], and braces only for a record"
+
+    written[0..opening] + "[" + written[opening + 1..written.len() - 1].trim() + "]"
 }
 
 /**
@@ -1223,7 +1335,7 @@ const parse_comprehension (var self: parser) = (
     closing: kind
 ): node_id {
     let value = match (self.nodes[item]) {
-        item(parts) => parts.value,
+        #item(parts) => parts.value,
         else => item
     }
 
@@ -1241,30 +1353,36 @@ const parse_comprehension (var self: parser) = (
     var pattern = self.try_pattern()
     var has_pattern = false
 
-    if (some(found) = pattern) {
+    if (#some(found) = pattern) {
         has_pattern = self.accept(kind.keyword_in)
     }
 
     if (not has_pattern) {
         self.restore(saved, true)
-        pattern = none
+        pattern = #none
     }
 
     let iterable = self.parse_expression()
 
     self.expect_close(kind.right_parenthesis)
 
-    var filter: ?node_id = none
+    var filter: ?node_id = #none
 
     if (self.accept(kind.keyword_if)) {
         if (not self.accept(kind.left_parenthesis)) self.add_error("expected (")
 
-        filter = some(self.parse_expression())
+        filter = #some(self.parse_expression())
 
         self.expect_close(kind.right_parenthesis)
     }
 
     self.expect_close(closing)
+
+    if (closing == #right_brace) {
+        self.refuse_braces(prefix, start)
+
+        return self.add(node.invalid, start, self.previous_end())
+    }
 
     self.add(
         node.comprehension({ prefix, value, pattern, iterable, filter }),
@@ -1276,10 +1394,10 @@ const parse_comprehension (var self: parser) = (
 /** Parses one item of a data literal: `name = value` for a record field, or a value. */
 const parse_item (var self: parser) = (): node_id {
     let start = self.here()
-    var name: ?token_id = none
+    var name: ?token_id = #none
 
     if (self.at(kind.name) and self.peek(1).kind == kind.equal) {
-        name = some(self.advance())
+        name = #some(self.advance())
         self.index = self.index + 1
     }
 
@@ -1296,22 +1414,22 @@ const parse_array_literal (var self: parser) = (): node_id {
     let ends_next = self.peek(2).kind == kind.right_bracket
 
     if (self.peek(1).kind == kind.range_exclusive and ends_next) return self.parse_range_type()
-    if (not self.starts_array_type()) return self.parse_literal(none, self.here())
+    if (not self.starts_array_type()) return self.parse_literal(#none, self.here())
 
     let prefix = self.parse_array_prefix()
 
     if (self.at_same_line(kind.left_brace) or self.at_same_line(kind.left_bracket)) {
-        return self.parse_literal(some(prefix), self.start_of(prefix))
+        return self.parse_literal(#some(prefix), self.start_of(prefix))
     }
 
     let parts = match (self.nodes[prefix]) {
-        array_prefix(found) => found,
+        #array_prefix(found) => found,
         else => return prefix
     }
 
     let element = match (parts.element) {
-        some(found) => found,
-        none => return self.fail("expected the type of the items after an array type")
+        #some(found) => found,
+        #none => return self.fail("expected the type of the items after an array type")
     }
 
     // With no literal after it, what was read is a whole array type.
@@ -1365,13 +1483,13 @@ const closing_bracket (self: parser) = (opening: int): ?int {
             kind.right_bracket => {
                 depth = depth - 1
 
-                if (depth == 0) return some(place)
+                if (depth == 0) return #some(place)
             },
             else => {}
         }
     }
 
-    none
+    #none
 }
 
 /** Parses `[..]T` used as a value, and reports a literal written after it. */
@@ -1381,7 +1499,7 @@ const parse_range_type (var self: parser) = (): node_id {
     if (self.at_same_line(kind.left_brace) or self.at_same_line(kind.left_bracket)) {
         self.add_error("a range is not written as a literal: it is written a..b")
 
-        return self.parse_literal(some(made), self.start_of(made))
+        return self.parse_literal(#some(made), self.start_of(made))
     }
 
     made
@@ -1389,15 +1507,14 @@ const parse_range_type (var self: parser) = (): node_id {
 
 /**
  * Parses the brackets in front of an array literal, and the item type if written.
- * `[_]` leaves the length to the literal, as `[]` did before 0.2.0, and `[&]` is a
- * view, which only an array type used as a value may be.
+ * `[_]` leaves the length to the literal, and `[&]` is a view, which only an array type used as a value may be.
  */
 const parse_array_prefix (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
     var is_dynamic = false
     var is_view = false
     var is_inferred = false
-    var length: ?node_id = none
+    var length: ?node_id = #none
 
     if (self.at(kind.right_bracket)) {
         is_dynamic = true
@@ -1407,13 +1524,13 @@ const parse_array_prefix (var self: parser) = (): node_id {
         self.index = self.index + 1
         is_inferred = true
     } else if (not self.at(kind.right_bracket)) {
-        length = some(self.parse_expression())
+        length = #some(self.parse_expression())
     }
 
     self.expect_close(kind.right_bracket)
 
     let next = self.current()
-    var element: ?node_id = none
+    var element: ?node_id = #none
 
     // The bracket after `[_]` starts its items, or the type of an item that is an array.
     let has_element =
@@ -1421,7 +1538,7 @@ const parse_array_prefix (var self: parser) = (): node_id {
         else starts_type(next.kind)
 
     if (not next.starts_line and has_element) {
-        element = some(self.parse_type_prefix())
+        element = #some(self.parse_type_prefix())
     }
 
     let has_literal = self.at_same_line(kind.left_brace) or self.at_same_line(kind.left_bracket)
@@ -1462,7 +1579,7 @@ const parse_result_type (var self: parser) = (): node_id {
 
     let failure = self.parse_type_prefix()
 
-    self.add(node.result_type({ value, error = some(failure) }), start, self.previous_end())
+    self.add(node.result_type({ value, error = #some(failure) }), start, self.previous_end())
 }
 
 /** Records that a type is missing, and gives a type with no name to stand for it. */
@@ -1488,7 +1605,7 @@ const parse_type_prefix (var self: parser) = (): node_id {
     if (self.accept(kind.bang)) {
         let value = self.parse_type_prefix()
 
-        return self.add(node.result_type({ value, error = none }), start, self.previous_end())
+        return self.add(node.result_type({ value, error = #none }), start, self.previous_end())
     }
 
     if (self.accept(kind.ampersand)) {
@@ -1514,16 +1631,16 @@ const parse_type_prefix (var self: parser) = (): node_id {
     }
 
     var is_dynamic = false
-    var length: ?node_id = none
+    var length: ?node_id = #none
 
     // `[]` grows. `[&]` is a view: the array is
     // another's, as what a shared reference holds is.
     if (self.at(kind.right_bracket)) {
         is_dynamic = true
     } else if (self.accept(kind.ampersand)) {
-        length = none
+        length = #none
     } else {
-        length = some(self.parse_expression())
+        length = #some(self.parse_expression())
     }
 
     self.expect_close(kind.right_bracket)
@@ -1566,7 +1683,7 @@ const parse_type_primary (var self: parser) = (): node_id {
 
         // Only a function's type is written after `move`: one that may be called once.
         match (self.nodes[made]) {
-            function_type(parts) => {
+            #function_type(parts) => {
                 var once = parts
 
                 once.is_once = true
@@ -1605,8 +1722,8 @@ const parse_type_primary (var self: parser) = (): node_id {
 /** Whether a type is a call, or a name read from one, which a name may be read from in turn. */
 const follows_call (self: parser) = (id: node_id): bool {
     match (self.nodes[id]) {
-        call_type(parts) => true,
-        member_type(parts) => true,
+        #call_type(parts) => true,
+        #member_type(parts) => true,
         else => false
     }
 }
@@ -1640,10 +1757,10 @@ const closing_parenthesis (self: parser) = (opening: int): ?int {
             depth = depth - 1
         }
 
-        if (depth == 0) return some(index)
+        if (depth == 0) return #some(index)
     }
 
-    none
+    #none
 }
 
 /**
@@ -1699,10 +1816,10 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
     if (self.is_followed_by_function(self.index)) {
         self.index = self.index + 1
 
-        var qualifier: ?token_id = none
+        var qualifier: ?token_id = #none
 
         if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
-            qualifier = some(self.advance())
+            qualifier = #some(self.advance())
         }
 
         let receiver = self.parse_type()
@@ -1723,7 +1840,7 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
         return inner
     }
 
-    var parameters: []node_id = {}
+    var parameters: []node_id = []
 
     self.index = self.index + 1
 
@@ -1748,7 +1865,7 @@ const parse_parenthesised_type (var self: parser) = (): node_id {
  * of a record when `are_fields`, otherwise the tags of a variant.
  */
 const parse_members (var self: parser) = (members_are: member_kind): node_range {
-    var members: []node_id = {}
+    var members: []node_id = []
 
     if (not self.accept(kind.left_brace)) {
         self.add_error("expected \{")
@@ -1763,7 +1880,7 @@ const parse_members (var self: parser) = (members_are: member_kind): node_range 
             member_kind.interface_member => self.parse_interface_member()
         }
 
-        if (some(found) = member) {
+        if (#some(found) = member) {
             members.push(found)
         } else {
             self.skip_to_closing(kind.right_brace)
@@ -1790,14 +1907,14 @@ const parse_record_type (var self: parser) = (): node_id {
             message = "a record needs at least one field",
             start = self.tokens[keyword].start,
             length = self.tokens[keyword].length,
-            help = none
+            help = #none
         })
     }
 
     self.add(node.record_type(fields), self.token_start(keyword), self.previous_end())
 }
 
-/** Parses one field of a record type, or gives `none` after reporting what is wrong. */
+/** Parses one field of a record type, or gives `#none` after reporting what is wrong. */
 const parse_record_field (var self: parser) = (): ?node_id {
     let start = self.here()
     let is_private = self.accept(kind.keyword_private)
@@ -1805,7 +1922,7 @@ const parse_record_field (var self: parser) = (): ?node_id {
     if (not self.at(kind.name)) {
         self.add_error("expected the name of a field")
 
-        return none
+        return #none
     }
 
     let name = self.advance()
@@ -1813,17 +1930,17 @@ const parse_record_field (var self: parser) = (): ?node_id {
     if (not self.accept(kind.colon)) {
         self.add_error("expected : and the type of the field")
 
-        return none
+        return #none
     }
 
     let declared_type = self.parse_type()
-    var initial: ?node_id = none
+    var initial: ?node_id = #none
 
     if (self.accept(kind.equal)) {
-        initial = some(self.parse_expression())
+        initial = #some(self.parse_expression())
     }
 
-    some(self.add(
+    #some(self.add(
         node.field_definition({ name, is_private, declared_type, initial }),
         start,
         self.previous_end()
@@ -1833,10 +1950,10 @@ const parse_record_field (var self: parser) = (): ?node_id {
 /** Parses a variant type, with its backing type in parentheses if it has one. */
 const parse_variant_type (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
-    var backing: ?node_id = none
+    var backing: ?node_id = #none
 
     if (self.accept(kind.left_parenthesis)) {
-        backing = some(self.parse_type())
+        backing = #some(self.parse_type())
         self.expect_close(kind.right_parenthesis)
     }
 
@@ -1845,29 +1962,29 @@ const parse_variant_type (var self: parser) = (): node_id {
     self.add(node.variant_type({ backing, tags }), start, self.previous_end())
 }
 
-/** Parses one tag of a variant type, or gives `none` after reporting what is wrong. */
+/** Parses one tag of a variant type, or gives `#none` after reporting what is wrong. */
 const parse_variant_tag (var self: parser) = (): ?node_id {
     let start = self.here()
 
     if (not self.at(kind.name)) {
         self.add_error("expected the name of a tag")
 
-        return none
+        return #none
     }
 
     let name = self.advance()
-    var declared_type: ?node_id = none
-    var value: ?node_id = none
+    var declared_type: ?node_id = #none
+    var value: ?node_id = #none
 
     if (self.accept(kind.colon)) {
-        declared_type = some(self.parse_type())
+        declared_type = #some(self.parse_type())
     }
 
     if (self.accept(kind.equal)) {
-        value = some(self.parse_expression())
+        value = #some(self.parse_expression())
     }
 
-    some(self.add(
+    #some(self.add(
         node.tag_definition({ name, declared_type, value }),
         start,
         self.previous_end()
@@ -1883,7 +2000,7 @@ const parse_interface_type (var self: parser) = (): node_id {
 }
 
 /**
- * Parses one member of an interface, or gives `none` after reporting what is wrong.
+ * Parses one member of an interface, or gives `#none` after reporting what is wrong.
  * A name with `:` after it is a method or an associated function, by its type, and
  * anything else is an interface it embeds, which may be a call that gives one, as
  * `iterable(int)`.
@@ -1898,7 +2015,7 @@ const parse_interface_member (var self: parser) = (): ?node_id {
 
         let signature = self.parse_type()
 
-        return some(self.add(node.interface_member({ name, signature }), start, self.previous_end()))
+        return #some(self.add(node.interface_member({ name, signature }), start, self.previous_end()))
     }
 
     // `area(self)` reads as a call that gives an interface, which it is not meant as.
@@ -1912,15 +2029,15 @@ const parse_interface_member (var self: parser) = (): ?node_id {
 
             self.add_error("a method is listed by its type, as {name}: (self) () -> f64")
 
-            return none
+            return #none
         }
     }
 
-    some(self.parse_type())
+    #some(self.parse_type())
 }
 
 /**
- * Tries to parse a function at a `(`. Gives `none`, having read nothing, when the
+ * Tries to parse a function at a `(`. Gives `#none`, having read nothing, when the
  * parentheses turn out not to hold parameters or no body follows them: they are then
  * an expression in parentheses.
  */
@@ -1929,19 +2046,19 @@ const try_function (var self: parser) = (): ?node_id {
     let start = self.here()
 
     let parameters = match (self.try_parameters()) {
-        some(found) => found,
-        none => {
+        #some(found) => found,
+        #none => {
             self.restore(saved, false)
 
-            return none
+            return #none
         }
     }
 
-    var return_type: ?node_id = none
+    var return_type: ?node_id = #none
     var has_return_type = false
 
     if (self.accept(kind.colon)) {
-        return_type = some(self.parse_type())
+        return_type = #some(self.parse_type())
         has_return_type = true
     }
 
@@ -1949,15 +2066,15 @@ const try_function (var self: parser) = (): ?node_id {
         if (not has_return_type) {
             self.restore(saved, false)
 
-            return none
+            return #none
         }
 
         // A return type was written, so this was meant as a function.
         if (self.errors.len() > saved.errors) {
-            return some(self.add(node.invalid, start, self.previous_end()))
+            return #some(self.add(node.invalid, start, self.previous_end()))
         }
 
-        return some(self.fail("expected \{ to start the function"))
+        return #some(self.fail("expected \{ to start the function"))
     }
 
     let outer_floor = self.label_floor
@@ -1967,7 +2084,7 @@ const try_function (var self: parser) = (): ?node_id {
 
     self.label_floor = outer_floor
 
-    some(self.add(
+    #some(self.add(
         node.function_literal({ parameters, return_type, body }),
         start,
         self.end_of(body)
@@ -1976,7 +2093,7 @@ const try_function (var self: parser) = (): ?node_id {
 
 /** Tries to parse the parameters of a function, with the parentheses around them. */
 const try_parameters (var self: parser) = (): ?node_range {
-    var parameters: []node_id = {}
+    var parameters: []node_id = []
 
     self.index = self.index + 1
 
@@ -1992,7 +2109,7 @@ const try_parameters (var self: parser) = (): ?node_range {
             qualifiers = qualifiers + 1
         }
 
-        if (not self.at(kind.name)) return none
+        if (not self.at(kind.name)) return #none
 
         let has_type = self.peek(1).kind == kind.colon
 
@@ -2007,10 +2124,10 @@ const try_parameters (var self: parser) = (): ?node_range {
         }
 
         let name = self.advance()
-        var declared_type: ?node_id = none
+        var declared_type: ?node_id = #none
 
         if (self.accept(kind.colon)) {
-            declared_type = some(self.parse_type())
+            declared_type = #some(self.parse_type())
         }
 
         parameters.push(self.add(
@@ -2022,9 +2139,9 @@ const try_parameters (var self: parser) = (): ?node_range {
         if (not self.accept(kind.comma)) break
     }
 
-    if (not self.accept(kind.right_parenthesis)) return none
+    if (not self.accept(kind.right_parenthesis)) return #none
 
-    some(self.add_list(parameters))
+    #some(self.add_list(parameters))
 }
 
 /** Whether the parser is where a statement ends: a new line or the end of the block. */
@@ -2035,7 +2152,7 @@ const at_statement_end (self: parser) = (): bool {
 /** Parses a block: statements between braces, one to a line. */
 const parse_block (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
-    var statements: []node_id = {}
+    var statements: []node_id = []
 
     while (not self.at(kind.right_brace) and not self.at(kind.end)) {
         let index_before = self.index
@@ -2119,15 +2236,15 @@ const parse_local_declaration (var self: parser) = (): node_id {
         let name = self.parse_declared_name()
         let receiver = self.parse_receiver()
 
-        return self.finish_declaration(keyword, is_local, name, some(receiver), start)
+        return self.finish_declaration(keyword, is_local, name, #some(receiver), start)
     }
 
     let pattern = match (self.try_pattern()) {
-        some(found) => found,
-        none => return self.fail("expected a name or a pattern")
+        #some(found) => found,
+        #none => return self.fail("expected a name or a pattern")
     }
 
-    self.finish_declaration(keyword, is_local, pattern, none, start)
+    self.finish_declaration(keyword, is_local, pattern, #none, start)
 }
 
 /** Parses a declaration from after its name or pattern: its type, `=` and its value. */
@@ -2139,10 +2256,10 @@ const finish_declaration (var self: parser) = (
     start: int
 ): node_id {
     let errors_before = self.errors.len()
-    var declared_type: ?node_id = none
+    var declared_type: ?node_id = #none
 
     if (self.accept(kind.colon)) {
-        declared_type = some(self.parse_type())
+        declared_type = #some(self.parse_type())
     }
 
     if (not self.accept(kind.equal)) {
@@ -2183,7 +2300,7 @@ const parse_file_declaration (var self: parser) = (): node_id {
 
         if (not self.at(kind.name)) return self.fail("expected a name")
 
-        return self.finish_declaration(keyword, false, self.parse_declared_name(), none, start)
+        return self.finish_declaration(keyword, false, self.parse_declared_name(), #none, start)
     }
 
     let is_declaration =
@@ -2208,34 +2325,34 @@ const parse_file_declaration (var self: parser) = (): node_id {
         let name = self.parse_declared_name()
         let receiver = self.parse_receiver()
 
-        return self.finish_declaration(keyword, false, name, some(receiver), start)
+        return self.finish_declaration(keyword, false, name, #some(receiver), start)
     }
 
     let pattern = match (self.try_pattern()) {
-        some(found) => found,
-        none => return self.fail("expected a name or a pattern")
+        #some(found) => found,
+        #none => return self.fail("expected a name or a pattern")
     }
 
-    self.finish_declaration(keyword, false, pattern, none, start)
+    self.finish_declaration(keyword, false, pattern, #none, start)
 }
 
 /** Parses what a method or associated function is declared on, in its parentheses. */
 const parse_receiver (var self: parser) = (): node_id {
     let start = self.here()
-    var qualifier: ?token_id = none
+    var qualifier: ?token_id = #none
     var receiver: node_id = 0
 
     self.index = self.index + 1
 
     if (self.at(kind.keyword_var) or self.at(kind.keyword_move)) {
-        qualifier = some(self.advance())
+        qualifier = #some(self.advance())
     }
 
     if (self.accept(kind.keyword_self)) {
-        var declared_type: ?node_id = none
+        var declared_type: ?node_id = #none
 
         if (self.accept(kind.colon)) {
-            declared_type = some(self.parse_type())
+            declared_type = #some(self.parse_type())
         }
 
         receiver = self.add(
@@ -2286,14 +2403,14 @@ const parse_condition (var self: parser) = (): node_id {
     var pattern = self.try_pattern()
     var has_pattern = false
 
-    if (some(found) = pattern) {
+    if (#some(found) = pattern) {
         has_pattern = self.accept(kind.equal)
     }
 
     // What was read as a pattern is the start of a plain value: read it again as one.
     if (not has_pattern) {
         self.restore(saved, true)
-        pattern = none
+        pattern = #none
     }
 
     let value = self.parse_expression()
@@ -2307,10 +2424,10 @@ const parse_if (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
     let condition = self.parse_condition()
     let then = self.parse_branch()
-    var otherwise: ?node_id = none
+    var otherwise: ?node_id = #none
 
     if (self.accept(kind.keyword_else)) {
-        otherwise = some(if (self.at(kind.keyword_if)) self.parse_if() else self.parse_branch())
+        otherwise = #some(if (self.at(kind.keyword_if)) self.parse_if() else self.parse_branch())
     }
 
     self.add(
@@ -2343,7 +2460,7 @@ const parse_compile_time (var self: parser) = (): node_id {
     }
 
     let start = self.token_start(self.advance())
-    let inner = if (self.at(kind.keyword_if)) self.parse_if() else self.parse_for(none)
+    let inner = if (self.at(kind.keyword_if)) self.parse_if() else self.parse_for(#none)
 
     self.add(node.compile_time(inner), start, self.end_of(inner))
 }
@@ -2363,24 +2480,24 @@ const parse_labelled_loop (var self: parser) = (): node_id {
 
     self.index = self.index + 1
 
-    if (self.at(kind.keyword_while)) return self.parse_while(some(label))
-    if (not self.at(kind.keyword_const)) return self.parse_for(some(label))
+    if (self.at(kind.keyword_while)) return self.parse_while(#some(label))
+    if (not self.at(kind.keyword_const)) return self.parse_for(#some(label))
 
     let start = self.token_start(self.advance())
-    let inner = self.parse_for(some(label))
+    let inner = self.parse_for(#some(label))
 
     self.add(node.compile_time(inner), start, self.end_of(inner))
 }
 
 /** Parses the body of a loop, inside which the loop's label can be named. */
 const parse_loop_body (var self: parser) = (label: ?token_id): node_id {
-    if (some(found) = label) {
+    if (#some(found) = label) {
         self.labels.push(self.text_of(found).to_string())
     }
 
     let body = self.parse_branch()
 
-    if (some(found) = label) {
+    if (#some(found) = label) {
         self.labels.pop()
     }
 
@@ -2408,13 +2525,13 @@ const parse_for (var self: parser) = (label: ?token_id): node_id {
     var pattern = self.try_pattern()
     var has_pattern = false
 
-    if (some(found) = pattern) {
+    if (#some(found) = pattern) {
         has_pattern = self.accept(kind.keyword_in)
     }
 
     if (not has_pattern) {
         self.restore(saved, true)
-        pattern = none
+        pattern = #none
     }
 
     let iterable = self.parse_expression()
@@ -2439,10 +2556,10 @@ const value_follows (self: parser) = (): bool {
 /** Parses `return` and the value it gives, if there is one. */
 const parse_return (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
-    var value: ?node_id = none
+    var value: ?node_id = #none
 
     if (self.value_follows()) {
-        value = some(self.parse_expression())
+        value = #some(self.parse_expression())
     }
 
     self.add(node.return_expression(value), start, self.previous_end())
@@ -2451,7 +2568,7 @@ const parse_return (var self: parser) = (): node_id {
 /** Reads the label after `break` or `continue`, if the parser is at one. */
 const accept_label (var self: parser) = (): ?token_id {
     let found = self.current()
-    if (found.kind != kind.name or found.starts_line) return none
+    if (found.kind != kind.name or found.starts_line) return #none
 
     let label: token_id = $cast(self.index)
     let text = self.text_of(label)
@@ -2463,21 +2580,21 @@ const accept_label (var self: parser) = (): ?token_id {
         }
     }
 
-    if (not is_label) return none
+    if (not is_label) return #none
 
     self.index = self.index + 1
 
-    some(label)
+    #some(label)
 }
 
 /** Parses `break`, with the loop it leaves and the value it gives if written. */
 const parse_break (var self: parser) = (): node_id {
     let start = self.token_start(self.advance())
     let label = self.accept_label()
-    var value: ?node_id = none
+    var value: ?node_id = #none
 
     if (self.value_follows()) {
-        value = some(self.parse_expression())
+        value = #some(self.parse_expression())
     }
 
     self.add(node.break_expression({ label, value }), start, self.previous_end())
@@ -2504,10 +2621,10 @@ const parse_match (var self: parser) = (): node_id {
 
     if (not self.accept(kind.left_brace)) return self.fail("expected \{ to start the arms")
 
-    var arms: []node_id = {}
+    var arms: []node_id = []
 
     while (not self.at(kind.right_brace) and not self.at(kind.end)) {
-        if (some(found) = self.parse_arm()) {
+        if (#some(found) = self.parse_arm()) {
             arms.push(found)
         } else {
             self.skip_to_closing(kind.right_brace)
@@ -2527,36 +2644,36 @@ const parse_match (var self: parser) = (): node_id {
     )
 }
 
-/** Parses one arm of a match, or gives `none` after reporting what is wrong. */
+/** Parses one arm of a match, or gives `#none` after reporting what is wrong. */
 const parse_arm (var self: parser) = (): ?node_id {
     let start = self.here()
-    var pattern: ?node_id = none
+    var pattern: ?node_id = #none
 
     if (not self.accept(kind.keyword_else)) {
         pattern = self.try_pattern()
 
-        if (pattern == none) {
+        if (pattern == #none) {
             self.add_error("expected a pattern")
 
-            return none
+            return #none
         }
     }
 
-    var guard: ?node_id = none
+    var guard: ?node_id = #none
 
     if (self.accept(kind.keyword_if)) {
-        guard = some(self.parse_expression())
+        guard = #some(self.parse_expression())
     }
 
     if (not self.accept(kind.fat_arrow)) {
         self.add_error("expected =>")
 
-        return none
+        return #none
     }
 
     let body = self.parse_arm_body()
 
-    some(self.add(node.arm({ pattern, guard, body }), start, self.end_of(body)))
+    #some(self.add(node.arm({ pattern, guard, body }), start, self.end_of(body)))
 }
 
 /**
@@ -2565,7 +2682,7 @@ const parse_arm (var self: parser) = (): ?node_id {
  */
 const parse_arm_body (var self: parser) = (): node_id {
     if (not self.at(kind.left_brace)) return self.parse_single_expression()
-    if (self.braces_hold_comma()) return self.parse_literal(none, self.here())
+    if (self.braces_hold_comma()) return self.parse_literal(#none, self.here())
 
     self.parse_block()
 }
@@ -2601,27 +2718,27 @@ const braces_hold_comma (self: parser) = (): bool {
 }
 
 /**
- * Tries to parse a pattern. Gives `none` when what is there is not a pattern; the
+ * Tries to parse a pattern. Gives `#none` when what is there is not a pattern; the
  * caller then goes back to where it started.
  */
 const try_pattern (var self: parser) = (): ?node_id {
     let start = self.here()
 
     var left = match (self.try_alternatives()) {
-        some(found) => found,
-        none => return none
+        #some(found) => found,
+        #none => return #none
     }
 
     while (self.accept(kind.keyword_as)) {
         let right = match (self.try_alternatives()) {
-            some(found) => found,
-            none => return none
+            #some(found) => found,
+            #none => return #none
         }
 
         left = self.add(node.as_pattern({ left, right }), start, self.previous_end())
     }
 
-    some(left)
+    #some(left)
 }
 
 /** Tries to parse patterns joined by `or`, any one of which may match. */
@@ -2629,24 +2746,24 @@ const try_alternatives (var self: parser) = (): ?node_id {
     let start = self.here()
 
     let first = match (self.try_simple_pattern()) {
-        some(found) => found,
-        none => return none
+        #some(found) => found,
+        #none => return #none
     }
 
-    if (not self.at(kind.keyword_or)) return some(first)
+    if (not self.at(kind.keyword_or)) return #some(first)
 
-    var choices: []node_id = { first }
+    var choices: []node_id = [first]
 
     while (self.accept(kind.keyword_or)) {
         let another = match (self.try_simple_pattern()) {
-            some(found) => found,
-            none => return none
+            #some(found) => found,
+            #none => return #none
         }
 
         choices.push(another)
     }
 
-    some(self.add(
+    #some(self.add(
         node.alternatives_pattern(self.add_list(choices)),
         start,
         self.previous_end()
@@ -2664,84 +2781,84 @@ const try_simple_pattern (var self: parser) = (): ?node_id {
     }
 
     if (self.at(kind.left_brace) or self.at(kind.left_bracket)) {
-        if (qualifiers > 1) return none
-        if (qualifiers == 0) return self.try_collection_pattern(none, start)
+        if (qualifiers > 1) return #none
+        if (qualifiers == 0) return self.try_collection_pattern(#none, start)
 
         let qualifier: token_id = $cast(self.index - 1)
 
-        return self.try_collection_pattern(some(qualifier), start)
+        return self.try_collection_pattern(#some(qualifier), start)
     }
 
     if (self.at(kind.name)) {
         let name = self.advance()
 
         if (self.text_of(name) == "_") {
-            if (qualifiers > 0) return none
+            if (qualifiers > 0) return #none
 
-            return some(self.add(node.wildcard_pattern, start, self.previous_end()))
+            return #some(self.add(node.wildcard_pattern, start, self.previous_end()))
         }
 
         let is_tag = self.at(kind.dot) or self.at_same_line(kind.left_parenthesis)
 
         if (not is_tag) {
-            return some(self.add(
+            return #some(self.add(
                 node.bind_pattern({ name, qualifiers }),
                 start,
                 self.previous_end()
             ))
         }
 
-        if (qualifiers > 0) return none
+        if (qualifiers > 0) return #none
 
         return self.try_tag_pattern(name, start)
     }
 
-    if (qualifiers > 0) return none
+    if (qualifiers > 0) return #none
 
     if (self.at(kind.hash)) {
-        let name = self.accept_tag_name() or return none
+        let name = self.accept_tag_name() or return #none
 
         // A tag with no type in front has no path after it either.
-        if (self.at(kind.dot)) return none
+        if (self.at(kind.dot)) return #none
 
         return self.try_tag_pattern(name, start)
     }
 
     if (self.accept(kind.left_parenthesis)) {
         let inner = match (self.try_pattern()) {
-            some(found) => found,
-            none => return none
+            #some(found) => found,
+            #none => return #none
         }
 
-        if (not self.accept(kind.right_parenthesis)) return none
+        if (not self.accept(kind.right_parenthesis)) return #none
 
-        return some(inner)
+        return #some(inner)
     }
 
     self.try_literal_pattern()
 }
 
-/** Tries to parse a tag pattern from after its first name: `a.b`, `some(x)`. */
+/** Tries to parse a tag pattern from after its first name: `a.b`, `#some(x)`. */
 const try_tag_pattern (var self: parser) = (first: token_id, start: int): ?node_id {
     var names: u32 = 1
 
     while (self.accept(kind.dot)) {
-        if (not self.at(kind.name)) return none
+        if (not self.at(kind.name)) return #none
 
         self.index = self.index + 1
         names = names + 1
     }
 
-    var payload: ?node_id = none
+    var payload: ?node_id = #none
 
     if (self.at_same_line(kind.left_parenthesis)) {
         self.index = self.index + 1
         payload = self.try_pattern()
 
-        if (payload == none or not self.accept(kind.right_parenthesis)) return none
+        if (payload == #none or not self.accept(kind.right_parenthesis)) return #none
     }
 
-    some(self.add(
+    #some(self.add(
         node.tag_pattern({ path = { first, names }, payload }),
         start,
         self.previous_end()
@@ -2752,14 +2869,14 @@ const try_tag_pattern (var self: parser) = (first: token_id, start: int): ?node_
 const try_collection_pattern (var self: parser) = (qualifier: ?token_id, start: int): ?node_id {
     let is_array = self.at(kind.left_bracket)
     let closing = if (is_array) kind.right_bracket else kind.right_brace
-    var items: []node_id = {}
+    var items: []node_id = []
 
     self.index = self.index + 1
 
     while (not self.at(closing)) {
         let item = match (self.try_pattern()) {
-            some(found) => found,
-            none => return none
+            #some(found) => found,
+            #none => return #none
         }
 
         items.push(item)
@@ -2767,9 +2884,9 @@ const try_collection_pattern (var self: parser) = (qualifier: ?token_id, start: 
         if (not self.accept(kind.comma)) break
     }
 
-    if (not self.accept(closing)) return none
+    if (not self.accept(closing)) return #none
 
-    some(self.add(
+    #some(self.add(
         node.collection_pattern({ is_array, qualifier, items = self.add_list(items) }),
         start,
         self.previous_end()
@@ -2779,31 +2896,31 @@ const try_collection_pattern (var self: parser) = (qualifier: ?token_id, start: 
 /** Tries to parse a pattern that is a literal value, or a range of them. */
 const try_literal_pattern (var self: parser) = (): ?node_id {
     let start = self.here()
-    var from: ?node_id = none
+    var from: ?node_id = #none
 
     if (not self.at_range_operator()) {
         let value = match (self.try_pattern_literal()) {
-            some(found) => found,
-            none => return none
+            #some(found) => found,
+            #none => return #none
         }
 
         if (not self.at_range_operator()) {
-            return some(self.add(node.value_pattern(value), start, self.previous_end()))
+            return #some(self.add(node.value_pattern(value), start, self.previous_end()))
         }
 
-        from = some(value)
+        from = #some(value)
     }
 
     let is_inclusive = self.at(kind.range_inclusive)
     self.index = self.index + 1
 
-    var to: ?node_id = none
+    var to: ?node_id = #none
 
     if (starts_literal(self.current().kind)) {
         to = self.try_pattern_literal()
     }
 
-    some(self.add(
+    #some(self.add(
         node.range_pattern({ from, to, is_inclusive }),
         start,
         self.previous_end()
@@ -2812,16 +2929,16 @@ const try_literal_pattern (var self: parser) = (): ?node_id {
 
 /** Tries to parse a literal in a pattern: a number, perhaps negative, text or a boolean. */
 const try_pattern_literal (var self: parser) = (): ?node_id {
-    if (not starts_literal(self.current().kind)) return none
-    if (not self.at(kind.minus)) return some(self.parse_primary())
+    if (not starts_literal(self.current().kind)) return #none
+    if (not self.at(kind.minus)) return #some(self.parse_primary())
 
     let next = self.peek(1).kind
-    if (next != kind.integer_literal and next != kind.float_literal) return none
+    if (next != kind.integer_literal and next != kind.float_literal) return #none
 
     let operator = self.advance()
     let operand = self.parse_primary()
 
-    some(self.add(
+    #some(self.add(
         node.unary({ operator, operand }),
         self.token_start(operator),
         self.end_of(operand)
@@ -2952,20 +3069,20 @@ test "a multiline string joins its lines" {
 }
 
 test "data literals" {
-    std.check.equal(printed("\{1, 2, 3\}"), "(literal 1 2 3)")?
-    std.check.equal(printed("\{\}"), "(literal)")?
+    std.check.equal(printed("[1, 2, 3]"), "(array 1 2 3)")?
+    std.check.equal(printed("[]"), "(array)")?
     std.check.equal(printed("\{x = 1, y\}"), "(literal x=1 y)")?
     std.check.equal(printed("point \{x = 1\}"), "(literal<point> x=1)")?
     std.check.equal(printed("shapes.point \{x\}"), "(literal<(. shapes point)> x)")?
-    std.check.equal(printed("list(int) \{1\}"), "(literal<(call list int)> 1)")?
-    std.check.equal(printed("\{ \{1\}, \{2\} \}"), "(literal (literal 1) (literal 2))")?
+    std.check.equal(printed("list(int) \{x = 1\}"), "(literal<(call list int)> x=1)")?
+    std.check.equal(printed("[[1], [2]]"), "(array (array 1) (array 2))")?
 }
 
 test "array literals and array types" {
-    std.check.equal(printed("[]u8 \{1, 2\}"), "(literal<[]u8> 1 2)")?
-    std.check.equal(printed("[3]int \{1, 2, 3\}"), "(literal<[3]int> 1 2 3)")?
-    std.check.equal(printed("[_] \{1\}"), "(literal<[_]> 1)")?
-    std.check.equal(printed("[_]u8 \{\}"), "(literal<[_]u8>)")?
+    std.check.equal(printed("[]u8 [1, 2]"), "(array<[]u8> 1 2)")?
+    std.check.equal(printed("[3]int [1, 2, 3]"), "(array<[3]int> 1 2 3)")?
+    std.check.equal(printed("[_] [1]"), "(array<[_]> 1)")?
+    std.check.equal(printed("[_]u8 []"), "(array<[_]u8>)")?
     std.check.equal(printed("[3]int"), "[3]int")?
     std.check.equal(printed("[]?string"), "[]?string")?
     std.check.equal(printed("[&]point"), "[&]point")?
@@ -3005,6 +3122,42 @@ test "an array is written in brackets, alone or after its type" {
     std.check.equal(expression("[1, 2").errors[0].message, "expected ]")?
 }
 
+test "an array in braces is an error that shows it in brackets" {
+    let said = (source: string): string {
+        let errors = expression(source).errors
+
+        if (errors.len() != 1) "{errors.len()} errors" else "{errors[0].message}: {errors[0].help or ""}"
+    }
+
+    std.check.equal(said("\{ 1, 2 \}"), "an array is written in brackets: write [1, 2]")?
+    std.check.equal(said("\{x, 1\}"), "an array is written in brackets: write [x, 1]")?
+    std.check.equal(said("[3]int \{ 1 \}"), "an array is written in brackets: write [3]int [1]")?
+    std.check.equal(said("[]\{ 1 \}"), "an array is written in brackets: write [1]")?
+    std.check.equal(said("[3]\{ 1, 2, 3 \}"), "an array is written in brackets: write [_] [1, 2, 3]")?
+    std.check.equal(said("[_] \{ 1, 2 \}"), "an array is written in brackets: write [_] [1, 2]")?
+    std.check.equal(said("[]u8 \{\}"), "an array is written in brackets: write []u8 []")?
+    std.check.equal(said("\{ x for (x in y) \}"), "an array is written in brackets: write [x for (x in y)]")?
+
+    std.check.equal(
+        said("\{ \{ 1 \}, \{ 2 \} \}"),
+        "2 errors"
+    )?
+
+    std.check.equal(
+        said("\{ \{ x = 1 \}, \{ x = 2 \} \}"),
+        "an array is written in brackets: write [1, 2, 3], and braces only for a record"
+    )?
+
+    std.check.equal(
+        said("rgb \{ 1, 2 \}"),
+        "each value of a record has the name of its field: write it as in point \{ x = 1 \}, " +
+            "or, where the type is an array's, as in let colour: rgb = [1, 2, 3]"
+    )?
+
+    // Names alone are fields of a record.
+    std.check.equal(said("\{ x, y \}"), "0 errors")?
+}
+
 test "a tag without its type has a # in front" {
     std.check.equal(printed("#none"), "#none")?
     std.check.equal(printed("#some(x)"), "(call #some x)")?
@@ -3018,7 +3171,7 @@ test "a tag without its type has a # in front" {
 
     std.check.equal(printed("if (#some(x) = y) x"), "(if (is #some(x) y) x)")?
 
-    for (source in []string { "#", "# none", "#1", "#if" }) {
+    for (source in []string ["#", "# none", "#1", "#if"]) {
         std.check.equal(expression(source).errors[0].message, "expected the name of a tag right after #")?
     }
 }
@@ -3058,16 +3211,16 @@ test "if with its branches" {
     std.check.equal(printed("if (a) \{ b \}"), "(if a (block b))")?
     std.check.equal(printed("if (a) 1 else if (b) 2 else 3"), "(if a 1 (if b 2 3))")?
     std.check.equal(
-        printed("if (some(x) = found) x else 0"),
-        "(if (is some(x) found) x 0)"
+        printed("if (#some(x) = found) x else 0"),
+        "(if (is #some(x) found) x 0)"
     )?
 }
 
 test "loops" {
     std.check.equal(printed("while (a < 3) \{ a \}"), "(while (< a 3) (block a))")?
     std.check.equal(
-        printed("while (some(x) = next()) x"),
-        "(while (is some(x) (call next)) x)"
+        printed("while (#some(x) = next()) x"),
+        "(while (is #some(x) (call next)) x)"
     )?
     std.check.equal(
         printed("for (item in items) \{ item \}"),
@@ -3109,14 +3262,14 @@ test "a const if or const for starts a statement" {
 }
 
 test "only if and for can be const" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "expected if or for after const",
             start = 14,
             length = 5,
-            help = some("a value worked out when the program is built is declared with const")
+            help = #some("a value worked out when the program is built is declared with const")
         }
-    }
+    ]
 
     std.check.equal(file("const a = 1 + const while (b) c").errors, expected)?
 }
@@ -3156,12 +3309,12 @@ test "match and its arms" {
         "(match x (1 => a) ((or 2 3) => b) (else => c))"
     )?
     std.check.equal(
-        printed("match (x) \{ some(y) if y > 1 => y, none => 0 \}"),
-        "(match x (some(y) if (> y 1) => y) (none => 0))"
+        printed("match (x) \{ #some(y) if y > 1 => y, #none => 0 \}"),
+        "(match x (#some(y) if (> y 1) => y) (#none => 0))"
     )?
     std.check.equal(
-        printed("match (x) \{ a => \{ 1 \}, b => \{ 1, 2 \} \}"),
-        "(match x (a => (block 1)) (b => (literal 1 2)))"
+        printed("match (x) \{ a => \{ 1 \}, b => [1, 2] \}"),
+        "(match x (a => (block 1)) (b => (array 1 2)))"
     )?
     std.check.equal(
         printed("match (p) \{ \{ x, y \} => x, kind.name => 1, a.b(c) => c \}"),
@@ -3175,8 +3328,8 @@ test "patterns" {
         "(match x ((..= 'a' 'z') => 1) ((.. _ 0) => 2) ((- 1) => 3) ((.. 5 _) => 4))"
     )?
     std.check.equal(
-        printed("match (x) \{ some(n) as whole => 1, (a or b) as c => 2, _ => 3 \}"),
-        "(match x ((as some(n) whole) => 1) ((as (or a b) c) => 2) (_ => 3))"
+        printed("match (x) \{ #some(n) as whole => 1, (a or b) as c => 2, _ => 3 \}"),
+        "(match x ((as #some(n) whole) => 1) ((as (or a b) c) => 2) (_ => 3))"
     )?
     std.check.equal(
         printed("match (x) \{ var \{ a, local b \} => 1, \"text\" => 2, true => 3 \}"),
@@ -3216,8 +3369,8 @@ test "a block holds statements" {
 
 test "a line that starts with a bracket or a minus starts a statement" {
     std.check.equal(
-        printed("() \{\n    a\n    (b)\n    c\n    [1]int \{1\}\n    d\n    -1\n\}"),
-        "(fn () a b c (literal<[1]int> 1) d (- 1))"
+        printed("() \{\n    a\n    (b)\n    c\n    [1]int [1]\n    d\n    -1\n\}"),
+        "(fn () a b c (array<[1]int> 1) d (- 1))"
     )?
     std.check.equal(printed("() \{\n    a\n    - 1\n\}"), "(fn () (- a 1))")?
 }
@@ -3243,8 +3396,8 @@ test "methods and associated functions name what they are on" {
         "(const grow[var self: shape] (fn (by: int) by))"
     )?
     std.check.equal(
-        printed_file("const new (t) = (): t \{ \{\} \}"),
-        "(const new[t] (fn (): t (literal)))"
+        printed_file("const new (t) = (): t \{ [] \}"),
+        "(const new[t] (fn (): t (array)))"
     )?
     std.check.equal(
         printed_file("const take (move self) = () \{ 1 \}"),
@@ -3303,111 +3456,111 @@ test "a pattern declares several names" {
 }
 
 test "an assignment needs a block" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "an assignment needs a block",
             start = 9,
             length = 1,
-            help = some("put braces around it: \{ name = value \}")
+            help = #some("put braces around it: \{ name = value \}")
         }
-    }
+    ]
 
     std.check.equal(expression("if (a) b = 1").errors, expected)?
     std.check.equal(printed("if (a) b = 1"), "(if a (= b 1))")?
 }
 
 test "only a place can be assigned to" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "this cannot be assigned to",
             start = 15,
             length = 1,
-            help = some("only a variable, a field or an item of an array can be assigned to")
+            help = #some("only a variable, a field or an item of an array can be assigned to")
         }
-    }
+    ]
 
     std.check.equal(expression("() \{\n    1 + 2 = 3\n\}").errors, expected)?
     std.check.equal(printed("() \{\n    1 + 2 = 3\n\}"), "(fn () (= (+ 1 2) 3))")?
 }
 
 test "comparisons do not chain" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "comparisons do not chain",
             start = 6,
             length = 1,
-            help = some("join two comparisons with and, as in a < b and b < c")
+            help = #some("join two comparisons with and, as in a < b and b < c")
         }
-    }
+    ]
 
     std.check.equal(expression("a < b < c").errors, expected)?
     std.check.equal(printed("a < b < c"), "(< a b)")?
 }
 
 test "ranges do not chain" {
-    let expected: []error.t = {
-        { message = "ranges do not chain", start = 4, length = 2, help = none }
-    }
+    let expected: []error.t = [
+        { message = "ranges do not chain", start = 4, length = 2, help = #none }
+    ]
 
     std.check.equal(expression("1..2..3").errors, expected)?
     std.check.equal(printed("1..2..3"), "(.. 1 2)")?
 }
 
 test "a missing expression" {
-    let expected: []error.t = {
-        { message = "expected an expression", start = 3, length = 0, help = none }
-    }
+    let expected: []error.t = [
+        { message = "expected an expression", start = 3, length = 0, help = #none }
+    ]
 
     std.check.equal(expression("1 +").errors, expected)?
     std.check.equal(printed("1 +"), "(+ 1 <error>)")?
 }
 
 test "text after an expression" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "expected the end of the expression",
             start = 2,
             length = 1,
-            help = none
+            help = #none
         }
-    }
+    ]
 
     std.check.equal(expression("1 2").errors, expected)?
     std.check.equal(printed("1 2"), "1")?
 }
 
 test "a bracket that is not closed" {
-    let expected: []error.t = {
-        { message = "expected )", start = 6, length = 0, help = none }
-    }
+    let expected: []error.t = [
+        { message = "expected )", start = 6, length = 0, help = #none }
+    ]
 
     std.check.equal(expression("f(1, 2").errors, expected)?
     std.check.equal(printed("f(1, 2"), "(call f 1 2)")?
 }
 
 test "two statements on a line" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "expected a new line before this",
             start = 7,
             length = 1,
-            help = some("put each statement on its own line")
+            help = #some("put each statement on its own line")
         }
-    }
+    ]
 
     std.check.equal(expression("() \{ a b \}").errors, expected)?
     std.check.equal(printed("() \{ a b \}"), "(fn () a)")?
 }
 
 test "the top of a file holds declarations" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "expected a declaration or a test",
             start = 0,
             length = 3,
-            help = some("the top of a file holds only declarations and tests; code that runs goes inside a function")
+            help = #some("the top of a file holds only declarations and tests; code that runs goes inside a function")
         }
-    }
+    ]
 
     std.check.equal(file("let a = 1\nconst b = 2").errors, expected)?
     std.check.equal(printed_file("let a = 1\nconst b = 2"), "<error>\n(const b 2)")?
@@ -3417,8 +3570,8 @@ test "a variable of a file is var or private var, and one name" {
     std.check.equal(printed_file("var hits = 0"), "(var hits 0)")?
 
     std.check.equal(
-        printed_file("private var names: []string = \{\}\nconst b = 2"),
-        "(var names: []string (literal))\n(const b 2)"
+        printed_file("private var names: []string = []\nconst b = 2"),
+        "(var names: []string (array))\n(const b 2)"
     )?
 
     std.check.equal(file("var hits = 0").errors.len(), 0)?
@@ -3426,86 +3579,86 @@ test "a variable of a file is var or private var, and one name" {
 }
 
 test "a declaration without a value" {
-    let expected: []error.t = {
-        { message = "expected =", start = 8, length = 5, help = none }
-    }
+    let expected: []error.t = [
+        { message = "expected =", start = 8, length = 5, help = #none }
+    ]
 
     std.check.equal(file("const a\nconst b = 2").errors, expected)?
     std.check.equal(printed_file("const a\nconst b = 2"), "<error>\n(const b 2)")?
 }
 
 test "a record with no fields" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "a record needs at least one field",
             start = 10,
             length = 6,
-            help = none
+            help = #none
         }
-    }
+    ]
 
     std.check.equal(file("const a = record \{\}").errors, expected)?
     std.check.equal(printed_file("const a = record \{\}"), "(const a record \{\})")?
 }
 
 test "a field without a type" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "expected : and the type of the field",
             start = 19,
             length = 1,
-            help = none
+            help = #none
         }
-    }
+    ]
 
     std.check.equal(file("const a = record \{x\}").errors, expected)?
     std.check.equal(printed_file("const a = record \{x\}"), "(const a record \{\})")?
 }
 
 test "a test without a description" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "expected the description of the test, in quotes",
             start = 5,
             length = 1,
-            help = none
+            help = #none
         }
-    }
+    ]
 
     std.check.equal(file("test \{\n\}\nconst b = 2").errors, expected)?
     std.check.equal(printed_file("test \{\n\}\nconst b = 2"), "<error>\n(const b 2)")?
 }
 
 test "a match arm without an arrow" {
-    let expected: []error.t = {
-        { message = "expected =>", start = 24, length = 1, help = none }
-    }
+    let expected: []error.t = [
+        { message = "expected =>", start = 24, length = 1, help = #none }
+    ]
 
     std.check.equal(file("const a = match (x) \{ 1 \}\nconst b = 2").errors, expected)?
     std.check.equal(printed_file("const a = match (x) \{ 1 \}\nconst b = 2"), "(const a (match x))\n(const b 2)")?
 }
 
 test "a comprehension is a value and the head of a for, with a filter after it" {
-    std.check.equal(printed("\{x * x for (x in 0..10)\}"), "(comprehension (* x x) (in x (.. 0 10)))")?
-    std.check.equal(printed("\{x for (x in xs) if (x > 0)\}"), "(comprehension x (in x xs) (if (> x 0)))")?
-    std.check.equal(printed("\{0 for (0..8)\}"), "(comprehension 0 (in (.. 0 8)))")?
-    std.check.equal(printed("\{row for (ok(row) in results)\}"), "(comprehension row (in ok(row) results))")?
-    std.check.equal(printed("[]u32 \{f(x) for (x in s)\}"), "(comprehension<[]u32> (call f x) (in x s))")?
-    std.check.equal(printed("\{\{x\} for (x in xs)\}"), "(comprehension (literal x) (in x xs))")?
+    std.check.equal(printed("[x * x for (x in 0..10)]"), "(comprehension (* x x) (in x (.. 0 10)))")?
+    std.check.equal(printed("[x for (x in xs) if (x > 0)]"), "(comprehension x (in x xs) (if (> x 0)))")?
+    std.check.equal(printed("[0 for (0..8)]"), "(comprehension 0 (in (.. 0 8)))")?
+    std.check.equal(printed("[row for (#ok(row) in results)]"), "(comprehension row (in #ok(row) results))")?
+    std.check.equal(printed("[]u32 [f(x) for (x in s)]"), "(comprehension<[]u32> (call f x) (in x s))")?
+    std.check.equal(printed("[[x] for (x in xs)]"), "(comprehension (array x) (in x xs))")?
 }
 
 test "what a comprehension cannot be" {
-    let several: []error.t = {
-        { message = "a comprehension has one value before for", start = 16, length = 3, help = none }
-    }
+    let several: []error.t = [
+        { message = "a comprehension has one value before for", start = 16, length = 3, help = #none }
+    ]
 
-    let named: []error.t = {
-        { message = "a comprehension has one value before for", start = 17, length = 3, help = none }
-    }
+    let named: []error.t = [
+        { message = "a comprehension has one value before for", start = 17, length = 3, help = #none }
+    ]
 
-    let unbracketed: []error.t = {
-        { message = "expected (", start = 17, length = 1, help = none }
-    }
+    let unbracketed: []error.t = [
+        { message = "expected (", start = 17, length = 1, help = #none }
+    ]
 
     std.check.equal(file("const c = \{x, y for (x in z)\}").errors, several)?
     std.check.equal(file("const c = \{x = 1 for (x in z)\}").errors, named)?
@@ -3577,15 +3730,15 @@ test "what an interface cannot hold" {
 }
 
 test "an error of the scanner comes first" {
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "a rune holds exactly one character",
             start = 10,
             length = 4,
-            help = none
+            help = #none
         },
-        { message = "expected an expression", start = 16, length = 0, help = none }
-    }
+        { message = "expected an expression", start = 16, length = 0, help = #none }
+    ]
 
     std.check.equal(file("const a = 'ab' +").errors, expected)?
     std.check.equal(printed_file("const a = 'ab' +"), "(const a (+ 'ab' <error>))")?
@@ -3603,8 +3756,8 @@ test "a node knows the text it was read from" {
     std.check.equal(source[whole.start..whole.end], source)?
 
     let value = match (parsed.nodes[declaration]) {
-        declaration(parts) => parsed.spans[parts.value],
-        else => return err("expected a declaration")
+        #declaration(parts) => parsed.spans[parts.value],
+        else => return #err("expected a declaration")
     }
 
     std.check.equal(source[value.start..value.end], "first + second.size")?
@@ -3659,13 +3812,13 @@ test "a part of a tree is copied after every node there was, and is written the 
     let before = made.nodes.len()
 
     let first = match (made.nodes[made.root]) {
-        file(run) => made.children(run)[0],
-        else => return err("expected a file")
+        #file(run) => made.children(run)[0],
+        else => return #err("expected a file")
     }
 
     let value = match (made.nodes[first]) {
-        declaration(parts) => parts.value,
-        else => return err("expected a declaration")
+        #declaration(parts) => parts.value,
+        else => return #err("expected a declaration")
     }
 
     let copied = made.copy(value)
@@ -3701,23 +3854,22 @@ test "a prelude function may be written with $" {
 }
 
 test "a fixed array whose length is left out is written [_], and a view has no literal" {
-    std.check.equal(printed("[_] \{1, 2\}"), "(literal<[_]> 1 2)")?
-    std.check.equal(printed("[_]int \{1, 2, 3\}"), "(literal<[_]int> 1 2 3)")?
+    std.check.equal(printed("[_] [1, 2]"), "(array<[_]> 1 2)")?
+    std.check.equal(printed("[_]int [1, 2, 3]"), "(array<[_]int> 1 2 3)")?
     std.check.equal(
         expression("[_]int").errors[0].message,
         "[_] leaves the length to the literal after it, so it is written only in front of one"
     )?
     std.check.equal(printed("[&]int"), "[&]int")?
     std.check.equal(
-        expression("[&]int \{1\}").errors[0].message,
+        expression("[&]int [1]").errors[0].message,
         "a view is not written as a literal: it comes from slicing an array"
     )?
 }
 
 test "[] is a dynamic array, in a type and in front of a literal" {
     std.check.equal(printed_file("const a: []u8 = b"), "(const a: []u8 b)")?
-    std.check.equal(printed("[] \{1\}"), "(literal<[]> 1)")?
-    std.check.equal(printed("[]u8 \{\}"), "(literal<[]u8>)")?
+    std.check.equal(printed("[]u8 []"), "(array<[]u8>)")?
 }
 
 test "[..] is a range of values, and is not written in front of a literal" {
@@ -3727,16 +3879,16 @@ test "[..] is a range of values, and is not written in front of a literal" {
     std.check.equal(printed("int![..]u8"), "int![..]u8")?
     std.check.equal(printed("size([..]u8)"), "(call size [..]u8)")?
 
-    let expected: []error.t = {
+    let expected: []error.t = [
         {
             message = "a range is not written as a literal: it is written a..b",
             start = 7,
             length = 1,
-            help = none
+            help = #none
         }
-    }
+    ]
 
-    std.check.equal(expression("[..]u8 \{1, 2\}").errors, expected)?
+    std.check.equal(expression("[..]u8 [1, 2]").errors, expected)?
 }
 
 test "a type is written where a value goes" {

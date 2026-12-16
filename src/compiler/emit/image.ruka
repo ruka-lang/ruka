@@ -74,16 +74,16 @@ const group_size = 32
  * program is loaded, wherever that is.
  */
 const stack_maps = (returns: []return_place, maps: [][]u32, variable_map: []u32, at: int): []u8 {
-    var bodies: []u8 = {}
-    var map_starts: []u32 = {}
+    var bodies: []u8 = []
+    var map_starts: []u32 = []
 
     for (map in maps) {
         map_starts.push($cast(bodies.len()))
         push_map(var bodies, map)
     }
 
-    var entries: []u8 = {}
-    var groups: []u32 = {}
+    var entries: []u8 = []
+    var groups: []u32 = []
 
     for (index in 0..returns.len()) {
         let found = returns[index]
@@ -101,7 +101,7 @@ const stack_maps = (returns: []return_place, maps: [][]u32, variable_map: []u32,
 
     let group_count = groups.len() / 2
     let entries_start = 16 + groups.len() * 4 + variable_map.len() * 4
-    var table: []u8 = {}
+    var table: []u8 = []
 
     push_word(var table, $cast(returns.len()))
     push_word(var table, $cast(variable_map.len()))
@@ -273,13 +273,13 @@ const t = record {
      * pointer, written as how far into `constant` it points, which Write moves on
      * to where `constant` is when the program is loaded.
      */
-    constant: []u8 = {},
-    constant_pointers: []u64 = {},
+    constant: []u8 = [],
+    constant_pointers: []u64 = [],
     /**
      * The instructions that reach a value in `constant`, which are finished as those
      * that reach a text are. `offset` is where the value is in `constant`.
      */
-    constant_fixups: []reach = {},
+    constant_fixups: []reach = [],
     /** How many megabytes of stack the program reserves for itself, or 0 to use what the system gives. */
     stack_megabytes: u16 = 0
 }
@@ -312,7 +312,7 @@ const entry_name = "_runtime.entry"
  * starts, with the last one the instructions after them that Write adds, `entry_size` long.
  */
 const named_code_of (self: t) = (entry_size: int): []named_code {
-    var found: []named_code = {}
+    var found: []named_code = []
 
     for (place in 0..self.symbols.len()) {
         let one = self.symbols[place]
@@ -334,7 +334,7 @@ const named_code_of (self: t) = (entry_size: int): []named_code {
 const call_for_stack (self: t) = (): ?stack_call {
     let start = self.starts().get(start_stack_symbol)?
 
-    some({ start, megabytes = self.stack_megabytes })
+    #some({ start, megabytes = self.stack_megabytes })
 }
 
 /** Where each symbol's code starts, in bytes. The first of a name counts. */
@@ -448,30 +448,30 @@ const print (self: t) = (): string {
 }
 
 test "a map is written as a list or as a bitmap, whichever is shorter" {
-    var spread: []u8 = {}
-    var close: []u8 = {}
-    var none_named: []u8 = {}
+    var spread: []u8 = []
+    var close: []u8 = []
+    var none_named: []u8 = []
 
     // Three words far apart: twice three, then 3, 2 more and 195 more, which takes two bytes.
-    push_map(var spread, { 3, 5, 200 })
-    std.check.equal(spread, { 6, 3, 2, 195, 1 })?
+    push_map(var spread, [3, 5, 200])
+    std.check.equal(spread, [6, 3, 2, 195, 1])?
 
     // Ten words side by side: twice two bytes and one, the nearest, then ten bits.
-    push_map(var close, { 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 })
-    std.check.equal(close, { 5, 20, 0xFF, 0x03 })?
+    push_map(var close, [20, 21, 22, 23, 24, 25, 26, 27, 28, 29])
+    std.check.equal(close, [5, 20, 0xFF, 0x03])?
 
-    push_map(var none_named, {})
-    std.check.equal(none_named, { 0 })?
+    push_map(var none_named, [])
+    std.check.equal(none_named, [0])?
 }
 
 test "a table's places are found from the fixed entry of their group, each from the one before" {
-    var returns: []return_place = {}
+    var returns: []return_place = []
 
     for (index in 0..33) {
         returns.push({ place = $cast(index * 8), map = 0 })
     }
 
-    let table = stack_maps(returns, { {} }, {}, 1000)
+    let table = stack_maps(returns, [[]], [], 1000)
 
     std.check.equal(word_at(table, 0), 33)?
     std.check.equal(word_at(table, 8), 2)?
@@ -483,5 +483,5 @@ test "a table's places are found from the fixed entry of their group, each from 
     // Each entry after the first of its group is 8 bytes on, and every one names the map at 0.
     let first_entries: int = $cast(word_at(table, 20))
 
-    std.check.equal(table[first_entries..first_entries + 4].to_array(), { 0, 0, 8, 0 })?
+    std.check.equal(table[first_entries..first_entries + 4].to_array(), [0, 0, 8, 0])?
 }

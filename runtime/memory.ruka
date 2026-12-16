@@ -216,11 +216,11 @@ private out_of_memory = (): never {
  * the aligned part is given back.
  */
 private map_aligned = (size: uint, alignment: uint): uint {
-    let anonymous: i32 = const if ($target().os == linux) 32 else 4096
+    let anonymous: i32 = const if ($target().os == #linux) 32 else 4096
     let read_and_write: i32 = 3
     let private_to_this: i32 = 2
     let asked = size + alignment
-    let found = system_map(none, asked, read_and_write, private_to_this | anonymous, -1, 0)
+    let found = system_map(#none, asked, read_and_write, private_to_this | anonymous, -1, 0)
 
     if (found == 18446744073709551615) out_of_memory()
 
@@ -418,7 +418,7 @@ private take_block = (class: uint): uint {
     while (state.value.partial != 0) {
         let known: raw.ptr(region) = raw.from_address(state.value.partial)
 
-        if (some(header) = take_run(state, known)) return header
+        if (#some(header) = take_run(state, known)) return header
 
         state.value.partial = known.value.next_free
     }
@@ -444,12 +444,12 @@ private take_block = (class: uint): uint {
             heap_bytes = heap_bytes + region_size
 
             // macOS is told the region is used again, so that it counts it as the program's once more.
-            const if ($target().os == macos) {
+            const if ($target().os == #macos) {
                 let _ = system_advise(known.value.start, region_size, macos_reuse)
             }
         }
 
-        if (some(header) = take_run(state, known)) return header
+        if (#some(header) = take_run(state, known)) return header
     }
 
     if (spare_start == spare_end) {
@@ -475,7 +475,7 @@ private take_block = (class: uint): uint {
 /**
  * The first run of free blocks in a region from where its search is, as the
  * address of its first block's header, made the run a class hands blocks out
- * from: its blocks are marked in use and zeroed. Gives `none` when the region has
+ * from: its blocks are marked in use and zeroed. Gives `#none` when the region has
  * no free block left past its search.
  */
 private take_run = (state: raw.ptr(class_state), known: raw.ptr(region)): ?uint {
@@ -485,7 +485,7 @@ private take_run = (state: raw.ptr(class_state), known: raw.ptr(region)): ?uint 
     if (first == count) {
         known.value.search = count
 
-        return none
+        return #none
     }
 
     let end = next_set(known.value.in_use, first, count)
@@ -503,7 +503,7 @@ private take_run = (state: raw.ptr(class_state), known: raw.ptr(region)): ?uint 
     state.value.current = known.address()
     taken_since = taken_since + bytes
 
-    some(header)
+    #some(header)
 }
 
 /**
@@ -576,27 +576,27 @@ private class_for = (bytes: uint): uint {
 
 /**
  * The block in use that an address points into, as the address of its header, or
- * `none` when the address is not in a block in use: outside the heap, in a block
+ * `#none` when the address is not in a block in use: outside the heap, in a block
  * that is free, or in the part of a class's run not given out yet.
  */
 const block_of = (address: uint): ?uint {
     let found = region_at(address >> region_shift)
 
-    if (found == 0) return none
+    if (found == 0) return #none
 
     let known: raw.ptr(region) = raw.from_address(found)
     let start = known.value.start
     let block_size = known.value.block_size
     let index = (address - start) / block_size
 
-    if (index >= known.value.count) return none
-    if (not bit_is_set(known.value.in_use, index)) return none
+    if (index >= known.value.count) return #none
+    if (not bit_is_set(known.value.in_use, index)) return #none
 
     let header = start + index * block_size
 
-    if (is_not_given_yet(found, known, header)) return none
+    if (is_not_given_yet(found, known, header)) return #none
 
-    some(header)
+    #some(header)
 }
 
 /**
@@ -788,19 +788,19 @@ private number_at = (place: uint): read_number {
 
 /**
  * Where the map of the call that returns to `place` is, in the table at `table`, as
- * the compiler's `stack_maps` in `image.ruka` lays it out, or `none` when no call
+ * the compiler's `stack_maps` in `image.ruka` lays it out, or `#none` when no call
  * of the program returns there.
  */
 private map_of = (table: uint, place: uint): ?uint {
     let calls = number_of_four(table)
     let groups = number_of_four(table + 8)
 
-    if (calls == 0 or place >= table) return none
+    if (calls == 0 or place >= table) return #none
 
     let before = table - place
 
     // A group's first place is further before the table than any place after it.
-    if (number_of_four(table + 16) < before) return none
+    if (number_of_four(table + 16) < before) return #none
 
     var low: uint = 0
     var high = groups - 1
@@ -827,11 +827,11 @@ private map_of = (table: uint, place: uint): ?uint {
         current = current + distance.number
         at = map.next
 
-        if (current == place) return some(maps + map.number)
-        if (current > place) return none
+        if (current == place) return #some(maps + map.number)
+        if (current > place) return #none
     }
 
-    none
+    #none
 }
 
 /**
@@ -1155,7 +1155,7 @@ const macos_reuse: i32 = 8
  * gives the memory again when a region is used.
  */
 private give_back = () {
-    let advice: i32 = const if ($target().os == linux) linux_dont_need else macos_reusable
+    let advice: i32 = const if ($target().os == #linux) linux_dont_need else macos_reusable
     let wanted = growth_allowed()
     var kept: uint = 0
     var found = empty_regions
@@ -1197,10 +1197,10 @@ private read_settings = () {
     let text = system_variable(raw.bytes("RUKA_GC\0")) or return
 
     match (growth_of(text)) {
-        some(percent) => {
+        #some(percent) => {
             growth_percent = percent
         },
-        none => {
+        #none => {
             collects = false
         }
     }
@@ -1208,13 +1208,13 @@ private read_settings = () {
 
 /**
  * What a setting of `RUKA_GC` says, given as C gives it: how far the heap grows
- * past what was alive, as a percentage, or `none` for `off`, which never collects
+ * past what was alive, as a percentage, or `#none` for `off`, which never collects
  * but when the program asks. A setting that is neither leaves the share at 100.
  */
 const growth_of = (text: raw.ptr(u8)): ?uint {
     if (text.value == 111 and text.offset(1).value == 102 and text.offset(2).value == 102 and
         text.offset(3).value == 0) {
-        return none
+        return #none
     }
 
     var percent: uint = 0
@@ -1223,15 +1223,15 @@ const growth_of = (text: raw.ptr(u8)): ?uint {
     while (text.offset(place).value != 0) {
         let digit = text.offset(place).value
 
-        if (digit < 48 or digit > 57 or place >= 9) return some(100)
+        if (digit < 48 or digit > 57 or place >= 9) return #some(100)
 
         percent = percent * 10 + $cast(uint, digit - 48)
         place = place + 1
     }
 
-    if (place == 0) return some(100)
+    if (place == 0) return #some(100)
 
-    some(percent)
+    #some(percent)
 }
 
 /**
@@ -1266,16 +1266,16 @@ private without_collecting = () {
 
 /** Gives an error that says what was found where something else was wanted. */
 private expect = (found: uint, wanted: uint, what: strand): void!string {
-    if (found != wanted) return err("{what}: {found} where {wanted} was wanted")
+    if (found != wanted) return #err("{what}: {found} where {wanted} was wanted")
 
-    ok(void)
+    #ok(void)
 }
 
 /** Gives an error that says what is not so. */
 private expect_that = (holds: bool, what: strand): void!string {
-    if (not holds) return err(what.to_string())
+    if (not holds) return #err(what.to_string())
 
-    ok(void)
+    #ok(void)
 }
 
 test "every size has a class that holds it, which wastes at most an eighth of a block" {
@@ -1324,8 +1324,8 @@ test "a block is found from any address inside it, and nothing outside the heap 
 
     var on_stack: uint = 0
 
-    expect_that(block_of(raw.address_of(var on_stack).address()) == none, "the stack is not the heap")?
-    expect_that(block_of(0) == none, "zero is not in the heap")?
+    expect_that(block_of(raw.address_of(var on_stack).address()) == #none, "the stack is not the heap")?
+    expect_that(block_of(0) == #none, "zero is not in the heap")?
 }
 
 test "a block that is not in use is not found" {
@@ -1334,7 +1334,7 @@ test "a block that is not in use is not found" {
     // The blocks of a class after the last one given out are not in use yet.
     let after = block.address() + class_size(class_of(1000 + header_size))
 
-    expect_that(block_of(after) == none, "a block not given out")?
+    expect_that(block_of(after) == #none, "a block not given out")?
 }
 
 test "a large block has whole regions, and is found from anywhere in it" {
@@ -1439,12 +1439,12 @@ test "a block is marked through the words its shape says may be pointers, and no
 }
 
 /** A variable of this file that holds a block, which a test marks through. */
-private var held_by_variable: ?raw.ptr(u8) = none
+private var held_by_variable: ?raw.ptr(u8) = #none
 
 test "a block a variable of a file holds is marked" {
     let held = made_at(8)
 
-    held_by_variable = some(raw.from_address(held))
+    held_by_variable = #some(raw.from_address(held))
 
     mark_all()
 
@@ -1457,8 +1457,8 @@ test "a collection frees the blocks nothing holds, and gives them out again as z
 
     collect()
 
-    expect_that(block_of(freed) == none, "the block nothing holds")?
-    expect_that(block_of(kept.address()) != none, "the block held through the collection")?
+    expect_that(block_of(freed) == #none, "the block nothing holds")?
+    expect_that(block_of(kept.address()) != #none, "the block held through the collection")?
 
     // The class's free blocks are given out again in the order they are in.
     var given_again = false
@@ -1488,7 +1488,7 @@ test "a large block nothing holds is given back to the system" {
 
     collect()
 
-    expect_that(block_of(freed) == none, "the large block nothing holds")?
+    expect_that(block_of(freed) == #none, "the large block nothing holds")?
     expect_that(heap_bytes <= before, "the large block's regions are given back")?
 }
 
@@ -1517,7 +1517,7 @@ test "in_use counts the bytes of the blocks given out, their headers counted" {
 test "RUKA_GC is how far the heap grows, as a percentage, or off" {
     expect(growth_of(raw.bytes("50\0")) or 0, 50, "a percentage")?
     expect(growth_of(raw.bytes("0\0")) or 1, 0, "no growth")?
-    expect_that(growth_of(raw.bytes("off\0")) == none, "off")?
+    expect_that(growth_of(raw.bytes("off\0")) == #none, "off")?
     expect(growth_of(raw.bytes("lots\0")) or 0, 100, "a setting that is not a number")?
     expect(growth_of(raw.bytes("\0")) or 0, 100, "an empty setting")?
 }

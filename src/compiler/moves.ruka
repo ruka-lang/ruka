@@ -79,13 +79,13 @@ const of = (units: [&]&check.unit, program: &check.program_tables, store: types.
 
     for (found in program.captures) {
         let key = check.node_place { file = found.file, node = found.literal }
-        var listed = captures_of.get(key) or {}
+        var listed = captures_of.get(key) or []
 
         listed.push(found.declared)
         captures_of.set(key, listed)
 
         let is_move = match (units[found.file].tree.nodes[found.literal]) {
-            function_literal(parts) => parts.is_move,
+            #function_literal(parts) => parts.is_move,
             else => false
         }
 
@@ -97,9 +97,9 @@ const of = (units: [&]&check.unit, program: &check.program_tables, store: types.
         program,
         store,
         file = 0,
-        current = { moved = {}, is_dead = false },
-        loops = {},
-        deferred = {},
+        current = { moved = [], is_dead = false },
+        loops = [],
+        deferred = [],
         is_deferring = false,
         owns_self = false,
         next_owns_self = false,
@@ -123,7 +123,7 @@ const of = (units: [&]&check.unit, program: &check.program_tables, store: types.
     for (id in 0..program.declarations.len()) {
         let declared = program.declarations[id]
 
-        if (declared.generic_of == none or declared.first_node == none or program.is_removed($cast(id))) continue
+        if (declared.generic_of == #none or declared.first_node == #none or program.is_removed($cast(id))) continue
 
         state.file = declared.file
         state.visit(declared.node)
@@ -135,16 +135,16 @@ const visit (var self: mover) = (id: node_id) {
     let found = self.units[self.file].tree
 
     match (found.nodes[id]) {
-        file(items) or block(items) => self.visit_block(id, items),
-        string_literal(parts) => {
+        #file(items) or #block(items) => self.visit_block(id, items),
+        #string_literal(parts) => {
             for (one in found.children(parts)) self.visit(one)
         },
-        name(literal) => {
-            if (some(declared) = self.units[self.file].references[id]) self.use(id, declared)
+        #name(literal) => {
+            if (#some(declared) = self.units[self.file].references[id]) self.use(id, declared)
         },
         tree.node.self_value => self.use(id, self.self_key),
-        unary(parts) => self.visit(parts.operand),
-        binary(parts) => {
+        #unary(parts) => self.visit(parts.operand),
+        #binary(parts) => {
             self.visit(parts.left)
 
             // The right side of `and` and `or` may not run.
@@ -159,11 +159,11 @@ const visit (var self: mover) = (id: node_id) {
                 self.visit(parts.right)
             }
         },
-        range_expression(parts) => {
-            if (some(from) = parts.from) self.visit(from)
-            if (some(to) = parts.to) self.visit(to)
+        #range_expression(parts) => {
+            if (#some(from) = parts.from) self.visit(from)
+            if (#some(to) = parts.to) self.visit(to)
         },
-        catch_expression(parts) => {
+        #catch_expression(parts) => {
             self.visit(parts.operand)
 
             let before = self.current
@@ -171,25 +171,25 @@ const visit (var self: mover) = (id: node_id) {
             self.visit(parts.body)
             self.current = joined(before, self.current)
         },
-        call(parts) => self.visit_call(id, parts.callee, parts.arguments, parts.trailing),
-        argument(parts) => self.visit(parts.value),
-        field(parts) => self.visit(parts.target),
-        index(parts) => {
+        #call(parts) => self.visit_call(id, parts.callee, parts.arguments, parts.trailing),
+        #argument(parts) => self.visit(parts.value),
+        #field(parts) => self.visit(parts.target),
+        #index(parts) => {
             self.visit(parts.target)
             self.visit(parts.index)
         },
-        propagate(operand) or unwrap(operand) => self.visit(operand),
-        data_literal(parts) => {
+        #propagate(operand) or #unwrap(operand) => self.visit(operand),
+        #data_literal(parts) => {
             for (one in found.children(parts.items)) self.visit(one)
         },
-        item(parts) => self.visit(parts.value),
-        function_literal(parts) => self.visit_function(id, parts.body, parts.is_move),
-        test_block(parts) => self.visit_function(id, parts.body, false),
-        declaration(parts) => self.visit_declaration(parts.pattern, parts.receiver, parts.value),
-        assignment(parts) => self.visit_assignment(parts.target, parts.value),
-        defer_statement(body) => self.visit_deferred(body),
-        errdefer_statement(parts) => self.visit_deferred(parts.body),
-        if_expression(parts) => {
+        #item(parts) => self.visit(parts.value),
+        #function_literal(parts) => self.visit_function(id, parts.body, parts.is_move),
+        #test_block(parts) => self.visit_function(id, parts.body, false),
+        #declaration(parts) => self.visit_declaration(parts.pattern, parts.receiver, parts.value),
+        #assignment(parts) => self.visit_assignment(parts.target, parts.value),
+        #defer_statement(body) => self.visit_deferred(body),
+        #errdefer_statement(parts) => self.visit_deferred(parts.body),
+        #if_expression(parts) => {
             self.visit(parts.condition)
 
             let before = self.current
@@ -200,38 +200,38 @@ const visit (var self: mover) = (id: node_id) {
 
             self.current = before
 
-            if (some(otherwise) = parts.otherwise) self.visit(otherwise)
+            if (#some(otherwise) = parts.otherwise) self.visit(otherwise)
 
             self.current = joined(after_then, self.current)
         },
-        condition(parts) => {
+        #condition(parts) => {
             self.visit(parts.value)
 
-            if (some(pattern) = parts.pattern) self.give_new_values(pattern)
+            if (#some(pattern) = parts.pattern) self.give_new_values(pattern)
         },
-        while_expression(parts) =>
-            self.visit_loop(id, parts.label, some(parts.condition), none, none, parts.body),
-        for_expression(parts) => {
+        #while_expression(parts) =>
+            self.visit_loop(id, parts.label, #some(parts.condition), #none, #none, parts.body),
+        #for_expression(parts) => {
             self.visit(parts.iterable)
-            self.visit_loop(id, parts.label, none, parts.pattern, none, parts.body)
+            self.visit_loop(id, parts.label, #none, parts.pattern, #none, parts.body)
         },
-        comprehension(parts) => {
+        #comprehension(parts) => {
             self.visit(parts.iterable)
-            self.visit_loop(id, none, none, parts.pattern, parts.filter, parts.value)
+            self.visit_loop(id, #none, #none, parts.pattern, parts.filter, parts.value)
         },
-        either_reading(parts) => self.visit(parts.as_value),
-        return_expression(value) => {
-            if (some(given) = value) self.visit(given)
+        #either_reading(parts) => self.visit(parts.as_value),
+        #return_expression(value) => {
+            if (#some(given) = value) self.visit(given)
 
             self.current.is_dead = true
         },
-        break_expression(parts) => {
-            if (some(given) = parts.value) self.visit(given)
+        #break_expression(parts) => {
+            if (#some(given) = parts.value) self.visit(given)
 
             self.leave_loop(parts.label, true)
         },
-        continue_expression(label) => self.leave_loop(label, false),
-        match_expression(parts) => self.visit_match(parts.subject, parts.arms),
+        #continue_expression(label) => self.leave_loop(label, false),
+        #match_expression(parts) => self.visit_match(parts.subject, parts.arms),
         else => {}
     }
 }
@@ -240,7 +240,7 @@ const visit (var self: mover) = (id: node_id) {
 const visit_block (var self: mover) = (id: node_id, items: tree.node_range) {
     let found = self.units[self.file].tree
 
-    self.deferred.push({})
+    self.deferred.push([])
 
     for (one in found.children(items)) self.visit(one)
 
@@ -267,9 +267,9 @@ const visit_function (var self: mover) = (id: node_id, body: node_id, is_move: b
     let outer_is_deferring = self.is_deferring
     let outer_owns_self = self.owns_self
 
-    self.current = { moved = {}, is_dead = false }
-    self.loops = {}
-    self.deferred = {}
+    self.current = { moved = [], is_dead = false }
+    self.loops = []
+    self.deferred = []
     self.is_deferring = false
     self.owns_self = self.next_owns_self
     self.next_owns_self = false
@@ -286,7 +286,7 @@ const visit_function (var self: mover) = (id: node_id, body: node_id, is_move: b
     // its body makes is its own, and is not where it is made.
     let place = check.node_place { file = self.file, node = id }
 
-    for (declared in self.captures_of.get(place) or {}) {
+    for (declared in self.captures_of.get(place) or []) {
         if (is_move) {
             self.move_declaration(id, declared, "into a move function", "move function")
         } else {
@@ -309,7 +309,7 @@ const visit_call (var self: mover) = (
     let by = self.callee_text(callee)
 
     match (found.nodes[callee]) {
-        field(parts) => {
+        #field(parts) => {
             self.visit(parts.target)
 
             if (self.takes_by_move(callee)) self.move_value(parts.target, by)
@@ -319,12 +319,12 @@ const visit_call (var self: mover) = (
 
     for (one in found.children(arguments)) {
         match (found.nodes[one]) {
-            argument(parts) => {
+            #argument(parts) => {
                 self.visit(parts.value)
 
                 let is_moved = match (parts.mode) {
-                    some(word) => found.token_text(word) == "move",
-                    none => false
+                    #some(word) => found.token_text(word) == "move",
+                    #none => false
                 }
 
                 if (is_moved) self.move_value(parts.value, by)
@@ -333,15 +333,15 @@ const visit_call (var self: mover) = (
         }
     }
 
-    if (some(function) = trailing) self.visit(function)
+    if (#some(function) = trailing) self.visit(function)
 
     // A function that may be called once is moved by its call.
     match (found.nodes[callee]) {
-        name(literal) => {
+        #name(literal) => {
             let unit = self.units[self.file]
 
             if (self.store.is_called_once(unit.node_types[callee])) {
-                if (some(declared) = unit.references[callee]) {
+                if (#some(declared) = unit.references[callee]) {
                     self.move_declaration(callee, declared, "by calling it", by)
                 }
             }
@@ -364,8 +364,8 @@ const callee_text (self: mover) = (callee: node_id): string {
     let found = self.units[self.file].tree
 
     match (found.nodes[callee]) {
-        name(literal) => found.token_text(literal).to_string(),
-        field(parts) => found.token_text(parts.name).to_string(),
+        #name(literal) => found.token_text(literal).to_string(),
+        #field(parts) => found.token_text(parts.name).to_string(),
         else => "this function"
     }
 }
@@ -374,10 +374,10 @@ const callee_text (self: mover) = (callee: node_id): string {
 const visit_declaration (var self: mover) = (pattern: node_id, receiver: ?node_id, value: node_id) {
     let found = self.units[self.file].tree
 
-    if (some(written) = receiver) {
+    if (#some(written) = receiver) {
         match (found.nodes[written]) {
-            self_receiver(parts) => {
-                if (some(qualifier) = parts.qualifier) {
+            #self_receiver(parts) => {
+                if (#some(qualifier) = parts.qualifier) {
                     self.next_owns_self = found.token_text(qualifier) == "move"
                 }
             },
@@ -395,10 +395,10 @@ const visit_assignment (var self: mover) = (target: node_id, value: node_id) {
     let unit = self.units[self.file]
 
     match (unit.tree.nodes[target]) {
-        name(literal) => {
+        #name(literal) => {
             self.visit(value)
 
-            if (some(declared) = unit.references[target]) {
+            if (#some(declared) = unit.references[target]) {
                 self.current.moved = without(self.current.moved, declared)
             }
         },
@@ -435,18 +435,18 @@ const visit_loop (var self: mover) = (
     let entry = self.current
 
     let label_text: ?strand = match (label) {
-        some(token) => some(found.token_text(token)),
-        none => none
+        #some(token) => #some(found.token_text(token)),
+        #none => #none
     }
 
-    self.loops.push({ label = label_text, breaks = {}, continues = {} })
+    self.loops.push({ label = label_text, breaks = [], continues = [] })
 
-    if (some(checked) = condition) self.visit(checked)
+    if (#some(checked) = condition) self.visit(checked)
 
     let after_condition = self.current
 
-    if (some(bound) = pattern) self.give_new_values(bound)
-    if (some(kept) = filter) self.visit(kept)
+    if (#some(bound) = pattern) self.give_new_values(bound)
+    if (#some(kept) = filter) self.visit(kept)
 
     let after_filter = self.current
 
@@ -455,7 +455,7 @@ const visit_loop (var self: mover) = (
     let frame = self.loops.pop() or return
     var ended = self.current
 
-    if (filter != none) {
+    if (filter != #none) {
         ended = joined(ended, after_filter)
     }
 
@@ -498,13 +498,13 @@ const leave_loop (var self: mover) = (label: ?tree.token_id, is_break: bool) {
 
     var place = self.loops.len() - 1
 
-    if (some(token) = label) {
+    if (#some(token) = label) {
         let text = found.token_text(token)
 
         while (place > 0) {
             let is_named = match (self.loops[place].label) {
-                some(named) => named == text,
-                none => false
+                #some(named) => named == text,
+                #none => false
             }
 
             if (is_named) break
@@ -533,15 +533,15 @@ const visit_match (var self: mover) = (subject: node_id, arms: tree.node_range) 
     self.visit(subject)
 
     let before = self.current
-    var after: flow = { moved = {}, is_dead = true }
+    var after: flow = { moved = [], is_dead = true }
 
     for (one in found.children(arms)) {
         self.current = before
 
         match (found.nodes[one]) {
-            arm(parts) => {
-                if (some(pattern) = parts.pattern) self.give_new_values(pattern)
-                if (some(guard) = parts.guard) self.visit(guard)
+            #arm(parts) => {
+                if (#some(pattern) = parts.pattern) self.give_new_values(pattern)
+                if (#some(guard) = parts.guard) self.visit(guard)
 
                 self.visit(parts.body)
             },
@@ -563,8 +563,8 @@ const give_new_values (var self: mover) = (pattern: node_id) {
     // A pattern's nodes are read before it, and are inside its text.
     while (true) {
         match (unit.tree.nodes[node]) {
-            bind_pattern(parts) => {
-                if (some(declared) = unit.references[node]) {
+            #bind_pattern(parts) => {
+                if (#some(declared) = unit.references[node]) {
                     self.current.moved = without(self.current.moved, declared)
                 }
             },
@@ -602,8 +602,8 @@ const move_value (var self: mover) = (value: node_id, by: string) {
     let unit = self.units[self.file]
 
     match (unit.tree.nodes[value]) {
-        name(literal) => {
-            if (some(declared) = unit.references[value]) {
+        #name(literal) => {
+            if (#some(declared) = unit.references[value]) {
                 self.move_declaration(value, declared, "by " + by, by)
             }
         },
@@ -620,8 +620,8 @@ const move_value (var self: mover) = (value: node_id, by: string) {
 
             self.move_declaration(value, self.self_key, "by " + by, by)
         },
-        field(parts) => self.report_part(value),
-        index(parts) => self.report_part(value),
+        #field(parts) => self.report_part(value),
+        #index(parts) => self.report_part(value),
         else => {}
     }
 }
@@ -671,7 +671,7 @@ const move_declaration (var self: mover) = (
     }
 
     if (declared != self.self_key) {
-        if (some(reason) = self.not_owned(declared)) {
+        if (#some(reason) = self.not_owned(declared)) {
             self.report(site, reason, "pass a copy of it")
 
             return
@@ -712,24 +712,24 @@ const not_owned (self: mover) = (declared: declaration_id): ?string {
     let unit = self.units[found.file]
     let name = self.name_of(declared)
 
-    if (found.is_file_level) return some("{name} is a variable of the file, so it cannot be moved")
+    if (found.is_file_level) return #some("{name} is a variable of the file, so it cannot be moved")
 
     match (unit.tree.nodes[found.node]) {
-        parameter(parts) => {
-            if (has_word(unit.tree, parts.name, parts.qualifiers, "move")) return none
+        #parameter(parts) => {
+            if (has_word(unit.tree, parts.name, parts.qualifiers, "move")) return #none
 
-            some("{name} is its caller's, so it cannot be moved")
+            #some("{name} is its caller's, so it cannot be moved")
         },
-        declaration(parts) => none,
+        #declaration(parts) => #none,
         else => match (unit.tree.nodes[found.name_node]) {
-            bind_pattern(parts) => {
+            #bind_pattern(parts) => {
                 if (has_word(unit.tree, parts.name, parts.qualifiers, "var")) {
-                    return some("only a whole variable can be moved, not a part of one")
+                    return #some("only a whole variable can be moved, not a part of one")
                 }
 
-                none
+                #none
             },
-            else => none
+            else => #none
         }
     }
 }
@@ -778,7 +778,7 @@ const report (var self: mover) = (node: node_id, message: string, help: string) 
     }
     var made = error.t.new(message, $cast(span.start), $cast(span.end))
 
-    made.help = some(help)
+    made.help = #some(help)
     unit.errors.push(made)
 }
 
@@ -807,7 +807,7 @@ const has = (listed: []declaration_id, declared: declaration_id): bool {
 
 /** A new list of names that holds one more, once. */
 const with = (listed: []declaration_id, declared: declaration_id): []declaration_id {
-    var made: []declaration_id = {}
+    var made: []declaration_id = []
 
     for (one in listed) made.push(one)
 
@@ -818,7 +818,7 @@ const with = (listed: []declaration_id, declared: declaration_id): []declaration
 
 /** A new list of names without one. */
 const without = (listed: []declaration_id, declared: declaration_id): []declaration_id {
-    var made: []declaration_id = {}
+    var made: []declaration_id = []
 
     for (one in listed) {
         if (one != declared) made.push(one)
@@ -851,11 +851,11 @@ test "a moved value cannot be used until it is given a new value" {
     let source =
         |"
         | const f = (): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |     let first = consume(move data)
         |     let size = data.len()
         |
-        |     data = \{2\}
+        |     data = [2]
         |     first + size + data.len()
         | \}
         |"
@@ -867,7 +867,7 @@ test "a value moved on any path is moved where the paths join" {
     let source =
         |"
         | const one_branch = (flag: bool): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |
         |     if (flag) \{
         |         let _ = consume(move data)
@@ -877,7 +877,7 @@ test "a value moved on any path is moved where the paths join" {
         | \}
         |
         | const both_then_given = (flag: bool): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |
         |     if (flag) \{
         |         let _ = consume(move data)
@@ -885,12 +885,12 @@ test "a value moved on any path is moved where the paths join" {
         |         let _ = consume(move data)
         |     \}
         |
-        |     data = \{3\}
+        |     data = [3]
         |     data.len()
         | \}
         |
         | const returned = (flag: bool): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |
         |     if (flag) \{
         |         return consume(move data)
@@ -900,7 +900,7 @@ test "a value moved on any path is moved where the paths join" {
         | \}
         |
         | const in_order = (): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |
         |     consume(move data) + data.len()
         | \}
@@ -913,7 +913,7 @@ test "a value moved in a loop is given a new value before the next pass" {
     let source =
         |"
         | const each_time = (): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |     var total = 0
         |
         |     for (place in 0..3) \{
@@ -924,12 +924,12 @@ test "a value moved in a loop is given a new value before the next pass" {
         | \}
         |
         | const refilled = (): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |     var total = 0
         |
         |     for (place in 0..3) \{
         |         total = total + consume(move data)
-        |         data = \{place\}
+        |         data = [place]
         |     \}
         |
         |     total
@@ -939,7 +939,7 @@ test "a value moved in a loop is given a new value before the next pass" {
         |     var total = 0
         |
         |     for (place in 0..3) \{
-        |         var data: []int = \{place\}
+        |         var data: []int = [place]
         |
         |         total = total + consume(move data)
         |     \}
@@ -958,17 +958,17 @@ test "a comprehension runs its filter and then its value, for each item" {
     let source =
         |"
         | const item_moved = (rows: [][]int): []int \{
-        |     \{row.len() for (row in rows) if (consume(move row) > 0)\}
+        |     [row.len() for (row in rows) if (consume(move row) > 0)]
         | \}
         |
         | const moved_last = (rows: [][]int): []int \{
-        |     \{consume(move row) for (row in rows) if (row.len() > 0)\}
+        |     [consume(move row) for (row in rows) if (row.len() > 0)]
         | \}
         |
         | const moved_each_time = (): []int \{
-        |     let data: []int = \{1\}
+        |     let data: []int = [1]
         |
-        |     \{place for (place in 0..3) if (consume(move data) > 0)\}
+        |     [place for (place in 0..3) if (consume(move data) > 0)]
         | \}
         |"
 
@@ -1026,17 +1026,17 @@ test "only a value the function owns can be moved" {
         |"
         | const holder = record \{items: []int\}
         |
-        | var shared: []int = \{\}
+        | var shared: []int = []
         |
         | const f = (given: []int, var changed: []int, move owned: []int) \{
-        |     let held = holder \{items = \{1\}\}
+        |     let held = holder \{items = [1]\}
         |
         |     let _ = consume(move given)
         |     let _ = consume(move changed)
         |     let _ = consume(move held.items)
         |     let _ = consume(move shared)
         |     let _ = consume(move owned)
-        |     let _ = consume(move \{1, 2\})
+        |     let _ = consume(move [1, 2])
         | \}
         |"
 
@@ -1053,7 +1053,7 @@ test "a captured value cannot be moved, and a move function moves what it captur
     let source =
         |"
         | const captured = (): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |     let size = () \{ data.len() \}
         |     let _ = consume(move data)
         |
@@ -1061,7 +1061,7 @@ test "a captured value cannot be moved, and a move function moves what it captur
         | \}
         |
         | const taken = (): move () -> int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |     let kept = move () \{ consume(move data) \}
         |     let _ = data.len()
         |
@@ -1086,7 +1086,7 @@ test "the moves in a function with a const parameter are checked in each instanc
         | \}
         |
         | const f = (): int \{
-        |     counted(1, move \{1\}) + counted(2, move \{2\})
+        |     counted(1, move [1]) + counted(2, move [2])
         | \}
         |"
 
@@ -1097,7 +1097,7 @@ test "a function that may be called once is moved by its call" {
     let source =
         |"
         | const twice = (): int \{
-        |     var data: []int = \{1\}
+        |     var data: []int = [1]
         |     let once = move () \{ consume(move data) \}
         |
         |     once() + once()

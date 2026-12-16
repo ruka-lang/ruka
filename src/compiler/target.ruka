@@ -14,11 +14,11 @@ const t = record {
 }
 
 /** Every target, in the order they are listed in to a user. */
-const every = [_]t {
-    { arch = aarch64, os = macos },
-    { arch = aarch64, os = linux },
-    { arch = x86_64, os = linux }
-}
+const every = [_]t [
+    { arch = #aarch64, os = #macos },
+    { arch = #aarch64, os = #linux },
+    { arch = #x86_64, os = #linux }
+]
 
 /** The target this tool was built for, which is the machine it runs on. */
 const this_machine = (): t {
@@ -29,16 +29,26 @@ const this_machine = (): t {
 
 /** A target as it is written, as in `aarch64-linux`. */
 const name (self: t) = (): string {
-    "{self.arch}-{self.os}"
+    let arch_name = match (self.arch) {
+        #aarch64 => "aarch64",
+        #x86_64 => "x86_64"
+    }
+
+    let os_name = match (self.os) {
+        #macos => "macos",
+        #linux => "linux"
+    }
+
+    "{arch_name}-{os_name}"
 }
 
 /** The target with this name, if there is one. */
 const named = (text: string): ?t {
     for (one in every) {
-        if (one.name() == text) return some(one)
+        if (one.name() == text) return #some(one)
     }
 
-    none
+    #none
 }
 
 /** The names of every target, as they are listed in a sentence. */
@@ -59,13 +69,13 @@ const listed = (): string {
 test "a target is found by its name" {
     let found = named("x86_64-linux")!
 
-    std.check.equal(found, { os = linux, arch = x86_64 })?
+    std.check.equal(found, { os = #linux, arch = #x86_64 })?
     std.check.equal(found.name(), "x86_64-linux")?
-    std.check.equal(named("x86_64-macos"), none)?
-    std.check.equal(named("linux"), none)?
+    std.check.equal(named("x86_64-macos"), #none)?
+    std.check.equal(named("linux"), #none)?
     std.check.equal(listed(), "aarch64-macos, aarch64-linux and x86_64-linux")?
 }
 
 test "the machine the tool runs on is a target" {
-    std.check.equal(named(this_machine().name()), some(this_machine()))?
+    std.check.equal(named(this_machine().name()), #some(this_machine()))?
 }

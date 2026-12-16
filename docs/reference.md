@@ -52,13 +52,13 @@ Keywords cannot be used as names:
 
 `and` `as` `async` `await` `break` `catch` `const` `continue` `defer` `else` `errdefer` `false` `for` `if` `in` `interface` `let` `local` `match` `move` `not` `or` `override` `private` `record` `return` `self` `test` `true` `var` `variant` `while`
 
-The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the constructors `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared. A tag of a variant cannot have one of these names either.
+The prelude's type names (`int`, `uint`, `float`, `i8` … `i128`, `u8` … `u128`, any `iN`/`uN`, `f32`, `f64`, `bool`, `rune`, `string`, `void`, `never`, `type`) and the tags `some`, `none`, `ok`, and `err` are also reserved and cannot be redeclared. A tag of a variant cannot have one of these names either.
 
 ## The prelude
 
 The prelude is everything the compiler provides. It is available in every file without an import.
 
-- Prelude **types** are ordinary reserved names, such as `int` and `string`. A type made from another type has its own syntax: `?T`, `!T`, `&T`, `async T`, and the arrays and ranges. So a type written as a call, such as `std.map(string, int)`, is always one a program or a package declares. The constructors of options and results (`some`, `none`, `ok`, `err`) are tags of those types and are also written bare.
+- Prelude **types** are ordinary reserved names, such as `int` and `string`. A type made from another type has its own syntax: `?T`, `!T`, `&T`, `async T`, and the arrays and ranges. So a type written as a call, such as `std.map(string, int)`, is always one a program or a package declares. Options and results are made with the tags of those types, `#some`, `#none`, `#ok` and `#err`.
 - Prelude **functions and values** are written with a leading `$`: `$println`, `$import`, `$cast`. No user declaration can begin with `$`, so prelude functions never collide with user names.
 
 Where it makes sense, a prelude function takes its type argument from the result location.
@@ -127,7 +127,7 @@ A `var` at file scope is a variable that belongs to the program, not to a call: 
 
 ```ruka
 var hits = 0
-private var seen: []string = {}
+private var seen: []string = []
 
 const visit = (name: string) {
     hits = hits + 1
@@ -135,7 +135,7 @@ const visit = (name: string) {
 }
 ```
 
-- **Its initialiser is compile-time known**, as a `const`'s is, so no code of a file runs before `main` and the order files are loaded in changes nothing. An empty array literal counts: `var seen: []string = {}` starts as an array with no items.
+- **Its initialiser is compile-time known**, as a `const`'s is, so no code of a file runs before `main` and the order files are loaded in changes nothing. An empty array literal counts: `var seen: []string = []` starts as an array with no items.
 - **It is declared by one name.** A pattern (`var { a, b } = pair`) and a receiver are not allowed. `let` is not allowed at file scope either, since a value that never changes is a `const`.
 - **`private var` hides it from other files.** Here `private` comes before `var` and does not stand in for it, as `var` comes before a parameter's name.
 - **Another file reads it and changes nothing through it.** Through an import a file-scope `var` is a field that is read as a `let` is: assigning to it, passing it as a `var` argument, and changing what it holds, as `push` on a dynamic array does, are errors. A file that lets others change its variable gives them a function that does.
@@ -229,11 +229,11 @@ let report =
 
 ### Data literals
 
-Records and arrays are written with `{ … }`. Items are separated by commas, on one line or several; a trailing comma is allowed and never required.
+Records are written with `{ … }` and arrays with `[ … ]`. Items are separated by commas, on one line or several; a trailing comma is allowed and never required.
 
 ```ruka
 // dynamic array []int
-let xs = { 1, 2, 3 }
+let xs = [1, 2, 3]
 
 // record, typed by the result location
 let p: point = { x = 1.0, y = 2.0 }
@@ -242,9 +242,9 @@ let p: point = { x = 1.0, y = 2.0 }
 let q = point { x = 3.0, y = 4.0 }
 ```
 
-A type prefix in front of `{` gives the literal's type when the result location cannot. Spaces may separate the prefix from the `{`, but both must be on the same line. See [Arrays](#arrays) and [Records](#records) for the forms each accepts.
+A type prefix in front of the `{` or the `[` gives the literal's type when the result location cannot. Spaces may separate the prefix from the literal, but both must be on the same line. After a name or any other value, a `[` on the same line is an index, so only a type that is written out is a prefix of an array: with `const rgb = [3]u8`, write `let colour: rgb = [255, 128, 0]`. See [Arrays](#arrays) and [Records](#records) for the forms each accepts.
 
-Braces also delimit [blocks](#blocks). Which one a `{` starts is decided by where it appears; the rules are given there.
+Braces also delimit [blocks](#blocks), and brackets the types of arrays: `[3]` is the length of a type when a type follows on the same line, as in `[3]u8`, and an array of one item otherwise. Which one a `{` starts is decided by where it appears; the rules are given there.
 
 ## Prelude types
 
@@ -278,35 +278,32 @@ There are three array types.
 | `[N]T` | fixed | Exactly `N` elements, held in the value itself; assignment copies it. `N` is any compile-time expression. |
 | `[&]T` | view | A read-only window onto another array's items. Fixed length, no `push`. |
 
-An array literal with no result location is dynamic. A prefix pins the type, and parts of the prefix may be left out to be inferred:
+An array is written in brackets. With no result location it is dynamic. A prefix pins the type, and `_` leaves the length to the literal:
 
 ```ruka
 // []int
-let xs = { 1, 2, 3 }
+let xs = [1, 2, 3]
 
 // []u8
-let bytes = []u8 { 1, 2 }
-
-// []int: element type inferred
-let inferred = [] { 1 }
+let bytes = []u8 [1, 2]
 
 // [3]u8
-let rgb: [3]u8 = { 255, 128, 0 }
+let rgb: [3]u8 = [255, 128, 0]
 
 // [2]int: length inferred
-let pair = [_] { 1, 2 }
+let pair = [_] [1, 2]
 
 // [3]int
-let ints = [_]int { 1, 2, 3 }
+let ints = [_]int [1, 2, 3]
 
 // empty collections need a type
-let empty: []string = {}
+let empty: []string = []
 
 // nested fixed arrays
 let grid: [4][4]f32 = ...
 ```
 
-`{ 1 }` is a one-element array; `(1)` is just the number `1` in parentheses.
+`[1]` is a one-element array; `(1)` is just the number `1` in parentheses.
 
 Views come only from slicing. `xs[a..b]` gives a `[&]T` of the original's items without copying them. A view only reads: a write through a view held in a name is an error. It sees the items as they were when it was taken, so a later change to the array is not seen through it (see [Memory model](#memory-model)). A view of a fixed array is the one exception: a fixed array's items stay where they are, so a view of one sees what is written to it after. `view.to_array()` copies a view's items into a dynamic array of its own.
 
@@ -330,29 +327,29 @@ sum(rgb)
 sum(xs[1..3])
 ```
 
-`xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. An index may be of any integer type. `xs.len()` is an `int`. `xs.pop()` removes the last element of a dynamic array and returns it as `?T`: `none` when the array is empty. `xs.clear()` removes every element of a dynamic array. `push`, `pop` and `clear` change the array, so they need one that is mutable. A constant out-of-range index into a fixed array is a compile error.
+`xs[i]` returns the element and panics when `i` is out of bounds; `xs.get(i)` returns `?T`. An index may be of any integer type. `xs.len()` is an `int`. `xs.pop()` removes the last element of a dynamic array and returns it as `?T`: `#none` when the array is empty. `xs.clear()` removes every element of a dynamic array. `push`, `pop` and `clear` change the array, so they need one that is mutable. A constant out-of-range index into a fixed array is a compile error.
 
 ### Comprehensions
 
-A comprehension builds an array from something [iterable](#iteration). It is a value, then a `for` head, inside braces:
+A comprehension builds an array from something [iterable](#iteration). It is a value, then a `for` head, inside brackets:
 
 ```ruka
-let squares = { x * x for (x in 0..10) }
-let evens = { x for (x in 0..100) if (x % 2 == 0) }
-let rows = { row for (ok(row) in results) }
+let squares = [x * x for (x in 0..10)]
+let evens = [x for (x in 0..100) if (x % 2 == 0)]
+let rows = [row for (#ok(row) in results)]
 ```
 
-- The head is the head of a `for` loop, with the same rules: its pattern may be refutable, in which case items that do not match are skipped, and it may be left out (`{ 0 for (0..8) }`). A comprehension only reads its items, so a `var` pattern is an error.
+- The head is the head of a `for` loop, with the same rules: its pattern may be refutable, in which case items that do not match are skipped, and it may be left out (`[0 for (0..8)]`). A comprehension only reads its items, so a `var` pattern is an error.
 - A trailing `if (condition)` keeps only the items for which the condition holds. The condition is evaluated before the value.
 - The value is evaluated once for each item kept, in order.
 - `break` and `continue` in the value or the condition are errors, unless they are for a loop written inside it: leaving an item out is the condition's job. `return` leaves the function, as it does anywhere.
 
-A comprehension is an array literal, so its type is decided the same way: dynamic with no result location, and pinned by a prefix or an annotation (`[]u32 { f(x) for (x in source) }`). It may be a fixed array only when the number of items is known at compile time: the source is a range with compile-time bounds or a fixed array, and there is no `if` and no refutable pattern.
+A comprehension is an array literal, so its type is decided the same way: dynamic with no result location, and pinned by a prefix or an annotation (`[]u32 [f(x) for (x in source)]`). It may be a fixed array only when the number of items is known at compile time: the source is a range with compile-time bounds or a fixed array, and there is no `if` and no refutable pattern.
 
 A comprehension builds only arrays. Another collection is built by giving one to its constructor:
 
 ```ruka
-let lookup = std.map(string, int).from({ { key = name, value = id } for ({ name, id } in roster) })
+let lookup = std.map(string, int).from([{ key = name, value = id } for ({ name, id } in roster)])
 ```
 
 ### Filling a fixed array
@@ -384,17 +381,17 @@ A part of a string is a `strand`: a read-only view of a string's bytes, which co
 
 ### Option and result
 
-`?T` is either `some(value)` or `none`. `!T` is either `ok(value)` or `err(error)`, where the error type is inferred from the function body; `T!E` names the error type explicitly. Parentheses group when needed: `?(record { a: int })`. See [Errors](#errors).
+`?T` is either `#some(value)` or `#none`. `!T` is either `#ok(value)` or `#err(error)`, where the error type is inferred from the function body; `T!E` names the error type explicitly. Parentheses group when needed: `?(record { a: int })`. See [Errors](#errors).
 
 ```ruka
-let found: ?int = some(3)
-let missing: ?int = none
+let found: ?int = #some(3)
+let missing: ?int = #none
 const parse = (text: string): int!string { ... }
 ```
 
 #### Automatic wrapping
 
-Where an option or a result is wanted and its type is already known, a plain value of the type it holds is wrapped: in `some` for an option, and in `ok` or `err` for a result, by which side the value's type is. This holds at every typed location: an annotated `let` or `var`, an argument, a record field, an assignment, a `return` and the last value of a function body, and the branches of an `if` or `match` that end there. A value that could be widened to the type held is widened, then wrapped.
+Where an option or a result is wanted and its type is already known, a plain value of the type it holds is wrapped: in `#some` for an option, and in `#ok` or `#err` for a result, by which side the value's type is. This holds at every typed location: an annotated `let` or `var`, an argument, a record field, an assignment, a `return` and the last value of a function body, and the branches of an `if` or `match` that end there. A value that could be widened to the type held is widened, then wrapped.
 
 ```ruka
 let count: ?int = 5
@@ -409,9 +406,9 @@ const half = (number: int): int!string {
 
 Three rules keep this unambiguous:
 
-- **One layer.** Only one `some`, `ok` or `err` is added. For `??int`, `some(12)` becomes `some(some(12))`, and a plain `12` is an error.
-- **A value that already fits is left alone.** `none` where `??int` is wanted is the outer `none`; the inner one is written `some(none)`.
-- **A result's side must be certain.** A value that fits both the value and the error of a result, such as a string for `string!string` or a number literal for `int!u8`, is not wrapped, and leaving `ok` or `err` out is an error. For `!T`, whose error type is inferred, a plain value is only ever the `ok` side; errors are written `err(…)`.
+- **One layer.** Only one `#some`, `#ok` or `#err` is added. For `??int`, `#some(12)` becomes `#some(#some(12))`, and a plain `12` is an error.
+- **A value that already fits is left alone.** `#none` where `??int` is wanted is the outer `#none`; the inner one is written `#some(#none)`.
+- **A result's side must be certain.** A value that fits both the value and the error of a result, such as a string for `string!string` or a number literal for `int!u8`, is not wrapped, and leaving `#ok` or `#err` out is an error. For `!T`, whose error type is inferred, a plain value is only ever the `ok` side; errors are written `#err(…)`.
 
 ### Ranges
 
@@ -427,10 +424,10 @@ let r: [..]int = 1..=5
 Maps and sets are standard library types, `std.map(K, V)` and `std.set(T)`, not special syntax. A map can be built from an array of records with the fields `key` and `value`, or, when its keys are strings, from a record whose field names are the keys. Like a dynamic array, a map or a set is a value: assignment copies it, and a change to one copy is not seen in the other.
 
 ```ruka
-var ages = std.map(string, int).from({
+var ages = std.map(string, int).from([
     { key = "ana", value = 31 },
     { key = "bo", value = 27 }
-})
+])
 let ana: ?int = ages.get("ana")
 
 ages.set("cy", 40)
@@ -467,7 +464,7 @@ var b = a
 // a.x is still 1.0
 b.x = 9.0
 
-var xs = { 1, 2 }
+var xs = [1, 2]
 var ys = xs
 
 // xs is still { 1, 2 }
@@ -485,7 +482,7 @@ The compiler keeps values inline, in their variables and in what holds them, or 
 Mutability flows through the binding. Through a `let` or a plain parameter, nothing can be changed, including the items of a dynamic array or the value behind a `&T`. A value held by a `let` is copied into a `var` by assigning it, and the `var` then changes its own copy.
 
 ```ruka
-let xs = { 1, 2, 3 }
+let xs = [1, 2, 3]
 
 // error: xs is immutable
 xs.push(4)
@@ -710,16 +707,18 @@ const describe = (n: int) {
 
 ### Blocks and literals
 
-Braces write both blocks and [data literals](#data-literals). Where a `{` appears decides which it starts:
+Braces write both blocks and [records](#data-literals). Where a `{` appears decides which it starts:
 
 - After a function signature, after the head of `if`, `while`, or `for`, after `else`, after `catch`, and after `defer` or `errdefer`, a `{` starts a block.
-- After the `=>` of a match arm, braces that contain a top-level comma are a literal; otherwise they are a block. A one-item literal there takes a trailing comma (`=> { x, }`) or a type prefix (`=> point { x }`).
-- Everywhere else, including at the start of a statement, a `{` starts a literal.
+- After the `=>` of a match arm, braces that contain a top-level comma are a record; otherwise they are a block. A record of one field there takes a trailing comma (`=> { x, }`) or a type prefix (`=> point { x }`).
+- Everywhere else, including at the start of a statement, a `{` starts a record.
 
-`{}` is both the empty block and the empty literal. There are no bare scoping blocks: a `{` that begins a statement is a literal, so a function can end with one.
+`{}` is both the empty block and the record that gives no field. An array is never in braces, so `{ 1, 2 }` is an error that shows `[1, 2]`. There are no bare scoping blocks: a `{` that begins a statement is a record, so a function can end with one.
 
 ```ruka
-const divmod = (a: int, b: int) {
+const division = record { quot: int, rem: int }
+
+const divmod = (a: int, b: int): division {
     let quot = a / b
     let rem = a % b
 
@@ -727,7 +726,7 @@ const divmod = (a: int, b: int) {
 }
 ```
 
-A literal used directly as a branch must be parenthesized or carry a type prefix, since a `{` after a head starts a block: `if (flipped) point { x = y, y = x } else p`.
+A record used directly as a branch must be parenthesized or carry a type prefix, since a `{` after a head starts a block: `if (flipped) point { x = y, y = x } else p`.
 
 ## Control flow
 
@@ -785,24 +784,24 @@ for (0..3) $println("tick")
 - `for (pattern in iter)` skips elements that don't match.
 
 ```ruka
-if (some(name) = lookup(id)) {
+if (#some(name) = lookup(id)) {
     $println("hello, {name}")
 } else {
     $println("unknown")
 }
 
-while (some(line) = stream.next()) {
+while (#some(line) = stream.next()) {
     process(line)
 }
 
-for (ok(row) in rows) {
+for (#ok(row) in rows) {
     handle(row)
 }
 ```
 
 ### Labels, break, and continue
 
-`break` and `continue` apply to the innermost loop, or to a labelled loop. A label is a name and `:` before the loop. `break value` makes the loop produce a value: a loop that breaks with a value has type `?T`, which is `some(value)` when broken and `none` when the loop finishes normally. Other loops have type `void`.
+`break` and `continue` apply to the innermost loop, or to a labelled loop. A label is a name and `:` before the loop. `break value` makes the loop produce a value: a loop that breaks with a value has type `?T`, which is `#some(value)` when broken and `#none` when the loop finishes normally. Other loops have type `void`.
 
 ```ruka
 // first_negative is a ?int
@@ -860,23 +859,23 @@ Patterns appear in declarations, `match` arms, `for` loops, and pattern conditio
 | Name | `x`, `var x`, `local x` | no |
 | Wildcard | `_` | no |
 | Record | `{ x, y }`, `{ x as px }` | no |
-| Fixed array | `{ a, b }` | no |
-| Dynamic array | `{ first, second }` | no (each name is `?T`) |
+| Fixed array | `[a, b]` | no |
+| Dynamic array | `[first, second]` | no (each name is `?T`) |
 | Literal | `0`, `"yes"`, `'a'` | yes |
 | Range | `1..=9`, `..0`, `100..` | yes |
-| Variant | `some(x)`, `none`, `rect({ w, h })`, `rect` | yes |
+| Variant | `#some(x)`, `#none`, `#rect({ w, h })`, `#rect` | yes |
 | Alternatives | `'a' or 'e'` | yes |
-| Binding | `some(n) as opt` | as the left side |
+| Binding | `#some(n) as opt` | as the left side |
 
 Patterns never carry type annotations; annotate the whole declaration instead: `let { x, y }: point = …`.
 
 ### Destructuring
 
-`{ … }` destructures records and arrays:
+`{ … }` destructures records, and `[ … ]` arrays:
 
 - **Records:** names select fields by name, in any order. Fields not named are ignored.
 - **Fixed arrays:** names bind elements in order. More names than the length is a compile error; fewer is fine.
-- **Dynamic arrays and views:** names bind elements in order, each as `?T`. Names past the end are `none`.
+- **Dynamic arrays and views:** names bind elements in order, each as `?T`. Names past the end are `#none`.
 
 ```ruka
 let { x, y } = p
@@ -888,16 +887,16 @@ let { y as py } = p
 let { origin as { x, y } } = segment
 
 // first two of a [3]u8
-let { r, g } = rgb
+let [r, g] = rgb
 
 // ?int, ?int
-let { first, second } = xs
+let [first, second] = xs
 let { quot, rem } = divmod(7, 2)
 ```
 
 ### `as`
 
-`A as B` matches the value against `A`, then matches the same value against `B`. It works like a reversed assignment. A bare name on the left of `as` is not bound itself; names inside either side are. So `x as px` binds `px` (a rename inside a record pattern), `origin as { x, y }` binds `x` and `y`, and `some(n) as opt` binds both `n` and `opt`.
+`A as B` matches the value against `A`, then matches the same value against `B`. It works like a reversed assignment. A bare name on the left of `as` is not bound itself; names inside either side are. So `x as px` binds `px` (a rename inside a record pattern), `origin as { x, y }` binds `x` and `y`, and `#some(n) as opt` binds both `n` and `opt`.
 
 ### Alternatives, wildcards, and guards
 
@@ -905,7 +904,7 @@ let { quot, rem } = divmod(7, 2)
 
 ### Mutability in patterns
 
-Names bound by a pattern are immutable unless written `var`. `var { a, b } = pair` makes every name mutable; `let { var a, b } = pair` makes only `a` mutable. A declaration assigns, so it copies the parts it binds. In a `match` arm, and in the pattern of an `if` or a `while`, `var` binds the part matched itself: `some(var x)` changes the option that was matched. What is matched must then be something that can be changed, and not a value just made. `local` may also appear per name.
+Names bound by a pattern are immutable unless written `var`. `var { a, b } = pair` makes every name mutable; `let { var a, b } = pair` makes only `a` mutable. A declaration assigns, so it copies the parts it binds. In a `match` arm, and in the pattern of an `if` or a `while`, `var` binds the part matched itself: `#some(var x)` changes the option that was matched. What is matched must then be something that can be changed, and not a value just made. `local` may also appear per name.
 
 ## Match
 
@@ -920,8 +919,8 @@ let label = match (c) {
 }
 
 match (command) {
-    start => engine.start(),
-    stop => {
+    #start => engine.start(),
+    #stop => {
         engine.save()
         engine.stop()
     },
@@ -979,12 +978,12 @@ Arguments are passed by position: there are no named arguments and no default va
 ```ruka
 const label_options = record {
     name: string,
-    title: ?string = none,
+    title: ?string = #none,
     width: int = 80
 }
 
 const label = (options: label_options): string {
-    if (some(title) = options.title) "{title} {options.name}" else options.name
+    if (#some(title) = options.title) "{title} {options.name}" else options.name
 }
 
 label({ name = "Ruka" })
@@ -1128,31 +1127,29 @@ const shape = variant {
 }
 ```
 
-A tag is constructed like a call, `circle(2.0)`, or written bare when it has no payload, `empty`. A record payload is an ordinary record literal: `rect({ w = 2.0, h = 3.0 })`. The tag resolves against the result location; `shape.circle(2.0)` names the type explicitly.
+A tag is written after its type, `shape.circle(2.0)`, or without it, with a `#` in front: `#circle(2.0)`. A tag with no payload has no parentheses: `#empty`. A record payload is an ordinary record literal: `#rect({ w = 2.0, h = 3.0 })`. There is no space after the `#`. A tag without its type resolves against the result location. The tags of options and results are written the same way: `#some(x)`, `#none`, `#ok(x)` and `#err(x)`.
 
-Beside `==` or `!=`, a bare tag takes the type of the other side, so a value is compared with a tag without naming the type:
+Beside `==` or `!=`, a tag without its type takes the type of the other side, so a value is compared with a tag without naming the type:
 
 ```ruka
-if (s == empty) return 0.0
+if (s == #empty) return 0.0
 ```
 
-A bare tag is tried only when no name in scope is spelled the same. A name in scope is always that name, so where a local `empty` is in scope the tag is written `shape.empty`:
+A name without a `#` is never a tag, so a name in scope and a tag may be spelled the same:
 
 ```ruka
 let empty = 0
-
-// error: expected a shape, found an int; write shape.empty
-let nothing: shape = empty
+let nothing: shape = #empty
 ```
 
-In a pattern a bare name is a tag when the matched value's variant has a tag of that name, and otherwise binds a new name. Names in scope play no part, since a pattern never reads a variable.
+In a pattern, a name without a `#` binds a new name. One that the matched value's variant has as a tag is an error that shows the `#`, since as a name it would match every value.
 
 ```ruka
 const area = (s: shape): f64 {
     match (s) {
-        circle(r) => 3.14159 * r * r,
-        rect({ w, h }) => w * h,
-        empty => 0.0
+        #circle(r) => 3.14159 * r * r,
+        #rect({ w, h }) => w * h,
+        #empty => 0.0
     }
 }
 ```
@@ -1355,7 +1352,7 @@ const describe_all = (items: [&]shape) {
     }
 }
 
-let shapes: []shape = { circle_a, square_b }
+let shapes: []shape = [circle_a, square_b]
 ```
 
 ### Prelude interfaces
@@ -1389,35 +1386,35 @@ Each operator method belongs to its own interface, named as an adjective: `addab
 When a type's file does not define `eq` or `format`, the compiler derives them from the type's data:
 
 - Derived `eq` compares field by field; arrays compare element-wise and `ref` fields compare by identity. A type with function fields gets no derived `eq`, and using `==` on it is an error asking you to write one.
-- Derived `format` prints the runtime data, such as `point { x = 1.0, y = 2.0 }`, `circle(2.0)`, or `{ 1, 2, 3 }`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
+- Derived `format` prints the runtime data, such as `point { x = 1.0, y = 2.0 }`, `#circle(2.0)`, or `[1, 2, 3]`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
 
 `compare` is never derived. Type copies keep their original's derived methods.
 
 ### Iteration
 
-`for (x in c)` calls `c.iter()` once (unless `c` is already an iterator), then `next()` until it returns `none`. Collections are not changed by being iterated.
+`for (x in c)` calls `c.iter()` once (unless `c` is already an iterator), then `next()` until it returns `#none`. Collections are not changed by being iterated.
 
 ## Errors
 
-Ruka has no exceptions. A function that can fail returns `!T`, which holds either `ok(value)` or `err(error)`. The error type can be any type; for `!T` it is inferred from the body, and every error the body produces must have the same type. `T!E` states it explicitly.
+Ruka has no exceptions. A function that can fail returns `!T`, which holds either `#ok(value)` or `#err(error)`. The error type can be any type; for `!T` it is inferred from the body, and every error the body produces must have the same type. `T!E` states it explicitly.
 
 ```ruka
 const parse_port = (text: string): !u16 {
     let n = text.parse_int()?
 
     if (n < 1 or n > 65535) {
-        return err("port out of range: {n}")
+        return #err("port out of range: {n}")
     }
 
-    ok($cast(n))
+    #ok($cast(n))
 }
 ```
 
-A function returning `!void` that reaches its end returns `ok(void)`; it does not have to be written. A plain value whose type is one side of the result is wrapped for it; see [Automatic wrapping](#automatic-wrapping).
+A function returning `!void` that reaches its end returns `#ok(void)`; it does not have to be written. A plain value whose type is one side of the result is wrapped for it; see [Automatic wrapping](#automatic-wrapping).
 
 ### Propagation
 
-Postfix `?` unwraps a value or returns early: from a `!T` it returns the `err`, and from a `?T` it returns `none` (in a function returning an option). When the caller's error type differs, `?` converts the error through its `cast` method; if there is no conversion it is a compile error suggesting `catch`.
+Postfix `?` unwraps a value or returns early: from a `!T` it returns the `#err`, and from a `?T` it returns `#none` (in a function returning an option). When the caller's error type differs, `?` converts the error through its `cast` method; if there is no conversion it is a compile error suggesting `catch`.
 
 ```ruka
 let text = std.files.open(path)?.read_all()?
@@ -1436,7 +1433,7 @@ let _ = std.files.remove(path)
 
 ### Fallbacks
 
-`opt or fallback` gives a fallback for an option; the right side is evaluated only on `none`. `res catch fallback` handles a result: the fallback is a single expression or a block, evaluated only on `err`. `catch (e)` binds the error for the fallback.
+`opt or fallback` gives a fallback for an option; the right side is evaluated only on `#none`. `res catch fallback` handles a result: the fallback is a single expression or a block, evaluated only on `#err`. `catch (e)` binds the error for the fallback.
 
 ```ruka
 let port = config.find("port") or 8080
@@ -1472,7 +1469,7 @@ run(() {
 
 ### Unwrapping
 
-Postfix `!` unwraps an option or result and panics on `none` or `err`: `opt!`, `res!`.
+Postfix `!` unwraps an option or result and panics on `#none` or `#err`: `opt!`, `res!`.
 
 ### Panics
 
@@ -1487,7 +1484,7 @@ const fetch_both = (a: string, b: string): !record { first: page, second: page }
     let first = async fetch_page(a)
     let second = async fetch_page(b)
 
-    ok({ first = first.await?, second = second.await? })
+    #ok({ first = first.await?, second = second.await? })
 }
 ```
 
@@ -1524,13 +1521,13 @@ Three prelude functions wait on more than one task. Each waits and returns its r
 | `$all(tasks)` | a record of tasks | a record with the same field names, each holding its task's result |
 | `$first(tasks)` | an array of `async T` | `T`, the result of the first task to finish |
 | `$first(tasks)` | a record of tasks | a variant with one tag per field, carrying that task's result |
-| `$timeout(task, milliseconds)` | a `async T` | `?T`: `some(result)` if the task finished in time, `none` otherwise |
+| `$timeout(task, milliseconds)` | a `async T` | `?T`: `#some(result)` if the task finished in time, `#none` otherwise |
 
 The record forms take tasks of different types. The record is written with `name = task` fields; `{ a, b }` on its own is an array.
 
 ```ruka
 const fetch_all = (urls: [&]string) {
-    var requests = {}
+    var requests = []
 
     for (url in urls) {
         requests.push(async fetch_page(url))
@@ -1545,7 +1542,7 @@ const load_profile = (id: int): !profile {
 
     let loaded = $all({ user = user_request, posts = posts_request })
 
-    ok({ user = loaded.user?, posts = loaded.posts? })
+    #ok({ user = loaded.user?, posts = loaded.posts? })
 }
 ```
 
@@ -1556,11 +1553,11 @@ const fetch_mirrored = (url: string, mirror_url: string): !page {
     let primary = async fetch_page(url)
     let mirror = async fetch_page(mirror_url)
 
-    if (ok(page) = $first({ primary, mirror })) {
-        return ok(page)
+    if (#ok(page) = $first([primary, mirror])) {
+        return #ok(page)
     }
 
-    err("the fastest server failed")
+    #err("the fastest server failed")
 }
 
 const next_event = (socket: &connection, keyboard: &input) {
@@ -1568,15 +1565,15 @@ const next_event = (socket: &connection, keyboard: &input) {
     let typed = async keyboard.read_key()
 
     match ($first({ message = incoming, key = typed })) {
-        message(text) => handle_message(text),
-        key(pressed) => handle_key(pressed)
+        #message(text) => handle_message(text),
+        #key(pressed) => handle_key(pressed)
     }
 }
 
 const fetch_with_timeout = (url: string): !page {
     let request = async fetch_page(url)
 
-    $timeout(request, 5000) or err("timed out after five seconds")
+    $timeout(request, 5000) or #err("timed out after five seconds")
 }
 ```
 
@@ -1587,7 +1584,7 @@ These functions do not cancel the tasks they are given. A task that was not firs
 Inference works from two directions: from how a value is used, and from its **result location**, the type expected where the value ends up (a declaration's annotation, a parameter's type, a field, a return type).
 
 - A literal, record literal, or variant tag takes its type from the result location.
-- A local's type may be determined by any later use in the same function: `var xs = {}` followed by `xs.push(1)` makes `xs` a `[]int`.
+- A local's type may be determined by any later use in the same function: `var xs = []` followed by `xs.push(1)` makes `xs` a `[]int`.
 - A parameter's type comes from the function's body, never from its call sites (see [Parameter inference](#parameter-inference)).
 - A record literal is never typed by searching scope for "some type with these fields". If nothing determines a literal's type, it is an error asking for an annotation, and the error says what to write.
 
@@ -1598,7 +1595,7 @@ const make = (): point {
 }
 
 // typed by the annotation
-let ys: []i32 = {}
+let ys: []i32 = []
 ```
 
 ### Parameter inference
@@ -1678,7 +1675,7 @@ const from (map) = (const t: type, values: t): map {
 let scores = std.map(string, int).from({ dave = 35, george = 27 })
 ```
 
-An array of record literals given there is an array of the inline record the first one makes, and every other item must have the same fields: `{ { key = "a", value = 1 } }` becomes `[]record { key: string, value: int }`.
+An array of record literals given there is an array of the inline record the first one makes, and every other item must have the same fields: `[{ key = "a", value = 1 }]` becomes `[]record { key: string, value: int }`.
 
 Everywhere else a record literal with no result location is an error: `let p = { x = 1 }` asks for an annotation or a type prefix.
 
@@ -1700,7 +1697,7 @@ A `const` initialiser runs at compile time, including the loops and function cal
 
 ```ruka
 const build_squares = () {
-    var table = {}
+    var table = []
 
     for (i in 0..16) {
         table.push(i * i)
@@ -1740,7 +1737,7 @@ const list = (const t: type): type {
     }
 
     const empty (list) = (): list {
-        { items = {} }
+        { items = [] }
     }
 
     const push (var self) = (item: t) {
@@ -1810,7 +1807,7 @@ const tag_info = record { name: string, holds: ?type, number: ?i64 }
 const declaration_info = record { name: string, value: type }
 ```
 
-- **`name`** is the type's name, and `none` for an inline record or variant.
+- **`name`** is the type's name, and `#none` for an inline record or variant.
 - **Fields and tags are in the order written,** not the order they are stored in.
 - **`declarations`** lists a type's methods, associated functions and associated values, by name and type. A method's type is its [method type](#method-values), which says how it takes `self`. A value is read with `$field`, so a description never holds a value of any type. An interface's are its members, those of the interfaces it embeds among them, in the order written.
 - **A private field or declaration is listed** only when `$type_info` is called in the type's own file, so generic code never lists a field it could not read.
@@ -1820,7 +1817,7 @@ A prelude type's parameters and properties are associated values that the prelud
 
 | Type | Is a | What can be seen of it |
 | --- | --- | --- |
-| `?T` | variant | the tags `some: T` and `none` |
+| `?T` | variant | the tags `some: T` and `#none` |
 | `T!E` | variant | the tags `ok: T` and `err: E` |
 | `bool` | variant | the tags `false` and `true`, backed by `u1` |
 | `never` | variant | no tags |
@@ -1836,9 +1833,9 @@ What a prelude type holds inside, such as an array's pointer and length, is priv
 
 `$type` builds only records, variants and interfaces, each a type of its own named as `name` says; building from the same description twice gives the same type. A description of a record or a variant with declarations, or with a field that has a default, is a compile error, since `$type` has no values for them. Every other type is written as it is: `[]t`, `?t`, `&t`.
 
-`$field(value, name)` reads or writes a field by a compile-time name, and on a type reads an associated value: `$field(t, "bits")` is `t.bits`. On a variant it reads a tag by its name, and gives `some` with what the tag holds when the value has that tag and `none` when it does not; a tag that holds nothing gives a `?void`. So generic code walks a variant's tags with `const for (tag in info.tags)`.
+`$field(value, name)` reads or writes a field by a compile-time name, and on a type reads an associated value: `$field(t, "bits")` is `t.bits`. On a variant it reads a tag by its name, and gives `#some` with what the tag holds when the value has that tag and `#none` when it does not; a tag that holds nothing gives a `?void`. So generic code walks a variant's tags with `const for (tag in info.tags)`.
 
-`$target()` gives the target the program is built for, `record { os: os, arch: arch }`, with `os = variant { macos, linux }` and `arch = variant { aarch64, x86_64 }`, so that `const if ($target().os == linux)` reads as it should. `$location()` gives `record { file: string, line: u32 }` of where it is written.
+`$target()` gives the target the program is built for, `record { os: os, arch: arch }`, with `os = variant { macos, linux }` and `arch = variant { aarch64, x86_64 }`, so that `const if ($target().os == #linux)` reads as it should. `$location()` gives `record { file: string, line: u32 }` of where it is written.
 
 `$caller()` gives the same for the place the function it is written in was called from, so that a function which checks or reports something can say where it was asked to:
 
@@ -1895,10 +1892,10 @@ const version = "0.1.0"
 const program = "src/main.ruka"
 const library = "src/shapes.ruka"
 
-const dependencies = {
+const dependencies = [
     { name = "geometry", git = "https://example.com/geometry", version = "1.2.0" },
     { name = "units", path = "../units" }
-}
+]
 ```
 
 `program` is the file a program starts in, which declares `main`, and `library` is the file other packages see; a package has either or both, and no file name is special. Another package writes `$import("shapes")`, which returns the public declarations of the library file. Files within a package import each other by relative path.
@@ -1913,7 +1910,7 @@ Packages are worked on with the `ruka` tool: `ruka new`, `ruka add`, `ruka remov
 
 A test is a description and a block. Tests are compiled only in debug and test builds. A test sits in the file whose code it checks, and can use that file's private declarations.
 
-A test's block is the body of a function that returns `!void`, with `ok` supplied at its end: the test passes when it returns `ok` and fails when it returns an `err`. The functions of `std.check` return results, so each check is followed by `?` and a test stops at its first failed check.
+A test's block is the body of a function that returns `!void`, with `#ok` supplied at its end: the test passes when it returns `#ok` and fails when it returns an `#err`. The functions of `std.check` return results, so each check is followed by `?` and a test stops at its first failed check.
 
 ```ruka
 const std = $import("std")
@@ -1962,7 +1959,7 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 
 ## Prelude and std
 
-The **prelude** is everything the compiler provides, available in every file without importing. It contains the prelude types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `some`/`none`, `!T` with `ok`/`err`, `&T`, the ranges, `async T`, `ordering`, the [prelude interfaces](#prelude-interfaces), and the `$` functions and the types they give in the [Prelude reference](#prelude-reference).
+The **prelude** is everything the compiler provides, available in every file without importing. It contains the prelude types and their methods (`x.sqrt()`, `n.abs()`, `a.min(b)`, `s.trim()`, …), `?T` with `#some`/`#none`, `!T` with `#ok`/`#err`, `&T`, the ranges, `async T`, `ordering`, the [prelude interfaces](#prelude-interfaces), and the `$` functions and the types they give in the [Prelude reference](#prelude-reference).
 
 The **standard library** is the package `std`. It is imported like any other package and is not in scope until it is:
 
@@ -1991,10 +1988,10 @@ The parts of `std` that reach outside the program:
 | `std.console.out`, `std.console.error` | `std.console.stream` | standard output and standard error |
 | `stream.print(value)`, `stream.println(value)` | `void` | prints a value as `$print` and `$println` do |
 | `std.console.input` | `std.console.source` | standard input |
-| `source.read_line()` | `?string` | the next line, without the `\n` or `\r\n` that ends it; `none` when there is nothing more to read |
+| `source.read_line()` | `?string` | the next line, without the `\n` or `\r\n` that ends it; `#none` when there is nothing more to read |
 | `source.read_bytes(count)` | `[]u8` | the next `count` bytes; fewer only when there are no more |
 | `std.process.arguments()` | `[&]string` | what follows the program's name on the command line |
-| `std.process.variable(name)` | `?string` | what a variable of the program's environment holds; `none` when it is not set |
+| `std.process.variable(name)` | `?string` | what a variable of the program's environment holds; `#none` when it is not set |
 | `std.process.path()` | `string` | the full path of the file the running program was started from |
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
 | `std.process.run(path, arguments)` | `int!std.process.error` | runs the program at `path` with `arguments`, waits for it to end, and gives its exit code. What it prints goes where this program's output goes. `std.process.error` is `std.files.error` |
@@ -2063,7 +2060,7 @@ $println("took {started.elapsed().milliseconds()} ms")
 | --- | --- | --- |
 | `std.json.decode(text)` | `std.json.value!std.json.error` | the value a JSON text says; an `error` is a `message` and the `place`, the byte of the text it is at |
 | `std.json.encode(found)` | `string` | a value as JSON text, with no blanks in it |
-| `found.get(name)` | `?std.json.value` | the member of an object with that name; `none` when there is none, or the value is not an object |
+| `found.get(name)` | `?std.json.value` | the member of an object with that name; `#none` when there is none, or the value is not an object |
 
 ```ruka
 const value = variant {
@@ -2086,12 +2083,12 @@ An object keeps its members in the order they are written. A whole number is wri
 ```ruka
 const name_of = (text: string): ?string {
     let found = std.json.decode(text) catch (why) {
-        return none
+        return #none
     }
 
     match (found.get("name")?) {
-        text(name) => some(name),
-        else => none
+        #text(name) => #some(name),
+        else => #none
     }
 }
 ```
@@ -2104,7 +2101,7 @@ Extensions add language features for a domain. They are part of the compiler, no
 {
     name = "todo-app",
     version = "0.1.0",
-    extensions = { "bloom" }
+    extensions = ["bloom"]
 }
 ```
 

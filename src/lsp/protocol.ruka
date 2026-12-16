@@ -43,14 +43,14 @@ const lowered = (byte: u8): u8 {
 }
 
 /**
- * The length a line of the header gives, or `none` when the line is another part
+ * The length a line of the header gives, or `#none` when the line is another part
  * of the header or does not hold a number. The name is matched in any case.
  */
 const length_of = (line: string): ?int {
-    if (line.len() < length_name.len()) return none
+    if (line.len() < length_name.len()) return #none
 
     for (place in 0..length_name.len()) {
-        if (lowered(line[place]) != length_name[place]) return none
+        if (lowered(line[place]) != length_name[place]) return #none
     }
 
     // The length is an `int`: a digit is a byte, and would make it one too.
@@ -61,7 +61,7 @@ const length_of = (line: string): ?int {
         let byte = line[place]
 
         if (byte == ' ' and digits == 0) continue
-        if (byte < '0' or byte > '9') return none
+        if (byte < '0' or byte > '9') return #none
 
         let digit: int = byte - '0'
 
@@ -69,9 +69,9 @@ const length_of = (line: string): ?int {
         digits = digits + 1
     }
 
-    if (digits == 0) return none
+    if (digits == 0) return #none
 
-    some(length)
+    #some(length)
 }
 
 /** A message as it goes on the wire: its header, then its text. */
@@ -80,11 +80,11 @@ const framed = (body: string): string {
 }
 
 /**
- * Reads the next message an editor sent, or gives `none` when there are no more or
+ * Reads the next message an editor sent, or gives `#none` when there are no more or
  * the header gives no length. Only the text is given: the header is used and dropped.
  */
 const read = (input: std.console.source): ?string {
-    var length: ?int = none
+    var length: ?int = #none
 
     while (true) {
         let line = input.read_line()?
@@ -92,36 +92,36 @@ const read = (input: std.console.source): ?string {
         // An empty line ends the header.
         if (line.len() == 0) break
 
-        if (some(found) = length_of(line)) {
-            length = some(found)
+        if (#some(found) = length_of(line)) {
+            length = #some(found)
         }
     }
 
     let count = length?
     let bytes = input.read_bytes(count)
 
-    if (bytes.len() < count) return none
+    if (bytes.len() < count) return #none
 
     let text: strand = raw.text(raw.items(bytes), count)
 
-    some(text.to_string())
+    #some(text.to_string())
 }
 
 /** What the text of a message says, or why it cannot be read. */
 const decode = (body: string): message!string {
     let found = json.decode(body) catch (why) {
-        return err("the message is not JSON: {why.message}, at byte {why.place}")
+        return #err("the message is not JSON: {why.message}, at byte {why.place}")
     }
 
     let method = match (found.get("method")) {
-        some(held) => match (held) {
-            text(name) => name,
+        #some(held) => match (held) {
+            #text(name) => name,
             else => ""
         },
-        none => ""
+        #none => ""
     }
 
-    ok({
+    #ok({
         id = found.get("id"),
         method,
         parameters = found.get("params") or json.value.null,
@@ -141,47 +141,47 @@ const whole = (number: int): json.value {
     json.value.number(held)
 }
 
-/** The text a member of an object holds, or `none` when it holds anything else. */
+/** The text a member of an object holds, or `#none` when it holds anything else. */
 const text_in = (found: json.value, name: string): ?string {
     match (found.get(name)?) {
-        text(held) => some(held),
-        else => none
+        #text(held) => #some(held),
+        else => #none
     }
 }
 
-/** The whole number a member of an object holds, or `none` when it holds anything else. */
+/** The whole number a member of an object holds, or `#none` when it holds anything else. */
 const whole_in = (found: json.value, name: string): ?int {
     match (found.get(name)?) {
-        number(held) => {
+        #number(held) => {
             let rounded: int = $cast(held)
 
-            some(rounded)
+            #some(rounded)
         },
-        else => none
+        else => #none
     }
 }
 
 /** The answer to a request: its `id`, and what was asked for. */
 const answer = (id: json.value, result: json.value): string {
-    json.encode(json.value.object({
+    json.encode(json.value.object([
         member("jsonrpc", json.value.text("2.0")),
         member("id", id),
         member("result", result)
-    }))
+    ]))
 }
 
 /** The answer to a request that could not be done: its `id`, a code and why. */
 const failure = (id: json.value, code: int, why: string): string {
-    let problem = json.value.object({
+    let problem = json.value.object([
         member("code", whole(code)),
         member("message", json.value.text(why))
-    })
+    ])
 
-    json.encode(json.value.object({
+    json.encode(json.value.object([
         member("jsonrpc", json.value.text("2.0")),
         member("id", id),
         member("error", problem)
-    }))
+    ]))
 }
 
 /**
@@ -189,35 +189,35 @@ const failure = (id: json.value, code: int, why: string): string {
  * request that needs nothing more has no parameters.
  */
 const request = (id: string, method: string, parameters: ?json.value): string {
-    var members: []json.member = {
+    var members: []json.member = [
         member("jsonrpc", json.value.text("2.0")),
         member("id", json.value.text(id)),
         member("method", json.value.text(method))
-    }
+    ]
 
-    if (some(given) = parameters) members.push(member("params", given))
+    if (#some(given) = parameters) members.push(member("params", given))
 
     json.encode(json.value.object(members))
 }
 
 /** Something the server tells the editor without being asked, such as a file's errors. */
 const notification = (method: string, parameters: json.value): string {
-    json.encode(json.value.object({
+    json.encode(json.value.object([
         member("jsonrpc", json.value.text("2.0")),
         member("method", json.value.text(method)),
         member("params", parameters)
-    }))
+    ]))
 }
 
 test "the header gives the length of a message, in any case" {
-    std.check.equal(length_of("Content-Length: 52"), some(52))?
-    std.check.equal(length_of("content-length:7"), some(7))?
-    std.check.equal(length_of("CONTENT-LENGTH:   120"), some(120))?
-    std.check.equal(length_of("Content-Length: 278486"), some(278486))?
-    std.check.equal(length_of("Content-Type: application/json"), none)?
-    std.check.equal(length_of("Content-Length: many"), none)?
-    std.check.equal(length_of("Content-Length:"), none)?
-    std.check.equal(length_of(""), none)?
+    std.check.equal(length_of("Content-Length: 52"), #some(52))?
+    std.check.equal(length_of("content-length:7"), #some(7))?
+    std.check.equal(length_of("CONTENT-LENGTH:   120"), #some(120))?
+    std.check.equal(length_of("Content-Length: 278486"), #some(278486))?
+    std.check.equal(length_of("Content-Type: application/json"), #none)?
+    std.check.equal(length_of("Content-Length: many"), #none)?
+    std.check.equal(length_of("Content-Length:"), #none)?
+    std.check.equal(length_of(""), #none)?
 }
 
 test "a message is framed with its length in bytes" {
@@ -230,29 +230,29 @@ test "a request has an id, a method and parameters" {
         "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"open\",\"params\":\{\"line\":4\}\}"
     )?
 
-    std.check.equal(found.id, some(json.value.number(3.0)))?
+    std.check.equal(found.id, #some(json.value.number(3.0)))?
     std.check.equal(found.method, "open")?
-    std.check.equal(whole_in(found.parameters, "line"), some(4))?
-    std.check.equal(text_in(found.parameters, "line"), none)?
-    std.check.equal(whole_in(found.parameters, "other"), none)?
+    std.check.equal(whole_in(found.parameters, "line"), #some(4))?
+    std.check.equal(text_in(found.parameters, "line"), #none)?
+    std.check.equal(whole_in(found.parameters, "other"), #none)?
 }
 
 test "a notification has no id, and what is neither has no method" {
     let told = decode("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\"\}")?
     let answered = decode("\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":null\}")?
 
-    std.check.equal(told.id, none)?
+    std.check.equal(told.id, #none)?
     std.check.equal(told.method, "exit")?
     std.check.equal(told.parameters, json.value.null)?
-    std.check.equal(answered.id, some(json.value.text("a")))?
+    std.check.equal(answered.id, #some(json.value.text("a")))?
     std.check.equal(answered.method, "")?
     std.check.equal(answered.result, json.value.null)?
 }
 
 test "a message that is not JSON says why" {
     let why = match (decode("\{\"id\": \}")) {
-        ok(found) => "",
-        err(reason) => reason
+        #ok(found) => "",
+        #err(reason) => reason
     }
 
     std.check.equal(why, "the message is not JSON: a value is expected here, at byte 7")?
@@ -271,7 +271,7 @@ test "answers, failures and notifications are written as the protocol has them" 
     )?
 
     std.check.equal(
-        notification("exit", json.value.list({ whole(1) })),
+        notification("exit", json.value.list([whole(1)])),
         "\{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":[1]\}"
     )?
 }

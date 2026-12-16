@@ -32,7 +32,7 @@ const set = record {
 
 /** A set of `count` temporaries, with none in it or every one. */
 const new_set = (count: int, is_full: bool): set {
-    var words: []u64 = {}
+    var words: []u64 = []
     let word: u64 = if (is_full) 18446744073709551615 else 0
 
     for (0..(count + 63) / 64) {
@@ -95,14 +95,14 @@ private add_tracked = (var found: set, held: temporary, numbers: [&]int) {
 const tracked_written = (one: instruction, numbers: [&]int): ?temporary {
     let target = written(one)?
 
-    if (numbers[target] < 0) return none
+    if (numbers[target] < 0) return #none
 
-    some($cast(numbers[target]))
+    #some($cast(numbers[target]))
 }
 
 /** Adds every tracked temporary that an instruction reads. */
 const reads = (var found: set, one: instruction, numbers: [&]int) {
-    var held: []temporary = {}
+    var held: []temporary = []
 
     read_into(var held, one)
 
@@ -114,7 +114,7 @@ const reads = (var found: set, one: instruction, numbers: [&]int) {
 /** Adds the temporary an operand reads, if it reads one. */
 private add_read = (var found: []temporary, value: operand) {
     match (value) {
-        held(number) => found.push(number),
+        #held(number) => found.push(number),
         else => {}
     }
 }
@@ -122,71 +122,71 @@ private add_read = (var found: []temporary, value: operand) {
 /** Adds to a list every temporary that an instruction reads, in the order it names them. */
 const read_into = (var found: []temporary, one: instruction) {
     match (one) {
-        constant(parts) => add_read(var found, parts.value),
-        copy(parts) => add_read(var found, parts.source),
-        binary(parts) => {
+        #constant(parts) => add_read(var found, parts.value),
+        #copy(parts) => add_read(var found, parts.source),
+        #binary(parts) => {
             add_read(var found, parts.left)
             add_read(var found, parts.right)
         },
-        unary(parts) => add_read(var found, parts.source),
-        convert(parts) => add_read(var found, parts.source),
-        field(parts) => add_read(var found, parts.source),
+        #unary(parts) => add_read(var found, parts.source),
+        #convert(parts) => add_read(var found, parts.source),
+        #field(parts) => add_read(var found, parts.source),
         // A field is changed in the record the temporary holds, which keeps the rest.
-        set_field(parts) => {
+        #set_field(parts) => {
             found.push(parts.target)
             add_read(var found, parts.value)
         },
-        length(parts) => add_read(var found, parts.source),
-        shared(parts) => add_read(var found, parts.source),
-        check_index(parts) => {
+        #length(parts) => add_read(var found, parts.source),
+        #shared(parts) => add_read(var found, parts.source),
+        #check_index(parts) => {
             add_read(var found, parts.index)
             add_read(var found, parts.length)
         },
-        check_range(parts) => {
+        #check_range(parts) => {
             add_read(var found, parts.from)
             add_read(var found, parts.to)
             add_read(var found, parts.length)
         },
-        item_address(parts) => {
+        #item_address(parts) => {
             add_read(var found, parts.source)
             add_read(var found, parts.index)
         },
-        call_runtime(parts) => {
+        #call_runtime(parts) => {
             for (argument in parts.arguments) {
                 add_read(var found, argument)
             }
         },
-        call_outside(parts) => {
+        #call_outside(parts) => {
             for (argument in parts.arguments) {
                 add_read(var found, argument)
             }
         },
-        make_variant(parts) => add_read(var found, parts.payload),
-        tag(parts) => add_read(var found, parts.source),
-        payload(parts) => add_read(var found, parts.source),
-        field_address(parts) => add_read(var found, parts.source),
-        payload_address(parts) => add_read(var found, parts.source),
-        load(parts) => add_read(var found, parts.source),
-        store(parts) => {
+        #make_variant(parts) => add_read(var found, parts.payload),
+        #tag(parts) => add_read(var found, parts.source),
+        #payload(parts) => add_read(var found, parts.source),
+        #field_address(parts) => add_read(var found, parts.source),
+        #payload_address(parts) => add_read(var found, parts.source),
+        #load(parts) => add_read(var found, parts.source),
+        #store(parts) => {
             add_read(var found, parts.address)
             add_read(var found, parts.value)
         },
-        call(parts) => {
+        #call(parts) => {
             for (argument in parts.arguments) {
                 add_read(var found, argument)
             }
         },
-        function_value(parts) => add_read(var found, parts.captured),
-        call_value(parts) => {
+        #function_value(parts) => add_read(var found, parts.captured),
+        #call_value(parts) => {
             add_read(var found, parts.callee)
 
             for (argument in parts.arguments) {
                 add_read(var found, argument)
             }
         },
-        branch(parts) => add_read(var found, parts.condition),
-        give(value) => add_read(var found, value),
-        panic(message) => add_read(var found, message),
+        #branch(parts) => add_read(var found, parts.condition),
+        #give(value) => add_read(var found, value),
+        #panic(message) => add_read(var found, message),
         else => {}
     }
 }
@@ -194,46 +194,46 @@ const read_into = (var found: []temporary, one: instruction) {
 /** The temporary an instruction writes, if it writes one. */
 const written = (one: instruction): ?temporary {
     match (one) {
-        constant(parts) => some(parts.target),
-        copy(parts) => some(parts.target),
-        binary(parts) => some(parts.target),
-        unary(parts) => some(parts.target),
-        convert(parts) => some(parts.target),
-        field(parts) => some(parts.target),
-        set_field(parts) => some(parts.target),
-        text(parts) => some(parts.target),
-        constant_data(parts) => some(parts.target),
-        length(parts) => some(parts.target),
-        shared(parts) => some(parts.target),
-        start_items(target) => some(target),
-        item_address(parts) => some(parts.target),
-        call_runtime(parts) => parts.target,
-        call_outside(parts) => parts.target,
-        make_variant(parts) => some(parts.target),
-        tag(parts) => some(parts.target),
-        payload(parts) => some(parts.target),
-        address_of(parts) => some(parts.target),
-        variable_address(parts) => some(parts.target),
-        field_address(parts) => some(parts.target),
-        payload_address(parts) => some(parts.target),
-        load(parts) => some(parts.target),
-        call(parts) => parts.target,
-        function_value(parts) => some(parts.target),
-        environment(target) => some(target),
-        call_value(parts) => parts.target,
-        else => none
+        #constant(parts) => #some(parts.target),
+        #copy(parts) => #some(parts.target),
+        #binary(parts) => #some(parts.target),
+        #unary(parts) => #some(parts.target),
+        #convert(parts) => #some(parts.target),
+        #field(parts) => #some(parts.target),
+        #set_field(parts) => #some(parts.target),
+        #text(parts) => #some(parts.target),
+        #constant_data(parts) => #some(parts.target),
+        #length(parts) => #some(parts.target),
+        #shared(parts) => #some(parts.target),
+        #start_items(target) => #some(target),
+        #item_address(parts) => #some(parts.target),
+        #call_runtime(parts) => parts.target,
+        #call_outside(parts) => parts.target,
+        #make_variant(parts) => #some(parts.target),
+        #tag(parts) => #some(parts.target),
+        #payload(parts) => #some(parts.target),
+        #address_of(parts) => #some(parts.target),
+        #variable_address(parts) => #some(parts.target),
+        #field_address(parts) => #some(parts.target),
+        #payload_address(parts) => #some(parts.target),
+        #load(parts) => #some(parts.target),
+        #call(parts) => parts.target,
+        #function_value(parts) => #some(parts.target),
+        #environment(target) => #some(target),
+        #call_value(parts) => parts.target,
+        else => #none
     }
 }
 
 /** The blocks a block may go on to, from the instruction that ends it. */
 const next_blocks = (found: linear.block): []linear.block_id {
-    var targets: []linear.block_id = {}
+    var targets: []linear.block_id = []
 
     if (found.instructions.len() == 0) return targets
 
     match (found.instructions[found.instructions.len() - 1]) {
-        jump(target) => targets.push(target),
-        branch(parts) => {
+        #jump(target) => targets.push(target),
+        #branch(parts) => {
             targets.push(parts.then)
             targets.push(parts.otherwise)
         },
@@ -250,14 +250,14 @@ const next_blocks = (found: linear.block): []linear.block_id {
  */
 const calls = (one: instruction): bool {
     match (one) {
-        call or call_value or call_runtime or panic => true,
+        #call or #call_value or #call_runtime or #panic => true,
         else => false
     }
 }
 
 const keeps_arguments = (one: instruction): bool {
     match (one) {
-        call_runtime or panic => true,
+        #call_runtime or #panic => true,
         else => false
     }
 }
@@ -276,9 +276,9 @@ const flow = record {
 
 /** How values flow through blocks, for the `count` temporaries `numbers` tracks. */
 const flow_of = (blocks: [&]linear.block, numbers: [&]int, count: int): flow {
-    var read_first: []set = {}
-    var writes: []set = {}
-    var next: [][]linear.block_id = {}
+    var read_first: []set = []
+    var writes: []set = []
+    var next: [][]linear.block_id = []
 
     for (found in blocks) {
         var reading = new_set(count, false)
@@ -287,7 +287,7 @@ const flow_of = (blocks: [&]linear.block, numbers: [&]int, count: int): flow {
         for (index in 0..found.instructions.len()) {
             let one = found.instructions[found.instructions.len() - 1 - index]
 
-            if (some(target) = tracked_written(one, numbers)) {
+            if (#some(target) = tracked_written(one, numbers)) {
                 reading.remove(target)
                 writing.add(target)
             }
@@ -305,7 +305,7 @@ const flow_of = (blocks: [&]linear.block, numbers: [&]int, count: int): flow {
     // What is read later after each block, worked out back from the blocks that end
     // the function until nothing changes: what the next block reads before it writes,
     // and what is read after it that it does not write.
-    var live_after: []set = {}
+    var live_after: []set = []
 
     for (0..blocks.len()) {
         live_after.push(new_set(count, false))
@@ -362,8 +362,8 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
     let blocks = routine.blocks
 
     // Each tracked temporary's place in the sets, and the temporary at each place.
-    var numbers: []int = {}
-    var temporaries: []temporary = {}
+    var numbers: []int = []
+    var temporaries: []temporary = []
 
     for (held in 0..tracked.len()) {
         numbers.push(if (tracked[held]) temporaries.len() else -1)
@@ -387,7 +387,7 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
 
     // With no call, or nothing that may point, nothing is kept: every list is empty.
     if (not has_calls or count == 0) {
-        var none_kept: kept = { temporaries = {}, starts = {} }
+        var none_kept: kept = { temporaries = [], starts = [] }
 
         for (0..instruction_count + 1) {
             none_kept.starts.push(0)
@@ -402,7 +402,7 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
     for (found in blocks) {
         for (one in found.instructions) {
             match (one) {
-                address_of(parts) => add_tracked(var addressed, parts.source, numbers),
+                #address_of(parts) => add_tracked(var addressed, parts.source, numbers),
                 else => {}
             }
         }
@@ -418,7 +418,7 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
     // What is written on every way to the start of each block, worked out forward
     // from the parameters until nothing changes. Every block but the first starts
     // with all, which only goes down.
-    var written_before: []set = {}
+    var written_before: []set = []
 
     for (place in 0..blocks.len()) {
         written_before.push(new_set(count, place != 0))
@@ -453,13 +453,13 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
     // Each instruction that calls keeps what is written before it and read after it:
     // what is read after each call is found going back through its block, and what
     // is written before it going forward.
-    var found: kept = { temporaries = {}, starts = {} }
+    var found: kept = { temporaries = [], starts = [] }
     var live = new_set(count, false)
     var known = new_set(count, false)
 
     for (place in 0..blocks.len()) {
         let instructions = blocks[place].instructions
-        var wanted_at: []set = {}
+        var wanted_at: []set = []
 
         for (word in 0..words) {
             live.words[word] = live_after[place].words[word]
@@ -482,7 +482,7 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
                 wanted_at.push(wanted)
             }
 
-            if (some(target) = tracked_written(one, numbers)) {
+            if (#some(target) = tracked_written(one, numbers)) {
                 live.remove(target)
             }
 
@@ -513,7 +513,7 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
                 }
             }
 
-            if (some(target) = tracked_written(one, numbers)) {
+            if (#some(target) = tracked_written(one, numbers)) {
                 known.add(target)
             }
         }

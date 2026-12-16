@@ -91,9 +91,9 @@ const start_stack = (megabytes: uint): uint {
  * or zero when the system does not give it with room for the heap beside it.
  */
 private reserve = (room: uint): uint {
-    let flags: i32 = const if ($target().os == linux) 0x24022 else 0x1042
+    let flags: i32 = const if ($target().os == #linux) 0x24022 else 0x1042
     let size = guard_size + room
-    let found = system_map(none, size + heap_room, read_and_write, flags, -1, 0)
+    let found = system_map(#none, size + heap_room, read_and_write, flags, -1, 0)
 
     if (found == no_memory) return 0
 
@@ -101,7 +101,7 @@ private reserve = (room: uint): uint {
     let _ = system_protect(found, guard_size, 0)
 
     // Linux may otherwise give the first bytes the stack uses 2 MB of memory at once.
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         let _ = system_advise(found + guard_size, room, 15)
     }
 
@@ -113,8 +113,8 @@ private reserve = (room: uint): uint {
  * grows past its end does. `top` is the address the stack grows down from.
  */
 private watch_stack = (top: uint) {
-    let flags: i32 = const if ($target().os == linux) 0x22 else 0x1002
-    let start = system_map(none, signal_stack_size, read_and_write, flags, -1, 0)
+    let flags: i32 = const if ($target().os == #linux) 0x22 else 0x1002
+    let start = system_map(#none, signal_stack_size, read_and_write, flags, -1, 0)
 
     if (start == no_memory) return
 
@@ -125,12 +125,12 @@ private watch_stack = (top: uint) {
     kept_top.value = top
 
     // The place of the stack, its size, and flags, in the order each system has them.
-    var signal_stack: [3]uint = { start, 0, 0 }
-    let size_place = const if ($target().os == linux) 2 else 1
+    var signal_stack: [3]uint = [start, 0, 0]
+    let size_place = const if ($target().os == #linux) 2 else 1
 
     signal_stack[size_place] = signal_stack_size
 
-    if (system_signal_stack(some(raw.items(signal_stack)), none) != 0) return
+    if (system_signal_stack(#some(raw.items(signal_stack)), #none) != 0) return
 
     // What to call, then which signals wait meanwhile, and flags: to call it with where the
     // program stopped, and on the stack above.
@@ -138,15 +138,15 @@ private watch_stack = (top: uint) {
 
     action[0] = stack_fault_place()
 
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         action[17] = 0x0800_0004
     } else {
         action[1] = 0x41 << 32
     }
 
-    let bus_signal = const if ($target().os == linux) linux_bus_signal else macos_bus_signal
-    let _ = system_signal_action(segment_signal, raw.items(action), none)
-    let _ = system_signal_action(bus_signal, raw.items(action), none)
+    let bus_signal = const if ($target().os == #linux) linux_bus_signal else macos_bus_signal
+    let _ = system_signal_action(segment_signal, raw.items(action), #none)
+    let _ = system_signal_action(bus_signal, raw.items(action), #none)
 }
 
 /** The word of memory at an address. */
@@ -161,10 +161,10 @@ private word_at = (address: uint): uint {
  * program at `context`, which each system and each processor lays out its own way.
  */
 private stack_pointer_of = (context: uint): uint {
-    const if ($target().os == macos) {
+    const if ($target().os == #macos) {
         word_at(word_at(context + 48) + 264)
     } else {
-        word_at(context + (const if ($target().arch == x86_64) 160 else 432))
+        word_at(context + (const if ($target().arch == #x86_64) 160 else 432))
     }
 }
 
@@ -179,10 +179,10 @@ private stack_pointer_of = (context: uint): uint {
  * would have.
  */
 private stack_fault = (signal: i32, information: uint, context: uint) {
-    let address_place: uint = const if ($target().os == linux) 16 else 24
+    let address_place: uint = const if ($target().os == #linux) 16 else 24
     let stopped_at = word_at(information + address_place)
     var signal_stack: [3]uint = $fill(0)
-    let _ = system_signal_stack(none, some(raw.items(signal_stack)))
+    let _ = system_signal_stack(#none, #some(raw.items(signal_stack)))
     let top = word_at(signal_stack[0])
     let lowest = stack_pointer_of(context) - near_stack
 
@@ -205,11 +205,11 @@ private stack_fault = (signal: i32, information: uint, context: uint) {
 const copy_program = (): i32 {
     // macOS does not give the copy the stack that `stack_fault` runs on, so it is given here.
     var signal_stack: [3]uint = $fill(0)
-    let _ = system_signal_stack(none, some(raw.items(signal_stack)))
+    let _ = system_signal_stack(#none, #some(raw.items(signal_stack)))
     let copy = system_fork()
 
     if (copy == 0) {
-        let _ = system_signal_stack(some(raw.items(signal_stack)), none)
+        let _ = system_signal_stack(#some(raw.items(signal_stack)), #none)
     }
 
     copy
@@ -237,5 +237,5 @@ test "a program that runs out of stack ends with the code of a panic, and not by
     var status: i32 = 0
     let _ = system_wait(copy, raw.address_of(var status), 0)
 
-    if (status != 256) return err("it ended with the status {status}")
+    if (status != 256) return #err("it ended with the status {status}")
 }

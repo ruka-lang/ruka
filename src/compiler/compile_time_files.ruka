@@ -28,10 +28,10 @@ const outcome = variant {
 const target_of = (boundary: string, reader: string, written: string): ?string {
     let target = load.normalize(load.folder_of(reader) + written)
 
-    if (not load.is_within(boundary, target)) return none
+    if (not load.is_within(boundary, target)) return #none
 
     // The folder the tool runs in has no name of its own in a path.
-    some(if (target == "") "." else target)
+    #some(if (target == "") "." else target)
 }
 
 /** The message for a path that is outside the boundary. */
@@ -40,31 +40,31 @@ const outside = (written: string): outcome {
 }
 
 /**
- * What `$read_file(written)` gives, read from the file at `reader`: `ok` and the
- * text, or `err` and why it cannot be read.
+ * What `$read_file(written)` gives, read from the file at `reader`: `#ok` and the
+ * text, or `#err` and why it cannot be read.
  */
 const read_file = (boundary: string, reader: string, written: string): outcome {
     let target = target_of(boundary, reader, written) or return outside(written)
 
     match (std.files.read(target)) {
-        ok(text) => outcome.worked_out(evaluate.known.tagged({ tag = 0, payload = some(evaluate.known.text(text)) })),
-        err(why) => outcome.worked_out(evaluate.known.tagged({ tag = 1, payload = some(file_error(why)) }))
+        #ok(text) => outcome.worked_out(evaluate.known.tagged({ tag = 0, payload = #some(evaluate.known.text(text)) })),
+        #err(why) => outcome.worked_out(evaluate.known.tagged({ tag = 1, payload = #some(file_error(why)) }))
     }
 }
 
 /**
- * What `$list_dir(written)` gives: `ok` and the names the folder holds in byte order,
- * a folder's name ending in `/`, or `err` and why it cannot be listed.
+ * What `$list_dir(written)` gives: `#ok` and the names the folder holds in byte order,
+ * a folder's name ending in `/`, or `#err` and why it cannot be listed.
  */
 const list_dir = (boundary: string, reader: string, written: string): outcome {
     let target = target_of(boundary, reader, written) or return outside(written)
 
     let entries = match (std.files.list(target)) {
-        ok(found) => found,
-        err(why) => return outcome.worked_out(evaluate.known.tagged({ tag = 1, payload = some(file_error(why)) }))
+        #ok(found) => found,
+        #err(why) => return outcome.worked_out(evaluate.known.tagged({ tag = 1, payload = #some(file_error(why)) }))
     }
 
-    var names: []string = {}
+    var names: []string = []
 
     for (entry in entries) {
         names.push(if (entry.is_folder) entry.name + "/" else entry.name)
@@ -83,11 +83,11 @@ const list_dir = (boundary: string, reader: string, written: string): outcome {
         }
     }
 
-    var items: []evaluate.known = {}
+    var items: []evaluate.known = []
 
     for (name in names) items.push(evaluate.known.text(name))
 
-    outcome.worked_out(evaluate.known.tagged({ tag = 0, payload = some(evaluate.known.items(items)) }))
+    outcome.worked_out(evaluate.known.tagged({ tag = 0, payload = #some(evaluate.known.items(items)) }))
 }
 
 /** What `$embed(written)` gives: the file's text. A file that cannot be read is a mistake. */
@@ -95,8 +95,8 @@ const embed = (boundary: string, reader: string, written: string): outcome {
     let target = target_of(boundary, reader, written) or return outside(written)
 
     match (std.files.read(target)) {
-        ok(text) => outcome.worked_out(evaluate.known.text(text)),
-        err(why) => outcome.failed("{written} cannot be embedded: {reason(why)}")
+        #ok(text) => outcome.worked_out(evaluate.known.text(text)),
+        #err(why) => outcome.failed("{written} cannot be embedded: {reason(why)}")
     }
 }
 
@@ -106,20 +106,20 @@ const embed = (boundary: string, reader: string, written: string): outcome {
  */
 const file_error = (why: std.files.error): evaluate.known {
     match (why) {
-        not_found => evaluate.known.tagged({ tag = 0, payload = none }),
-        permission_denied => evaluate.known.tagged({ tag = 1, payload = none }),
-        is_directory => evaluate.known.tagged({ tag = 2, payload = none }),
-        other(text) => evaluate.known.tagged({ tag = 3, payload = some(evaluate.known.text(text)) })
+        #not_found => evaluate.known.tagged({ tag = 0, payload = #none }),
+        #permission_denied => evaluate.known.tagged({ tag = 1, payload = #none }),
+        #is_directory => evaluate.known.tagged({ tag = 2, payload = #none }),
+        #other(text) => evaluate.known.tagged({ tag = 3, payload = #some(evaluate.known.text(text)) })
     }
 }
 
 /** Why a file cannot be read, in words. */
 const reason = (why: std.files.error): string {
     match (why) {
-        not_found => "there is no file there",
-        permission_denied => "it may not be read",
-        is_directory => "it is a folder",
-        other(text) => text
+        #not_found => "there is no file there",
+        #permission_denied => "it may not be read",
+        #is_directory => "it is a folder",
+        #other(text) => text
     }
 }
 
@@ -137,16 +137,16 @@ const comes_before = (left: string, right: string): bool {
 }
 
 test "a path is from the folder of the file that reads it, and below the boundary" {
-    std.check.equal(target_of("", "main.ruka", "notes.txt"), some("notes.txt"))?
-    std.check.equal(target_of("src/", "src/lib/a.ruka", "../data/b.txt"), some("src/data/b.txt"))?
-    std.check.equal(target_of("src/", "src/main.ruka", "./data"), some("src/data"))?
-    std.check.equal(target_of("src/", "src/main.ruka", "../secret.txt"), none)?
-    std.check.equal(target_of("src/", "src/main.ruka", "."), none)?
-    std.check.equal(target_of("", "main.ruka", "../secret.txt"), none)?
-    std.check.equal(target_of("", "main.ruka", "/etc/hosts"), none)?
-    std.check.equal(target_of("src/", "std:root.ruka", "files.ruka"), none)?
-    std.check.equal(target_of("../", "main.ruka", "../notes.txt"), some("../notes.txt"))?
-    std.check.equal(target_of("../", "main.ruka", "."), some("."))?
-    std.check.equal(target_of("../", "main.ruka", "../../notes.txt"), none)?
-    std.check.equal(target_of("/work/", "/work/main.ruka", "a.txt"), some("/work/a.txt"))?
+    std.check.equal(target_of("", "main.ruka", "notes.txt"), #some("notes.txt"))?
+    std.check.equal(target_of("src/", "src/lib/a.ruka", "../data/b.txt"), #some("src/data/b.txt"))?
+    std.check.equal(target_of("src/", "src/main.ruka", "./data"), #some("src/data"))?
+    std.check.equal(target_of("src/", "src/main.ruka", "../secret.txt"), #none)?
+    std.check.equal(target_of("src/", "src/main.ruka", "."), #none)?
+    std.check.equal(target_of("", "main.ruka", "../secret.txt"), #none)?
+    std.check.equal(target_of("", "main.ruka", "/etc/hosts"), #none)?
+    std.check.equal(target_of("src/", "std:root.ruka", "files.ruka"), #none)?
+    std.check.equal(target_of("../", "main.ruka", "../notes.txt"), #some("../notes.txt"))?
+    std.check.equal(target_of("../", "main.ruka", "."), #some("."))?
+    std.check.equal(target_of("../", "main.ruka", "../../notes.txt"), #none)?
+    std.check.equal(target_of("/work/", "/work/main.ruka", "a.txt"), #some("/work/a.txt"))?
 }

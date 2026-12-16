@@ -137,7 +137,7 @@ const string_at = (header: raw.ptr(array)): string {
 const string_over = (bytes: raw.ptr(u8), length: int): string {
     let header = memory.allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
 
-    header.value = { items = some(bytes), length, capacity = length }
+    header.value = { items = #some(bytes), length, capacity = length }
 
     string_at(header)
 }
@@ -170,11 +170,11 @@ const append_text = (header: raw.ptr(array), part: strand) {
         let room: uint = $cast(capacity)
         let bytes = memory.allocate(room, no_pointers)
 
-        if (some(old) = held.items) {
+        if (#some(old) = held.items) {
             let _ = system_copy(bytes, old, $cast(held.length))
         }
 
-        header.value.items = some(bytes)
+        header.value.items = #some(bytes)
         header.value.capacity = capacity
     }
 
@@ -494,8 +494,7 @@ const signed_at = (value: raw.ptr(u8), size: int): int {
 }
 
 /**
- * Adds the items of an array, in braces with a comma between two of them, and a space
- * inside each brace when there are any.
+ * Adds the items of an array, in brackets with a comma between two of them.
  */
 const show_items = (
     out: raw.ptr(builder),
@@ -505,13 +504,7 @@ const show_items = (
     count: int,
     item_size: int
 ) {
-    if (count == 0) {
-        append(out, "\{\}")
-
-        return
-    }
-
-    append(out, "\{ ")
+    append(out, "[")
 
     for (place in 0..count) {
         if (place > 0) {
@@ -521,7 +514,7 @@ const show_items = (
         show(out, description, entry, items.offset(place * item_size), true)
     }
 
-    append(out, " \}")
+    append(out, "]")
 }
 
 /** The largest number an `f64` holds. Only infinity is above it. */
@@ -573,7 +566,7 @@ const text_of_float = (value: f64): string {
 
         let written = c_text("0." + digits + "e" + text_of_signed(point))
 
-        if (system_number(written, none) == size) break
+        if (system_number(written, #none) == size) break
     }
 
     let count = digits.len()
@@ -770,6 +763,7 @@ const show = (
             let held = number_at(description, next + named + 1)
 
             if (index == tag) {
+                append(out, "#")
                 append_bytes(out, description.offset(next), named)
 
                 // A tag that holds nothing is only its name.
@@ -795,16 +789,16 @@ const show = (
         let payload = number_at(description, tag_size.next)
         let held = number_at(description, payload.next)
 
-        // With no tag of its own, an option is `none` when its one word is zero.
+        // With no tag of its own, an option is `#none` when its one word is zero.
         let is_some = if (tag_size.value == 0) unsigned_at(value, 8) != 0
             else unsigned_at(value, tag_size.value) != 0
 
         if (is_some) {
-            append(out, "some(")
+            append(out, "#some(")
             show(out, description, held.value, value.offset(payload.value), true)
             append(out, ")")
         } else {
-            append(out, "none")
+            append(out, "#none")
         }
 
         return
@@ -818,10 +812,10 @@ const show = (
         let held = value.offset(payload.value)
 
         if (unsigned_at(value, tag_size.value) == 0) {
-            append(out, "ok(")
+            append(out, "#ok(")
             show(out, description, good.value, held, true)
         } else {
-            append(out, "err(")
+            append(out, "#err(")
             show(out, description, bad.value, held, true)
         }
 
@@ -836,10 +830,10 @@ const show = (
         let found = value.cast(raw.ptr(raw.ptr(array))).value.value
 
         match (found.items) {
-            some(items) => {
+            #some(items) => {
                 show_items(out, description, held.value, items, found.length, item_size.value)
             },
-            none => append(out, "\{\}")
+            #none => append(out, "[]")
         }
 
         return
@@ -999,7 +993,7 @@ const same = (
         let payload = number_at(description, tag_size.next)
         let held = number_at(description, payload.next)
 
-        // With no tag of its own, an option is `none` when its one word is zero.
+        // With no tag of its own, an option is `#none` when its one word is zero.
         let tag_bytes = if (tag_size.value == 0) 8 else tag_size.value
         let is_some = unsigned_at(first, tag_bytes) != 0
         let other_is_some = unsigned_at(second, tag_bytes) != 0
@@ -1036,13 +1030,13 @@ const same = (
         if (one.length != other.length) return false
 
         let items = match (one.items) {
-            some(found) => found,
-            none => return true
+            #some(found) => found,
+            #none => return true
         }
 
         let other_items = match (other.items) {
-            some(found) => found,
-            none => return true
+            #some(found) => found,
+            #none => return true
         }
 
         return same_items(description, held.value, items, other_items, one.length, item_size.value)
@@ -1177,15 +1171,15 @@ const copy_array = (found: raw.ptr(array), item_size: uint, shape: uint): raw.pt
     let held = found.value
     let made = memory.allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
 
-    made.value = { items = none, length = held.length, capacity = held.capacity }
+    made.value = { items = #none, length = held.length, capacity = held.capacity }
 
-    if (some(old) = held.items) {
+    if (#some(old) = held.items) {
         let room: uint = $cast(held.capacity)
         let used: uint = $cast(held.length)
         let items = memory.allocate(room * item_size, shape)
         let _ = system_copy(items, old, used * item_size)
 
-        made.value.items = some(items)
+        made.value.items = #some(items)
     }
 
     made
@@ -1225,12 +1219,12 @@ const clear_at = (holder: raw.ptr(raw.ptr(array)), item_size: uint, shape: uint)
     let capacity = found.value.capacity
     let made = memory.allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
 
-    made.value = { items = none, length = 0, capacity }
+    made.value = { items = #none, length = 0, capacity }
 
     if (capacity > 0) {
         let room: uint = $cast(capacity)
 
-        made.value.items = some(memory.allocate(room * item_size, shape))
+        made.value.items = #some(memory.allocate(room * item_size, shape))
     }
 
     holder.value = made
@@ -1270,7 +1264,7 @@ const new_array = (): raw.ptr(array) {
     // An array's items are its first word.
     let made = memory.allocate($size_of(array), shape_of(3, 1)).cast(raw.ptr(array))
 
-    made.value = { items = none, length = 0, capacity = 0 }
+    made.value = { items = #none, length = 0, capacity = 0 }
 
     made
 }
@@ -1286,12 +1280,12 @@ const grow = (found: raw.ptr(array), item_size: uint, shape: uint) {
     let room: uint = $cast(capacity)
     let items = memory.allocate(room * item_size, shape)
 
-    if (some(old) = held.items) {
+    if (#some(old) = held.items) {
         let used: uint = $cast(held.length)
         let _ = system_copy(items, old, used * item_size)
     }
 
-    found.value.items = some(items)
+    found.value.items = #some(items)
     found.value.capacity = capacity
 }
 
@@ -1314,21 +1308,21 @@ const push = (found: raw.ptr(array), item: raw.ptr(u8), item_size: uint, shape: 
 }
 
 /**
- * Takes the last item off an array, and gives where it is, or `none` when the array
+ * Takes the last item off an array, and gives where it is, or `#none` when the array
  * is empty. The item stays where it was until something is pushed over it, so the
  * compiler copies it out straight away.
  */
 const pop = (found: raw.ptr(array), item_size: uint): ?raw.ptr(u8) {
     let held = found.value
 
-    if (held.length == 0) return none
+    if (held.length == 0) return #none
 
-    let items = held.items or return none
+    let items = held.items or return #none
     let size: int = $cast(item_size)
 
     found.value.length = held.length - 1
 
-    some(items.offset((held.length - 1) * size))
+    #some(items.offset((held.length - 1) * size))
 }
 
 /**
@@ -1346,7 +1340,7 @@ const clone = (found: [&]u8, item_size: uint, shape: uint): raw.ptr(array) {
     let items = memory.allocate(count * item_size, shape)
     let _ = system_copy(items, raw.items(found), count * item_size)
 
-    made.value = { items = some(items), length = found.len(), capacity = found.len() }
+    made.value = { items = #some(items), length = found.len(), capacity = found.len() }
 
     made
 }
@@ -1401,7 +1395,7 @@ const rune_code = (text: strand, place: int, count: int): u32 {
 
 /** The runes of a string, in an array that grows. */
 const runes = (text: strand): []rune {
-    var made: []rune = {}
+    var made: []rune = []
     var place = 0
 
     while (place < text.len()) {
@@ -1674,7 +1668,7 @@ const is_a_folder: i32 = 21
  * names `std.files` knows, or else what the system itself says of the failure.
  */
 const reason = (): string {
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         reason_of(linux_error().value)
     } else {
         reason_of(macos_error().value)
@@ -1696,8 +1690,8 @@ const linux_running_clock: i32 = 1
 
 /** The time now, in billionths of a second, to take from a later one. */
 const time_now = (): uint {
-    const if ($target().os == linux) {
-        var parts: [2]i64 = { 0, 0 }
+    const if ($target().os == #linux) {
+        var parts: [2]i64 = [0, 0]
         let _ = linux_clock(linux_running_clock, raw.items(parts))
 
         $cast(parts[0] * 1_000_000_000 + parts[1])
@@ -1772,10 +1766,10 @@ const tests_begin = (failed: int): raw.ptr(test_run) {
 const terminal_width = (): int {
     if (system_is_terminal(standard_output) != 1) return 0
 
-    let request = const if ($target().os == linux) linux_window_size else macos_window_size
+    let request = const if ($target().os == #linux) linux_window_size else macos_window_size
 
     // Rows, then columns, then two sizes in pixels.
-    var size: [4]u16 = { 0, 0, 0, 0 }
+    var size: [4]u16 = [0, 0, 0, 0]
 
     if (system_control(standard_output, request, raw.items(size)) != 0) return 0
 
@@ -1833,13 +1827,13 @@ const may_colour = (): bool {
     if (system_is_terminal(standard_output) != 1) return false
 
     match (system_variable(raw.bytes("NO_COLOR\0"))) {
-        some(value) => value.value == 0,
-        none => true
+        #some(value) => value.value == 0,
+        #none => true
     }
 }
 
 /**
- * A test's status, `ok` or `FAIL`, as wide as the wider of them, and in green or
+ * A test's status, `#ok` or `FAIL`, as wide as the wider of them, and in green or
  * red when the run is in colour. Only the word is coloured, not the space after it.
  */
 const status_of = (run: raw.ptr(test_run), passed: bool): string {
@@ -1955,7 +1949,7 @@ const test_start = (run: raw.ptr(test_run), indent: strand, name: strand, place:
 
     let detail = indent + "      "
 
-    if (some(start) = panicked) {
+    if (#some(start) = panicked) {
         var end = said.len()
 
         if (end > start and said[end - 1] == '\n') {
@@ -1990,9 +1984,9 @@ const last_panic = (said: string): ?int {
 
     let opening = "panic: "
 
-    if (end - start < opening.len()) return none
+    if (end - start < opening.len()) return #none
 
-    if (said[start..start + opening.len()] == opening) some(start) else none
+    if (said[start..start + opening.len()] == opening) #some(start) else #none
 }
 
 /** A time in billionths of a second as so many of a larger unit, to one decimal place. */

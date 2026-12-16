@@ -39,7 +39,7 @@ const main = (): !void {
 
     // `ruka test` may be given a folder or a file, and need not be.
     if (arguments.len() >= 1 and arguments.len() <= 2 and arguments[0] == "test") {
-        let path: ?string = if (arguments.len() == 2) some(arguments[1]) else none
+        let path: ?string = if (arguments.len() == 2) #some(arguments[1]) else #none
 
         testing.run(path, test_settings(path), read_source)?
 
@@ -87,7 +87,7 @@ const main = (): !void {
     }
 
     if (arguments.len() >= 1 and arguments.len() <= 2 and arguments[0] == "check") {
-        check_files(if (arguments.len() == 2) some(arguments[1]) else none)
+        check_files(if (arguments.len() == 2) #some(arguments[1]) else #none)
 
         return
     }
@@ -121,7 +121,7 @@ const main = (): !void {
 
 /**
  * The source of a file of a program, where it really is and the name it is known
- * by, or `none` if it cannot be read. The standard library and the runtime are read
+ * by, or `#none` if it cannot be read. The standard library and the runtime are read
  * from the `std` and `runtime` folders beside the `bin` folder this tool is in, and
  * a file in one of them is known by its name there, however it was reached.
  */
@@ -139,20 +139,20 @@ const read_source = (path: string): ?load.found_source {
     }
 
     let source = std.files.read(real) catch (problem) {
-        return none
+        return #none
     }
 
-    let place = std.files.real_path(real) catch return none
+    let place = std.files.real_path(real) catch return #none
 
-    some({ source, place, name = toolchain_name(toolchain, place) or path })
+    #some({ source, place, name = toolchain_name(toolchain, place) or path })
 }
 
 /**
  * The name a file of the toolchain's `std` or `runtime` folder is known by, as
- * `std:files.ruka`, from where the file really is, or `none` for any other file.
+ * `std:files.ruka`, from where the file really is, or `#none` for any other file.
  */
 const toolchain_name = (toolchain: string, place: string): ?string {
-    let folders: []string = { "std", "runtime" }
+    let folders: []string = ["std", "runtime"]
 
     for (folder in folders) {
         let found = std.files.real_path(toolchain + folder) catch continue
@@ -160,11 +160,11 @@ const toolchain_name = (toolchain: string, place: string): ?string {
         let start = found + "/"
 
         if (place.len() > start.len() and place[0..start.len()] == start) {
-            return some(folder + ":" + place[start.len()..place.len()])
+            return #some(folder + ":" + place[start.len()..place.len()])
         }
     }
 
-    none
+    #none
 }
 
 /**
@@ -226,28 +226,28 @@ const read_run_order = (arguments: [&]string): run_order!string {
 
     for (place in 0..end) {
         if (arguments[place] == "--target") {
-            return err("ruka run runs the program on this machine, and takes no --target")
+            return #err("ruka run runs the program on this machine, and takes no --target")
         }
     }
 
     var build = read_order("run", arguments[0..end])?
-    var program: ?string = none
+    var program: ?string = #none
 
     // What does not end as a file does is the name of a program.
-    if (some(written) = build.path) {
+    if (#some(written) = build.path) {
         if (not has_ending(written)) {
-            program = some(written)
-            build.path = none
+            program = #some(written)
+            build.path = #none
         }
     }
 
-    var given: []string = {}
+    var given: []string = []
 
     for (place in end + 1..arguments.len()) {
         given.push(arguments[place])
     }
 
-    ok({ build, program, given })
+    #ok({ build, program, given })
 }
 
 /**
@@ -255,8 +255,8 @@ const read_run_order = (arguments: [&]string): run_order!string {
  * file if one is, a target if one is, and whether it is a release.
  */
 const read_order = (command: string, arguments: [&]string): build_order!string {
-    var path: ?string = none
-    var target: ?targets.t = none
+    var path: ?string = #none
+    var target: ?targets.t = #none
     var is_release = false
     var is_stripped = false
     var place = 0
@@ -267,13 +267,13 @@ const read_order = (command: string, arguments: [&]string): build_order!string {
         place = place + 1
 
         if (found == "--target") {
-            if (target != none) return err("--target is given twice")
-            if (place == arguments.len()) return err("--target takes the name of a target")
+            if (target != #none) return #err("--target is given twice")
+            if (place == arguments.len()) return #err("--target takes the name of a target")
 
             target = targets.named(arguments[place])
 
-            if (target == none) {
-                return err(
+            if (target == #none) {
+                return #err(
                     "there is no target named {arguments[place]}: there are {targets.listed()}"
                 )
             }
@@ -295,17 +295,17 @@ const read_order = (command: string, arguments: [&]string): build_order!string {
             continue
         }
 
-        if (found.len() > 2 and found[0..2] == "--") return err("ruka {command} has no option {found}")
-        if (path != none) return err("ruka {command} takes one file")
+        if (found.len() > 2 and found[0..2] == "--") return #err("ruka {command} has no option {found}")
+        if (path != #none) return #err("ruka {command} takes one file")
 
-        path = some(found)
+        path = #some(found)
     }
 
     if (is_stripped and not is_release) {
-        return err("--strip is for a release: a debug build keeps the names of its functions, so add --release")
+        return #err("--strip is for a release: a debug build keeps the names of its functions, so add --release")
     }
 
-    ok({ path, target, is_release, is_stripped })
+    #ok({ path, target, is_release, is_stripped })
 }
 
 /**
@@ -315,8 +315,8 @@ const read_order = (command: string, arguments: [&]string): build_order!string {
  */
 private folder_for = (root: string, named: ?targets.t, is_release: bool): string {
     let target_folder = match (named) {
-        some(found) => found.name() + "/",
-        none => ""
+        #some(found) => found.name() + "/",
+        #none => ""
     }
 
     root + build_folder + target_folder + (if (is_release) "release/" else "")
@@ -350,15 +350,15 @@ private package_builds = (
     found: package.package,
     set: package.settings
 ): []program_build {
-    var places: []?targets.t = {}
+    var places: []?targets.t = []
 
-    if (wanted.target == none) {
-        for (one in found.manifest.targets) places.push(some(one))
+    if (wanted.target == #none) {
+        for (one in found.manifest.targets) places.push(#some(one))
     }
 
     if (places.len() == 0) places.push(wanted.target)
 
-    var builds: []program_build = {}
+    var builds: []program_build = []
 
     for (named in places) {
         for (one in found.manifest.programs) {
@@ -385,8 +385,8 @@ private refuse = (message: string): never {
 /** The text of a file, or none when there is none to read. */
 private read_text = (path: string): ?string {
     match (std.files.read(path)) {
-        ok(text) => some(text),
-        err(problem) => none
+        #ok(text) => #some(text),
+        #err(problem) => #none
     }
 }
 
@@ -405,8 +405,8 @@ private refuse_mistaken = (problem: package.mistaken): never {
 /** The package in a folder that has a manifest. Prints what is wrong with that, and ends the tool, if anything is. */
 private open_package = (root: string): package.package {
     match (package.open(root, read_text)) {
-        ok(found) => found,
-        err(problem) => refuse_mistaken(problem)
+        #ok(found) => found,
+        #err(problem) => refuse_mistaken(problem)
     }
 }
 
@@ -416,16 +416,16 @@ private open_package = (root: string): package.package {
  */
 private package_settings = (found: package.package): package.settings {
     match (found.settings_of(current_folder(), read_text)) {
-        ok(set) => set,
-        err(problem) => refuse_mistaken(problem)
+        #ok(set) => set,
+        #err(problem) => refuse_mistaken(problem)
     }
 }
 
 /** The package of the folder the tool is run in, which a command that is given no file works on. */
 private package_here = (command: string): package.package {
     match (package.here(read_text)) {
-        some(root) => open_package(root),
-        none => refuse("there is no package.ruka in this folder: run ruka {command} in a package's folder, or give it a file")
+        #some(root) => open_package(root),
+        #none => refuse("there is no package.ruka in this folder: run ruka {command} in a package's folder, or give it a file")
     }
 }
 
@@ -441,8 +441,8 @@ private settings_for = (path: string): package.settings {
     refuse_manifest(path)
 
     match (package.root_of(path, current_folder(), read_text)) {
-        some(root) => package_settings(open_package(root)),
-        none => package.alone(path)
+        #some(root) => package_settings(open_package(root)),
+        #none => package.alone(path)
     }
 }
 
@@ -451,22 +451,22 @@ private settings_for = (path: string): package.settings {
  * when no path is given. Tests in no package may read below the folder the tool runs in.
  */
 private test_settings = (path: ?string): package.settings {
-    if (some(written) = path) refuse_manifest(written)
+    if (#some(written) = path) refuse_manifest(written)
 
     let root = match (path) {
-        some(written) => package.root_of(written, current_folder(), read_text),
-        none => package.here(read_text)
+        #some(written) => package.root_of(written, current_folder(), read_text),
+        #none => package.here(read_text)
     }
 
     match (root) {
-        some(found) => package_settings(open_package(found)),
-        none => package.alone("")
+        #some(found) => package_settings(open_package(found)),
+        #none => package.alone("")
     }
 }
 
 /** Every program an order to build is for. */
 private builds_of = (wanted: build_order): []program_build {
-    if (some(path) = wanted.path) return { file_build(wanted, path, settings_for(path)) }
+    if (#some(path) = wanted.path) return [file_build(wanted, path, settings_for(path))]
 
     let found = package_here("build")
 
@@ -479,18 +479,18 @@ private builds_of = (wanted: build_order): []program_build {
 
 /** The program an order to run is for. */
 private program_to_run = (wanted: run_order): program_build {
-    if (some(path) = wanted.build.path) return file_build(wanted.build, path, settings_for(path))
+    if (#some(path) = wanted.build.path) return file_build(wanted.build, path, settings_for(path))
 
     var found = package_here("run")
 
     // A program is run on this machine, whichever ones the package is built for.
-    found.manifest.targets = {}
+    found.manifest.targets = []
 
     let builds = package_builds(wanted.build, found, package_settings(found))
 
     match (chosen(builds, found.manifest.name, wanted.program)) {
-        ok(build) => build,
-        err(message) => refuse(message)
+        #ok(build) => build,
+        #err(message) => refuse(message)
     }
 }
 
@@ -499,19 +499,19 @@ private chosen = (builds: [&]program_build, package_name: string, named: ?string
     var names = ""
 
     for (one in builds) {
-        if (named == some(one.name)) return ok(one)
+        if (named == #some(one.name)) return #ok(one)
 
         names = names + (if (names == "") "" else ", ") + one.name
     }
 
-    if (builds.len() == 0) return err("{package_name} is a library and has no program to run")
+    if (builds.len() == 0) return #err("{package_name} is a library and has no program to run")
 
     match (named) {
-        some(name) => err("{package_name} has no program named {name}: it has {names}"),
-        none => {
-            if (builds.len() == 1) return ok(builds[0])
+        #some(name) => #err("{package_name} has no program named {name}: it has {names}"),
+        #none => {
+            if (builds.len() == 1) return #ok(builds[0])
 
-            err("{package_name} has several programs, so name the one to run: {names}")
+            #err("{package_name} has several programs, so name the one to run: {names}")
         }
     }
 }
@@ -523,9 +523,9 @@ private chosen = (builds: [&]program_build, package_name: string, named: ?string
 private check_files = (path: ?string) {
     // The runtime is checked with the program, since compile-time code may run its
     // functions, as building the program would.
-    var also: []string = { load.runtime_root }
+    var also: []string = [load.runtime_root]
 
-    if (some(written) = path) {
+    if (#some(written) = path) {
         // A manifest is not a program, and what is wrong with it is found by reading it.
         if (manifest.is_manifest(written)) {
             let _ = package_settings(open_package(load.folder_of(written)))
@@ -539,11 +539,11 @@ private check_files = (path: ?string) {
     }
 
     let found = package_here("check")
-    var starts: []string = {}
+    var starts: []string = []
 
     for (one in found.manifest.programs) starts.push(found.root + one.path)
 
-    if (some(library) = found.manifest.library) starts.push(found.root + library.path)
+    if (#some(library) = found.manifest.library) starts.push(found.root + library.path)
 
     for (place in 1..starts.len()) also.push(starts[place])
 
@@ -624,7 +624,7 @@ const build_program = (wanted: program_build): string!std.files.error {
     let path = wanted.path
 
     // A program that is built carries the runtime, which it does not import.
-    let checked = check_program(path, { load.runtime_root }, wanted.built_for, wanted.set)
+    let checked = check_program(path, [load.runtime_root], wanted.built_for, wanted.set)
 
     progress.show("lowering")
 
@@ -636,7 +636,7 @@ const build_program = (wanted: program_build): string!std.files.error {
     for (problem in lowered.errors) {
         let home = checked[problem.file]
 
-        count = count + print_errors(home.path, home.unit.tree.source, { problem.found })
+        count = count + print_errors(home.path, home.unit.tree.source, [problem.found])
     }
 
     // What could not be lowered would be reported again, less clearly, by what emits it.
@@ -674,7 +674,7 @@ const build_program = (wanted: program_build): string!std.files.error {
     for (found in lowered.program.functions) {
         if (found.name == entry and not found.is_test) {
             gives_code = match (lowered.program.types.kind_of(found.result)) {
-                integer(parts) => true,
+                #integer(parts) => true,
                 else => false
             }
 
@@ -683,8 +683,8 @@ const build_program = (wanted: program_build): string!std.files.error {
     }
 
     let has_names = match (wanted.mode) {
-        debug => true,
-        release(parts) => not parts.is_stripped
+        #debug => true,
+        #release(parts) => not parts.is_stripped
     }
 
     progress.show("writing")
@@ -711,7 +711,7 @@ const build_program = (wanted: program_build): string!std.files.error {
 
     progress.clear()
 
-    ok(wanted.folder + wanted.name)
+    #ok(wanted.folder + wanted.name)
 }
 
 /** Says how the tool is used, and ends the program as a wrong command does. */
@@ -748,7 +748,7 @@ const print_errors = (path: string, source: string, errors: [&]error.t): int {
  * checked comes after those found on the way.
  */
 private in_order = (errors: [&]error.t): []error.t {
-    var found: []error.t = {}
+    var found: []error.t = []
 
     for (one in errors) {
         found.push(one)
@@ -775,11 +775,11 @@ const report = (path: string, source: string, errors: []error.t) {
 
 /** An error that starts at a place, for the test of their order. */
 private error_at = (start: u32, message: string): error.t {
-    { message, start, length = 1, help = none }
+    { message, start, length = 1, help = #none }
 }
 
 test "errors are printed in the order of what they point at" {
-    let errors = { error_at(5, "a"), error_at(9, "b"), error_at(2, "c"), error_at(5, "d") }
+    let errors = [error_at(5, "a"), error_at(9, "b"), error_at(2, "c"), error_at(5, "d")]
     var shown = ""
 
     for (one in in_order(errors)) {
@@ -805,11 +805,11 @@ private run_ordered = (arguments: [&]string): string {
 
     var shown = "no file ["
 
-    if (some(path) = wanted.build.path) {
+    if (#some(path) = wanted.build.path) {
         shown = "{path} {file_build(wanted.build, path, package.alone(path)).folder} ["
     }
 
-    if (some(name) = wanted.program) {
+    if (#some(name) = wanted.program) {
         shown = "program {name} ["
     }
 
@@ -833,10 +833,10 @@ private two_programs = (targets_listed: []targets.t, is_stripped: bool): package
         source = "",
         manifest = {
             name = "shapes",
-            programs = {
+            programs = [
                 { name = "shapes", path = "src/main.ruka", place },
                 { name = "shapes_check", path = "src/check.ruka", place }
-            },
+            ],
             targets = targets_listed,
             is_stripped,
             stack_megabytes = 64
@@ -846,7 +846,7 @@ private two_programs = (targets_listed: []targets.t, is_stripped: bool): package
 
 /** What that package sets. */
 private settings_there = (found: package.package): package.settings {
-    let set = found.settings_of("/work", (path: string): ?string { none })
+    let set = found.settings_of("/work", (path: string): ?string { #none })
 
     set catch package.alone("")
 }
@@ -865,81 +865,81 @@ private package_ordered = (arguments: [&]string, found: package.package): string
 
 test "ruka build with no file builds each program of the package, for each target it lists" {
     std.check.equal(
-        package_ordered({}, two_programs({}, false)),
-        "../shapes/src/main.ruka ../shapes/.ruka/build/shapes debug 64\n" +
-            "../shapes/src/check.ruka ../shapes/.ruka/build/shapes_check debug 64\n"
+        package_ordered([], two_programs([], false)),
+        "../shapes/src/main.ruka ../shapes/.ruka/build/shapes #debug 64\n" +
+            "../shapes/src/check.ruka ../shapes/.ruka/build/shapes_check #debug 64\n"
     )?
 
-    let listed = { targets.named("aarch64-macos")!, targets.named("x86_64-linux")! }
+    let listed = [targets.named("aarch64-macos")!, targets.named("x86_64-linux")!]
 
     std.check.equal(
-        package_ordered({ "--release" }, two_programs(listed, true)),
-        "../shapes/src/main.ruka ../shapes/.ruka/build/aarch64-macos/release/shapes release(\{ is_stripped = true \}) 64\n" +
-            "../shapes/src/check.ruka ../shapes/.ruka/build/aarch64-macos/release/shapes_check release(\{ is_stripped = true \}) 64\n" +
-            "../shapes/src/main.ruka ../shapes/.ruka/build/x86_64-linux/release/shapes release(\{ is_stripped = true \}) 64\n" +
-            "../shapes/src/check.ruka ../shapes/.ruka/build/x86_64-linux/release/shapes_check release(\{ is_stripped = true \}) 64\n"
+        package_ordered(["--release"], two_programs(listed, true)),
+        "../shapes/src/main.ruka ../shapes/.ruka/build/aarch64-macos/release/shapes #release(\{ is_stripped = true \}) 64\n" +
+            "../shapes/src/check.ruka ../shapes/.ruka/build/aarch64-macos/release/shapes_check #release(\{ is_stripped = true \}) 64\n" +
+            "../shapes/src/main.ruka ../shapes/.ruka/build/x86_64-linux/release/shapes #release(\{ is_stripped = true \}) 64\n" +
+            "../shapes/src/check.ruka ../shapes/.ruka/build/x86_64-linux/release/shapes_check #release(\{ is_stripped = true \}) 64\n"
     )?
 
     // A target that is named stands in for those the package lists.
     std.check.equal(
-        package_ordered({ "--target", "aarch64-linux" }, two_programs(listed, true)),
-        "../shapes/src/main.ruka ../shapes/.ruka/build/aarch64-linux/shapes debug 64\n" +
-            "../shapes/src/check.ruka ../shapes/.ruka/build/aarch64-linux/shapes_check debug 64\n"
+        package_ordered(["--target", "aarch64-linux"], two_programs(listed, true)),
+        "../shapes/src/main.ruka ../shapes/.ruka/build/aarch64-linux/shapes #debug 64\n" +
+            "../shapes/src/check.ruka ../shapes/.ruka/build/aarch64-linux/shapes_check #debug 64\n"
     )?
 }
 
 test "ruka run runs the package's only program, or the one that is named" {
-    let wanted = read_order("run", {})!
-    let found = two_programs({}, false)
+    let wanted = read_order("run", [])!
+    let found = two_programs([], false)
     let builds = package_builds(wanted, found, settings_there(found))
 
     let name_of = (found: program_build!string): string {
         match (found) {
-            ok(build) => build.name,
-            err(message) => message
+            #ok(build) => build.name,
+            #err(message) => message
         }
     }
 
-    std.check.equal(name_of(chosen(builds, "shapes", some("shapes_check"))), "shapes_check")?
-    std.check.equal(name_of(chosen(builds[0..1], "shapes", none)), "shapes")?
+    std.check.equal(name_of(chosen(builds, "shapes", #some("shapes_check"))), "shapes_check")?
+    std.check.equal(name_of(chosen(builds[0..1], "shapes", #none)), "shapes")?
 
     std.check.equal(
-        name_of(chosen(builds, "shapes", none)),
+        name_of(chosen(builds, "shapes", #none)),
         "shapes has several programs, so name the one to run: shapes, shapes_check"
     )?
 
     std.check.equal(
-        name_of(chosen(builds, "shapes", some("circle"))),
+        name_of(chosen(builds, "shapes", #some("circle"))),
         "shapes has no program named circle: it has shapes, shapes_check"
     )?
 
-    std.check.equal(name_of(chosen({}, "shapes", none)), "shapes is a library and has no program to run")?
+    std.check.equal(name_of(chosen([], "shapes", #none)), "shapes is a library and has no program to run")?
 }
 
 test "ruka build takes a file, and a target before or after it" {
     let here = targets.this_machine().name()
 
-    std.check.equal(ordered({ "a.ruka" }), "a.ruka {here} .ruka/build/")?
+    std.check.equal(ordered(["a.ruka"]), "a.ruka {here} .ruka/build/")?
 
     std.check.equal(
-        ordered({ "--target", "x86_64-linux", "a.ruka" }),
+        ordered(["--target", "x86_64-linux", "a.ruka"]),
         "a.ruka x86_64-linux .ruka/build/x86_64-linux/"
     )?
 
     std.check.equal(
-        ordered({ "a.ruka", "--target", "aarch64-macos" }),
+        ordered(["a.ruka", "--target", "aarch64-macos"]),
         "a.ruka aarch64-macos .ruka/build/aarch64-macos/"
     )?
 }
 
 test "what ruka build does not take is said" {
-    std.check.equal(ordered({}), "no file")?
-    std.check.equal(ordered({ "a.ruka", "b.ruka" }), "ruka build takes one file")?
-    std.check.equal(ordered({ "a.ruka", "--fast" }), "ruka build has no option --fast")?
-    std.check.equal(ordered({ "a.ruka", "--target" }), "--target takes the name of a target")?
+    std.check.equal(ordered([]), "no file")?
+    std.check.equal(ordered(["a.ruka", "b.ruka"]), "ruka build takes one file")?
+    std.check.equal(ordered(["a.ruka", "--fast"]), "ruka build has no option --fast")?
+    std.check.equal(ordered(["a.ruka", "--target"]), "--target takes the name of a target")?
 
     std.check.equal(
-        ordered({ "--target", "windows", "a.ruka" }),
+        ordered(["--target", "windows", "a.ruka"]),
         "there is no target named windows: there are aarch64-macos, aarch64-linux and x86_64-linux"
     )?
 }
@@ -953,38 +953,38 @@ private mode_ordered = (arguments: [&]string): string {
 }
 
 test "a build is a debug one unless --release is given, and only a release is stripped" {
-    std.check.equal(mode_ordered({ "a.ruka" }), "debug .ruka/build/")?
+    std.check.equal(mode_ordered(["a.ruka"]), "#debug .ruka/build/")?
 
     std.check.equal(
-        mode_ordered({ "--release", "a.ruka" }),
-        "release(\{ is_stripped = false \}) .ruka/build/release/"
+        mode_ordered(["--release", "a.ruka"]),
+        "#release(\{ is_stripped = false \}) .ruka/build/release/"
     )?
     std.check.equal(
-        mode_ordered({ "a.ruka", "--strip", "--target", "x86_64-linux", "--release" }),
-        "release(\{ is_stripped = true \}) .ruka/build/x86_64-linux/release/"
+        mode_ordered(["a.ruka", "--strip", "--target", "x86_64-linux", "--release"]),
+        "#release(\{ is_stripped = true \}) .ruka/build/x86_64-linux/release/"
     )?
     std.check.equal(
-        mode_ordered({ "a.ruka", "--strip" }),
+        mode_ordered(["a.ruka", "--strip"]),
         "--strip is for a release: a debug build keeps the names of its functions, so add --release"
     )?
-    std.check.equal(run_ordered({ "--release", "a.ruka", "--", "--strip" }), "a.ruka .ruka/build/release/ [--strip]")?
+    std.check.equal(run_ordered(["--release", "a.ruka", "--", "--strip"]), "a.ruka .ruka/build/release/ [--strip]")?
 }
 
 test "ruka run takes a file or the name of a program, and gives the program what follows --" {
-    std.check.equal(run_ordered({}), "no file []")?
-    std.check.equal(run_ordered({ "shapes", "--", "one" }), "program shapes [one]")?
-    std.check.equal(run_ordered({ "--", "a.ruka" }), "no file [a.ruka]")?
-    std.check.equal(run_ordered({ "a.ruka" }), "a.ruka .ruka/build/ []")?
-    std.check.equal(run_ordered({ "a.ruka", "--" }), "a.ruka .ruka/build/ []")?
-    std.check.equal(run_ordered({ "a.ruka", "--", "one", "--two", "--" }), "a.ruka .ruka/build/ [one --two --]")?
+    std.check.equal(run_ordered([]), "no file []")?
+    std.check.equal(run_ordered(["shapes", "--", "one"]), "program shapes [one]")?
+    std.check.equal(run_ordered(["--", "a.ruka"]), "no file [a.ruka]")?
+    std.check.equal(run_ordered(["a.ruka"]), "a.ruka .ruka/build/ []")?
+    std.check.equal(run_ordered(["a.ruka", "--"]), "a.ruka .ruka/build/ []")?
+    std.check.equal(run_ordered(["a.ruka", "--", "one", "--two", "--"]), "a.ruka .ruka/build/ [one --two --]")?
 }
 
 test "what ruka run does not take is said" {
-    std.check.equal(run_ordered({ "a.ruka", "b.ruka" }), "ruka run takes one file")?
-    std.check.equal(run_ordered({ "a.ruka", "--fast" }), "ruka run has no option --fast")?
+    std.check.equal(run_ordered(["a.ruka", "b.ruka"]), "ruka run takes one file")?
+    std.check.equal(run_ordered(["a.ruka", "--fast"]), "ruka run has no option --fast")?
 
     std.check.equal(
-        run_ordered({ "--target", "x86_64-linux", "a.ruka" }),
+        run_ordered(["--target", "x86_64-linux", "a.ruka"]),
         "ruka run runs the program on this machine, and takes no --target"
     )?
 }

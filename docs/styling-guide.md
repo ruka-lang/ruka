@@ -123,7 +123,8 @@ There are a few exceptions:
 - **A space inside the braces of anything on one line,** after the first and before the
   last: `{ x = 2, y = 2 }`, not `{x = 2, y = 2}`. That goes for literals, patterns,
   types and blocks alike. Empty braces, `{}`, have none, and neither do the braces of a
-  value inside a string, `"{name}"`.
+  value inside a string, `"{name}"`. The brackets of an array have no space inside them:
+  `[1, 2, 3]`.
 - **Separate the steps of a function with blank lines.** A step is one or more
   statements doing one thing. A function that reads its input, works on it, and
   reports the result has three steps, so three groups.
@@ -139,7 +140,7 @@ const set_role = (request: request): response {
     let { document_id, member_id, role } = request.body
 
     let found = find_document(editor, document_id)
-    if (found == none) return not_found()
+    if (found == #none) return not_found()
 
     members.update(document_id, member_id, role)
 

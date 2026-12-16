@@ -232,13 +232,13 @@ branch        ::=  block
                |   expr
 ```
 
-Braces are a block or a data literal, decided by where they appear:
+Braces are a block or a record literal, decided by where they appear:
 
 - After a function signature, after the head of `if`, `while`, or `for`, after `else`, and after `catch`, a `{` starts a block.
-- After the `=>` of a match arm, braces that contain a top-level comma are a data literal; otherwise they are a block.
-- Everywhere else, including at the start of a statement, a `{` starts a data literal.
+- After the `=>` of a match arm, braces that contain a top-level comma are a record literal; otherwise they are a block.
+- Everywhere else, including at the start of a statement, a `{` starts a record literal.
 
-`{}` is both the empty block and the empty literal.
+`{}` is both the empty block and the record literal that gives no field. An array literal is in brackets, so nothing else is in braces.
 
 ### Types
 
@@ -432,6 +432,7 @@ A postfix operator that opens with a bracket must start on the same line as the 
 ```ebnf
 primary       ::=  literal
                |   identifier
+               |   bare-tag
                |   "self"
                |   prelude-name
                    -- usually called: $println("hi")
@@ -460,38 +461,45 @@ literal       ::=  integer-lit
                |   multiline-lit
 ```
 
+### Tags
+
+```ebnf
+bare-tag      ::=  "#" identifier
+                   -- a tag without its type: #empty, and #circle(2.0) as the
+                   -- callee of a call. There is no space after the "#"
+```
+
 ### Data literals
 
 ```ebnf
-data-lit      ::=  "{" data-items? "}"
-               |   "{" comprehension "}"
+data-lit      ::=  record-lit | array-lit
+
+record-lit    ::=  "{" ( field-item ( "," field-item )* ","? )? "}"
+field-item    ::=  identifier "=" expr
+               |   identifier
+                   -- short for "name = name"
+
+array-lit     ::=  "[" ( expr ( "," expr )* ","? )? "]"
+               |   "[" comprehension "]"
 
 comprehension ::=  expr "for" "(" ( pattern "in" )? expr ")" comp-filter?
                    -- builds an array: the first expr once for each item
 comp-filter   ::=  "if" "(" expr ")"
                    -- keeps only the items for which the condition holds
 
-data-items    ::=  data-item ( "," data-item )* ","?
-data-item     ::=  identifier "=" expr
-                   -- record field
-               |   expr
-                   -- an array element, or a record field shorthand
-                   -- a literal is a record or an array; which is decided by its
-                   -- type prefix or result location. A bare identifier item is a
-                   -- field shorthand in a record literal and an element in an
-                   -- array literal.
-
 type-prefix-lit
-              ::=  "[" "]" type-prefix? data-lit
-                   -- []u8 {…}, [] {…}: a dynamic array
-               |   "[" expr "]" type-prefix? data-lit
-                   -- [3]int {…}
-               |   "[" "_" "]" type-prefix? data-lit
-                   -- [_] {…}, [_]int {…}: a fixed array whose length is the
+              ::=  "[" "]" type-prefix array-lit
+                   -- []u8 […]: a dynamic array
+               |   "[" expr "]" type-prefix array-lit
+                   -- [3]int […]
+               |   "[" "_" "]" type-prefix? array-lit
+                   -- [_] […], [_]int […]: a fixed array whose length is the
                    -- number of items
 ```
 
-A record type prefix is a postfix `data-lit` on a type expression: `point { x = 1.0 }`, `list(int) { … }`. Spaces may separate the prefix from its literal, but the `{` must be on the same line: a `{` on a new line starts a new statement.
+Brackets with one item, or none, are the start of an array's type when a type follows them on the same line, as in `[3]u8` and `[]string`, and an array literal otherwise. `[&]` and `[_]` always start a type.
+
+A record type prefix is a postfix `record-lit` on a type expression: `point { x = 1.0 }`, `list(int) { … }`. Spaces may separate the prefix from its literal, but both must be on the same line: a `{` or a `[` on a new line starts a new statement. After an expression, a `[` on the same line is an index, so the name of an array type is not a prefix.
 
 ### Function expressions
 
@@ -562,10 +570,13 @@ simple-pattern
                |   literal
                |   range-pattern
                |   pattern-qual? "{" pattern-items? "}"
-                   -- record or array; a qualifier distributes
-               |   identifier ( "." identifier )* ( "(" pattern ")" )?
-                                                         -- variant tag with
-                                                         -- optional payload
+                   -- record; a qualifier distributes
+               |   pattern-qual? "[" pattern-items? "]"
+                   -- array; a qualifier distributes
+               |   "#" identifier ( "(" pattern ")" )?
+                   -- variant tag without its type, with optional payload
+               |   identifier ( "." identifier )+ ( "(" pattern ")" )?
+                   -- variant tag through its type, with optional payload
                |   "(" pattern ")"
 
 pattern-qual  ::=  "var" | "local"
@@ -578,4 +589,4 @@ pattern-items ::=  pattern ( "," pattern )* ","?
 range-pattern ::=  literal? ( ".." | "..=" ) literal?
 ```
 
-A bare identifier in pattern position binds a new name, unless the matched type is a variant with a payload-less tag of that name.
+A bare identifier in pattern position binds a new name. One that is a tag of the matched value's type is an error, as the tag is written with a `#`.

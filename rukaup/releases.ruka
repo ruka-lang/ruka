@@ -19,7 +19,7 @@ const version = record {
 }
 
 /** The machines a toolchain is published for, each as a processor and a system. */
-const platforms: [3]string = { "aarch64-macos", "aarch64-linux", "x86_64-linux" }
+const platforms: [3]string = ["aarch64-macos", "aarch64-linux", "x86_64-linux"]
 
 /**
  * The machine this `rukaup` was built for, which is the one it runs on, and so the
@@ -28,7 +28,17 @@ const platforms: [3]string = { "aarch64-macos", "aarch64-linux", "x86_64-linux" 
 const platform = (): string {
     let built_for = $target()
 
-    "{built_for.arch}-{built_for.os}"
+    let arch_name = match (built_for.arch) {
+        #aarch64 => "aarch64",
+        #x86_64 => "x86_64"
+    }
+
+    let os_name = match (built_for.os) {
+        #macos => "macos",
+        #linux => "linux"
+    }
+
+    "{arch_name}-{os_name}"
 }
 
 /** Where the newest release is described, as JSON that holds its tag. */
@@ -37,32 +47,32 @@ const latest_address = "https://api.github.com/repos/ruka-lang/ruka/releases/lat
 /** Where the files of every release are, each release under its tag. */
 const downloads_address = "https://github.com/ruka-lang/ruka/releases/download"
 
-/** The whole number a text of digits is, or `none` when it is anything else. */
+/** The whole number a text of digits is, or `#none` when it is anything else. */
 const number_of = (text: strand): ?int {
-    if (text.len() == 0 or text.len() > 9) return none
+    if (text.len() == 0 or text.len() > 9) return #none
 
     var value: int = 0
 
     for (place in 0..text.len()) {
         let byte = text[place]
 
-        if (byte < '0' or byte > '9') return none
+        if (byte < '0' or byte > '9') return #none
 
         let digit: int = byte - '0'
 
         value = value * 10 + digit
     }
 
-    some(value)
+    #some(value)
 }
 
 /**
- * The version a text names, or `none` when it is not three numbers with dots
+ * The version a text names, or `#none` when it is not three numbers with dots
  * between. A `v` before the numbers is allowed, since a release's tag has one.
  */
 const parse = (text: strand): ?version {
     let numbers = if (text.len() > 0 and text[0] == 'v') text[1..text.len()] else text
-    var parts: []int = {}
+    var parts: []int = []
     var start = 0
 
     for (place in 0..numbers.len() + 1) {
@@ -72,9 +82,9 @@ const parse = (text: strand): ?version {
         start = place + 1
     }
 
-    if (parts.len() != 3) return none
+    if (parts.len() != 3) return #none
 
-    some({ major = parts[0], minor = parts[1], patch = parts[2] })
+    #some({ major = parts[0], minor = parts[1], patch = parts[2] })
 }
 
 /** A version as it is written: `0.1.0`. */
@@ -107,50 +117,50 @@ const address_of = (downloads: string, found: version, file: string): string {
  */
 const newest_in = (description: string): version!string {
     let found = std.json.decode(description) catch (why) {
-        return err("the description of the newest release is not JSON: {why.message}")
+        return #err("the description of the newest release is not JSON: {why.message}")
     }
 
     let tag = match (found.get("tag_name")) {
-        some(held) => match (held) {
-            text(name) => name,
-            else => return err("the description of the newest release has no tag")
+        #some(held) => match (held) {
+            #text(name) => name,
+            else => return #err("the description of the newest release has no tag")
         },
-        none => return err("the description of the newest release has no tag")
+        #none => return #err("the description of the newest release has no tag")
     }
 
     match (parse(tag)) {
-        some(named) => ok(named),
-        none => err("the newest release is tagged {tag}, which is not a version")
+        #some(named) => #ok(named),
+        #none => #err("the newest release is tagged {tag}, which is not a version")
     }
 }
 
 /**
  * The SHA-256 a checksum file gives: the 64 hex digits it starts with, in lower
- * case, which is how `shasum` writes one. `none` when it starts with anything else.
+ * case, which is how `shasum` writes one. `#none` when it starts with anything else.
  */
 const checksum_in = (text: string): ?string {
-    if (text.len() < 64) return none
+    if (text.len() < 64) return #none
 
     for (place in 0..64) {
         let byte = text[place]
         let is_digit = (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')
 
-        if (not is_digit) return none
+        if (not is_digit) return #none
     }
 
-    some(text[0..64].to_string())
+    #some(text[0..64].to_string())
 }
 
 test "a version is three numbers with dots between, with or without a v" {
-    std.check.equal(parse("0.1.0"), some({ major = 0, minor = 1, patch = 0 }))?
-    std.check.equal(parse("v12.3.45"), some({ major = 12, minor = 3, patch = 45 }))?
-    std.check.equal(parse("0.1"), none)?
-    std.check.equal(parse("0.1.0.2"), none)?
-    std.check.equal(parse("0.1.x"), none)?
-    std.check.equal(parse("0..1"), none)?
-    std.check.equal(parse("latest"), none)?
-    std.check.equal(parse(""), none)?
-    std.check.equal(parse("v"), none)?
+    std.check.equal(parse("0.1.0"), #some({ major = 0, minor = 1, patch = 0 }))?
+    std.check.equal(parse("v12.3.45"), #some({ major = 12, minor = 3, patch = 45 }))?
+    std.check.equal(parse("0.1"), #none)?
+    std.check.equal(parse("0.1.0.2"), #none)?
+    std.check.equal(parse("0.1.x"), #none)?
+    std.check.equal(parse("0..1"), #none)?
+    std.check.equal(parse("latest"), #none)?
+    std.check.equal(parse(""), #none)?
+    std.check.equal(parse("v"), #none)?
     std.check.equal(show({ major = 1, minor = 20, patch = 3 }), "1.20.3")?
 }
 
@@ -201,30 +211,30 @@ test "rukaup fetches for the platform it was built for, which is one there are r
 test "the newest release is read from its description" {
     std.check.equal(
         newest_in("\{\"url\": \"x\", \"tag_name\": \"v0.2.1\", \"draft\": false\}"),
-        ok({ major = 0, minor = 2, patch = 1 })
+        #ok({ major = 0, minor = 2, patch = 1 })
     )?
 
     std.check.equal(
         newest_in("\{\"message\": \"Not Found\"\}"),
-        err("the description of the newest release has no tag")
+        #err("the description of the newest release has no tag")
     )?
 
     std.check.equal(
         newest_in("\{\"tag_name\": \"seed-1\"\}"),
-        err("the newest release is tagged seed-1, which is not a version")
+        #err("the newest release is tagged seed-1, which is not a version")
     )?
 
     std.check.equal(
         newest_in("<html>"),
-        err("the description of the newest release is not JSON: a value is expected here")
+        #err("the description of the newest release is not JSON: a value is expected here")
     )?
 }
 
 test "a checksum file starts with the 64 hex digits of the checksum" {
     let digits = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-    std.check.equal(checksum_in(digits + "  ruka-0.1.0-aarch64-macos.tar.gz\n"), some(digits))?
-    std.check.equal(checksum_in(digits), some(digits))?
-    std.check.equal(checksum_in("Not Found"), none)?
-    std.check.equal(checksum_in("E3B0" + digits), none)?
+    std.check.equal(checksum_in(digits + "  ruka-0.1.0-aarch64-macos.tar.gz\n"), #some(digits))?
+    std.check.equal(checksum_in(digits), #some(digits))?
+    std.check.equal(checksum_in("Not Found"), #none)?
+    std.check.equal(checksum_in("E3B0" + digits), #none)?
 }

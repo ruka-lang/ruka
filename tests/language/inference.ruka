@@ -168,23 +168,23 @@ const diagonal = (rows) {
 }
 
 test "a parameter used as an array is a view, or an array that grows when it is changed" {
-    let points = { point { x = 1.0, y = 2.0 }, point { x = 3.0, y = 4.0 } }
-    let fixed: [3]int = { 4, 9, 2 }
+    let points = [point { x = 1.0, y = 2.0 }, point { x = 3.0, y = 4.0 }]
+    let fixed: [3]int = [4, 9, 2]
 
     std.check.equal(total_of(points), 14.0)?
     std.check.equal(total_of(points[1..2]), 12.0)?
     std.check.equal(largest(fixed), 9)?
-    std.check.equal(largest({ 5 }), 5)?
-    std.check.equal(diagonal({ { 1, 2 }, { 3, 4 } }), 5)?
+    std.check.equal(largest([5]), 5)?
+    std.check.equal(diagonal([[1, 2], [3, 4]]), 5)?
 
-    var numbers = { 1, 2 }
-    var names = { "a", "b", "c" }
+    var numbers = [1, 2]
+    var names = ["a", "b", "c"]
 
     raise_all(var numbers)
     swap(var names, 0, 2)
 
-    std.check.equal(numbers, { 2, 3 })?
-    std.check.equal(names, { "c", "b", "a" })?
+    std.check.equal(numbers, [2, 3])?
+    std.check.equal(names, ["c", "b", "a"])?
 }
 
 const segment = record { from: point, to: point, name: ?string }
@@ -197,11 +197,11 @@ const across = (width, height) {
 test "a record literal takes the one record in scope that fits it" {
     let here = { x = 2, y = 3 }
     let line = across(3.0, 4.0)
-    let points = { { x = 1, y = 2 }, here, { y = 5, x = 4 } }
+    let points = [{ x = 1, y = 2 }, here, { y = 5, x = 4 }]
 
     std.check.equal(here, point { x = 2.0, y = 3.0 })?
     std.check.equal(line.to.x * line.to.y, 12.0)?
-    std.check.equal(line.name, some("across"))?
+    std.check.equal(line.name, #some("across"))?
     std.check.equal(total_of(points), 28.0)?
 }
 
@@ -226,7 +226,7 @@ test "a record literal in a function finds the types there, and how it is used c
 /** Worked out while the program is built. */
 const origin = { x = 0, y = 0 }
 
-const farthest = { across(1.0, 2.0), across(5.0, 6.0) }
+const farthest = [across(1.0, 2.0), across(5.0, 6.0)]
 
 test "a constant that is a record literal is one too" {
     std.check.equal(origin.x, 0.0)?
@@ -240,22 +240,22 @@ const trip = record { first: signal, last: ?signal }
 /** Each tag is of the variant in scope that has it, and the parameter of the one matched. */
 const pace = (s) {
     match (s) {
-        stop => 0.0,
-        wait(count) if count > 3 => 0.5,
-        wait => 1.0,
-        go({ speed }) => speed
+        #stop => 0.0,
+        #wait(count) if count > 3 => 0.5,
+        #wait => 1.0,
+        #go({ speed }) => speed
     }
 }
 
-const is_still = (s) { s == stop or s == wait(0) }
+const is_still = (s) { s == #stop or s == #wait(0) }
 
 const total_pace = (all) {
     var total = 0.0
 
     for (one in all) {
         match (one) {
-            stop or wait => continue,
-            go({ speed, name }) => {
+            #stop or #wait => continue,
+            #go({ speed, name }) => {
                 total = total + speed
             }
         }
@@ -265,21 +265,21 @@ const total_pace = (all) {
 }
 
 test "a bare tag is of the one variant in scope that fits, and so is a parameter that is matched" {
-    let first = wait(5)
-    let planned = { first = stop, last = go({ speed = 2, name = "a" }) }
+    let first = #wait(5)
+    let planned = { first = #stop, last = #go({ speed = 2, name = "a" }) }
 
     std.check.equal(pace(first), 0.5)?
-    std.check.equal(pace(stop), 0.0)?
+    std.check.equal(pace(#stop), 0.0)?
     std.check.equal(is_still(planned.first), true)?
-    std.check.equal(is_still(wait(1)), false)?
-    std.check.equal(total_pace({ stop, go({ speed = 2, name = "a" }), go({ speed = 3, name = "b" }) }), 5.0)?
-    std.check.equal(planned.last, some(signal.go({ speed = 2.0, name = "a" })))?
+    std.check.equal(is_still(#wait(1)), false)?
+    std.check.equal(total_pace([#stop, #go({ speed = 2, name = "a" }), #go({ speed = 3, name = "b" })]), 5.0)?
+    std.check.equal(planned.last, #some(signal.go({ speed = 2.0, name = "a" })))?
 }
 
 const speed_of = (held) {
     match (held) {
-        some(found) => pace(found),
-        none => -1.0
+        #some(found) => pace(found),
+        #none => -1.0
     }
 }
 
@@ -290,27 +290,27 @@ const gap = (p) {
 }
 
 test "a parameter matched with some or none is an option, and one taken apart the record with those fields" {
-    std.check.equal(speed_of(some(wait(1))), 1.0)?
-    std.check.equal(speed_of(none), -1.0)?
+    std.check.equal(speed_of(#some(#wait(1))), 1.0)?
+    std.check.equal(speed_of(#none), -1.0)?
     std.check.equal(gap({ x = 1, y = 4 }), 3.0)?
 }
 
 const halt = variant { broken, lost: string }
 
 const search = (count: int): signal!halt {
-    if (count == 0) return lost("way")
-    if (count == 1) return broken
+    if (count == 0) return #lost("way")
+    if (count == 1) return #broken
 
-    wait(count)
+    #wait(count)
 }
 
 test "a tag goes where an option or a result of its variant is wanted" {
-    let found: ?signal = stop
+    let found: ?signal = #stop
 
-    std.check.equal(found, some(signal.stop))?
-    std.check.equal(search(2), ok(signal.wait(2)))?
-    std.check.equal(search(1), err(halt.broken))?
-    std.check.equal(search(0), err(halt.lost("way")))?
+    std.check.equal(found, #some(signal.stop))?
+    std.check.equal(search(2), #ok(signal.wait(2)))?
+    std.check.equal(search(1), #err(halt.broken))?
+    std.check.equal(search(0), #err(halt.lost("way")))?
 }
 
 const suffix_of = (name) {
@@ -324,7 +324,7 @@ const suffix_of = (name) {
 }
 
 const size_or_zero = (size) {
-    if (size == none) return 0
+    if (size == #none) return 0
 
     size or 0
 }
@@ -348,16 +348,16 @@ const shown_and_kept = (text) {
 test "text, an option, a variant and the narrower of two types are found from use" {
     std.check.equal(suffix_of("main.ruka"), ".ruka")?
     std.check.equal(suffix_of(".git"), "")?
-    std.check.equal(size_or_zero(some(4)), 4)?
-    std.check.equal(size_or_zero(none), 0)?
-    std.check.equal(waits(wait(3)), 3)?
-    std.check.equal(waits(stop), 0)?
+    std.check.equal(size_or_zero(#some(4)), 4)?
+    std.check.equal(size_or_zero(#none), 0)?
+    std.check.equal(waits(#wait(3)), 3)?
+    std.check.equal(waits(#stop), 0)?
     std.check.equal(shown_and_kept("ab"), "2ab!")?
 }
 
 test "the items of an array whose type is found are reached through a pointer" {
     let word = "ruka"
-    var bytes = {}
+    var bytes = []
 
     for (place in 0..word.len()) bytes.push(word[place])
 
@@ -366,8 +366,8 @@ test "the items of an array whose type is found are reached through a pointer" {
     std.check.equal(copied, "ruka")?
 }
 
-const halved = (n: int): int!string { if (n % 2 == 0) ok(n / 2) else err("odd") }
-const positive = (n: int): ?int { if (n > 0) some(n) else none }
+const halved = (n: int): int!string { if (n % 2 == 0) #ok(n / 2) else #err("odd") }
+const positive = (n: int): ?int { if (n > 0) #some(n) else #none }
 
 const quarter = (n: int) {
     if (n == 0) return 0
@@ -380,7 +380,7 @@ const quarter = (n: int) {
 const label = (n: int) {
     let half = halved(n)?
 
-    if (half == 1) return err("one")
+    if (half == 1) return #err("one")
 
     "half is {half}"
 }
@@ -396,17 +396,17 @@ const check_even = (n: int) {
 }
 
 test "what a function that uses ? gives is wrapped when its result is not written" {
-    std.check.equal(quarter(0), ok(0))?
-    std.check.equal(quarter(8), ok(2))?
-    std.check.equal(quarter(6), err("odd"))?
-    std.check.equal(label(6), ok("half is 3"))?
-    std.check.equal(label(2), err("one"))?
-    std.check.equal(label(3), err("odd"))?
-    std.check.equal(next(200), some(100))?
-    std.check.equal(next(4), some(5))?
-    std.check.equal(next(-4), none)?
-    std.check.equal(check_even(4), ok(void))?
-    std.check.equal(check_even(5), err("odd"))?
+    std.check.equal(quarter(0), #ok(0))?
+    std.check.equal(quarter(8), #ok(2))?
+    std.check.equal(quarter(6), #err("odd"))?
+    std.check.equal(label(6), #ok("half is 3"))?
+    std.check.equal(label(2), #err("one"))?
+    std.check.equal(label(3), #err("odd"))?
+    std.check.equal(next(200), #some(100))?
+    std.check.equal(next(4), #some(5))?
+    std.check.equal(next(-4), #none)?
+    std.check.equal(check_even(4), #ok(void))?
+    std.check.equal(check_even(5), #err("odd"))?
 }
 
 const trimmed_size = (text) { text.trim().len() }

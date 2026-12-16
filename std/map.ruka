@@ -51,7 +51,7 @@ private place_for = (hash: u64, size: int): int {
 private declares = (const t: type, name: string): bool {
     var found = false
 
-    const if (record_info(info) = $type_info(t)) {
+    const if (#record_info(info) = $type_info(t)) {
         const for (one in info.declarations) {
             if (one.name == name) {
                 found = true
@@ -66,7 +66,7 @@ private declares = (const t: type, name: string): bool {
 private has_field = (const t: type, name: string): bool {
     var found = false
 
-    const if (record_info(info) = $type_info(t)) {
+    const if (#record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             if (field.name == name) {
                 found = true
@@ -117,19 +117,19 @@ private mix_key = (const t: type, hash: u64, key: t): u64 {
         }
     } else if (declares(t, "bits") or declares(t, "item") or declares(t, "value") or declares(t, "result")) {
         $error("{t} cannot be the key of a map: a key is a string, a rune, a bool, an integer, or a record, a variant or a fixed array of those")
-    } else if (record_info(info) = $type_info(t)) {
+    } else if (#record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             mixed = mix_key(field.value, mixed, $field(key, field.name))
         }
-    } else if (variant_info(info) = $type_info(t)) {
+    } else if (#variant_info(info) = $type_info(t)) {
         // The tag the key has is mixed in by its name, and then what it holds.
         const for (tag in info.tags) {
-            const if (some(inner) = tag.holds) {
-                if (some(held) = $field(key, tag.name)) {
+            const if (#some(inner) = tag.holds) {
+                if (#some(held) = $field(key, tag.name)) {
                     mixed = mix_key(inner, mix_text(mixed, tag.name), held)
                 }
             } else {
-                if ($field(key, tag.name) != none) {
+                if ($field(key, tag.name) != #none) {
                     mixed = mix_text(mixed, tag.name)
                 }
             }
@@ -181,7 +181,7 @@ const map = (const key: type, const value: type): type {
 
     /** A map with nothing in it. */
     const empty (t) = (): t {
-        { held = table { places = {}, count = 0, removed = 0 } }
+        { held = table { places = [], count = 0, removed = 0 } }
     }
 
     /**
@@ -200,7 +200,7 @@ const map = (const key: type, const value: type): type {
             } else {
                 $error("map.from takes an array of records with a key and a value, not of {given.item}")
             }
-        } else if (record_info(info) = $type_info(given)) {
+        } else if (#record_info(info) = $type_info(given)) {
             const if (key == string) {
                 const for (field in info.fields) {
                     made.set(field.name, $field(values, field.name))
@@ -229,24 +229,24 @@ const map = (const key: type, const value: type): type {
     const place_of (self: t) = (wanted: looked_up_by(key), hash: u64): ?int {
         let size = self.held.places.len()
 
-        if (size == 0) return none
+        if (size == 0) return #none
 
         var at = place_for(hash, size)
 
         // The table always has an empty place, so the search ends.
         while (true) {
             match (self.held.places[at]) {
-                empty => return none,
-                removed => {},
-                used(found) => {
-                    if (found.hash == hash and found.key == wanted) return some(at)
+                #empty => return #none,
+                #removed => {},
+                #used(found) => {
+                    if (found.hash == hash and found.key == wanted) return #some(at)
                 }
             }
 
             at = if (at + 1 == size) 0 else at + 1
         }
 
-        none
+        #none
     }
 
     /** The value a key is set to, if it is set. */
@@ -254,21 +254,21 @@ const map = (const key: type, const value: type): type {
         let at = self.place_of(wanted, hash_of(looked_up_by(key), wanted))?
 
         match (self.held.places[at]) {
-            used(found) => some(found.value),
-            else => none
+            #used(found) => #some(found.value),
+            else => #none
         }
     }
 
     /** Whether a key is set. */
     const has (self: t) = (wanted: looked_up_by(key)): bool {
-        self.place_of(wanted, hash_of(looked_up_by(key), wanted)) != none
+        self.place_of(wanted, hash_of(looked_up_by(key), wanted)) != #none
     }
 
     /** Sets a key to a value, in place of any value it was set to. */
     const set (var self: t) = (given: key, held: value) {
         let hash = hash_of(key, given)
 
-        if (some(at) = self.place_of(given, hash)) {
+        if (#some(at) = self.place_of(given, hash)) {
             self.held.places[at] = place.used({ hash, key = given, value = held })
 
             return
@@ -284,13 +284,13 @@ const map = (const key: type, const value: type): type {
 
         while (true) {
             match (self.held.places[at]) {
-                used(found) => {},
-                removed => {
+                #used(found) => {},
+                #removed => {
                     self.held.removed = self.held.removed - 1
 
                     break
                 },
-                empty => break
+                #empty => break
             }
 
             at = if (at + 1 == size) 0 else at + 1
@@ -304,13 +304,13 @@ const map = (const key: type, const value: type): type {
     const grow (var self: t) = () {
         let old = self.held.places
         let size = if (old.len() == 0) first_size else old.len() * 2
-        var places: []place = {}
+        var places: []place = []
 
         for (0..size) places.push(place.empty)
 
         for (one in old) {
             match (one) {
-                used(found) => {
+                #used(found) => {
                     var at = place_for(found.hash, size)
 
                     while (places[at] != place.empty) {
@@ -332,24 +332,24 @@ const map = (const key: type, const value: type): type {
         let at = self.place_of(wanted, hash_of(looked_up_by(key), wanted))?
 
         let found = match (self.held.places[at]) {
-            used(found) => found.value,
-            else => return none
+            #used(found) => found.value,
+            else => return #none
         }
 
         self.held.places[at] = place.removed
         self.held.count = self.held.count - 1
         self.held.removed = self.held.removed + 1
 
-        some(found)
+        #some(found)
     }
 
     /** The keys that are set, in no order that may be relied on. */
     const keys (self: t) = (): []key {
-        var found: []key = {}
+        var found: []key = []
 
         for (one in self.held.places) {
             match (one) {
-                used(kept_one) => found.push(kept_one.key),
+                #used(kept_one) => found.push(kept_one.key),
                 else => {}
             }
         }
@@ -359,11 +359,11 @@ const map = (const key: type, const value: type): type {
 
     /** The values keys are set to, in the order `keys` gives the keys. */
     const values (self: t) = (): []value {
-        var found: []value = {}
+        var found: []value = []
 
         for (one in self.held.places) {
             match (one) {
-                used(kept_one) => found.push(kept_one.value),
+                #used(kept_one) => found.push(kept_one.value),
                 else => {}
             }
         }
@@ -373,11 +373,11 @@ const map = (const key: type, const value: type): type {
 
     /** Each key that is set with its value, in the order `keys` gives the keys. */
     const entries (self: t) = (): []entry {
-        var found: []entry = {}
+        var found: []entry = []
 
         for (one in self.held.places) {
             match (one) {
-                used(kept_one) => found.push({ key = kept_one.key, value = kept_one.value }),
+                #used(kept_one) => found.push({ key = kept_one.key, value = kept_one.value }),
                 else => {}
             }
         }

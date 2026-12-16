@@ -24,8 +24,8 @@
  *     e1 8 2 circle 1 none 3   a variant: the size of its tag, where what a tag holds
  *                              is, its tag count, then each tag's name and entry
  *     o1 8 1                   an option: the size of its tag, which is 0 when zero
- *                              stands for `none`, where what it holds is, and its entry
- *     x1 8 1 2                 a result: as an option, with the entries of `ok` and `err`
+ *                              stands for `#none`, where what it holds is, and its entry
+ *     x1 8 1 2                 a result: as an option, with the entries of `#ok` and `#err`
  *     a8 1  w8 1               an array that grows and a view: an item's size and entry
  *     f3 8 1                   a fixed array: its count, an item's size and entry
  *     p                        a pointer, of which nothing more is shown
@@ -76,7 +76,7 @@ private place_of = (value: int): string {
 
 /** The number of the entry that describes a type, which is written if it is new. */
 const entry_of (var self: describer) = (var layouts: layout.t, found: type_id): u64 {
-    if (some(place) = self.described.get(found)) return place
+    if (#some(place) = self.described.get(found)) return place
 
     // The entry has its number before it is written, so that a type that holds
     // itself can name its own entry.
@@ -100,28 +100,28 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
         // A side of a result that nothing was ever put in has no type of its own,
         // and no value of it is ever shown.
         type_kind.unknown or type_kind.no_return => "v",
-        pointer(target) => "p",
-        reference(target) => "s" + number(self.entry_of(var layouts, target)),
-        floating(bits) => if (bits == 64) "d8" else "d4",
-        integer(parts) => {
+        #pointer(target) => "p",
+        #reference(target) => "s" + number(self.entry_of(var layouts, target)),
+        #floating(bits) => if (bits == 64) "d8" else "d4",
+        #integer(parts) => {
             let size = layout.integer_size(parts.bits)
 
             if (size > layout.word) return self.cannot(found)
 
             if (parts.is_signed) "i{size}" else "u{size}"
         },
-        record_of(place) => {
+        #record_of(place) => {
             let fields = layouts.types.fields_of(found)
 
             // A copy of a record is shown with its own name.
             let name = match (layouts.types.copy_name(found)) {
-                some(own) => some(own),
-                none => layouts.types.tables.records[place].name
+                #some(own) => #some(own),
+                #none => layouts.types.tables.records[place].name
             }
 
             var written = match (name) {
-                some(found_name) => "r" + layouts.types.tables.names.text(found_name) + " ",
-                none => "r "
+                #some(found_name) => "r" + layouts.types.tables.names.text(found_name) + " ",
+                #none => "r "
             }
 
             written = written + number($cast(fields.len()))
@@ -138,14 +138,14 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
 
             written
         },
-        range_of(element) => {
+        #range_of(element) => {
             let last = layouts.field_at(found, 1)
             let is_inclusive = layouts.field_at(found, 2)
 
             "g" + number(self.entry_of(var layouts, element)) + number(last.offset) +
                 number(is_inclusive.offset)
         },
-        variant_of(place) => {
+        #variant_of(place) => {
             let tags = layouts.types.tags_of(found)
             let shape = layouts.tagged_layout(found)
 
@@ -161,7 +161,7 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
 
             written
         },
-        option(inner) => {
+        #option(inner) => {
             let shape = layouts.tagged_layout(found)
 
             if (layouts.payload_at(found, 1).is_boxed) return self.cannot(found)
@@ -169,20 +169,20 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
             "o" + number(shape.tag_size) + number(shape.payload_offset) +
                 number(self.entry_of(var layouts, inner))
         },
-        result(parts) => {
+        #result(parts) => {
             let shape = layouts.tagged_layout(found)
 
             "x" + number(shape.tag_size) + number(shape.payload_offset) +
                 number(self.entry_of(var layouts, parts.value)) +
                 number(self.entry_of(var layouts, parts.error))
         },
-        dynamic_array(element) => {
+        #dynamic_array(element) => {
             "a" + number(layouts.of(element).size) + number(self.entry_of(var layouts, element))
         },
-        view(element) => {
+        #view(element) => {
             "w" + number(layouts.of(element).size) + number(self.entry_of(var layouts, element))
         },
-        fixed_array(parts) => {
+        #fixed_array(parts) => {
             "f" + number(parts.length) + number(layouts.of(parts.element).size) +
                 number(self.entry_of(var layouts, parts.element))
         },
@@ -192,8 +192,8 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
 
 /** Notes a type that cannot be described yet. Its entry is left empty. */
 const cannot (var self: describer) = (found: type_id): string {
-    if (self.problem == none) {
-        self.problem = some(found)
+    if (self.problem == #none) {
+        self.problem = #some(found)
     }
 
     ""
@@ -205,11 +205,11 @@ const cannot (var self: describer) = (found: type_id): string {
  * because it holds its owner.
  */
 const of = (var layouts: layout.t, root: type_id): string!type_id {
-    var state: describer = { entries = {}, described = std.map(type_id, u64).empty(), problem = none }
+    var state: describer = { entries = [], described = std.map(type_id, u64).empty(), problem = #none }
 
     state.entry_of(var layouts, root)
 
-    if (some(found) = state.problem) return err(found)
+    if (#some(found) = state.problem) return #err(found)
 
     // Where each entry is, then the entries, a line each.
     var places = ""
@@ -221,7 +221,7 @@ const of = (var layouts: layout.t, root: type_id): string!type_id {
         entries = entries + entry + "\n"
     }
 
-    ok(places + "\n" + entries)
+    #ok(places + "\n" + entries)
 }
 
 /** The description of the type a file declares under `name`. */
@@ -233,13 +233,13 @@ private described = (source: string, name: string): string {
         if (checked.types.tables.names.text(declared.name) != name) continue
 
         let found = match (checked.types.kind_of(declared.declared_type)) {
-            meta(inner) => inner,
+            #meta(inner) => inner,
             else => declared.declared_type
         }
 
         return match (of(var layouts, found)) {
-            ok(text) => text,
-            err(problem) => "cannot describe " + checked.types.print(problem)
+            #ok(text) => text,
+            #err(problem) => "cannot describe " + checked.types.print(problem)
         }
     }
 
@@ -296,8 +296,8 @@ test "a variant, an option and a result say where the tag is and what each holds
         |     empty
         | \}
         |
-        | const maybe: ?u8 = none
-        | const outcome: shape!string = err("no")
+        | const maybe: ?u8 = #none
+        | const outcome: shape!string = #err("no")
         |"
 
     std.check.equal(
@@ -327,7 +327,7 @@ test "an array says how large an item is, and a type that holds itself names its
         |     names: [&]string
         | \}
         |
-        | const next: ?[]u8 = none
+        | const next: ?[]u8 = #none
         |"
 
     std.check.equal(
@@ -342,7 +342,7 @@ test "an array says how large an item is, and a type that holds itself names its
             ""
     )?
 
-    // An option of an array that grows has no tag: zero is `none`.
+    // An option of an array that grows has no tag: zero is `#none`.
     std.check.equal(described(source, "next"), "000019000027000033\no0 0 1 \na1 2 \nu1\n")?
 }
 

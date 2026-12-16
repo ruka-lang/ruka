@@ -17,7 +17,7 @@ const entry = record {
 }
 
 /** The prelude's functions, as the reference's Prelude reference lists them. */
-const functions = [_]entry{
+const functions = [_]entry [
     { name = "$import", signature = "$import(path)", documentation = "Imports a file or package." },
     {
         name = "$print",
@@ -132,10 +132,10 @@ const functions = [_]entry{
         signature = "$caller()",
         documentation = "The file and line the function it is written in was called from."
     }
-}
+]
 
 /** The prelude's types that are named, as the reference's Prelude types lists them. */
-const types = [_]entry{
+const types = [_]entry [
     { name = "int", signature = "int", documentation = "A signed integer as wide as a pointer: 64 bits." },
     { name = "uint", signature = "uint", documentation = "An unsigned integer as wide as a pointer: 64 bits." },
     { name = "float", signature = "float", documentation = "A number with a fraction. It is always an `f64`." },
@@ -165,7 +165,7 @@ const types = [_]entry{
         signature = "type",
         documentation = "A type, as a value known while the program is built."
     }
-}
+]
 
 /** What a method of the prelude's types does, by its name. Its type comes from the checker. */
 const method = record {
@@ -174,17 +174,17 @@ const method = record {
 }
 
 /** The methods of a string or a strand, as the reference's Strings says them. */
-const string_methods = [_]method{
+const string_methods = [_]method [
     { name = "len", documentation = "How many bytes the string holds." },
     { name = "rune_count", documentation = "How many runes the string holds." },
     { name = "is_empty", documentation = "Whether the string holds nothing." },
     { name = "trim", documentation = "The string without the blank runes at its two ends." },
     { name = "runes", documentation = "The runes of the string, one after another." },
     { name = "to_string", documentation = "A copy of the strand's bytes, as a string." }
-}
+]
 
 /** The methods of an array or a view, as the reference's Arrays says them. */
-const array_methods = [_]method{
+const array_methods = [_]method [
     { name = "len", documentation = "How many items the array holds." },
     { name = "is_empty", documentation = "Whether the array holds nothing." },
     { name = "to_array", documentation = "A copy of the view's items, as an array that grows." },
@@ -196,10 +196,10 @@ const array_methods = [_]method{
             "The array must be one that can be changed."
     },
     { name = "clear", documentation = "Takes every item off. The array must be one that can be changed." }
-}
+]
 
 /** The methods of an integer, as the reference's Arithmetic says them. */
-const integer_methods = [_]method{
+const integer_methods = [_]method [
     { name = "abs", documentation = "The number without its sign." },
     { name = "truncate", documentation = "The low bits of the number, as the integer type written." },
     {
@@ -218,15 +218,15 @@ const integer_methods = [_]method{
     { name = "checked_add", documentation = "Adds, giving `none` when the sum does not fit." },
     { name = "checked_sub", documentation = "Subtracts, giving `none` when it does not fit." },
     { name = "checked_mul", documentation = "Multiplies, giving `none` when it does not fit." }
-}
+]
 
 /** What a method of a string, an array or an integer does, if it is one of theirs. */
 const method_of = (methods: [&]method, name: strand): ?string {
     for (found in methods) {
-        if (found.name == name) return some(found.documentation)
+        if (found.name == name) return #some(found.documentation)
     }
 
-    none
+    #none
 }
 
 /**
@@ -234,23 +234,23 @@ const method_of = (methods: [&]method, name: strand): ?string {
  * `u8` and `i17` are, if `name` is one.
  */
 const integer_width = (name: strand): ?string {
-    if (name.len() < 2 or (name[0] != 'i' and name[0] != 'u')) return none
+    if (name.len() < 2 or (name[0] != 'i' and name[0] != 'u')) return #none
 
     for (place in 1..name.len()) {
-        if (name[place] < '0' or name[place] > '9') return none
+        if (name[place] < '0' or name[place] > '9') return #none
     }
 
-    some(name[1..name.len()].to_string())
+    #some(name[1..name.len()].to_string())
 }
 
 /** What is shown for a name of the prelude, if it is one. */
 const entry_of = (name: strand): ?entry {
     for (found in functions) {
-        if (found.name == name) return some(found)
+        if (found.name == name) return #some(found)
     }
 
     for (found in types) {
-        if (found.name == name) return some(found)
+        if (found.name == name) return #some(found)
     }
 
     let bits = integer_width(name)?
@@ -258,12 +258,12 @@ const entry_of = (name: strand): ?entry {
 
     let written = name.to_string()
 
-    some({ name = written, signature = written, documentation = "{kind} integer of {bits} bits." })
+    #some({ name = written, signature = written, documentation = "{kind} integer of {bits} bits." })
 }
 
 /** The texts in backticks in a cell of a table. */
 private quoted = (cell: strand): []string {
-    var found: []string = {}
+    var found: []string = []
     var start = -1
 
     for (place in 0..cell.len()) {
@@ -308,7 +308,7 @@ private names_in = (text: string): []string {
     for (place in 0..text.len()) {
         if (text[place] == '(') {
             let called = text[0..place]
-            var named: []string = {}
+            var named: []string = []
 
             if (is_plain_name(called)) named.push(called.to_string())
 
@@ -316,7 +316,7 @@ private names_in = (text: string): []string {
         }
     }
 
-    var names: []string = {}
+    var names: []string = []
     var start = 0
 
     for (place in 0..text.len() + 1) {
@@ -327,7 +327,7 @@ private names_in = (text: string): []string {
         start = place + 1
 
         if (word.len() == 0) continue
-        if (not is_plain_name(word)) return {}
+        if (not is_plain_name(word)) return []
 
         names.push(word.to_string())
     }
@@ -340,7 +340,7 @@ private names_in = (text: string): []string {
  * the columns from 0.
  */
 private names_under = (reference: string, heading: string, column: int): []string {
-    var names: []string = {}
+    var names: []string = []
     var is_under = false
     var line_start = 0
 
@@ -387,13 +387,13 @@ test "every function and named type of the reference's prelude is described" {
     var missing = ""
 
     for (name in names_under(reference, "## Prelude reference", 0)) {
-        if (entry_of(name) == none) {
+        if (entry_of(name) == #none) {
             missing = missing + name + " "
         }
     }
 
     for (name in names_under(reference, "## Prelude types", 1)) {
-        if (entry_of(name) == none) {
+        if (entry_of(name) == #none) {
             missing = missing + name + " "
         }
     }
@@ -413,5 +413,5 @@ test "a strand is described, though the reference has it only from 0.4.0" {
 test "an integer type of any width is described" {
     std.check.equal(entry_of("u3")!.documentation, "An unsigned integer of 3 bits.")?
     std.check.equal(entry_of("i17")!.documentation, "A signed integer of 17 bits.")?
-    std.check.equal(entry_of("item") == none, true)?
+    std.check.equal(entry_of("item") == #none, true)?
 }

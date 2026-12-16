@@ -43,17 +43,17 @@ const raw_member = variant {
 }
 
 /** Everything the layer of raw memory provides. */
-const raw_members = [_]raw_member{
-    pointer_type,
-    outside,
-    outside_varying,
-    from_address,
-    items,
-    bytes,
-    address_of,
-    text,
-    view
-}
+const raw_members = [_]raw_member [
+    #pointer_type,
+    #outside,
+    #outside_varying,
+    #from_address,
+    #items,
+    #bytes,
+    #address_of,
+    #text,
+    #view
+]
 
 /** The name a member of the raw layer is written with. */
 const raw_name = (found: raw_member): string {
@@ -307,15 +307,15 @@ const new (t) = (): t {
 
     var table: t = {
         tables = $ref(tables {
-            kinds = {},
-            lists = {},
+            kinds = [],
+            lists = [],
             keys = std.map(string, type_id).empty(),
             names = known,
             range_parts,
-            records = {},
-            variants = {},
-            interfaces = {},
-            copies = {}
+            records = [],
+            variants = [],
+            interfaces = [],
+            copies = []
         })
     }
 
@@ -345,18 +345,18 @@ const key_of (self: t) = (made: kind): string {
         kind.character => "rune",
         kind.text => "string",
         kind.text_view => "strand",
-        integer(parts) => {
+        #integer(parts) => {
             let letter = if (parts.is_signed) "i" else "u"
 
             if (parts.is_pointer_sized) "{letter}size" else "{letter}{parts.bits}"
         },
-        floating(bits) => "f{bits}",
-        option(inner) => "?{inner}",
-        result(parts) => "{parts.value}!{parts.error}",
-        dynamic_array(element) => "[]{element}",
-        fixed_array(parts) => "[{parts.length}]{parts.element}",
-        view(element) => "[&]{element}",
-        function(parts) => {
+        #floating(bits) => "f{bits}",
+        #option(inner) => "?{inner}",
+        #result(parts) => "{parts.value}!{parts.error}",
+        #dynamic_array(element) => "[]{element}",
+        #fixed_array(parts) => "[{parts.length}]{parts.element}",
+        #view(element) => "[&]{element}",
+        #function(parts) => {
             var key = if (parts.is_once) "move(" else "("
 
             if (parts.is_method) {
@@ -369,27 +369,27 @@ const key_of (self: t) = (made: kind): string {
 
             key + ")->{parts.result}"
         },
-        var_parameter(inner) => "var {inner}",
-        move_parameter(inner) => "move {inner}",
-        record_of(place) => "record#{place}",
-        variant_of(place) => "variant#{place}",
-        range_of(element) => "[..]{element}",
-        interface_of(place) => "interface#{place}",
-        copy_of(place) => "copy#{place}",
+        #var_parameter(inner) => "var {inner}",
+        #move_parameter(inner) => "move {inner}",
+        #record_of(place) => "record#{place}",
+        #variant_of(place) => "variant#{place}",
+        #range_of(element) => "[..]{element}",
+        #interface_of(place) => "interface#{place}",
+        #copy_of(place) => "copy#{place}",
         kind.interface_self => "self",
-        constrained(parts) => "constrained {parts.name} {parts.constraint}",
-        module(place) => "module {place}",
-        pointer(target) => "pointer {target}",
-        reference(target) => "reference {target}",
+        #constrained(parts) => "constrained {parts.name} {parts.constraint}",
+        #module(place) => "module {place}",
+        #pointer(target) => "pointer {target}",
+        #reference(target) => "reference {target}",
         kind.raw_module => "raw",
-        raw_member(found) => "raw.{raw_name(found)}",
-        pointer_cast(from) => "cast of {from}",
-        truncation(from) => "truncate of {from}",
+        #raw_member(found) => "raw.{raw_name(found)}",
+        #pointer_cast(from) => "cast of {from}",
+        #truncation(from) => "truncate of {from}",
         kind.host_module => "host",
         kind.anything => "any",
-        meta(inner) => "type {inner}",
+        #meta(inner) => "type {inner}",
         kind.type_value => "type",
-        variable(number) => "${number}"
+        #variable(number) => "${number}"
     }
 }
 
@@ -400,7 +400,7 @@ const add (var self: t) = (made: kind): type_id {
 
 /** The id of the type with this key, which is added as `made` if it is new. */
 const add_with_key (var self: t) = (text: string, made: kind): type_id {
-    if (some(known) = self.tables.keys.get(text)) return known
+    if (#some(known) = self.tables.keys.get(text)) return known
 
     self.tables.kinds.push(made)
 
@@ -421,7 +421,7 @@ const is_text (self: t) = (id: type_id): bool {
 
 const kind_of (self: t) = (id: type_id): kind {
     match (self.tables.kinds[id]) {
-        copy_of(place) => self.kind_of(self.tables.copies[place].original),
+        #copy_of(place) => self.kind_of(self.tables.copies[place].original),
         else => self.tables.kinds[id]
     }
 }
@@ -436,29 +436,29 @@ const new_copy (var self: t) = (name: name_id, original: type_id): type_id {
 /** What a type is a copy of, if it is a copy. */
 const original_of (self: t) = (id: type_id): ?type_id {
     match (self.tables.kinds[id]) {
-        copy_of(place) => some(self.tables.copies[place].original),
-        else => none
+        #copy_of(place) => #some(self.tables.copies[place].original),
+        else => #none
     }
 }
 
 /** The name of a copy, which is its own and not its original's. */
 const copy_name (self: t) = (id: type_id): ?name_id {
     match (self.tables.kinds[id]) {
-        copy_of(place) => some(self.tables.copies[place].name),
-        else => none
+        #copy_of(place) => #some(self.tables.copies[place].name),
+        else => #none
     }
 }
 
 /** Whether a type is a copy of another. */
 const is_copy (self: t) = (id: type_id): bool {
-    self.original_of(id) != none
+    self.original_of(id) != #none
 }
 
 /** The type a copy is made from in the end, through any copies between; itself for any other. */
 const first_original (self: t) = (id: type_id): type_id {
     match (self.original_of(id)) {
-        some(found) => self.first_original(found),
-        none => id
+        #some(found) => self.first_original(found),
+        #none => id
     }
 }
 
@@ -482,7 +482,7 @@ const function_called (var self: t) = (parameters: []type_id, result: type_id, i
  * `move_parameter` for one it takes so, and `parameters` those after it.
  */
 const method (var self: t) = (receiver: type_id, parameters: [&]type_id, result: type_id): type_id {
-    var all: []type_id = { receiver }
+    var all: []type_id = [receiver]
 
     for (parameter in parameters) all.push(parameter)
 
@@ -492,10 +492,10 @@ const method (var self: t) = (receiver: type_id, parameters: [&]type_id, result:
 /** The type of a function that takes what a method's type does, its receiver first. */
 const plain_function (var self: t) = (id: type_id): type_id {
     match (self.tables.kinds[id]) {
-        function(parts) => {
+        #function(parts) => {
             if (not parts.is_method) return id
 
-            var parameters: []type_id = {}
+            var parameters: []type_id = []
 
             for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
 
@@ -508,7 +508,7 @@ const plain_function (var self: t) = (id: type_id): type_id {
 /** Whether a type is a method's type. */
 const is_method (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
-        function(parts) => parts.is_method,
+        #function(parts) => parts.is_method,
         else => false
     }
 }
@@ -550,7 +550,7 @@ const parameters_of (self: t) = (run: type_range): [&]type_id {
 /** The type of what a parameter takes, whether or not its function changes it. */
 const taken_by (self: t) = (parameter: type_id): type_id {
     match (self.tables.kinds[parameter]) {
-        var_parameter(inner) or move_parameter(inner) => inner,
+        #var_parameter(inner) or #move_parameter(inner) => inner,
         else => parameter
     }
 }
@@ -558,8 +558,8 @@ const taken_by (self: t) = (parameter: type_id): type_id {
 /** The same type of function, as one that may be called only once. */
 const called_once (var self: t) = (function_type: type_id): type_id {
     match (self.tables.kinds[function_type]) {
-        function(parts) => {
-            var parameters: []type_id = {}
+        #function(parts) => {
+            var parameters: []type_id = []
 
             for (parameter in self.parameters_of(parts.parameters)) parameters.push(parameter)
 
@@ -572,7 +572,7 @@ const called_once (var self: t) = (function_type: type_id): type_id {
 /** Whether a type is that of a function that may be called once. */
 const is_called_once (self: t) = (found: type_id): bool {
     match (self.tables.kinds[found]) {
-        function(parts) => parts.is_once,
+        #function(parts) => parts.is_once,
         else => false
     }
 }
@@ -580,7 +580,7 @@ const is_called_once (self: t) = (found: type_id): bool {
 /** Whether a parameter is one its function takes by `move`. */
 const is_moved (self: t) = (parameter: type_id): bool {
     match (self.tables.kinds[parameter]) {
-        move_parameter(inner) => true,
+        #move_parameter(inner) => true,
         else => false
     }
 }
@@ -588,14 +588,14 @@ const is_moved (self: t) = (parameter: type_id): bool {
 /** Whether a parameter is one its function changes. */
 const is_changed (self: t) = (parameter: type_id): bool {
     match (self.tables.kinds[parameter]) {
-        var_parameter(inner) => true,
+        #var_parameter(inner) => true,
         else => false
     }
 }
 
 /** A new record with this name and no fields yet. Each named record is its own type. */
 const new_record (var self: t) = (name: name_id): type_id {
-    self.tables.records.push({ name = some(name), fields = {} })
+    self.tables.records.push({ name = #some(name), fields = [] })
 
     self.add(kind.record_of($cast(self.tables.records.len() - 1)))
 }
@@ -603,7 +603,7 @@ const new_record (var self: t) = (name: name_id): type_id {
 /** Gives a record its fields. */
 const set_fields (var self: t) = (id: type_id, fields: []field) {
     match (self.tables.kinds[id]) {
-        record_of(place) => {
+        #record_of(place) => {
             self.tables.records[place].fields = fields
         },
         else => {}
@@ -615,7 +615,7 @@ const set_fields (var self: t) = (id: type_id, fields: []field) {
  * field names and types, in the same order, are the same type.
  */
 const inline_record (var self: t) = (fields: []field): type_id {
-    self.built_record(none, fields)
+    self.built_record(#none, fields)
 }
 
 /**
@@ -624,15 +624,15 @@ const inline_record (var self: t) = (fields: []field): type_id {
  */
 const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
     var key = match (name) {
-        some(found) => "record {self.tables.names.text(found)} \{",
-        none => "record \{"
+        #some(found) => "record {self.tables.names.text(found)} \{",
+        #none => "record \{"
     }
 
     for (found in fields) {
         key = key + "{found.name}:{found.field_type},"
     }
 
-    if (some(known) = self.tables.keys.get(key)) return known
+    if (#some(known) = self.tables.keys.get(key)) return known
 
     self.tables.records.push({ name, fields })
 
@@ -645,15 +645,15 @@ const built_record (var self: t) = (name: ?name_id, fields: []field): type_id {
  */
 const built_interface (var self: t) = (name: ?name_id, members: []interface_member): type_id {
     var key = match (name) {
-        some(found) => "interface {self.tables.names.text(found)} \{",
-        none => "interface \{"
+        #some(found) => "interface {self.tables.names.text(found)} \{",
+        #none => "interface \{"
     }
 
     for (member in members) {
         key = key + "{member.name}:{member.signature}:{self.print_member(member)},"
     }
 
-    if (some(known) = self.tables.keys.get(key)) return known
+    if (#some(known) = self.tables.keys.get(key)) return known
 
     self.tables.interfaces.push({ name, members, is_defined = true })
 
@@ -662,14 +662,14 @@ const built_interface (var self: t) = (name: ?name_id, members: []interface_memb
 
 /** A new interface with this name and no members yet. Each named interface is its own type. */
 const new_interface (var self: t) = (name: name_id): type_id {
-    self.tables.interfaces.push({ name = some(name), members = {}, is_defined = false })
+    self.tables.interfaces.push({ name = #some(name), members = [], is_defined = false })
 
     self.add(kind.interface_of($cast(self.tables.interfaces.len() - 1)))
 }
 
 /** An interface written inline, or made by joining two, with these members. Each is its own type. */
 const inline_interface (var self: t) = (members: []interface_member): type_id {
-    self.tables.interfaces.push({ name = none, members, is_defined = true })
+    self.tables.interfaces.push({ name = #none, members, is_defined = true })
 
     self.add(kind.interface_of($cast(self.tables.interfaces.len() - 1)))
 }
@@ -677,7 +677,7 @@ const inline_interface (var self: t) = (members: []interface_member): type_id {
 /** Gives an interface its members, which are then known. */
 const set_members (var self: t) = (id: type_id, members: []interface_member) {
     match (self.tables.kinds[id]) {
-        interface_of(place) => {
+        #interface_of(place) => {
             self.tables.interfaces[place].members = members
             self.tables.interfaces[place].is_defined = true
         },
@@ -688,8 +688,8 @@ const set_members (var self: t) = (id: type_id, members: []interface_member) {
 /** Marks an interface as having no members known, while they are worked out again. */
 const clear_members (var self: t) = (id: type_id) {
     match (self.tables.kinds[id]) {
-        interface_of(place) => {
-            self.tables.interfaces[place].members = {}
+        #interface_of(place) => {
+            self.tables.interfaces[place].members = []
             self.tables.interfaces[place].is_defined = false
         },
         else => {}
@@ -703,7 +703,7 @@ const clear_members (var self: t) = (id: type_id) {
 const substituted (var self: t) = (id: type_id, given: type_id): type_id {
     let interface_self = self.add(kind.interface_self)
 
-    self.replaced(id, { interface_self }, { given })
+    self.replaced(id, [interface_self], [given])
 }
 
 /**
@@ -717,27 +717,27 @@ const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): 
     }
 
     match (self.tables.kinds[id]) {
-        option(inner) => self.add(kind.option(self.replaced(inner, from, to))),
-        result(parts) => {
+        #option(inner) => self.add(kind.option(self.replaced(inner, from, to))),
+        #result(parts) => {
             let value = self.replaced(parts.value, from, to)
             let error = self.replaced(parts.error, from, to)
 
             self.add(kind.result({ value, error }))
         },
-        dynamic_array(element) => self.add(kind.dynamic_array(self.replaced(element, from, to))),
-        fixed_array(parts) => {
+        #dynamic_array(element) => self.add(kind.dynamic_array(self.replaced(element, from, to))),
+        #fixed_array(parts) => {
             let element = self.replaced(parts.element, from, to)
 
             self.add(kind.fixed_array({ length = parts.length, element }))
         },
-        view(element) => self.add(kind.view(self.replaced(element, from, to))),
-        range_of(element) => self.add(kind.range_of(self.replaced(element, from, to))),
-        reference(held) => self.add(kind.reference(self.replaced(held, from, to))),
-        meta(inner) => self.add(kind.meta(self.replaced(inner, from, to))),
-        var_parameter(inner) => self.add(kind.var_parameter(self.replaced(inner, from, to))),
-        move_parameter(inner) => self.add(kind.move_parameter(self.replaced(inner, from, to))),
-        function(parts) => {
-            var parameters: []type_id = {}
+        #view(element) => self.add(kind.view(self.replaced(element, from, to))),
+        #range_of(element) => self.add(kind.range_of(self.replaced(element, from, to))),
+        #reference(held) => self.add(kind.reference(self.replaced(held, from, to))),
+        #meta(inner) => self.add(kind.meta(self.replaced(inner, from, to))),
+        #var_parameter(inner) => self.add(kind.var_parameter(self.replaced(inner, from, to))),
+        #move_parameter(inner) => self.add(kind.move_parameter(self.replaced(inner, from, to))),
+        #function(parts) => {
+            var parameters: []type_id = []
 
             for (place in 0..parts.parameters.length) {
                 parameters.push(self.replaced(self.tables.lists[parts.parameters.start + place], from, to))
@@ -756,18 +756,18 @@ const holds_unknown (self: t) = (id: type_id): bool {
     if (id == unknown_type) return true
 
     match (self.tables.kinds[id]) {
-        option(inner) => self.holds_unknown(inner),
-        result(parts) => self.holds_unknown(parts.value) or self.holds_unknown(parts.error),
-        dynamic_array(element) => self.holds_unknown(element),
-        fixed_array(parts) => self.holds_unknown(parts.element),
-        view(element) => self.holds_unknown(element),
-        range_of(element) => self.holds_unknown(element),
-        reference(held) => self.holds_unknown(held),
-        pointer(held) => self.holds_unknown(held),
-        meta(inner) => self.holds_unknown(inner),
-        var_parameter(inner) => self.holds_unknown(inner),
-        move_parameter(inner) => self.holds_unknown(inner),
-        function(parts) => {
+        #option(inner) => self.holds_unknown(inner),
+        #result(parts) => self.holds_unknown(parts.value) or self.holds_unknown(parts.error),
+        #dynamic_array(element) => self.holds_unknown(element),
+        #fixed_array(parts) => self.holds_unknown(parts.element),
+        #view(element) => self.holds_unknown(element),
+        #range_of(element) => self.holds_unknown(element),
+        #reference(held) => self.holds_unknown(held),
+        #pointer(held) => self.holds_unknown(held),
+        #meta(inner) => self.holds_unknown(inner),
+        #var_parameter(inner) => self.holds_unknown(inner),
+        #move_parameter(inner) => self.holds_unknown(inner),
+        #function(parts) => {
             for (place in 0..parts.parameters.length) {
                 if (self.holds_unknown(self.tables.lists[parts.parameters.start + place])) return true
             }
@@ -780,10 +780,10 @@ const holds_unknown (self: t) = (id: type_id): bool {
 
 /** The types of the prelude with methods that are not arrays: text and the whole numbers. */
 const method_types (var self: t) = (): []type_id {
-    var found: []type_id = { string_type, strand_type, int_type, uint_type }
+    var found: []type_id = [string_type, strand_type, int_type, uint_type]
 
-    for (is_signed in { true, false }) {
-        for (bits in { 8, 16, 32, 64 }) {
+    for (is_signed in [true, false]) {
+        for (bits in [8, 16, 32, 64]) {
             found.push(self.integer(bits, is_signed))
         }
     }
@@ -794,19 +794,19 @@ const method_types (var self: t) = (): []type_id {
 /** Whether a type is, or holds, a variable: one that is not decided yet, once those that are were put in. */
 const holds_variable (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
-        variable(number) => true,
-        option(inner) => self.holds_variable(inner),
-        result(parts) => self.holds_variable(parts.value) or self.holds_variable(parts.error),
-        dynamic_array(element) => self.holds_variable(element),
-        fixed_array(parts) => self.holds_variable(parts.element),
-        view(element) => self.holds_variable(element),
-        range_of(element) => self.holds_variable(element),
-        reference(held) => self.holds_variable(held),
-        pointer(held) => self.holds_variable(held),
-        meta(inner) => self.holds_variable(inner),
-        var_parameter(inner) => self.holds_variable(inner),
-        move_parameter(inner) => self.holds_variable(inner),
-        function(parts) => {
+        #variable(number) => true,
+        #option(inner) => self.holds_variable(inner),
+        #result(parts) => self.holds_variable(parts.value) or self.holds_variable(parts.error),
+        #dynamic_array(element) => self.holds_variable(element),
+        #fixed_array(parts) => self.holds_variable(parts.element),
+        #view(element) => self.holds_variable(element),
+        #range_of(element) => self.holds_variable(element),
+        #reference(held) => self.holds_variable(held),
+        #pointer(held) => self.holds_variable(held),
+        #meta(inner) => self.holds_variable(inner),
+        #var_parameter(inner) => self.holds_variable(inner),
+        #move_parameter(inner) => self.holds_variable(inner),
+        #function(parts) => {
             for (place in 0..parts.parameters.length) {
                 if (self.holds_variable(self.tables.lists[parts.parameters.start + place])) return true
             }
@@ -820,18 +820,18 @@ const holds_variable (self: t) = (id: type_id): bool {
 /** Whether a type is, or holds, a `const` parameter constrained by an interface. */
 const holds_constrained (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
-        constrained(parts) => true,
-        option(inner) => self.holds_constrained(inner),
-        result(parts) => self.holds_constrained(parts.value) or self.holds_constrained(parts.error),
-        dynamic_array(element) => self.holds_constrained(element),
-        fixed_array(parts) => self.holds_constrained(parts.element),
-        view(element) => self.holds_constrained(element),
-        range_of(element) => self.holds_constrained(element),
-        reference(held) => self.holds_constrained(held),
-        meta(inner) => self.holds_constrained(inner),
-        var_parameter(inner) => self.holds_constrained(inner),
-        move_parameter(inner) => self.holds_constrained(inner),
-        function(parts) => {
+        #constrained(parts) => true,
+        #option(inner) => self.holds_constrained(inner),
+        #result(parts) => self.holds_constrained(parts.value) or self.holds_constrained(parts.error),
+        #dynamic_array(element) => self.holds_constrained(element),
+        #fixed_array(parts) => self.holds_constrained(parts.element),
+        #view(element) => self.holds_constrained(element),
+        #range_of(element) => self.holds_constrained(element),
+        #reference(held) => self.holds_constrained(held),
+        #meta(inner) => self.holds_constrained(inner),
+        #var_parameter(inner) => self.holds_constrained(inner),
+        #move_parameter(inner) => self.holds_constrained(inner),
+        #function(parts) => {
             for (place in 0..parts.parameters.length) {
                 if (self.holds_constrained(self.tables.lists[parts.parameters.start + place])) return true
             }
@@ -845,29 +845,29 @@ const holds_constrained (self: t) = (id: type_id): bool {
 /** The interface a type is, or holds, as `?shape` holds `shape`, if it is one. */
 const interface_inside (self: t) = (id: type_id): ?type_id {
     match (self.tables.kinds[id]) {
-        interface_of(place) => some(id),
-        option(inner) => self.interface_inside(inner),
-        result(parts) => {
-            if (some(found) = self.interface_inside(parts.value)) return some(found)
+        #interface_of(place) => #some(id),
+        #option(inner) => self.interface_inside(inner),
+        #result(parts) => {
+            if (#some(found) = self.interface_inside(parts.value)) return #some(found)
 
             self.interface_inside(parts.error)
         },
-        dynamic_array(element) => self.interface_inside(element),
-        fixed_array(parts) => self.interface_inside(parts.element),
-        view(element) => self.interface_inside(element),
-        range_of(element) => self.interface_inside(element),
-        reference(held) => self.interface_inside(held),
-        var_parameter(inner) => self.interface_inside(inner),
-        move_parameter(inner) => self.interface_inside(inner),
-        else => none
+        #dynamic_array(element) => self.interface_inside(element),
+        #fixed_array(parts) => self.interface_inside(parts.element),
+        #view(element) => self.interface_inside(element),
+        #range_of(element) => self.interface_inside(element),
+        #reference(held) => self.interface_inside(held),
+        #var_parameter(inner) => self.interface_inside(inner),
+        #move_parameter(inner) => self.interface_inside(inner),
+        else => #none
     }
 }
 
 /** Whether two members of interfaces take `self` the same way, or are both associated functions. */
 const same_receiver = (first: ?self_kind, second: ?self_kind): bool {
     match (first) {
-        some(left) => match (second) {
-            some(right) => match (left) {
+        #some(left) => match (second) {
+            #some(right) => match (left) {
                 self_kind.plain => match (right) {
                     self_kind.plain => true,
                     else => false
@@ -881,9 +881,9 @@ const same_receiver = (first: ?self_kind, second: ?self_kind): bool {
                     else => false
                 }
             },
-            none => false
+            #none => false
         },
-        none => second == none
+        #none => second == #none
     }
 }
 
@@ -896,17 +896,17 @@ const receiver_text = (taken: self_kind): string {
     }
 }
 
-/** What an interface is, or `none` for a type that is not one. */
+/** What an interface is, or `#none` for a type that is not one. */
 const interface_definition_of (self: t) = (id: type_id): ?interface_definition {
     match (self.tables.kinds[id]) {
-        interface_of(place) => some(self.tables.interfaces[place]),
-        else => none
+        #interface_of(place) => #some(self.tables.interfaces[place]),
+        else => #none
     }
 }
 
 /** A new variant with this name and no tags yet. Each named variant is its own type. */
 const new_variant (var self: t) = (name: name_id): type_id {
-    self.tables.variants.push({ name = some(name), tags = {}, backing = none })
+    self.tables.variants.push({ name = #some(name), tags = [], backing = #none })
 
     self.add(kind.variant_of($cast(self.tables.variants.len() - 1)))
 }
@@ -914,7 +914,7 @@ const new_variant (var self: t) = (name: name_id): type_id {
 /** Gives a variant its tags and its backing type. */
 const set_tags (var self: t) = (id: type_id, tags: []tag, backing: ?type_id) {
     match (self.tables.kinds[id]) {
-        variant_of(place) => {
+        #variant_of(place) => {
             self.tables.variants[place].tags = tags
             self.tables.variants[place].backing = backing
         },
@@ -924,7 +924,7 @@ const set_tags (var self: t) = (id: type_id, tags: []tag, backing: ?type_id) {
 
 /** The variant written inline with these tags. */
 const inline_variant (var self: t) = (tags: []tag, backing: ?type_id): type_id {
-    self.built_variant(none, tags, backing)
+    self.built_variant(#none, tags, backing)
 }
 
 /**
@@ -933,19 +933,19 @@ const inline_variant (var self: t) = (tags: []tag, backing: ?type_id): type_id {
  */
 const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type_id): type_id {
     var key = match (name) {
-        some(found) => "variant {self.tables.names.text(found)} \{",
-        none => "variant \{"
+        #some(found) => "variant {self.tables.names.text(found)} \{",
+        #none => "variant \{"
     }
 
     for (found in tags) {
         key = key + "{found.name}:{found.payload}={found.value},"
     }
 
-    if (some(stored) = backing) {
+    if (#some(stored) = backing) {
         key = key + "as {stored}"
     }
 
-    if (some(known) = self.tables.keys.get(key)) return known
+    if (#some(known) = self.tables.keys.get(key)) return known
 
     self.tables.variants.push({ name, tags, backing })
 
@@ -957,18 +957,18 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
  * is: its first end, its last end, and whether the last is in it.
  */
 const fields_of (self: t) = (id: type_id): []field {
-    let nothing: []field = {}
+    let nothing: []field = []
 
     match (self.kind_of(id)) {
-        record_of(place) => self.tables.records[place].fields,
-        range_of(element) => {
+        #record_of(place) => self.tables.records[place].fields,
+        #range_of(element) => {
             let names = self.tables.range_parts
 
-            {
-                { name = names.first, field_type = element, is_private = true, initial = none, home = 0 },
-                { name = names.last, field_type = element, is_private = true, initial = none, home = 0 },
-                { name = names.is_inclusive, field_type = bool_type, is_private = true, initial = none, home = 0 }
-            }
+            [
+                { name = names.first, field_type = element, is_private = true, initial = #none, home = 0 },
+                { name = names.last, field_type = element, is_private = true, initial = #none, home = 0 },
+                { name = names.is_inclusive, field_type = bool_type, is_private = true, initial = #none, home = 0 }
+            ]
         },
         else => nothing
     }
@@ -987,39 +987,39 @@ const search_step = variant {
  * over are not searched. What a pointer or a shared reference leads to is not a part.
  */
 const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
-    var waiting: []type_id = { from }
+    var waiting: []type_id = [from]
     var seen = std.set(type_id).empty()
 
-    while (some(next) = waiting.pop()) {
+    while (#some(next) = waiting.pop()) {
         if (seen.has(next)) continue
 
         seen.add(next)
 
         match (look(self.kind_of(next))) {
-            matches => return true,
-            pass_over => continue,
-            look_inside => {}
+            #matches => return true,
+            #pass_over => continue,
+            #look_inside => {}
         }
 
         match (self.kind_of(next)) {
-            option(inner) => waiting.push(inner),
-            result(parts) => {
+            #option(inner) => waiting.push(inner),
+            #result(parts) => {
                 waiting.push(parts.value)
                 waiting.push(parts.error)
             },
-            dynamic_array(element) or view(element) => waiting.push(element),
-            fixed_array(parts) => waiting.push(parts.element),
-            range_of(element) => waiting.push(element),
-            var_parameter(inner) or move_parameter(inner) => waiting.push(inner),
-            function(parts) => {
+            #dynamic_array(element) or #view(element) => waiting.push(element),
+            #fixed_array(parts) => waiting.push(parts.element),
+            #range_of(element) => waiting.push(element),
+            #var_parameter(inner) or #move_parameter(inner) => waiting.push(inner),
+            #function(parts) => {
                 for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
 
                 waiting.push(parts.result)
             },
-            record_of(place) => {
+            #record_of(place) => {
                 for (part in self.fields_of(next)) waiting.push(part.field_type)
             },
-            variant_of(place) => {
+            #variant_of(place) => {
                 for (part in self.tags_of(next)) waiting.push(part.payload)
             },
             else => {}
@@ -1032,23 +1032,23 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
 /** The field of a record with this name. The parts of a range are not fields. */
 const find_field (self: t) = (id: type_id, name: name_id): ?field {
     match (self.tables.kinds[id]) {
-        range_of(element) => return none,
+        #range_of(element) => return #none,
         else => {}
     }
 
     for (found in self.fields_of(id)) {
-        if (found.name == name) return some(found)
+        if (found.name == name) return #some(found)
     }
 
-    none
+    #none
 }
 
 /** The tags of a variant, or none for any other type. */
 const tags_of (self: t) = (id: type_id): []tag {
-    let nothing: []tag = {}
+    let nothing: []tag = []
 
     match (self.kind_of(id)) {
-        variant_of(place) => self.tables.variants[place].tags,
+        #variant_of(place) => self.tables.variants[place].tags,
         else => nothing
     }
 }
@@ -1056,10 +1056,10 @@ const tags_of (self: t) = (id: type_id): []tag {
 /** The tag of a variant with this name. */
 const find_tag (self: t) = (id: type_id, name: name_id): ?tag {
     for (found in self.tags_of(id)) {
-        if (found.name == name) return some(found)
+        if (found.name == name) return #some(found)
     }
 
-    none
+    #none
 }
 
 /**
@@ -1068,36 +1068,36 @@ const find_tag (self: t) = (id: type_id, name: name_id): ?tag {
  */
 const prelude (var self: t) = (name: strand): ?type_id {
     match (name) {
-        "int" => return some(int_type),
-        "uint" => return some(uint_type),
-        "float" => return some(float_type),
-        "f64" => return some(float_type),
-        "f32" => return some(self.add(kind.floating(32))),
-        "bool" => return some(bool_type),
-        "rune" => return some(rune_type),
-        "string" => return some(string_type),
-        "strand" => return some(strand_type),
-        "void" => return some(void_type),
-        "never" => return some(never_type),
-        "type" => return some(type_type),
+        "int" => return #some(int_type),
+        "uint" => return #some(uint_type),
+        "float" => return #some(float_type),
+        "f64" => return #some(float_type),
+        "f32" => return #some(self.add(kind.floating(32))),
+        "bool" => return #some(bool_type),
+        "rune" => return #some(rune_type),
+        "string" => return #some(string_type),
+        "strand" => return #some(strand_type),
+        "void" => return #some(void_type),
+        "never" => return #some(never_type),
+        "type" => return #some(type_type),
         else => {}
     }
 
-    if (name.len() < 2 or name.len() > 6) return none
-    if (name[0] != 'i' and name[0] != 'u') return none
+    if (name.len() < 2 or name.len() > 6) return #none
+    if (name[0] != 'i' and name[0] != 'u') return #none
 
     var bits = 0
 
     for (index in 1..name.len()) {
         let digit = name[index]
-        if (digit < '0' or digit > '9') return none
+        if (digit < '0' or digit > '9') return #none
 
         bits = bits * 10 + (digit - '0')
     }
 
-    if (bits == 0 or name[1] == '0') return none
+    if (bits == 0 or name[1] == '0') return #none
 
-    some(self.integer($cast(bits), name[0] == 'i'))
+    #some(self.integer($cast(bits), name[0] == 'i'))
 }
 
 /** Whether a name is reserved by the prelude, and so cannot be declared again. */
@@ -1108,8 +1108,8 @@ const is_reserved (var self: t) = (name: strand): bool {
     }
 
     match (self.prelude(name)) {
-        some(found) => true,
-        none => false
+        #some(found) => true,
+        #none => false
     }
 }
 
@@ -1136,24 +1136,24 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         kind.character => "rune",
         kind.text => "string",
         kind.text_view => "strand",
-        integer(parts) => {
+        #integer(parts) => {
             let letter = if (parts.is_signed) "i" else "u"
 
             if (not parts.is_pointer_sized) "{letter}{parts.bits}"
             else if (parts.is_signed) "int"
             else "uint"
         },
-        floating(bits) => "f{bits}",
-        option(inner) => "?" + self.print_part(inner, is_brief),
-        result(parts) => match (self.tables.kinds[parts.error]) {
+        #floating(bits) => "f{bits}",
+        #option(inner) => "?" + self.print_part(inner, is_brief),
+        #result(parts) => match (self.tables.kinds[parts.error]) {
             kind.unknown => "!" + self.print_with(parts.value, is_brief),
-            variable(number) => "!" + self.print_with(parts.value, is_brief),
+            #variable(number) => "!" + self.print_with(parts.value, is_brief),
             else => self.print_value_part(parts.value, is_brief) + "!" + self.print_value_part(parts.error, is_brief)
         },
-        dynamic_array(element) => "[]" + self.print_part(element, is_brief),
-        fixed_array(parts) => "[{parts.length}]" + self.print_part(parts.element, is_brief),
-        view(element) => "[&]" + self.print_part(element, is_brief),
-        function(parts) => {
+        #dynamic_array(element) => "[]" + self.print_part(element, is_brief),
+        #fixed_array(parts) => "[{parts.length}]" + self.print_part(parts.element, is_brief),
+        #view(element) => "[&]" + self.print_part(element, is_brief),
+        #function(parts) => {
             var printed = if (parts.is_once) "move (" else "("
             var first = 0
 
@@ -1177,44 +1177,44 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
 
             printed + ") -> " + self.print_with(parts.result, is_brief)
         },
-        var_parameter(inner) => "var " + self.print_with(inner, is_brief),
-        move_parameter(inner) => "move " + self.print_with(inner, is_brief),
-        record_of(place) => match (self.tables.records[place].name) {
-            some(name) => self.tables.names.text(name),
-            none => {
+        #var_parameter(inner) => "var " + self.print_with(inner, is_brief),
+        #move_parameter(inner) => "move " + self.print_with(inner, is_brief),
+        #record_of(place) => match (self.tables.records[place].name) {
+            #some(name) => self.tables.names.text(name),
+            #none => {
                 if (is_brief) return "record \{ ... \}"
 
                 self.print_inline_record(self.tables.records[place].fields)
             }
         },
-        variant_of(place) => match (self.tables.variants[place].name) {
-            some(name) => self.tables.names.text(name),
-            none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
+        #variant_of(place) => match (self.tables.variants[place].name) {
+            #some(name) => self.tables.names.text(name),
+            #none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
-        range_of(element) => "[..]" + self.print_part(element, is_brief),
-        copy_of(place) => self.tables.names.text(self.tables.copies[place].name),
-        interface_of(place) => match (self.tables.interfaces[place].name) {
-            some(name) => self.tables.names.text(name),
-            none => {
+        #range_of(element) => "[..]" + self.print_part(element, is_brief),
+        #copy_of(place) => self.tables.names.text(self.tables.copies[place].name),
+        #interface_of(place) => match (self.tables.interfaces[place].name) {
+            #some(name) => self.tables.names.text(name),
+            #none => {
                 if (is_brief) return "interface \{ ... \}"
 
                 self.print_inline_interface(self.tables.interfaces[place].members)
             }
         },
         kind.interface_self => "self",
-        constrained(parts) => self.tables.names.text(parts.name),
-        module(place) => "file",
-        pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
-        reference(target) => "&" + self.print_part(target, is_brief),
+        #constrained(parts) => self.tables.names.text(parts.name),
+        #module(place) => "file",
+        #pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
+        #reference(target) => "&" + self.print_part(target, is_brief),
         kind.raw_module => "raw",
-        raw_member(found) => "raw.{raw_name(found)}",
-        pointer_cast(from) => "(type) -> pointer",
-        truncation(from) => "(type) -> integer",
+        #raw_member(found) => "raw.{raw_name(found)}",
+        #pointer_cast(from) => "(type) -> pointer",
+        #truncation(from) => "(type) -> integer",
         kind.host_module => "host",
         kind.anything => "any",
         kind.type_value => "type",
-        meta(inner) => "type",
-        variable(number) => "unknown"
+        #meta(inner) => "type",
+        #variable(number) => "unknown"
     }
 }
 
@@ -1231,7 +1231,7 @@ const print_part (self: t) = (id: type_id, is_brief: bool): string {
 /** The value or the error of a result: a function or another result is in parentheses. */
 const print_value_part (self: t) = (id: type_id, is_brief: bool): string {
     match (self.tables.kinds[id]) {
-        function(parts) => "({self.print_with(id, is_brief)})",
+        #function(parts) => "({self.print_with(id, is_brief)})",
         else => self.print_part(id, is_brief)
     }
 }
@@ -1239,13 +1239,13 @@ const print_value_part (self: t) = (id: type_id, is_brief: bool): string {
 /** Whether a type is a result that is written with its error, as `int!string` is. */
 const is_result_with_error (self: t) = (id: type_id): bool {
     let failure = match (self.tables.kinds[id]) {
-        result(parts) => parts.error,
+        #result(parts) => parts.error,
         else => return false
     }
 
     match (self.tables.kinds[failure]) {
         kind.unknown => false,
-        variable(number) => false,
+        #variable(number) => false,
         else => true
     }
 }
@@ -1291,8 +1291,8 @@ const print_member (self: t) = (member: interface_member): string {
     let signature = self.print(member.signature)
 
     match (member.takes_self) {
-        some(taken) => "{name}: ({receiver_text(taken)}) {signature}",
-        none => "{name}: {signature}"
+        #some(taken) => "{name}: ({receiver_text(taken)}) {signature}",
+        #none => "{name}: {signature}"
     }
 }
 
@@ -1308,7 +1308,7 @@ const member_type (var self: t) = (member: interface_member): type_id {
     }
 
     match (self.tables.kinds[member.signature]) {
-        function(parts) => self.method(receiver, self.parameters_of(parts.parameters), parts.result),
+        #function(parts) => self.method(receiver, self.parameters_of(parts.parameters), parts.result),
         else => member.signature
     }
 }
@@ -1317,16 +1317,16 @@ const member_type (var self: t) = (member: interface_member): type_id {
 const holds_interface_self (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
         kind.interface_self => true,
-        option(inner) => self.holds_interface_self(inner),
-        result(parts) => self.holds_interface_self(parts.value) or self.holds_interface_self(parts.error),
-        dynamic_array(element) => self.holds_interface_self(element),
-        fixed_array(parts) => self.holds_interface_self(parts.element),
-        view(element) => self.holds_interface_self(element),
-        range_of(element) => self.holds_interface_self(element),
-        reference(held) => self.holds_interface_self(held),
-        var_parameter(inner) => self.holds_interface_self(inner),
-        move_parameter(inner) => self.holds_interface_self(inner),
-        function(parts) => {
+        #option(inner) => self.holds_interface_self(inner),
+        #result(parts) => self.holds_interface_self(parts.value) or self.holds_interface_self(parts.error),
+        #dynamic_array(element) => self.holds_interface_self(element),
+        #fixed_array(parts) => self.holds_interface_self(parts.element),
+        #view(element) => self.holds_interface_self(element),
+        #range_of(element) => self.holds_interface_self(element),
+        #reference(held) => self.holds_interface_self(held),
+        #var_parameter(inner) => self.holds_interface_self(inner),
+        #move_parameter(inner) => self.holds_interface_self(inner),
+        #function(parts) => {
             for (place in 0..parts.parameters.length) {
                 if (self.holds_interface_self(self.tables.lists[parts.parameters.start + place])) return true
             }
@@ -1382,25 +1382,25 @@ const describe (self: t) = (id: type_id): string {
 
     match (self.kind_of(id)) {
         kind.unknown => "a value of unknown type",
-        variable(number) => "a value of unknown type",
-        integer(parts) => if (parts.is_signed) "an " + printed else "a " + printed,
+        #variable(number) => "a value of unknown type",
+        #integer(parts) => if (parts.is_signed) "an " + printed else "a " + printed,
         kind.nothing or kind.boolean or kind.character or kind.text or kind.text_view => "a " + printed,
-        floating(bits) => "an " + printed,
-        meta(inner) => "a type",
-        module(place) => "a file",
+        #floating(bits) => "an " + printed,
+        #meta(inner) => "a type",
+        #module(place) => "a file",
         kind.host_module => "the host",
         kind.raw_module => "the layer of raw memory",
-        raw_member(found) => printed + ", which is only called",
-        pointer_cast(from) => "the cast of a pointer, which is only called",
-        truncation(from) => "the truncate of an integer, which is only called",
-        pointer(target) => "a pointer, " + printed,
-        reference(target) => "a " + printed,
+        #raw_member(found) => printed + ", which is only called",
+        #pointer_cast(from) => "the cast of a pointer, which is only called",
+        #truncation(from) => "the truncate of an integer, which is only called",
+        #pointer(target) => "a pointer, " + printed,
+        #reference(target) => "a " + printed,
         kind.anything => "any value",
-        function(parts) => (if (parts.is_method) "a method " else "a function ") + printed,
-        record_of(place) =>
-            if (self.tables.records[place].name == none) printed else with_article(printed),
-        variant_of(place) =>
-            if (self.tables.variants[place].name == none) printed else with_article(printed),
+        #function(parts) => (if (parts.is_method) "a method " else "a function ") + printed,
+        #record_of(place) =>
+            if (self.tables.records[place].name == #none) printed else with_article(printed),
+        #variant_of(place) =>
+            if (self.tables.variants[place].name == #none) printed else with_article(printed),
         else => printed
     }
 }
@@ -1419,15 +1419,15 @@ test "a type has one id however often it is made" {
 test "a function type is found again by its parameters and result" {
     var table = t.new()
 
-    let first = table.function({ int_type, string_type }, bool_type)
+    let first = table.function([int_type, string_type], bool_type)
     let lists_after = table.tables.lists.len()
 
-    std.check.equal(table.function({ int_type, string_type }, bool_type), first)?
+    std.check.equal(table.function([int_type, string_type], bool_type), first)?
     std.check.equal(table.tables.lists.len(), lists_after)?
-    std.check.equal(table.function({ int_type }, bool_type) == first, false)?
+    std.check.equal(table.function([int_type], bool_type) == first, false)?
     std.check.equal(table.print(first), "(int, string) -> bool")?
 
-    let changes = table.function({ table.add(kind.var_parameter(int_type)), string_type }, bool_type)
+    let changes = table.function([table.add(kind.var_parameter(int_type)), string_type], bool_type)
 
     std.check.equal(changes == first, false)?
     std.check.equal(table.print(changes), "(var int, string) -> bool")?
@@ -1438,26 +1438,26 @@ test "a type is searched through the parts it is made of, and no further than as
 
     let views = table.add(kind.view(int_type))
     let holder = table.new_record(table.tables.names.intern("holder"))
-    let takes_views = table.function({ views }, void_type)
+    let takes_views = table.function([views], void_type)
 
     // The record holds itself, so a search that went round it would never end.
-    table.set_fields(holder, {
+    table.set_fields(holder, [
         plain_field(table.tables.names.intern("next"), table.add(kind.option(holder))),
         plain_field(table.tables.names.intern("call"), takes_views)
-    })
+    ])
 
     let is_view = (found: kind): search_step {
         match (found) {
-            view(element) => matches,
-            else => look_inside
+            #view(element) => #matches,
+            else => #look_inside
         }
     }
 
     let is_view_outside_functions = (found: kind): search_step {
         match (found) {
-            view(element) => matches,
-            function(parts) => pass_over,
-            else => look_inside
+            #view(element) => #matches,
+            #function(parts) => #pass_over,
+            else => #look_inside
         }
     }
 
@@ -1470,14 +1470,14 @@ test "a type is searched through the parts it is made of, and no further than as
 test "the prelude's types are found by name" {
     var table = t.new()
 
-    std.check.equal(table.prelude("int"), some(int_type))?
+    std.check.equal(table.prelude("int"), #some(int_type))?
     std.check.equal(table.prelude("float"), table.prelude("f64"))?
     std.check.equal(table.print(table.prelude("u8")!), "u8")?
     std.check.equal(table.print(table.prelude("i17")!), "i17")?
-    std.check.equal(table.prelude("u0"), none)?
-    std.check.equal(table.prelude("u08"), none)?
-    std.check.equal(table.prelude("index"), none)?
-    std.check.equal(table.prelude("u"), none)?
+    std.check.equal(table.prelude("u0"), #none)?
+    std.check.equal(table.prelude("u08"), #none)?
+    std.check.equal(table.prelude("index"), #none)?
+    std.check.equal(table.prelude("u"), #none)?
 }
 
 test "types print as they are written" {
@@ -1495,7 +1495,7 @@ test "types print as they are written" {
     std.check.equal(table.print(float_type), "f64")?
 
     // A `!` takes all that is in front of it, so a result inside another type is in parentheses.
-    let action = table.function({}, int_type)
+    let action = table.function([], int_type)
 
     std.check.equal(table.print(table.add(kind.option(named))), "?(int!string)")?
     std.check.equal(table.print(table.add(kind.dynamic_array(named))), "[](int!string)")?
@@ -1509,19 +1509,19 @@ test "types print as they are written" {
         table.print(table.add(kind.result({ value = action, error = string_type }))),
         "(() -> int)!string"
     )?
-    std.check.equal(table.print(table.function({}, named)), "() -> int!string")?
+    std.check.equal(table.print(table.function([], named)), "() -> int!string")?
 }
 
 test "a type printed briefly shows an unnamed record as record \{ ... \}, wherever it is" {
     var table = t.new()
 
-    let fields: []field = {{
+    let fields: []field = [{
         name = table.tables.names.intern("x"),
         field_type = int_type,
         is_private = false,
-        initial = none,
+        initial = #none,
         home = 0
-    }}
+    }]
     let unnamed = table.inline_record(fields)
     let many = table.add(kind.dynamic_array(unnamed))
 
@@ -1547,13 +1547,13 @@ test "a named record is its own type and an inline one is its fields" {
     let point = table.new_record(table.tables.names.intern("point"))
     let other = table.new_record(table.tables.names.intern("point"))
 
-    let fields: []field = {{
+    let fields: []field = [{
         name = x,
         field_type = int_type,
         is_private = false,
-        initial = none,
+        initial = #none,
         home = 0
-    }}
+    }]
 
     table.set_fields(point, fields)
 
@@ -1567,7 +1567,7 @@ test "a named record is its own type and an inline one is its fields" {
     std.check.equal(table.describe(point), "a point")?
     std.check.equal(table.print(inline), "record \{ x: int \}")?
     std.check.equal(table.find_field(point, x)!.field_type, int_type)?
-    std.check.equal(table.find_field(other, x), none)?
+    std.check.equal(table.find_field(other, x), #none)?
 }
 
 test "a variant has its tags" {
@@ -1577,24 +1577,24 @@ test "a variant has its tags" {
     let empty = table.tables.names.intern("empty")
     let shape = table.new_variant(table.tables.names.intern("shape"))
 
-    let tags: []tag = {
+    let tags: []tag = [
         { name = circle, payload = float_type },
         { name = empty, payload = void_type }
-    }
+    ]
 
-    table.set_tags(shape, tags, none)
+    table.set_tags(shape, tags, #none)
 
-    let inline = table.inline_variant(tags, none)
+    let inline = table.inline_variant(tags, #none)
 
     std.check.equal(table.find_tag(shape, circle)!.payload, float_type)?
-    std.check.equal(table.find_tag(shape, x_of(table)), none)?
+    std.check.equal(table.find_tag(shape, x_of(table)), #none)?
     std.check.equal(table.describe(shape), "a shape")?
     std.check.equal(table.print(inline), "variant \{ circle: f64, empty \}")?
 }
 
 /** A field that is not private and has no value of its own, for these tests. */
 private plain_field = (name: name_id, field_type: type_id): field {
-    { name, field_type, is_private = false, initial = none, home = 0 }
+    { name, field_type, is_private = false, initial = #none, home = 0 }
 }
 
 /** A name that is no tag of the variants in these tests. */

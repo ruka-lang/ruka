@@ -43,7 +43,7 @@ const t = record {
     /** Every file read and parsed so far, and each program checked, by the file it starts at. */
     kept: answer.kept,
     /** The manifests whose errors the editor shows, which are taken away once they are right. */
-    mistaken: []string = {},
+    mistaken: []string = [],
     /** Which kinds of inlay hint the editor shows. */
     settings: answer.hint_settings,
     /** Whether the editor answers when it is asked for its settings. */
@@ -63,7 +63,7 @@ const outcome = record {
 /** A server that knows of no open file. */
 const new = (toolchain: string): t {
     {
-        documents = {},
+        documents = [],
         is_stopping = false,
         toolchain,
         kept = answer.nothing_kept(),
@@ -92,7 +92,7 @@ const path_of = (address: string): string {
 
     if (address.len() < prefix.len() or address[0..prefix.len()] != prefix) return address
 
-    var bytes: []u8 = {}
+    var bytes: []u8 = []
     var place = prefix.len()
 
     while (place < address.len()) {
@@ -117,7 +117,7 @@ const path_of = (address: string): string {
 /** The `file://` address of a path, with every byte an address cannot hold written as `%XX`. */
 const address_of = (path: string): string {
     let digits = "0123456789ABCDEF"
-    var bytes: []u8 = {}
+    var bytes: []u8 = []
 
     for (place in 0..path.len()) {
         let byte = path[place]
@@ -163,7 +163,7 @@ const text_of (self: t) = (path: string, read_disk: (string) -> ?string): ?strin
     let real = real_path(self.toolchain, path)
 
     for (one in self.documents) {
-        if (one.path == real) return some(one.text)
+        if (one.path == real) return #some(one.text)
     }
 
     read_disk(real)
@@ -178,7 +178,7 @@ const reading (self: t) = (read_disk: (string) -> ?string): (string) -> ?string 
         let real = real_path(toolchain, path)
 
         for (one in documents) {
-            if (one.path == real) return some(one.text)
+            if (one.path == real) return #some(one.text)
         }
 
         read_disk(real)
@@ -192,7 +192,7 @@ const reading (self: t) = (read_disk: (string) -> ?string): (string) -> ?string 
 const settings_at = (path: string, read: (string) -> ?string): package.settings!package.mistaken {
     let root =
         if (manifest.is_manifest(path)) load.folder_of(path)
-        else package.root_of(path, "", read) or return ok(package.alone(path))
+        else package.root_of(path, "", read) or return #ok(package.alone(path))
 
     package.open(root, read)?.settings_of("", read)
 }
@@ -212,7 +212,7 @@ const set_text (var self: t) = (path: string, text: string) {
 
 /** Forgets a file the editor closed. */
 const close (var self: t) = (path: string) {
-    var kept: []document = {}
+    var kept: []document = []
 
     for (one in self.documents) {
         if (one.path != path) kept.push(one)
@@ -223,18 +223,18 @@ const close (var self: t) = (path: string) {
 
 /** A place in a file as the protocol writes it. */
 const place_value = (found: position.t): json.value {
-    json.value.object({
+    json.value.object([
         protocol.member("line", protocol.whole(found.line)),
         protocol.member("character", protocol.whole(found.character))
-    })
+    ])
 }
 
 /** A stretch of a file as the protocol writes it, from two bytes of the file. */
 const range_value = (lines: position.lines, start: int, end: int): json.value {
-    json.value.object({
+    json.value.object([
         protocol.member("start", place_value(lines.place_of(start))),
         protocol.member("end", place_value(lines.place_of(end)))
-    })
+    ])
 }
 
 /** The severity the protocol gives an error. */
@@ -243,7 +243,7 @@ const severity_error = 1
 /** The message that tells the editor the errors of one file, which may be none. */
 const diagnostics_of (self: t) = (found: answer.file_errors): string {
     let lines = position.of(found.source)
-    var items: []json.value = {}
+    var items: []json.value = []
 
     for (one in found.errors) {
         let start: int = one.start
@@ -251,29 +251,29 @@ const diagnostics_of (self: t) = (found: answer.file_errors): string {
 
         let said = diagnostic_text(one)
 
-        items.push(json.value.object({
+        items.push(json.value.object([
             protocol.member("range", range_value(lines, start, start + length)),
             protocol.member("severity", protocol.whole(severity_error)),
             protocol.member("source", json.value.text("ruka")),
             protocol.member("message", json.value.text(said))
-        }))
+        ]))
     }
 
-    protocol.notification("textDocument/publishDiagnostics", json.value.object({
+    protocol.notification("textDocument/publishDiagnostics", json.value.object([
         protocol.member("uri", json.value.text(address_of(real_path(self.toolchain, found.path)))),
         protocol.member("diagnostics", json.value.list(items))
-    }))
+    ]))
 }
 
 /** What a diagnostic says of an error: its message, then its help and its trail, each on a line. */
 const diagnostic_text = (one: error.t): string {
     var said = one.message
 
-    if (some(help) = one.help) {
+    if (#some(help) = one.help) {
         said = said + "\nhelp: " + help
     }
 
-    if (some(trail) = one.trail) {
+    if (#some(trail) = one.trail) {
         said = said + "\nnote: " + trail
     }
 
@@ -300,7 +300,7 @@ const publish (var self: t) = (
     changed: string,
     read_disk: (string) -> ?string
 ) {
-    var roots: []string = {}
+    var roots: []string = []
 
     for (one in self.documents) {
         if (one.path != changed) roots.push(one.path)
@@ -312,14 +312,14 @@ const publish (var self: t) = (
     let read = self.reading(read_disk)
 
     var covered = std.set(string).empty()
-    var mistaken: []string = {}
+    var mistaken: []string = []
 
     for (root in roots) {
         if (covered.has(root)) continue
 
         let set = match (settings_at(root, read)) {
-            ok(found) => found,
-            err(problem) => {
+            #ok(found) => found,
+            #err(problem) => {
                 // No file of the package can be checked before its manifest is right.
                 if (not covered.has(problem.path)) {
                     covered.add(problem.path)
@@ -338,7 +338,7 @@ const publish (var self: t) = (
         // A manifest is not a program, so there is nothing more to find in it.
         if (manifest.is_manifest(root)) {
             covered.add(root)
-            sent.push(self.diagnostics_of({ path = root, source = "", errors = {} }))
+            sent.push(self.diagnostics_of({ path = root, source = "", errors = [] }))
 
             continue
         }
@@ -358,7 +358,7 @@ const publish (var self: t) = (
     }
 
     for (path in self.mistaken) {
-        if (not covered.has(path)) sent.push(self.diagnostics_of({ path, source = "", errors = {} }))
+        if (not covered.has(path)) sent.push(self.diagnostics_of({ path, source = "", errors = [] }))
     }
 
     self.mistaken = mistaken
@@ -369,17 +369,17 @@ const abilities = (): json.value {
     // The editor sends the whole text of a file each time it changes.
     let whole_text = 1
 
-    json.value.object({
-        protocol.member("capabilities", json.value.object({
+    json.value.object([
+        protocol.member("capabilities", json.value.object([
             protocol.member("textDocumentSync", protocol.whole(whole_text)),
             protocol.member("definitionProvider", json.value.boolean(true)),
             protocol.member("hoverProvider", json.value.boolean(true)),
             protocol.member("inlayHintProvider", json.value.boolean(true))
-        })),
-        protocol.member("serverInfo", json.value.object({
+        ])),
+        protocol.member("serverInfo", json.value.object([
             protocol.member("name", json.value.text("ruka"))
-        }))
-    })
+        ]))
+    ])
 }
 
 /** Whether a JSON value is `true` at a path of names, as the capabilities write what an editor can do. */
@@ -402,8 +402,8 @@ const settings_from (self: t) = (section: json.value): answer.hint_settings {
 
     let setting = (name: string): bool {
         match (given.get(name)) {
-            some(found) => found != json.value.boolean(false),
-            none => true
+            #some(found) => found != json.value.boolean(false),
+            #none => true
         }
     }
 
@@ -429,7 +429,7 @@ const take_settings (var self: t) = (var sent: []string, section: json.value) {
         before.types == after.types and before.parameter_types == after.parameter_types and
         before.patterns == after.patterns and before.parameter_names == after.parameter_names
 
-    if (not is_same and self.refreshes_hints) sent.push(self.asking("workspace/inlayHint/refresh", none))
+    if (not is_same and self.refreshes_hints) sent.push(self.asking("workspace/inlayHint/refresh", #none))
 }
 
 /** A request the server makes of the editor, with an id of its own. */
@@ -441,11 +441,11 @@ const asking (var self: t) = (method: string, parameters: ?json.value): string {
 
 /** The request for the editor's settings of the section `ruka`. */
 const settings_request (var self: t) = (): string {
-    let item = json.value.object({ protocol.member("section", json.value.text("ruka")) })
+    let item = json.value.object([protocol.member("section", json.value.text("ruka"))])
 
-    self.asking("workspace/configuration", some(json.value.object({
-        protocol.member("items", json.value.list({ item }))
-    })))
+    self.asking("workspace/configuration", #some(json.value.object([
+        protocol.member("items", json.value.list([item]))
+    ])))
 }
 
 /** The hints of the stretch of a file a request asks for, as the protocol writes them. */
@@ -461,7 +461,7 @@ const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) 
         let line = protocol.whole_in(place, "line")?
         let character = protocol.whole_in(place, "character")?
 
-        some(lines.byte_of({ line, character }))
+        #some(lines.byte_of({ line, character }))
     }
 
     let start = byte_at("start") or return json.value.null
@@ -471,21 +471,21 @@ const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) 
 
     let set = settings_at(path, read) catch return json.value.null
     let every = answer.checked(path, set, read, var self.kept)
-    var items: []json.value = {}
+    var items: []json.value = []
 
     // The protocol's kinds of hint.
     let type_kind = 1
     let parameter_kind = 2
 
     for (one in answer.hints(every, start, end, self.settings)) {
-        var members: []json.member = {
+        var members: []json.member = [
             protocol.member("position", place_value(lines.place_of(one.byte))),
             protocol.member("label", json.value.text(one.label))
-        }
+        ]
 
         match (one.kind) {
-            type_of => members.push(protocol.member("kind", protocol.whole(type_kind))),
-            parameter_name => {
+            #type_of => members.push(protocol.member("kind", protocol.whole(type_kind))),
+            #parameter_name => {
                 members.push(protocol.member("kind", protocol.whole(parameter_kind)))
                 members.push(protocol.member("paddingRight", json.value.boolean(true)))
             }
@@ -503,7 +503,7 @@ const asked_place = record {
     byte: int
 }
 
-/** The file and the byte a request is about, or `none` when it does not say. */
+/** The file and the byte a request is about, or `#none` when it does not say. */
 const place_asked (self: t) = (
     parameters: json.value,
     read_disk: (string) -> ?string
@@ -514,7 +514,7 @@ const place_asked (self: t) = (
     let character = protocol.whole_in(place, "character")?
     let text = self.text_of(path, read_disk)?
 
-    some({ path, byte = position.of(text).byte_of({ line, character }) })
+    #some({ path, byte = position.of(text).byte_of({ line, character }) })
 }
 
 /** The answer to a request about a place: a definition, or what a name is. */
@@ -524,8 +524,8 @@ const answer_place (var self: t) = (
     read_disk: (string) -> ?string
 ): json.value {
     let asked = match (self.place_asked(parameters, read_disk)) {
-        some(found) => found,
-        none => return json.value.null
+        #some(found) => found,
+        #none => return json.value.null
     }
 
     let toolchain = self.toolchain
@@ -536,19 +536,19 @@ const answer_place (var self: t) = (
 
     if (method == "textDocument/definition") {
         let found = match (answer.definition(every, asked.byte)) {
-            some(held) => held,
-            none => return json.value.null
+            #some(held) => held,
+            #none => return json.value.null
         }
 
-        return json.value.object({
+        return json.value.object([
             protocol.member("uri", json.value.text(address_of(real_path(toolchain, found.path)))),
             protocol.member("range", range_value(position.of(found.source), found.start, found.end))
-        })
+        ])
     }
 
     let found = match (answer.describe(every, asked.byte)) {
-        some(held) => held,
-        none => return json.value.null
+        #some(held) => held,
+        #none => return json.value.null
     }
 
     var shown = "```ruka\n" + found.signature + "\n```"
@@ -557,23 +557,23 @@ const answer_place (var self: t) = (
         shown = shown + "\n\n" + found.documentation
     }
 
-    json.value.object({
-        protocol.member("contents", json.value.object({
+    json.value.object([
+        protocol.member("contents", json.value.object([
             protocol.member("kind", json.value.text("markdown")),
             protocol.member("value", json.value.text(shown))
-        }))
-    })
+        ]))
+    ])
 }
 
 /** The text a change of a file gives it: that of the last change the message lists. */
 const changed_text = (parameters: json.value): ?string {
     match (parameters.get("contentChanges")?) {
-        list(changes) => {
-            if (changes.len() == 0) return none
+        #list(changes) => {
+            if (changes.len() == 0) return #none
 
             protocol.text_in(changes[changes.len() - 1], "text")
         },
-        else => none
+        else => #none
     }
 }
 
@@ -582,95 +582,95 @@ const changed_text = (parameters: json.value): ?string {
  * to send back. `read_disk` reads a file that the editor does not have open.
  */
 const handle (var self: t) = (body: string, read_disk: (string) -> ?string): outcome {
-    var sent: []string = {}
+    var sent: []string = []
 
     let message = protocol.decode(body) catch (why) {
         sent.push(protocol.failure(json.value.null, protocol.not_json, why))
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     let parameters = message.parameters
     let method = message.method
 
-    if (method == "exit") return { sent, ending = some(if (self.is_stopping) 0 else 1) }
+    if (method == "exit") return { sent, ending = #some(if (self.is_stopping) 0 else 1) }
 
     let document = parameters.get("textDocument") or json.value.null
     let path = path_of(protocol.text_in(document, "uri") or "")
 
     if (method == "textDocument/didOpen") {
-        if (some(text) = protocol.text_in(document, "text")) {
+        if (#some(text) = protocol.text_in(document, "text")) {
             self.set_text(path, text)
             self.publish(var sent, path, read_disk)
         }
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     if (method == "textDocument/didChange") {
-        if (some(text) = changed_text(parameters)) {
+        if (#some(text) = changed_text(parameters)) {
             self.set_text(path, text)
             self.publish(var sent, path, read_disk)
         }
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     if (method == "initialized") {
         if (self.asks_settings) sent.push(self.settings_request())
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     if (method == "workspace/didChangeConfiguration") {
         match (parameters.get("settings")) {
-            some(given) => match (given.get("ruka")) {
-                some(section) => self.take_settings(var sent, section),
-                none => if (self.asks_settings) {
+            #some(given) => match (given.get("ruka")) {
+                #some(section) => self.take_settings(var sent, section),
+                #none => if (self.asks_settings) {
                     sent.push(self.settings_request())
                 }
             },
-            none => if (self.asks_settings) {
+            #none => if (self.asks_settings) {
                 sent.push(self.settings_request())
             }
         }
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     if (method == "textDocument/didClose") {
         self.close(path)
 
         // The errors shown for a file are taken away when it is closed.
-        sent.push(self.diagnostics_of({ path, source = "", errors = {} }))
+        sent.push(self.diagnostics_of({ path, source = "", errors = [] }))
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     // What is left is answered only if it is a request, which has an id.
     let id = match (message.id) {
-        some(found) => found,
-        none => return { sent, ending = none }
+        #some(found) => found,
+        #none => return { sent, ending = #none }
     }
 
     // A message with an id and no method answers what the server asked: only the
     // editor's settings are read from such an answer.
     if (method.len() == 0) {
         match (message.result) {
-            list(sections) => {
+            #list(sections) => {
                 if (sections.len() > 0) self.take_settings(var sent, sections[0])
             },
             else => {}
         }
 
-        return { sent, ending = none }
+        return { sent, ending = #none }
     }
 
     if (method == "initialize") {
         let wants = parameters.get("capabilities") or json.value.null
 
-        self.asks_settings = is_true_at(wants, { "workspace", "configuration" })
-        self.refreshes_hints = is_true_at(wants, { "workspace", "inlayHint", "refreshSupport" })
+        self.asks_settings = is_true_at(wants, ["workspace", "configuration"])
+        self.refreshes_hints = is_true_at(wants, ["workspace", "inlayHint", "refreshSupport"])
         self.settings = self.settings_from(parameters.get("initializationOptions") or json.value.null)
 
         sent.push(protocol.answer(id, abilities()))
@@ -689,14 +689,14 @@ const handle (var self: t) = (body: string, read_disk: (string) -> ?string): out
         ))
     }
 
-    { sent, ending = none }
+    { sent, ending = #none }
 }
 
-/** The text of a file on disk, or `none` if it cannot be read. */
+/** The text of a file on disk, or `#none` if it cannot be read. */
 const read_file = (path: string): ?string {
     match (std.files.read(path)) {
-        ok(text) => some(text),
-        err(why) => none
+        #ok(text) => #some(text),
+        #err(why) => #none
     }
 }
 
@@ -718,7 +718,7 @@ const run = (): u8 {
             std.console.out.print(protocol.framed(one))
         }
 
-        if (some(code) = result.ending) return if (code == 0) 0 else 1
+        if (#some(code) = result.ending) return if (code == 0) 0 else 1
     }
 
     1
@@ -727,21 +727,21 @@ const run = (): u8 {
 /** The files on disk in the tests: one that an open file imports. */
 const on_disk = (path: string): ?string {
     if (path == "/work/shapes.ruka") {
-        return some("/** How far along. */\nconst along = (x: int): int \{\n    x\n\}\n")
+        return #some("/** How far along. */\nconst along = (x: int): int \{\n    x\n\}\n")
     }
 
     // A package `a`, which imports the package `b` beside it.
-    if (path == "/packages/a/src/a.ruka") return some("const main = () \{\}\n")
-    if (path == "/packages/b/src/b.ruka") return some("const two = 2\n")
+    if (path == "/packages/a/src/a.ruka") return #some("const main = () \{\}\n")
+    if (path == "/packages/b/src/b.ruka") return #some("const two = 2\n")
 
     if (path == "/packages/b/package.ruka") {
-        return some(
+        return #some(
             "const package = \{ name = \"b\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
                 "const build = \{ library = \"src/b.ruka\" \}\n"
         )
     }
 
-    none
+    #none
 }
 
 /** A request as an editor writes it. */
@@ -756,12 +756,12 @@ const told = (method: string, parameters: string): string {
 
 /** The parameters that open a file with a text. */
 const opening = (address: string, text: string): string {
-    let document = json.value.object({
+    let document = json.value.object([
         protocol.member("uri", json.value.text(address)),
         protocol.member("text", json.value.text(text))
-    })
+    ])
 
-    json.encode(json.value.object({ protocol.member("textDocument", document) }))
+    json.encode(json.value.object([protocol.member("textDocument", document)]))
 }
 
 /** The parameters of a request about a place in a file. */
@@ -807,12 +807,12 @@ test "the server says what it can do, and ends as it is told to" {
             "verInfo\":\{\"name\":\"ruka\"\}\}\}\n"
     )?
     std.check.equal(server.sent_for(told("initialized", "\{\}")), "")?
-    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, some(1))?
+    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, #some(1))?
     std.check.equal(
         server.sent_for(request(2, "shutdown", "null")),
         "\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null\}\n"
     )?
-    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, some(0))?
+    std.check.equal(server.handle(told("exit", "null"), on_disk).ending, #some(0))?
 }
 
 test "what the server does not do is refused, and what is not JSON is said to be" {
@@ -846,14 +846,14 @@ test "opening and changing a file sends its errors, and closing it takes them aw
             "arams\":\{\"uri\":\"file:///work/shapes.ruka\",\"diagnostics\":[]\}\}\n"
     )?
 
-    let fixed = json.encode(json.value.object({
-        protocol.member("textDocument", json.value.object({
+    let fixed = json.encode(json.value.object([
+        protocol.member("textDocument", json.value.object([
             protocol.member("uri", json.value.text(address))
-        })),
-        protocol.member("contentChanges", json.value.list({
-            json.value.object({ protocol.member("text", json.value.text("const one: u8 = 300\n")) })
-        }))
-    }))
+        ])),
+        protocol.member("contentChanges", json.value.list([
+            json.value.object([protocol.member("text", json.value.text("const one: u8 = 300\n"))])
+        ]))
+    ]))
 
     std.check.equal(
         server.sent_for(told("textDocument/didChange", fixed)),
@@ -866,7 +866,7 @@ test "opening and changing a file sends its errors, and closing it takes them aw
     std.check.equal(server.documents.len(), 1)?
 
     // The changed file is parsed again, and kept as it is now.
-    let kept = server.kept.trees.get("/work/main.ruka") or return err("the changed file is not kept")
+    let kept = server.kept.trees.get("/work/main.ruka") or return #err("the changed file is not kept")
 
     std.check.equal(kept.source, "const one: u8 = 300\n")?
 
@@ -884,7 +884,7 @@ test "opening and changing a file sends its errors, and closing it takes them aw
 private manifest_of_a = (folder: string): string {
     "const package = \{ name = \"a\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
         "const build = \{ program = \"src/a.ruka\" \}\n" +
-        "const dependencies = \{ path(\{ name = \"b\", folder = \"../{folder}\" \}) \}\n"
+        "const dependencies = [#path(\{ name = \"b\", folder = \"../{folder}\" \})]\n"
 }
 
 /** The message that says a file has no errors. */
@@ -941,7 +941,7 @@ test "a file of a package imports another by its name, as the open manifest list
         server.sent_for(told("textDocument/didOpen", opening(manifest_address, manifest_of_a("c")))),
         "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
             "arams\":\{\"uri\":\"file:///packages/a/package.ruka\",\"diagnostics\":[\{\"range\"" +
-            ":\{\"start\":\{\"line\":2,\"character\":23\},\"end\":\{\"line\":2,\"char" +
+            ":\{\"start\":\{\"line\":2,\"character\":22\},\"end\":\{\"line\":2,\"char" +
             "acter\":60\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"there is no" +
             " package in /packages/c/, which has no package.ruka\"\}]\}\}\n"
     )?
@@ -988,8 +988,8 @@ test "a diagnostic says an error's help and its trail after its message" {
         message = "+ cannot be used on a bool",
         start = 0,
         length = 5,
-        help = some("compare them with =="),
-        trail = some("this happened in double(bool), made for the call at main.ruka:6:13")
+        help = #some("compare them with =="),
+        trail = #some("this happened in double(bool), made for the call at main.ruka:6:13")
     }
 
     std.check.equal(

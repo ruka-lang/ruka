@@ -122,7 +122,7 @@ const analyser = record {
     summaries: std.map(declaration_id, summary),
     escaping: std.set(check.node_place),
     /** What is being worked out, whose reads are noted, if anything is. */
-    reading: ?work = none,
+    reading: ?work = #none,
     /** What read each result, which is worked out again when the result changes. */
     readers: std.map(work, []work) = std.map(work, []work).empty(),
     noted_reads: std.set(read) = std.set(read).empty()
@@ -169,11 +169,11 @@ const nothing_found = (): kept {
 /** What was found, with each function written inside another known by where it is now, or left out. */
 const moved (self: kept) = (key_of: (check.node_place) -> ?check.node_place): kept {
     let moved_work = (one: work): ?work {
-        if (one.is_summary) return some(one)
+        if (one.is_summary) return #some(one)
 
-        let place = key_of(one.place) or return none
+        let place = key_of(one.place) or return #none
 
-        some({ is_summary = false, place })
+        #some({ is_summary = false, place })
     }
 
     var found = nothing_found()
@@ -181,7 +181,7 @@ const moved (self: kept) = (key_of: (check.node_place) -> ?check.node_place): ke
     found.summaries = self.summaries
 
     for (place in self.escaping.items()) {
-        if (some(now) = key_of(place)) found.escaping.add(now)
+        if (#some(now) = key_of(place)) found.escaping.add(now)
     }
 
     for (one in self.noted_reads.items()) {
@@ -193,7 +193,7 @@ const moved (self: kept) = (key_of: (check.node_place) -> ?check.node_place): ke
 
         found.noted_reads.add(made)
 
-        var listed = found.readers.get(result) or {}
+        var listed = found.readers.get(result) or []
 
         listed.push(reader)
         found.readers.set(result, listed)
@@ -236,7 +236,7 @@ const again = (
     // from nothing kept, so a function that passes what it is given on to itself does
     // not keep it for that, and found again when what it read changes, until nothing
     // more is kept.
-    var queue: []work = {}
+    var queue: []work = []
 
     if (resets_all) {
         for (key in state.literal_of.keys()) {
@@ -260,7 +260,7 @@ const again = (
     found.readers = state.readers
     found.noted_reads = state.noted_reads
 
-    var in_cell: []bool = {}
+    var in_cell: []bool = []
 
     for (0..program.declarations.len()) {
         in_cell.push(false)
@@ -291,7 +291,7 @@ const again = (
  * none changes.
  */
 const work_through (var self: analyser) = (first: [&]work) {
-    var queue: []work = {}
+    var queue: []work = []
     var queued = std.set(work).empty()
 
     for (one in first) {
@@ -310,7 +310,7 @@ const work_through (var self: analyser) = (first: [&]work) {
         queued.remove(one)
 
         if (self.works_out(one)) {
-            for (reader in self.readers.get(one) or {}) {
+            for (reader in self.readers.get(one) or []) {
                 if (queued.has(reader)) continue
 
                 queue.push(reader)
@@ -322,13 +322,13 @@ const work_through (var self: analyser) = (first: [&]work) {
 
 /** Works out one result again, noting what it reads, and gives whether it changed. */
 const works_out (var self: analyser) = (one: work): bool {
-    self.reading = some(one)
+    self.reading = #some(one)
 
     let is_changed = if (one.is_summary) {
         let literal = match (self.literal_of.get(one.declaration)) {
-            some(found) => found,
-            none => {
-                self.reading = none
+            #some(found) => found,
+            #none => {
+                self.reading = #none
 
                 return false
             }
@@ -354,7 +354,7 @@ const works_out (var self: analyser) = (one: work): bool {
         escapes
     }
 
-    self.reading = none
+    self.reading = #none
 
     is_changed
 }
@@ -369,7 +369,7 @@ const take_back (var self: analyser) = (
     changed_places: std.set(check.node_place)
 ): []work {
     var gone = std.set(work).empty()
-    var order: []work = {}
+    var order: []work = []
 
     for (id in changed_functions.items()) {
         let one = work { is_summary = true, declaration = id }
@@ -401,7 +401,7 @@ const take_back (var self: analyser) = (
 
         next = next + 1
 
-        for (reader in self.readers.get(one) or {}) {
+        for (reader in self.readers.get(one) or []) {
             if (gone.has(reader)) continue
 
             gone.add(reader)
@@ -418,7 +418,7 @@ const take_back (var self: analyser) = (
 
         noted_reads.add(one)
 
-        var listed = readers.get(one.result) or {}
+        var listed = readers.get(one.result) or []
 
         listed.push(one.reader)
         readers.set(one.result, listed)
@@ -427,7 +427,7 @@ const take_back (var self: analyser) = (
     self.readers = readers
     self.noted_reads = noted_reads
 
-    var queue: []work = {}
+    var queue: []work = []
 
     for (one in order) {
         if (one.is_summary) {
@@ -456,7 +456,7 @@ const note_read (var self: analyser) = (result: work) {
 
     self.noted_reads.add(made)
 
-    var listed = self.readers.get(result) or {}
+    var listed = self.readers.get(result) or []
 
     listed.push(reader)
     self.readers.set(result, listed)
@@ -464,8 +464,8 @@ const note_read (var self: analyser) = (result: work) {
 
 /** An analyser with every table it reads made. */
 const new_analyser = (units: [&]&check.unit, program: &check.program_tables, store: types.t): analyser {
-    var owners: [][]?node_id = {}
-    var firsts: [][]node_id = {}
+    var owners: [][]?node_id = []
+    var firsts: [][]node_id = []
 
     for (unit in units) {
         let found = owners_in(unit.tree)
@@ -476,10 +476,10 @@ const new_analyser = (units: [&]&check.unit, program: &check.program_tables, sto
 
     var literal_of = std.map(declaration_id, node_id).empty()
     var file_level = std.map(check.node_place, declaration_id).empty()
-    var member_of: []?u32 = {}
+    var member_of: []?u32 = []
 
     for (id in 0..program.declarations.len()) {
-        member_of.push(none)
+        member_of.push(#none)
 
         let declared = program.declarations[id]
         let home = units[declared.file]
@@ -495,8 +495,8 @@ const new_analyser = (units: [&]&check.unit, program: &check.program_tables, sto
         }
 
         match (home.tree.nodes[declared.node]) {
-            declaration(parts) => match (home.tree.nodes[parts.value]) {
-                function_literal(found) => {
+            #declaration(parts) => match (home.tree.nodes[parts.value]) {
+                #function_literal(found) => {
                     if (not declared.is_mutable) literal_of.set($cast(id), parts.value)
                 },
                 else => {}
@@ -506,14 +506,14 @@ const new_analyser = (units: [&]&check.unit, program: &check.program_tables, sto
     }
 
     for (place in 0..program.members.len()) {
-        member_of[program.members[place].declaration] = some($cast(place))
+        member_of[program.members[place].declaration] = #some($cast(place))
     }
 
     var captured_by = std.map(check.node_place, []declaration_id).empty()
 
     for (found in program.captures) {
         let key = check.node_place { file = found.file, node = found.literal }
-        var listed = captured_by.get(key) or {}
+        var listed = captured_by.get(key) or []
 
         listed.push(found.declared)
         captured_by.set(key, listed)
@@ -547,15 +547,15 @@ const owners_and_firsts = record {
  * until a node outside its text.
  */
 const owners_in = (found: tree.t): owners_and_firsts {
-    var owners: []?node_id = {}
-    var firsts: []node_id = {}
+    var owners: []?node_id = []
+    var firsts: []node_id = []
 
     for (node in 0..found.nodes.len()) {
-        owners.push(none)
+        owners.push(#none)
         firsts.push($cast(node))
     }
 
-    var open: []node_id = {}
+    var open: []node_id = []
     var back = found.nodes.len()
 
     while (back > 0) {
@@ -573,7 +573,7 @@ const owners_in = (found: tree.t): owners_and_firsts {
         }
 
         if (open.len() > 0) {
-            owners[node] = some(open[open.len() - 1])
+            owners[node] = #some(open[open.len() - 1])
         }
 
         for (function in open) {
@@ -581,8 +581,8 @@ const owners_in = (found: tree.t): owners_and_firsts {
         }
 
         let is_function = match (found.nodes[node]) {
-            function_literal(parts) => true,
-            test_block(parts) => true,
+            #function_literal(parts) => true,
+            #test_block(parts) => true,
             else => false
         }
 
@@ -599,7 +599,7 @@ const owners_in = (found: tree.t): owners_and_firsts {
 const is_analysed (self: analyser) = (callee: declaration_id): bool {
     let declared = self.program.declarations[callee]
 
-    if (declared.is_generic or declared.generic_of != none or declared.is_built_member) return false
+    if (declared.is_generic or declared.generic_of != #none or declared.is_built_member) return false
 
     self.literal_of.has(callee)
 }
@@ -622,7 +622,7 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
     var found = nothing_kept
 
     let parameters = match (unit.tree.nodes[literal]) {
-        function_literal(parts) => unit.tree.children(parts.parameters),
+        #function_literal(parts) => unit.tree.children(parts.parameters),
         else => return found
     }
 
@@ -634,7 +634,7 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
         if (self.is_var_parameter(parameter)) {
             if (not self.holds_array(held)) continue
 
-            looked.place_root = some(parameter)
+            looked.place_root = #some(parameter)
         } else {
             if (not self.may_carry(held)) continue
 
@@ -644,7 +644,7 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
         self.follow(var looked)
 
         if (place >= 64) {
-            if (looked.stored_at != none or looked.given_back_at != none) {
+            if (looked.stored_at != #none or looked.given_back_at != #none) {
                 found.stored = 0xffffffffffffffff
             }
 
@@ -653,17 +653,17 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
 
         let bit: u64 = 1 << $cast(u64, place)
 
-        if (looked.stored_at != none) {
+        if (looked.stored_at != #none) {
             found.stored = found.stored | bit
         }
-        if (looked.given_back_at != none) {
+        if (looked.given_back_at != #none) {
             found.given_back = found.given_back | bit
         }
     }
 
     // A method that changes what it is called on is given its caller's value, whose
     // views are its caller's to keep or not. Another has a copy of its own.
-    if (some(place) = self.member_of[callee]) {
+    if (#some(place) = self.member_of[callee]) {
         let member = self.program.members[place]
 
         if (member.takes_self and member.changes_self and self.holds_array(member.owner)) {
@@ -672,8 +672,8 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
             looked.self_is_place = true
             self.follow(var looked)
 
-            found.self_stored = looked.stored_at != none
-            found.self_given_back = looked.given_back_at != none
+            found.self_stored = looked.stored_at != #none
+            found.self_given_back = looked.given_back_at != #none
         }
     }
 
@@ -685,10 +685,10 @@ const literal_escapes (var self: analyser) = (place: check.node_place): bool {
     let function = self.owners[place.file][place.node] or return false
     var looked = self.new_search(place.file, function)
 
-    looked.literal = some(place.node)
+    looked.literal = #some(place.node)
     self.follow(var looked)
 
-    looked.stored_at != none or looked.given_back_at != none
+    looked.stored_at != #none or looked.given_back_at != #none
 }
 
 /** A search through a function that follows nothing yet. */
@@ -697,13 +697,13 @@ const new_search (self: analyser) = (file: file_id, function: node_id): search {
         file,
         function,
         first = self.firsts[file][function],
-        place_root = none,
+        place_root = #none,
         self_is_place = false,
-        literal = none,
+        literal = #none,
         carriers = std.set(declaration_id).empty(),
         places = std.set(declaration_id).empty(),
-        stored_at = none,
-        given_back_at = none
+        stored_at = #none,
+        given_back_at = #none
     }
 }
 
@@ -732,7 +732,7 @@ const follow (var self: analyser) = (var looked: search) {
     let unit = self.units[looked.file]
 
     match (unit.tree.nodes[looked.function]) {
-        function_literal(parts) => {
+        #function_literal(parts) => {
             if (self.derives(looked, parts.body)) mark_given_back(var looked, looked.function)
         },
         else => {}
@@ -741,15 +741,15 @@ const follow (var self: analyser) = (var looked: search) {
 
 /** Notes where what is followed is put where it outlives its function, if it is the first such place. */
 const mark_stored = (var looked: search, node: node_id) {
-    if (looked.stored_at == none) {
-        looked.stored_at = some(node)
+    if (looked.stored_at == #none) {
+        looked.stored_at = #some(node)
     }
 }
 
 /** Notes where what is followed is given back, if it is the first such place. */
 const mark_given_back = (var looked: search, node: node_id) {
-    if (looked.given_back_at == none) {
-        looked.given_back_at = some(node)
+    if (looked.given_back_at == #none) {
+        looked.given_back_at = #some(node)
     }
 }
 
@@ -758,10 +758,10 @@ const binds (var self: analyser) = (var looked: search, node: node_id): bool {
     let unit = self.units[looked.file]
 
     match (unit.tree.nodes[node]) {
-        declaration(parts) => {
+        #declaration(parts) => {
             if (self.derives(looked, parts.value)) return self.carry_pattern(var looked, parts.pattern)
         },
-        assignment(parts) => {
+        #assignment(parts) => {
             if (not self.derives(looked, parts.value)) return false
 
             let root = self.plain_root(looked, parts.target) or return false
@@ -773,22 +773,22 @@ const binds (var self: analyser) = (var looked: search, node: node_id): bool {
 
             return true
         },
-        condition(parts) => {
-            if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.value, pattern)
+        #condition(parts) => {
+            if (#some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.value, pattern)
         },
-        for_expression(parts) => {
-            if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
+        #for_expression(parts) => {
+            if (#some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
         },
-        comprehension(parts) => {
-            if (some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
+        #comprehension(parts) => {
+            if (#some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.iterable, pattern)
         },
-        match_expression(parts) => {
+        #match_expression(parts) => {
             var grown = false
 
             for (arm in unit.tree.children(parts.arms)) {
                 match (unit.tree.nodes[arm]) {
-                    arm(found) => {
-                        if (some(pattern) = found.pattern) {
+                    #arm(found) => {
+                        if (#some(pattern) = found.pattern) {
                             if (self.bind_matched(var looked, parts.subject, pattern)) {
                                 grown = true
                             }
@@ -846,13 +846,13 @@ const carry_pattern (var self: analyser) = (var looked: search, pattern: node_id
 const bound_by (self: analyser) = (file: file_id, pattern: node_id): []declaration_id {
     let unit = self.units[file]
     let whole = unit.tree.spans[pattern]
-    var found: []declaration_id = {}
+    var found: []declaration_id = []
     var node = pattern
 
     while (true) {
         match (unit.tree.nodes[node]) {
-            bind_pattern(parts) => {
-                if (some(declared) = unit.references[node]) found.push(declared)
+            #bind_pattern(parts) => {
+                if (#some(declared) = unit.references[node]) found.push(declared)
             },
             else => {}
         }
@@ -874,21 +874,21 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
     let unit = self.units[looked.file]
 
     match (unit.tree.nodes[node]) {
-        return_expression(value) => {
+        #return_expression(value) => {
             let given = value or return
 
             if (not self.derives(looked, given)) return
 
-            if (self.owners[looked.file][node] == some(looked.function)) {
+            if (self.owners[looked.file][node] == #some(looked.function)) {
                 mark_given_back(var looked, node)
             } else {
                 mark_stored(var looked, node)
             }
         },
-        propagate(operand) => {
+        #propagate(operand) => {
             if (self.derives(looked, operand)) mark_given_back(var looked, node)
         },
-        function_literal(parts) => {
+        #function_literal(parts) => {
             if (node == looked.function) return
 
             // What a function written here gives back is held by whatever calls it.
@@ -900,34 +900,34 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
 
             if (not self.escaping.has(place)) return
 
-            for (captured in self.captured_by.get(place) or {}) {
+            for (captured in self.captured_by.get(place) or []) {
                 let is_carried = looked.carriers.has(captured) or looked.places.has(captured)
 
                 if (is_carried) return mark_stored(var looked, node)
             }
         },
-        assignment(parts) => {
+        #assignment(parts) => {
             if (not self.derives(looked, parts.value)) return
-            if (self.plain_root(looked, parts.target) == none) mark_stored(var looked, node)
+            if (self.plain_root(looked, parts.target) == #none) mark_stored(var looked, node)
         },
-        break_expression(parts) => {
-            if (some(given) = parts.value) {
+        #break_expression(parts) => {
+            if (#some(given) = parts.value) {
                 if (self.derives(looked, given)) mark_stored(var looked, node)
             }
         },
-        data_literal(parts) => {
+        #data_literal(parts) => {
             if (not self.is_heap(unit.node_types[node])) return
 
             for (item in unit.tree.children(parts.items)) {
                 if (self.derives(looked, item)) return mark_stored(var looked, node)
             }
         },
-        comprehension(parts) => {
+        #comprehension(parts) => {
             if (not self.is_heap(unit.node_types[node])) return
 
             if (self.derives(looked, parts.value)) mark_stored(var looked, node)
         },
-        call(parts) => self.call_keeps(var looked, node),
+        #call(parts) => self.call_keeps(var looked, node),
         else => {}
     }
 }
@@ -938,7 +938,7 @@ const call_keeps (var self: analyser) = (var looked: search, call: node_id) {
     let given = self.arguments_of(looked.file, call)
 
     match (self.callee_of(looked.file, call)) {
-        known(parts) => {
+        #known(parts) => {
             let kept = self.summary_of(parts.callee)
 
             for (place in 0..given.len()) {
@@ -949,16 +949,16 @@ const call_keeps (var self: analyser) = (var looked: search, call: node_id) {
                 if (is_stored) return mark_stored(var looked, call)
             }
 
-            if (some(receiver) = parts.receiver) {
+            if (#some(receiver) = parts.receiver) {
                 if (kept.self_stored and self.passes(looked, receiver)) mark_stored(var looked, call)
             }
         },
-        through_value => {
+        #through_value => {
             for (one in given) {
                 if (self.passes(looked, one)) return mark_stored(var looked, call)
             }
         },
-        keeping => {
+        #keeping => {
             for (one in given) {
                 if (self.derives(looked, one)) return mark_stored(var looked, call)
             }
@@ -977,7 +977,7 @@ const passes (var self: analyser) = (looked: search, given: node_id): bool {
     let unit = self.units[looked.file]
 
     match (unit.tree.nodes[given]) {
-        argument(parts) => parts.mode != none and self.holds(looked, parts.value),
+        #argument(parts) => parts.mode != #none and self.holds(looked, parts.value),
         else => false
     }
 }
@@ -987,17 +987,17 @@ const arguments_of (self: analyser) = (file: file_id, call: node_id): []node_id 
     let unit = self.units[file]
 
     let parts = match (unit.tree.nodes[call]) {
-        call(found) => found,
-        else => return {}
+        #call(found) => found,
+        else => return []
     }
 
-    var given: []node_id = {}
+    var given: []node_id = []
 
     for (one in unit.tree.children(parts.arguments)) {
         given.push(one)
     }
 
-    if (some(trailing) = parts.trailing) {
+    if (#some(trailing) = parts.trailing) {
         given.push(trailing)
     }
 
@@ -1009,33 +1009,33 @@ const callee_of (self: analyser) = (file: file_id, call: node_id): callee_kind {
     let unit = self.units[file]
 
     let callee = match (unit.tree.nodes[call]) {
-        call(parts) => parts.callee,
+        #call(parts) => parts.callee,
         else => return callee_kind.through_value
     }
 
     match (unit.tree.nodes[callee]) {
-        prelude_name(literal) => {
+        #prelude_name(literal) => {
             if (unit.tree.prelude_text(literal) == "$ref") return callee_kind.keeping
 
             callee_kind.passing
         },
-        bare_tag(literal) => callee_kind.passing,
-        name(literal) => match (unit.references[callee]) {
-            some(found) => self.known_or_value(found, none),
-            none => callee_kind.passing
+        #bare_tag(literal) => callee_kind.passing,
+        #name(literal) => match (unit.references[callee]) {
+            #some(found) => self.known_or_value(found, #none),
+            #none => callee_kind.passing
         },
-        named_type(path) => match (unit.references[callee]) {
-            some(found) => self.known_or_value(found, none),
-            none => callee_kind.through_value
+        #named_type(path) => match (unit.references[callee]) {
+            #some(found) => self.known_or_value(found, #none),
+            #none => callee_kind.through_value
         },
-        field(parts) => {
-            if (some(found) = unit.references[callee]) {
+        #field(parts) => {
+            if (#some(found) = unit.references[callee]) {
                 let takes_self = match (self.member_of[self.aliased(found)]) {
-                    some(place) => self.program.members[place].takes_self,
-                    none => false
+                    #some(place) => self.program.members[place].takes_self,
+                    #none => false
                 }
 
-                let receiver = if (takes_self) some(parts.target) else none
+                let receiver = if (takes_self) #some(parts.target) else #none
 
                 return self.known_or_value(found, receiver)
             }
@@ -1044,10 +1044,10 @@ const callee_of (self: analyser) = (file: file_id, call: node_id): callee_kind {
 
             match (self.store.kind_of(unit.node_types[parts.target])) {
                 type_kind.host_module or type_kind.raw_module => callee_kind.outside,
-                pointer(held) => callee_kind.outside,
-                integer(shape) => callee_kind.outside,
-                record_of(place) => callee_kind.through_value,
-                dynamic_array(element) => {
+                #pointer(held) => callee_kind.outside,
+                #integer(shape) => callee_kind.outside,
+                #record_of(place) => callee_kind.through_value,
+                #dynamic_array(element) => {
                     if (text == "push" or text == "insert") return callee_kind.keeping
 
                     callee_kind.passing
@@ -1077,13 +1077,13 @@ const aliased (self: analyser) = (id: declaration_id): declaration_id {
     let whole = declared.whole or return id
 
     let home = match (self.store.kind_of(self.program.declarations[whole].declared_type)) {
-        module(place) => place,
+        #module(place) => place,
         else => return id
     }
 
     let found = self.file_level.get(check.node_place { file = home, node = declared.part }) or return id
 
-    if (self.member_of[found] != none) return id
+    if (self.member_of[found] != #none) return id
 
     found
 }
@@ -1102,58 +1102,58 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
     let is_made_view = self.is_view(wanted) and not self.is_view(unit.found_types[value])
 
     match (unit.tree.nodes[value]) {
-        name(literal) => {
-            if (some(found) = unit.references[value]) {
+        #name(literal) => {
+            if (#some(found) = unit.references[value]) {
                 if (looked.carriers.has(found)) return true
             }
 
             is_made_view and self.holds(looked, value)
         },
         tree.node.self_value => is_made_view and self.holds(looked, value),
-        field(parts) => (is_made_view and self.holds(looked, value)) or self.derives(looked, parts.target),
-        index(parts) => match (unit.tree.nodes[parts.index]) {
-            range_expression(found) => self.holds(looked, parts.target) or self.derives(looked, parts.target),
+        #field(parts) => (is_made_view and self.holds(looked, value)) or self.derives(looked, parts.target),
+        #index(parts) => match (unit.tree.nodes[parts.index]) {
+            #range_expression(found) => self.holds(looked, parts.target) or self.derives(looked, parts.target),
             else => (is_made_view and self.holds(looked, value)) or self.derives(looked, parts.target)
         },
-        function_literal(parts) => {
-            if (looked.literal == some(value)) return true
+        #function_literal(parts) => {
+            if (looked.literal == #some(value)) return true
 
             let place = check.node_place { file = looked.file, node = value }
 
-            for (captured in self.captured_by.get(place) or {}) {
+            for (captured in self.captured_by.get(place) or []) {
                 if (looked.carriers.has(captured)) return true
             }
 
             false
         },
-        argument(parts) => self.derives(looked, parts.value),
-        item(parts) => self.derives(looked, parts.value),
-        block(run) => {
+        #argument(parts) => self.derives(looked, parts.value),
+        #item(parts) => self.derives(looked, parts.value),
+        #block(run) => {
             let all = unit.tree.children(run)
 
             all.len() > 0 and self.derives(looked, all[all.len() - 1])
         },
-        if_expression(parts) => {
+        #if_expression(parts) => {
             if (self.derives(looked, parts.then)) return true
 
             match (parts.otherwise) {
-                some(other) => self.derives(looked, other),
-                none => false
+                #some(other) => self.derives(looked, other),
+                #none => false
             }
         },
-        match_expression(parts) => {
+        #match_expression(parts) => {
             for (arm in unit.tree.children(parts.arms)) {
                 if (self.derives(looked, arm)) return true
             }
 
             false
         },
-        arm(parts) => self.derives(looked, parts.body),
-        catch_expression(parts) => self.derives(looked, parts.operand) or self.derives(looked, parts.body),
-        propagate(operand) => self.derives(looked, operand),
-        unwrap(operand) => self.derives(looked, operand),
-        binary(parts) => self.derives(looked, parts.left) or self.derives(looked, parts.right),
-        data_literal(parts) => {
+        #arm(parts) => self.derives(looked, parts.body),
+        #catch_expression(parts) => self.derives(looked, parts.operand) or self.derives(looked, parts.body),
+        #propagate(operand) => self.derives(looked, operand),
+        #unwrap(operand) => self.derives(looked, operand),
+        #binary(parts) => self.derives(looked, parts.left) or self.derives(looked, parts.right),
+        #data_literal(parts) => {
             if (self.is_heap(wanted)) return false
 
             for (item in unit.tree.children(parts.items)) {
@@ -1162,12 +1162,12 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
 
             false
         },
-        comprehension(parts) => {
+        #comprehension(parts) => {
             if (self.is_heap(wanted)) return false
 
             self.derives(looked, parts.value)
         },
-        call(parts) => self.call_gives(looked, value),
+        #call(parts) => self.call_gives(looked, value),
         else => false
     }
 }
@@ -1177,7 +1177,7 @@ const call_gives (var self: analyser) = (looked: search, call: node_id): bool {
     let given = self.arguments_of(looked.file, call)
 
     match (self.callee_of(looked.file, call)) {
-        known(parts) => {
+        #known(parts) => {
             let kept = self.summary_of(parts.callee)
 
             for (place in 0..given.len()) {
@@ -1187,8 +1187,8 @@ const call_gives (var self: analyser) = (looked: search, call: node_id): bool {
             }
 
             match (parts.receiver) {
-                some(receiver) => kept.self_given_back and self.passes(looked, receiver),
-                none => false
+                #some(receiver) => kept.self_given_back and self.passes(looked, receiver),
+                #none => false
             }
         },
         callee_kind.outside => false,
@@ -1200,7 +1200,7 @@ const call_gives (var self: analyser) = (looked: search, call: node_id): bool {
             let unit = self.units[looked.file]
 
             match (unit.tree.nodes[call]) {
-                call(parts) => self.derives(looked, parts.callee),
+                #call(parts) => self.derives(looked, parts.callee),
                 else => false
             }
         }
@@ -1215,27 +1215,27 @@ const holds (self: analyser) = (looked: search, value: node_id): bool {
     let unit = self.units[looked.file]
 
     match (unit.tree.nodes[value]) {
-        name(literal) => match (unit.references[value]) {
-            some(found) => looked.place_root == some(found) or looked.places.has(found),
-            none => false
+        #name(literal) => match (unit.references[value]) {
+            #some(found) => looked.place_root == #some(found) or looked.places.has(found),
+            #none => false
         },
         tree.node.self_value => looked.self_is_place,
-        field(parts) => {
+        #field(parts) => {
             match (self.store.kind_of(unit.node_types[parts.target])) {
-                pointer(held) or reference(held) => false,
+                #pointer(held) or #reference(held) => false,
                 else => self.holds(looked, parts.target)
             }
         },
-        index(parts) => {
+        #index(parts) => {
             match (unit.tree.nodes[parts.index]) {
-                range_expression(found) => false,
+                #range_expression(found) => false,
                 else => match (self.store.kind_of(unit.node_types[parts.target])) {
-                    fixed_array(shape) => self.holds(looked, parts.target),
+                    #fixed_array(shape) => self.holds(looked, parts.target),
                     else => false
                 }
             }
         },
-        argument(parts) => self.holds(looked, parts.value),
+        #argument(parts) => self.holds(looked, parts.value),
         else => false
     }
 }
@@ -1248,29 +1248,29 @@ const plain_root (self: analyser) = (looked: search, target: node_id): ?declarat
     let unit = self.units[looked.file]
 
     match (unit.tree.nodes[target]) {
-        name(literal) => {
-            let found = unit.references[target] or return none
+        #name(literal) => {
+            let found = unit.references[target] or return #none
             let declared = self.program.declarations[found]
 
-            if (declared.is_file_level or declared.file != looked.file) return none
-            if (declared.node < looked.first or declared.node > looked.function) return none
+            if (declared.is_file_level or declared.file != looked.file) return #none
+            if (declared.node < looked.first or declared.node > looked.function) return #none
 
             // Only a name declared with `let` or `var` holds its own value: a `var`
             // parameter or a name bound to an item holds the caller's.
             match (unit.tree.nodes[declared.node]) {
-                declaration(parts) => some(found),
-                else => none
+                #declaration(parts) => #some(found),
+                else => #none
             }
         },
-        field(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
-            record_of(place) => self.plain_root(looked, parts.target),
-            else => none
+        #field(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
+            #record_of(place) => self.plain_root(looked, parts.target),
+            else => #none
         },
-        index(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
-            fixed_array(shape) => self.plain_root(looked, parts.target),
-            else => none
+        #index(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
+            #fixed_array(shape) => self.plain_root(looked, parts.target),
+            else => #none
         },
-        else => none
+        else => #none
     }
 }
 
@@ -1281,9 +1281,9 @@ const plain_root (self: analyser) = (looked: search, target: node_id): ?declarat
 const may_carry (self: analyser) = (held: type_id): bool {
     self.store.has_part(held, (found: types.kind): types.search_step {
         match (found) {
-            view(element) => types.search_step.matches,
-            function(parts) => types.search_step.matches,
-            variable(place) => types.search_step.matches,
+            #view(element) => types.search_step.matches,
+            #function(parts) => types.search_step.matches,
+            #variable(place) => types.search_step.matches,
             type_kind.anything => types.search_step.pass_over,
             else => types.search_step.look_inside
         }
@@ -1294,9 +1294,9 @@ const may_carry (self: analyser) = (held: type_id): bool {
 const holds_array (self: analyser) = (held: type_id): bool {
     self.store.has_part(held, (found: types.kind): types.search_step {
         match (found) {
-            fixed_array(parts) => types.search_step.matches,
-            dynamic_array(element) or view(element) => types.search_step.pass_over,
-            function(parts) => types.search_step.pass_over,
+            #fixed_array(parts) => types.search_step.matches,
+            #dynamic_array(element) or #view(element) => types.search_step.pass_over,
+            #function(parts) => types.search_step.pass_over,
             else => types.search_step.look_inside
         }
     })
@@ -1308,7 +1308,7 @@ const type_kind = types.kind
 /** Whether a type is a view. */
 const is_view (self: analyser) = (held: type_id): bool {
     match (self.store.kind_of(held)) {
-        view(element) => true,
+        #view(element) => true,
         else => false
     }
 }
@@ -1316,7 +1316,7 @@ const is_view (self: analyser) = (held: type_id): bool {
 /** Whether a literal of a type is made in a heap block: an array that grows. */
 const is_heap (self: analyser) = (held: type_id): bool {
     match (self.store.kind_of(held)) {
-        dynamic_array(element) => true,
+        #dynamic_array(element) => true,
         else => false
     }
 }
@@ -1332,7 +1332,7 @@ const is_parameter (self: analyser) = (declared: declaration_id): bool {
     let unit = self.units[found.file]
 
     match (unit.tree.nodes[found.node]) {
-        parameter(parts) => true,
+        #parameter(parts) => true,
         else => false
     }
 }
@@ -1346,8 +1346,8 @@ const is_bound_item (self: analyser) = (declared: declaration_id): bool {
     let unit = self.units[found.file]
 
     match (unit.tree.nodes[found.node]) {
-        declaration(parts) => false,
-        parameter(parts) => false,
+        #declaration(parts) => false,
+        #parameter(parts) => false,
         else => self.has_qualifier(declared, "var")
     }
 }
@@ -1358,7 +1358,7 @@ const is_local (self: analyser) = (declared: declaration_id): bool {
     let unit = self.units[found.file]
 
     match (unit.tree.nodes[found.node]) {
-        declaration(parts) => parts.is_local or self.has_qualifier(declared, "local"),
+        #declaration(parts) => parts.is_local or self.has_qualifier(declared, "local"),
         else => self.has_qualifier(declared, "local")
     }
 }
@@ -1369,9 +1369,9 @@ const has_qualifier (self: analyser) = (declared: declaration_id, word: string):
     let unit = self.units[found.file]
 
     let written: qualified_name = match (unit.tree.nodes[found.node]) {
-        parameter(parts) => { name = parts.name, count = parts.qualifiers },
+        #parameter(parts) => { name = parts.name, count = parts.qualifiers },
         else => match (unit.tree.nodes[found.name_node]) {
-            bind_pattern(parts) => { name = parts.name, count = parts.qualifiers },
+            #bind_pattern(parts) => { name = parts.name, count = parts.qualifiers },
             else => return false
         }
     }
@@ -1399,9 +1399,9 @@ const check_local_types (var self: analyser) = () {
         let held = self.program.declarations[id].declared_type
 
         let is_handle = match (self.store.kind_of(held)) {
-            dynamic_array(element) or view(element) => true,
+            #dynamic_array(element) or #view(element) => true,
             type_kind.text or type_kind.text_view => true,
-            reference(inner) => true,
+            #reference(inner) => true,
             else => false
         }
 
@@ -1436,12 +1436,12 @@ const find_cells (var self: analyser) = (var in_cell: []bool, var self_in_cell: 
         let function = self.owners[found.file][found.node] or continue
         var looked = self.new_search(found.file, function)
 
-        looked.place_root = some(declared)
+        looked.place_root = #some(declared)
         self.follow(var looked)
 
         let kept_at = match (looked.stored_at) {
-            some(found) => found,
-            none => looked.given_back_at or continue
+            #some(found) => found,
+            #none => looked.given_back_at or continue
         }
 
         if (self.is_local(declared)) {
@@ -1471,7 +1471,7 @@ const find_cells (var self: analyser) = (var in_cell: []bool, var self_in_cell: 
         looked.self_is_place = true
         self.follow(var looked)
 
-        if (looked.stored_at != none or looked.given_back_at != none) {
+        if (looked.stored_at != #none or looked.given_back_at != #none) {
             self_in_cell.add(check.node_place { file, node = pair.value })
         }
     }
@@ -1516,7 +1516,7 @@ const check_captures (var self: analyser) = () {
 /** Whether a function written inside another is written `move`. */
 const is_move_literal (self: analyser) = (file: file_id, literal: node_id): bool {
     match (self.units[file].tree.nodes[literal]) {
-        function_literal(parts) => parts.is_move,
+        #function_literal(parts) => parts.is_move,
         else => false
     }
 }
@@ -1527,8 +1527,8 @@ const first_use (self: analyser) = (place: check.node_place, declared: declarati
 
     for (node in self.firsts[place.file][place.node]..place.node) {
         match (unit.tree.nodes[node]) {
-            name(literal) => {
-                if (unit.references[node] == some(declared)) return node
+            #name(literal) => {
+                if (unit.references[node] == #some(declared)) return node
             },
             else => {}
         }
@@ -1548,7 +1548,7 @@ const report (var self: analyser) = (file: file_id, node: node_id, message: stri
     let span = unit.tree.spans[node]
     var made = error.t.new(message, $cast(span.start), $cast(span.end))
 
-    made.help = some(help)
+    made.help = #some(help)
     unit.errors.push(made)
 }
 
@@ -1561,8 +1561,8 @@ private found_in = (source: string): string {
     let checked = check.file(parse.file(source))
 
     let found = match (checked.program.escapes) {
-        some(known) => known,
-        none => return "nothing was looked for\n"
+        #some(known) => known,
+        #none => return "nothing was looked for\n"
     }
 
     var listed = ""
@@ -1791,7 +1791,7 @@ test "only a value that holds its own parts can be local" {
         | const point = record \{x: int, y: int\}
         |
         | const f = () \{
-        |     local let items: []int = \{1, 2\}
+        |     local let items: []int = [1, 2]
         |     local let name = "ruka"
         |     local let spot = point \{x = 1, y = 2\}
         |     local let grid: [4]int = $fill(0)

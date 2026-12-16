@@ -46,7 +46,7 @@ const placed = record {
 /** How a variant, an option or a result is stored. */
 const tagged = record {
     whole: layout,
-    /** How many bytes the tag takes, at the start. None when zero stands for `none`. */
+    /** How many bytes the tag takes, at the start. None when zero stands for `#none`. */
     tag_size: u64,
     /** Where what a tag holds starts. Every tag's payload starts here. */
     payload_offset: u64
@@ -71,7 +71,7 @@ const largest_in_registers: u64 = 16
 
 /** Layouts for the types of a table, with none worked out yet. */
 const new = (table: types.t): t {
-    { types = table, known = {}, known_fields = {} }
+    { types = table, known = [], known_fields = [] }
 }
 
 /** `amount` made up to the next multiple of `alignment`. */
@@ -102,14 +102,14 @@ const tag_size_for = (count: int): u64 {
 /** The size and alignment of a type. */
 const of (var self: t) = (id: type_id): layout {
     while (self.known.len() <= id) {
-        self.known.push(none)
+        self.known.push(#none)
     }
 
-    if (some(found) = self.known[id]) return found
+    if (#some(found) = self.known[id]) return found
 
     let made = self.work_out(id)
 
-    self.known[id] = some(made)
+    self.known[id] = #some(made)
 
     made
 }
@@ -123,34 +123,34 @@ const work_out (var self: t) = (id: type_id): layout {
         // a pointer to its bytes and a length.
         type_kind.text => { size = word, alignment = word },
         type_kind.text_view => { size = 2 * word, alignment = word },
-        integer(parts) => {
+        #integer(parts) => {
             let size = integer_size(parts.bits)
 
             { size, alignment = size }
         },
-        floating(bits) => {
+        #floating(bits) => {
             let size: u64 = if (bits == 32) 4 else 8
 
             { size, alignment = size }
         },
         // One pointer to a heap block that holds the items, a length and a capacity.
-        dynamic_array(element) => { size = word, alignment = word },
-        fixed_array(parts) => {
+        #dynamic_array(element) => { size = word, alignment = word },
+        #fixed_array(parts) => {
             let one = self.of(parts.element)
 
             { size = one.size * parts.length, alignment = one.alignment }
         },
         // A pointer to the first item and a length.
-        view(element) => { size = 2 * word, alignment = word },
+        #view(element) => { size = 2 * word, alignment = word },
         // A pointer to the code and a pointer to what it captured.
-        function(parts) => { size = 2 * word, alignment = word },
-        pointer or reference => { size = word, alignment = word },
+        #function(parts) => { size = 2 * word, alignment = word },
+        #pointer or #reference => { size = word, alignment = word },
         // A pointer to a heap block that starts with a description of what it holds.
         type_kind.anything => { size = word, alignment = word },
         // A type, by its id.
         type_kind.type_value => { size = word, alignment = word },
-        record_of(place) or range_of(place) => self.record_layout(id),
-        variant_of or option or result => self.tagged_layout(id).whole,
+        #record_of(place) or #range_of(place) => self.record_layout(id),
+        #variant_of or #option or #result => self.tagged_layout(id).whole,
         // Nothing else is held by a program as it runs.
         else => { size = 0, alignment = 1 }
     }
@@ -162,7 +162,7 @@ const work_out (var self: t) = (id: type_id): layout {
  * pointers, so the search stops at them.
  */
 const holds (self: t) = (from: type_id, target: type_id): bool {
-    var waiting: []type_id = { from }
+    var waiting: []type_id = [from]
     var seen = std.set(type_id).empty()
 
     while (waiting.len() > 0) {
@@ -174,18 +174,18 @@ const holds (self: t) = (from: type_id, target: type_id): bool {
         seen.add(next)
 
         match (self.types.kind_of(next)) {
-            record_of(place) => {
+            #record_of(place) => {
                 for (one in self.types.fields_of(next)) waiting.push(one.field_type)
             },
-            variant_of(place) => {
+            #variant_of(place) => {
                 for (one in self.types.tags_of(next)) waiting.push(one.payload)
             },
-            option(inner) => waiting.push(inner),
-            result(parts) => {
+            #option(inner) => waiting.push(inner),
+            #result(parts) => {
                 waiting.push(parts.value)
                 waiting.push(parts.error)
             },
-            fixed_array(parts) => waiting.push(parts.element),
+            #fixed_array(parts) => waiting.push(parts.element),
             else => {}
         }
     }
@@ -210,12 +210,12 @@ const part_of (var self: t) = (owner: type_id, part: type_id): placed {
 /** Where each field of a record is, in the order the fields were written. */
 const fields_of (var self: t) = (owner: type_id): []placed {
     while (self.known_fields.len() <= owner) {
-        self.known_fields.push(none)
+        self.known_fields.push(#none)
     }
 
-    if (some(found) = self.known_fields[owner]) return found
+    if (#some(found) = self.known_fields[owner]) return found
 
-    var parts: []placed = {}
+    var parts: []placed = []
 
     for (one in self.types.fields_of(owner)) {
         parts.push(self.part_of(owner, one.field_type))
@@ -236,7 +236,7 @@ const fields_of (var self: t) = (owner: type_id): []placed {
         alignment = alignment / 2
     }
 
-    self.known_fields[owner] = some(parts)
+    self.known_fields[owner] = #some(parts)
 
     parts
 }
@@ -265,22 +265,22 @@ const record_layout (var self: t) = (owner: type_id): layout {
 }
 
 /**
- * The type of what each tag holds, in the order of the tags. An option is `none`
- * then `some`, and a result is `ok` then `err`, as Lower numbers them.
+ * The type of what each tag holds, in the order of the tags. An option is `#none`
+ * then `#some`, and a result is `#ok` then `#err`, as Lower numbers them.
  */
 const payloads_of (self: t) = (owner: type_id): []type_id {
-    var found: []type_id = {}
+    var found: []type_id = []
 
     match (self.types.kind_of(owner)) {
-        option(inner) => {
+        #option(inner) => {
             found.push(types.void_type)
             found.push(inner)
         },
-        result(parts) => {
+        #result(parts) => {
             found.push(parts.value)
             found.push(parts.error)
         },
-        variant_of(place) => {
+        #variant_of(place) => {
             for (one in self.types.tags_of(owner)) found.push(one.payload)
         },
         else => {}
@@ -291,18 +291,18 @@ const payloads_of (self: t) = (owner: type_id): []type_id {
 
 /**
  * Whether an option has no flag of its own, because what it holds is a pointer,
- * which is never zero, so that zero can stand for `none`.
+ * which is never zero, so that zero can stand for `#none`.
  */
 const has_no_flag (self: t) = (owner: type_id): bool {
     let inner = match (self.types.kind_of(owner)) {
-        option(found) => found,
+        #option(found) => found,
         else => return false
     }
 
     match (self.types.kind_of(inner)) {
-        pointer(target) => true,
-        reference(target) => true,
-        dynamic_array(element) => true,
+        #pointer(target) => true,
+        #reference(target) => true,
+        #dynamic_array(element) => true,
         type_kind.text => true,
         else => false
     }
@@ -385,7 +385,7 @@ const shape_of (var self: t) = (id: type_id): u64 {
  */
 const shape_after (var self: t) = (id: type_id, lead: u64): u64 {
     let words = lead + (self.of(id).size + word - 1) / word
-    var pointers: []bool = {}
+    var pointers: []bool = []
 
     for (0..words) {
         pointers.push(false)
@@ -415,24 +415,24 @@ const shape_after (var self: t) = (id: type_id, lead: u64): u64 {
  */
 const note_pointers (var self: t) = (id: type_id, offset: u64, var pointers: []bool) {
     match (self.types.kind_of(id)) {
-        type_kind.text or type_kind.text_view or view(element) or dynamic_array(element) => {
+        type_kind.text or type_kind.text_view or #view(element) or #dynamic_array(element) => {
             pointers[offset / word] = true
         },
-        pointer or reference or type_kind.anything => {
+        #pointer or #reference or type_kind.anything => {
             pointers[offset / word] = true
         },
         // The code is in the program; what it captured is in a block.
-        function(parts) => {
+        #function(parts) => {
             pointers[offset / word + 1] = true
         },
-        fixed_array(parts) => {
+        #fixed_array(parts) => {
             let size = self.of(parts.element).size
 
             for (index in 0..parts.length) {
                 self.note_pointers(parts.element, offset + index * size, var pointers)
             }
         },
-        record_of(place) or range_of(place) => {
+        #record_of(place) or #range_of(place) => {
             let fields = self.types.fields_of(id)
 
             for (index in 0..fields.len()) {
@@ -441,7 +441,7 @@ const note_pointers (var self: t) = (id: type_id, offset: u64, var pointers: []b
                 self.note_part(fields[index].field_type, part, offset, var pointers)
             }
         },
-        variant_of or option or result => {
+        #variant_of or #option or #result => {
             if (self.has_no_flag(id)) {
                 pointers[offset / word] = true
 
@@ -517,7 +517,7 @@ const print (var self: t) = (id: type_id): string {
     var printed = "{self.types.print(id)}: {counted(own.size)}, aligned to {own.alignment}"
 
     match (self.types.kind_of(id)) {
-        record_of(place) => {
+        #record_of(place) => {
             let written = self.types.fields_of(id)
             let parts = self.fields_of(id)
             var offset: u64 = 0
@@ -545,9 +545,9 @@ const print (var self: t) = (id: type_id): string {
 
             return printed
         },
-        variant_of(place) => {},
-        option(inner) => {},
-        result(parts) => {},
+        #variant_of(place) => {},
+        #option(inner) => {},
+        #result(parts) => {},
         else => return printed
     }
 
@@ -561,8 +561,8 @@ const print (var self: t) = (id: type_id): string {
 
     for (place in 0..payloads.len()) {
         let name = match (self.types.kind_of(id)) {
-            option(inner) => if (place == 0) "none" else "some",
-            result(parts) => if (place == 0) "ok" else "err",
+            #option(inner) => if (place == 0) "none" else "some",
+            #result(parts) => if (place == 0) "ok" else "err",
             else => self.types.tables.names.text(self.types.tags_of(id)[place].name)
         }
 
@@ -581,7 +581,7 @@ private laid_out = (source: string, name: string): string {
         if (checked.types.tables.names.text(declared.name) != name) continue
 
         match (checked.types.kind_of(declared.declared_type)) {
-            meta(inner) => return layouts.print(inner),
+            #meta(inner) => return layouts.print(inner),
             else => return layouts.print(declared.declared_type)
         }
     }
@@ -618,7 +618,7 @@ test "strings, arrays and functions are pointers, and a fixed array is its items
     let source =
         |"
         | const a = "text"
-        | const b: []u8 = \{\}
+        | const b: []u8 = []
         | const c: [5]u16 = $fill(0)
         | const d = (items: [&]u8, action: (int) -> int) \{\}
         |"
@@ -707,9 +707,9 @@ test "a variant is a tag and room for the largest thing a tag holds" {
 test "an option is a flag and a value, unless the value is a pointer" {
     let source =
         |"
-        | const a: ?int = none
-        | const b: ?[]int = none
-        | const c: ?u8 = none
+        | const a: ?int = #none
+        | const b: ?[]int = #none
+        | const c: ?u8 = #none
         |"
 
     std.check.equal(
@@ -736,7 +736,7 @@ test "an option is a flag and a value, unless the value is a pointer" {
 }
 
 test "a result is stored as a variant of ok and err" {
-    let source = "const f = (n: int): string!u8 \{\n    err(1)\n\}\n\nconst made = f(1)"
+    let source = "const f = (n: int): string!u8 \{\n    #err(1)\n\}\n\nconst made = f(1)"
 
     std.check.equal(
         laid_out(source, "made"),
@@ -789,7 +789,7 @@ private shaped = (source: string, name: string): string {
         if (checked.types.tables.names.text(declared.name) != name) continue
 
         let found = match (checked.types.kind_of(declared.declared_type)) {
-            meta(inner) => inner,
+            #meta(inner) => inner,
             else => declared.declared_type
         }
 
@@ -804,7 +804,7 @@ test "a block's header says which words of what it holds may be pointers" {
         |"
         | const a: int = 0
         | const b = "text"
-        | const c: []int = \{\}
+        | const c: []int = []
         | const d = (action: (int) -> int) \{\}
         | const mixed = record \{count: int, name: string, small: u8, items: []int\}
         | const maybe = ?string

@@ -5,7 +5,7 @@
  * A file in a `src` or a `tests` folder is in the package whose manifest is beside that
  * folder. Any other is on its own, and is built as it would be with nothing set.
  *
- * Everything is read by a `read` that is given, which gives the text of a file or `none`
+ * Everything is read by a `read` that is given, which gives the text of a file or `#none`
  * when there is none, so that an editor's own text of a manifest is what counts in it.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
@@ -61,7 +61,7 @@ const alone = (path: string): settings {
 const settings_of (self: package) = (folder: string, read: reader): settings!mistaken {
     let packages = gathered(self, folder, read)?
 
-    ok({
+    #ok({
         root = self.root,
         around = { boundary = self.root, packages },
         step_limit = self.manifest.step_limit or evaluate.step_limit,
@@ -72,12 +72,12 @@ const settings_of (self: package) = (folder: string, read: reader): settings!mis
 
 /** The folder of the package the tool runs in, when it runs where a manifest is. */
 const here = (read: reader): ?string {
-    if (has_manifest("", read)) some("") else none
+    if (has_manifest("", read)) #some("") else #none
 }
 
 /** Whether a folder has a manifest in it. */
 private has_manifest = (root: string, read: reader): bool {
-    read(root + manifest.file_name) != none
+    read(root + manifest.file_name) != #none
 }
 
 /**
@@ -89,10 +89,10 @@ const root_of = (path: string, folder: string, read: reader): ?string {
     for (steps in climbs_of(folder, path)) {
         let root = above(path, steps)
 
-        if (has_manifest(root, read)) return some(root)
+        if (has_manifest(root, read)) return #some(root)
     }
 
-    none
+    #none
 }
 
 /**
@@ -102,7 +102,7 @@ const root_of = (path: string, folder: string, read: reader): ?string {
  */
 private climbs_of = (folder: string, path: string): []int {
     let whole = load.normalize(if (path.len() > 0 and path[0] == '/') path else folder + "/" + path)
-    var found: []int = {}
+    var found: []int = []
     var names = 0
     var end = whole.len()
 
@@ -151,18 +151,18 @@ const open = (root: string, read: reader): package!mistaken {
     if (errors.len() == 0) {
         var starts = found.manifest.programs
 
-        if (some(library) = found.manifest.library) starts.push(library)
+        if (#some(library) = found.manifest.library) starts.push(library)
 
         for (one in starts) {
-            if (read(root + one.path) != none) continue
+            if (read(root + one.path) != #none) continue
 
             errors.push(error.t.new("there is no file at {one.path}", one.place.start, one.place.end))
         }
     }
 
-    if (errors.len() > 0) return err({ path, source, errors })
+    if (errors.len() > 0) return #err({ path, source, errors })
 
-    ok({ root, manifest = found.manifest, source })
+    #ok({ root, manifest = found.manifest, source })
 }
 
 /** What is wrong with one of the dependencies a package lists. */
@@ -174,7 +174,7 @@ private mistake (self: package) = (listed: manifest.dependency, message: string,
         help
     }
 
-    { path = self.root + manifest.file_name, source = self.source, errors = { found } }
+    { path = self.root + manifest.file_name, source = self.source, errors = [found] }
 }
 
 /**
@@ -183,23 +183,23 @@ private mistake (self: package) = (listed: manifest.dependency, message: string,
  * each other are fine.
  */
 private gathered = (first: package, folder: string, read: reader): []load.package!mistaken {
-    var opened: []package = { first }
-    var found: []load.package = {}
+    var opened: []package = [first]
+    var found: []load.package = []
     var next = 0
 
     while (next < opened.len()) {
         let one = opened[next]
-        var uses: []string = {}
+        var uses: []string = []
 
         next = next + 1
 
         for (listed in one.manifest.dependencies) {
             let way = match (listed.home) {
-                path(written) => written,
-                git(written) => return err(one.mistake(
+                #path(written) => written,
+                #git(written) => return #err(one.mistake(
                     listed,
                     "{listed.name} is in a git repository, and this ruka does not fetch packages yet",
-                    some("fetch it yourself, and write path(\{ name = \"{listed.name}\", folder = … \})")
+                    #some("fetch it yourself, and write #path(\{ name = \"{listed.name}\", folder = … \})")
                 ))
             }
 
@@ -214,12 +214,12 @@ private gathered = (first: package, folder: string, read: reader): []load.packag
         found.push({
             name = one.manifest.name,
             root = one.root,
-            library = if (some(start) = one.manifest.library) some(one.root + start.path) else none,
+            library = if (#some(start) = one.manifest.library) #some(one.root + start.path) else #none,
             uses
         })
     }
 
-    ok(found)
+    #ok(found)
 }
 
 /** Whether the package in a folder is among those opened. */
@@ -242,38 +242,38 @@ private dependency_in = (
     listed: manifest.dependency,
     read: reader
 ): package!mistaken {
-    var found: ?package = none
+    var found: ?package = #none
 
     for (one in opened) {
         if (one.root == root) {
-            found = some(one)
+            found = #some(one)
         }
     }
 
-    if (found == none) {
+    if (found == #none) {
         if (not has_manifest(root, read)) {
-            return err(user.mistake(listed, "there is no package in {root}, which has no package.ruka", none))
+            return #err(user.mistake(listed, "there is no package in {root}, which has no package.ruka", #none))
         }
 
-        found = some(open(root, read)?)
+        found = #some(open(root, read)?)
     }
 
     let other = found!
     let name = other.manifest.name
 
     if (name != listed.name) {
-        return err(user.mistake(
+        return #err(user.mistake(
             listed,
             "the package in {root} is named {name}, and not {listed.name}",
-            some("a package names itself, so write name = \"{name}\", and $import(\"{name}\")")
+            #some("a package names itself, so write name = \"{name}\", and $import(\"{name}\")")
         ))
     }
 
-    if (other.manifest.library == none) {
-        return err(user.mistake(
+    if (other.manifest.library == #none) {
+        return #err(user.mistake(
             listed,
             "{name} has no library, so there is nothing to import",
-            some("its package.ruka says which file others import, as library = \"src/{name}.ruka\"")
+            #some("its package.ruka says which file others import, as library = \"src/{name}.ruka\"")
         ))
     }
 
@@ -282,14 +282,14 @@ private dependency_in = (
 
         let here = if (one.root == "") "this folder" else one.root
 
-        return err(user.mistake(
+        return #err(user.mistake(
             listed,
             "two packages of this build are named {name}: the one in {root}, and the one in {here}",
-            none
+            #none
         ))
     }
 
-    ok(other)
+    #ok(other)
 }
 
 /**
@@ -314,12 +314,12 @@ private seen_from = (folder: string, path: string): string {
 }
 
 test "the folders a package may be in are those a src or a tests folder is in, the nearest first" {
-    std.check.equal(climbs_of("/home/shapes", "src/main.ruka"), { 2 })?
-    std.check.equal(climbs_of("/home/shapes/src/parts", "circle.ruka"), { 3 })?
-    std.check.equal(climbs_of("/home", "/work/src/shapes/src/a/main.ruka"), { 3, 5 })?
-    std.check.equal(climbs_of("/home/shapes", "tests"), { 1 })?
-    std.check.equal(climbs_of("/home/shapes", "main.ruka"), {})?
-    std.check.equal(climbs_of("/home/src/shapes", "../notes.ruka"), { 2 })?
+    std.check.equal(climbs_of("/home/shapes", "src/main.ruka"), [2])?
+    std.check.equal(climbs_of("/home/shapes/src/parts", "circle.ruka"), [3])?
+    std.check.equal(climbs_of("/home", "/work/src/shapes/src/a/main.ruka"), [3, 5])?
+    std.check.equal(climbs_of("/home/shapes", "tests"), [1])?
+    std.check.equal(climbs_of("/home/shapes", "main.ruka"), [])?
+    std.check.equal(climbs_of("/home/src/shapes", "../notes.ruka"), [2])?
 }
 
 test "a package's folder is said from where the tool runs" {
@@ -334,10 +334,10 @@ test "a package's folder is said from where the tool runs" {
 private texts = (files: [][2]string): reader {
     (path: string): ?string {
         for (one in files) {
-            if (one[0] == path) return some(one[1])
+            if (one[0] == path) return #some(one[1])
         }
 
-        none
+        #none
     }
 }
 
@@ -345,7 +345,7 @@ private texts = (files: [][2]string): reader {
 private library_manifest = (name: string, dependencies: string): string {
     "const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = \"0.1.0\" \}\n" +
         "const build = \{ library = \"src/all.ruka\" \}\n" +
-        "const dependencies = \{ {dependencies} \}\n"
+        "const dependencies = [{dependencies}]\n"
 }
 
 /** The packages of a build as a line of text each, or what is wrong with one of the manifests. */
@@ -364,40 +364,40 @@ private shown_packages = (files: [][2]string): string {
 }
 
 test "the packages of a build are those its manifest lists, and those theirs do" {
-    let units = library_manifest("units", "path(\{ name = \"numbers\", folder = \"../numbers\" \}), path(\{ name = \"shapes\", folder = \"../shapes\" \})")
+    let units = library_manifest("units", "#path(\{ name = \"numbers\", folder = \"../numbers\" \}), #path(\{ name = \"shapes\", folder = \"../shapes\" \})")
 
     // Two packages may import each other, and one that two import is there once.
     std.check.equal(
-        shown_packages({
-            { "package.ruka", library_manifest("shapes", "path(\{ name = \"units\", folder = \"../units\" \}), path(\{ name = \"numbers\", folder = \"../numbers/\" \})") },
-            { "src/all.ruka", "" },
-            { "../units/package.ruka", units },
-            { "../units/src/all.ruka", "" },
-            { "../numbers/package.ruka", library_manifest("numbers", "") },
-            { "../numbers/src/all.ruka", "" }
-        }),
-        "shapes in '', src/all.ruka, uses \{ \"units\", \"numbers\" \}\n" +
-            "units in '../units/', ../units/src/all.ruka, uses \{ \"numbers\", \"shapes\" \}\n" +
-            "numbers in '../numbers/', ../numbers/src/all.ruka, uses \{\}\n"
+        shown_packages([
+            ["package.ruka", library_manifest("shapes", "#path(\{ name = \"units\", folder = \"../units\" \}), #path(\{ name = \"numbers\", folder = \"../numbers/\" \})")],
+            ["src/all.ruka", ""],
+            ["../units/package.ruka", units],
+            ["../units/src/all.ruka", ""],
+            ["../numbers/package.ruka", library_manifest("numbers", "")],
+            ["../numbers/src/all.ruka", ""]
+        ]),
+        "shapes in '', src/all.ruka, uses [\"units\", \"numbers\"]\n" +
+            "units in '../units/', ../units/src/all.ruka, uses [\"numbers\", \"shapes\"]\n" +
+            "numbers in '../numbers/', ../numbers/src/all.ruka, uses []\n"
     )?
 }
 
 test "a dependency that is not what the manifest says is an error in that manifest" {
     let listing = (written: string): [2]string {
-        { "package.ruka", library_manifest("shapes", written) }
+        ["package.ruka", library_manifest("shapes", written)]
     }
 
-    let own: [2]string = { "src/all.ruka", "" }
-    let units_source: [2]string = { "../units/src/all.ruka", "" }
-    let lists_units = listing("path(\{ name = \"units\", folder = \"../units\" \})")
+    let own: [2]string = ["src/all.ruka", ""]
+    let units_source: [2]string = ["../units/src/all.ruka", ""]
+    let lists_units = listing("#path(\{ name = \"units\", folder = \"../units\" \})")
 
     std.check.equal(
-        shown_packages({ lists_units, own }),
+        shown_packages([lists_units, own]),
         "package.ruka: there is no package in ../units/, which has no package.ruka"
     )?
 
     std.check.equal(
-        shown_packages({ lists_units, own, { "../units/package.ruka", library_manifest("metric", "") }, units_source }),
+        shown_packages([lists_units, own, ["../units/package.ruka", library_manifest("metric", "")], units_source]),
         "package.ruka: the package in ../units/ is named metric, and not units"
     )?
 
@@ -406,34 +406,34 @@ test "a dependency that is not what the manifest says is an error in that manife
             "const build = \{ program = \"src/all.ruka\" \}"
 
     std.check.equal(
-        shown_packages({ lists_units, own, { "../units/package.ruka", program }, units_source }),
+        shown_packages([lists_units, own, ["../units/package.ruka", program], units_source]),
         "package.ruka: units has no library, so there is nothing to import"
     )?
 
     // What is wrong with the dependency's own manifest is said of that one.
     std.check.equal(
-        shown_packages({ lists_units, own, { "../units/package.ruka", library_manifest("units", "") } }),
+        shown_packages([lists_units, own, ["../units/package.ruka", library_manifest("units", "")]]),
         "../units/package.ruka: there is no file at src/all.ruka"
     )?
 
     std.check.equal(
-        shown_packages({ listing("git(\{ name = \"a\", url = \"b\", version = \"1.0.0\" \})"), own }),
+        shown_packages([listing("#git(\{ name = \"a\", url = \"b\", version = \"1.0.0\" \})"), own]),
         "package.ruka: a is in a git repository, and this ruka does not fetch packages yet"
     )?
 }
 
 test "two packages of one name are not in one build" {
     std.check.equal(
-        shown_packages({
-            { "package.ruka", library_manifest("shapes", "path(\{ name = \"units\", folder = \"../units\" \}), path(\{ name = \"a\", folder = \"../a\" \})") },
-            { "src/all.ruka", "" },
-            { "../units/package.ruka", library_manifest("units", "") },
-            { "../units/src/all.ruka", "" },
-            { "../a/package.ruka", library_manifest("a", "path(\{ name = \"units\", folder = \"units\" \})") },
-            { "../a/src/all.ruka", "" },
-            { "../a/units/package.ruka", library_manifest("units", "") },
-            { "../a/units/src/all.ruka", "" }
-        }),
+        shown_packages([
+            ["package.ruka", library_manifest("shapes", "#path(\{ name = \"units\", folder = \"../units\" \}), #path(\{ name = \"a\", folder = \"../a\" \})")],
+            ["src/all.ruka", ""],
+            ["../units/package.ruka", library_manifest("units", "")],
+            ["../units/src/all.ruka", ""],
+            ["../a/package.ruka", library_manifest("a", "#path(\{ name = \"units\", folder = \"units\" \})")],
+            ["../a/src/all.ruka", ""],
+            ["../a/units/package.ruka", library_manifest("units", "")],
+            ["../a/units/src/all.ruka", ""]
+        ]),
         "../a/package.ruka: two packages of this build are named units: the one in ../a/units/, and the one in ../units/"
     )?
 }

@@ -435,34 +435,34 @@ const print = (found: code): string {
         code.push_frame => "stp x29, x30, [sp, #-16]!",
         code.pop_frame => "ldp x29, x30, [sp], #16",
         code.frame_pointer => "mov x29, sp",
-        adjust_stack(parts) => {
+        #adjust_stack(parts) => {
             let word = if (parts.makes_room) "sub" else "add"
 
             "{word} sp, sp, {print_amount(parts.amount)}"
         },
-        move_wide(parts) => {
+        #move_wide(parts) => {
             let word = if (parts.keeps_rest) "movk" else "movz"
             let shifted = if (parts.shift == 0) "" else ", lsl #{parts.shift}"
 
             "{word} x{parts.target}, #{parts.value}{shifted}"
         },
-        three(parts) =>
+        #three(parts) =>
             "{print_operation(parts.operation)} {print_register(parts.target)}, " +
                 "{print_register(parts.left)}, {print_register(parts.right)}",
-        by_number(parts) =>
+        #by_number(parts) =>
             "{print_operation(parts.operation)} x{parts.target}, x{parts.source}, #{parts.amount}",
-        multiply_subtract(parts) =>
+        #multiply_subtract(parts) =>
             "msub x{parts.target}, x{parts.first}, x{parts.second}, x{parts.from}",
-        invert(parts) => "mvn x{parts.target}, x{parts.source}",
-        compare(parts) => "cmp x{parts.left}, x{parts.right}",
-        compare_sign(parts) => "cmp x{parts.high}, x{parts.low}, asr #63",
-        compare_immediate(parts) => {
+        #invert(parts) => "mvn x{parts.target}, x{parts.source}",
+        #compare(parts) => "cmp x{parts.left}, x{parts.right}",
+        #compare_sign(parts) => "cmp x{parts.high}, x{parts.low}, asr #63",
+        #compare_immediate(parts) => {
             let word = if (parts.is_negated) "cmn" else "cmp"
 
             "{word} x{parts.left}, #{parts.amount}"
         },
-        set(parts) => "cset x{parts.target}, {print_condition(parts.condition)}",
-        load(parts) => {
+        #set(parts) => "cset x{parts.target}, {print_condition(parts.condition)}",
+        #load(parts) => {
             let slot = print_place(parts.base, parts.offset)
 
             if (parts.size == 8) return "ldr x{parts.target}, {slot}"
@@ -474,15 +474,15 @@ const print = (found: code): string {
 
             "ldr{letter} w{parts.target}, {slot}"
         },
-        address(parts) =>
+        #address(parts) =>
             "add x{parts.target}, {print_base(parts.base)}, {print_amount(parts.offset)}",
-        function_page(parts) => "adrp x{parts.target}, {parts.name}@PAGE",
-        function_in_page(parts) => "add x{parts.target}, x{parts.target}, {parts.name}@PAGEOFF",
-        outside_page(parts) => "adrp x{parts.target}, {parts.name}@GOTPAGE",
-        outside_address(parts) =>
+        #function_page(parts) => "adrp x{parts.target}, {parts.name}@PAGE",
+        #function_in_page(parts) => "add x{parts.target}, x{parts.target}, {parts.name}@PAGEOFF",
+        #outside_page(parts) => "adrp x{parts.target}, {parts.name}@GOTPAGE",
+        #outside_address(parts) =>
             "ldr x{parts.target}, [x{parts.target}, {parts.name}@GOTPAGEOFF]",
-        call_register(target) => "blr x{target}",
-        float_move(parts) => {
+        #call_register(target) => "blr x{target}",
+        #float_move(parts) => {
             let fraction_number = if (parts.to_float) parts.target else parts.source
             let whole_number = if (parts.to_float) parts.source else parts.target
             let fraction = "{float_letter(parts.is_double)}{fraction_number}"
@@ -490,7 +490,7 @@ const print = (found: code): string {
 
             if (parts.to_float) "fmov {fraction}, {whole}" else "fmov {whole}, {fraction}"
         },
-        float_three(parts) => {
+        #float_three(parts) => {
             let letter = float_letter(parts.is_double)
 
             let word = match (parts.operation) {
@@ -502,46 +502,46 @@ const print = (found: code): string {
 
             "{word} {letter}{parts.target}, {letter}{parts.left}, {letter}{parts.right}"
         },
-        float_negate(parts) => {
+        #float_negate(parts) => {
             let letter = float_letter(parts.is_double)
 
             "fneg {letter}{parts.target}, {letter}{parts.source}"
         },
-        float_compare(parts) => {
+        #float_compare(parts) => {
             let letter = float_letter(parts.is_double)
 
             "fcmp {letter}{parts.left}, {letter}{parts.right}"
         },
-        float_resize(parts) => {
+        #float_resize(parts) => {
             if (parts.to_double) "fcvt d{parts.target}, s{parts.source}"
             else "fcvt s{parts.target}, d{parts.source}"
         },
-        float_from_whole(parts) => {
+        #float_from_whole(parts) => {
             let word = if (parts.is_signed) "scvtf" else "ucvtf"
 
             "{word} {float_letter(parts.is_double)}{parts.target}, x{parts.source}"
         },
-        whole_from_float(parts) => {
+        #whole_from_float(parts) => {
             let word = if (parts.is_signed) "fcvtzs" else "fcvtzu"
 
             "{word} x{parts.target}, {float_letter(parts.is_double)}{parts.source}"
         },
-        float_status(parts) => {
+        #float_status(parts) => {
             if (parts.is_read) "mrs {print_register(parts.held)}, fpsr"
             else "msr fpsr, {print_register(parts.held)}"
         },
-        text_page(parts) => "adrp x{parts.target}, text{parts.text}@PAGE",
-        data_page(parts) => "adrp x{parts.target}, data+{parts.offset}@PAGE",
-        data_in_page(parts) =>
+        #text_page(parts) => "adrp x{parts.target}, text{parts.text}@PAGE",
+        #data_page(parts) => "adrp x{parts.target}, data+{parts.offset}@PAGE",
+        #data_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, data+{parts.offset}@PAGEOFF",
-        constant_page(parts) => "adrp x{parts.target}, constant+{parts.offset}@PAGE",
-        constant_in_page(parts) =>
+        #constant_page(parts) => "adrp x{parts.target}, constant+{parts.offset}@PAGE",
+        #constant_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, constant+{parts.offset}@PAGEOFF",
-        text_in_page(parts) =>
+        #text_in_page(parts) =>
             "add x{parts.target}, x{parts.target}, text{parts.text}@PAGEOFF",
-        shift_by(parts) =>
+        #shift_by(parts) =>
             "{print_operation(parts.operation)} x{parts.target}, x{parts.source}, #{parts.amount}",
-        store(parts) => {
+        #store(parts) => {
             let slot = print_place(parts.base, parts.offset)
 
             // Where a value is read, the last register is the one that is always zero.
@@ -554,14 +554,14 @@ const print = (found: code): string {
 
             "str{letter} w{held}, {slot}"
         },
-        jump(target) => "b {print_label(target)}",
-        jump_if(parts) => "b.{print_condition(parts.condition)} {print_label(parts.target)}",
-        jump_on_zero(parts) => {
+        #jump(target) => "b {print_label(target)}",
+        #jump_if(parts) => "b.{print_condition(parts.condition)} {print_label(parts.target)}",
+        #jump_on_zero(parts) => {
             let word = if (parts.when_zero) "cbz" else "cbnz"
 
             "{word} x{parts.source}, {print_label(parts.target)}"
         },
-        call(symbol) => "bl {symbol}",
+        #call(symbol) => "bl {symbol}",
         code.give => "ret",
         code.trap => "brk #1"
     }
@@ -644,11 +644,11 @@ const encode = (found: code, distance: int): u32 {
         code.push_frame => 0xA9BF7BFD,
         code.pop_frame => 0xA8C17BFD,
         code.frame_pointer => 0x910003FD,
-        adjust_stack(parts) => {
+        #adjust_stack(parts) => {
             let base: u32 = if (parts.makes_room) 0xD10003FF else 0x910003FF
             base | amount_bits(parts.amount)
         },
-        move_wide(parts) => {
+        #move_wide(parts) => {
             let base: u32 = if (parts.keeps_rest) 0xF2800000 else 0xD2800000
             let part: u32 = parts.shift / 16
             let value: u32 = parts.value
@@ -656,7 +656,7 @@ const encode = (found: code, distance: int): u32 {
 
             base | (part << 21) | (value << 5) | target
         },
-        three(parts) => {
+        #three(parts) => {
             let target: u32 = parts.target
             let left: u32 = parts.left
             let right: u32 = parts.right
@@ -664,14 +664,14 @@ const encode = (found: code, distance: int): u32 {
             operation_bits(parts.operation) | (right << 16) | (left << 5) | target
         },
         // Each is its form of three registers with two of the highest bits changed.
-        by_number(parts) => {
+        #by_number(parts) => {
             let target: u32 = parts.target
             let source: u32 = parts.source
             let amount: u32 = parts.amount
 
             (operation_bits(parts.operation) ^ 0x1A000000) | (amount << 10) | (source << 5) | target
         },
-        multiply_subtract(parts) => {
+        #multiply_subtract(parts) => {
             let target: u32 = parts.target
             let first: u32 = parts.first
             let second: u32 = parts.second
@@ -679,25 +679,25 @@ const encode = (found: code, distance: int): u32 {
 
             0x9B008000 | (second << 16) | (from << 10) | (first << 5) | target
         },
-        invert(parts) => {
+        #invert(parts) => {
             let target: u32 = parts.target
             let source: u32 = parts.source
 
             0xAA2003E0 | (source << 16) | target
         },
-        compare(parts) => {
+        #compare(parts) => {
             let left: u32 = parts.left
             let right: u32 = parts.right
 
             0xEB00001F | (right << 16) | (left << 5)
         },
-        compare_sign(parts) => {
+        #compare_sign(parts) => {
             let high: u32 = parts.high
             let low: u32 = parts.low
 
             0xEB80FC1F | (low << 16) | (high << 5)
         },
-        compare_immediate(parts) => {
+        #compare_immediate(parts) => {
             let base: u32 = if (parts.is_negated) 0xB100001F else 0xF100001F
             let left: u32 = parts.left
             let amount: u32 = parts.amount
@@ -706,14 +706,14 @@ const encode = (found: code, distance: int): u32 {
         },
         // The machine sets a register when a condition does not hold, so the
         // condition is turned round, which is its lowest bit.
-        set(parts) => {
+        #set(parts) => {
             let target: u32 = parts.target
             let turned = condition_bits(parts.condition) ^ 1
 
             0x9A9F07E0 | (turned << 12) | target
         },
         // The offset is counted in values of the size that is read.
-        load(parts) => {
+        #load(parts) => {
             let target: u32 = parts.target
             let offset: u32 = $cast(parts.offset / parts.size)
 
@@ -730,14 +730,14 @@ const encode = (found: code, distance: int): u32 {
 
             (base ^ 0x00400000) | sign | (offset << 10) | (from << 5) | target
         },
-        address(parts) => {
+        #address(parts) => {
             let target: u32 = parts.target
             let from: u32 = parts.base
             0x91000000 | amount_bits(parts.offset) | (from << 5) | target
         },
         // A shift by a fixed amount is the machine's instruction for moving a run
         // of bits: all of them for a shift right, and those that stay for one left.
-        shift_by(parts) => {
+        #shift_by(parts) => {
             let target: u32 = parts.target
             let source: u32 = parts.source
             let amount: u32 = parts.amount
@@ -751,7 +751,7 @@ const encode = (found: code, distance: int): u32 {
                 else => 0xD340FC00 | (amount << 16) | registers
             }
         },
-        store(parts) => {
+        #store(parts) => {
             let source: u32 = parts.source
             let offset: u32 = $cast(parts.offset / parts.size)
 
@@ -765,62 +765,62 @@ const encode = (found: code, distance: int): u32 {
 
             base | (offset << 10) | (to << 5) | source
         },
-        function_page(parts) => {
+        #function_page(parts) => {
             let target: u32 = parts.target
             let pages = distance_bits(distance, 21)
 
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
         },
-        function_in_page(parts) => {
+        #function_in_page(parts) => {
             let target: u32 = parts.target
             let within: u32 = $cast(distance)
 
             0x91000000 | (within << 10) | (target << 5) | target
         },
-        text_page(parts) => {
+        #text_page(parts) => {
             let target: u32 = parts.target
             let pages = distance_bits(distance, 21)
 
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
         },
-        data_page(parts) => {
+        #data_page(parts) => {
             let target: u32 = parts.target
             let pages = distance_bits(distance, 21)
 
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
         },
-        data_in_page(parts) => {
+        #data_in_page(parts) => {
             let target: u32 = parts.target
             let within: u32 = $cast(distance)
 
             0x91000000 | (within << 10) | (target << 5) | target
         },
-        constant_page(parts) => {
+        #constant_page(parts) => {
             let target: u32 = parts.target
             let pages = distance_bits(distance, 21)
 
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
         },
-        constant_in_page(parts) => {
+        #constant_in_page(parts) => {
             let target: u32 = parts.target
             let within: u32 = $cast(distance)
 
             0x91000000 | (within << 10) | (target << 5) | target
         },
-        outside_page(parts) => {
+        #outside_page(parts) => {
             let target: u32 = parts.target
             let pages = distance_bits(distance, 21)
 
             0x90000000 | ((pages & 3) << 29) | ((pages >> 2) << 5) | target
         },
         // The slot is a word, so its place in the page is counted in words.
-        outside_address(parts) => {
+        #outside_address(parts) => {
             let target: u32 = parts.target
             let within: u32 = $cast(distance / 8)
 
             0xF9400000 | (within << 10) | (target << 5) | target
         },
-        float_move(parts) => {
+        #float_move(parts) => {
             let base: u32 = if (parts.is_double) 0x9E660000 else 0x1E260000
             let direction: u32 = if (parts.to_float) 0x00010000 else 0
             let target: u32 = parts.target
@@ -828,7 +828,7 @@ const encode = (found: code, distance: int): u32 {
 
             base | direction | (source << 5) | target
         },
-        float_three(parts) => {
+        #float_three(parts) => {
             let base: u32 = match (parts.operation) {
                 float_operation.add => 0x1E202800,
                 float_operation.subtract => 0x1E203800,
@@ -842,66 +842,66 @@ const encode = (found: code, distance: int): u32 {
 
             base | double_bit(parts.is_double) | (right << 16) | (left << 5) | target
         },
-        float_negate(parts) => {
+        #float_negate(parts) => {
             let target: u32 = parts.target
             let source: u32 = parts.source
 
             0x1E214000 | double_bit(parts.is_double) | (source << 5) | target
         },
-        float_compare(parts) => {
+        #float_compare(parts) => {
             let left: u32 = parts.left
             let right: u32 = parts.right
 
             0x1E202000 | double_bit(parts.is_double) | (right << 16) | (left << 5)
         },
-        float_resize(parts) => {
+        #float_resize(parts) => {
             let base: u32 = if (parts.to_double) 0x1E22C000 else 0x1E624000
             let target: u32 = parts.target
             let source: u32 = parts.source
 
             base | (source << 5) | target
         },
-        float_from_whole(parts) => {
+        #float_from_whole(parts) => {
             let base: u32 = if (parts.is_signed) 0x9E220000 else 0x9E230000
             let target: u32 = parts.target
             let source: u32 = parts.source
 
             base | double_bit(parts.is_double) | (source << 5) | target
         },
-        whole_from_float(parts) => {
+        #whole_from_float(parts) => {
             let base: u32 = if (parts.is_signed) 0x9E380000 else 0x9E390000
             let target: u32 = parts.target
             let source: u32 = parts.source
 
             base | double_bit(parts.is_double) | (source << 5) | target
         },
-        float_status(parts) => {
+        #float_status(parts) => {
             let base: u32 = if (parts.is_read) 0xD53B4420 else 0xD51B4420
             let held: u32 = parts.held
 
             base | held
         },
-        call_register(target) => {
+        #call_register(target) => {
             let from: u32 = target
 
             0xD63F0000 | (from << 5)
         },
-        text_in_page(parts) => {
+        #text_in_page(parts) => {
             let target: u32 = parts.target
             let within: u32 = $cast(distance)
 
             0x91000000 | (within << 10) | (target << 5) | target
         },
-        jump(target) => 0x14000000 | distance_bits(distance, 26),
-        jump_if(parts) =>
+        #jump(target) => 0x14000000 | distance_bits(distance, 26),
+        #jump_if(parts) =>
             0x54000000 | (distance_bits(distance, 19) << 5) | condition_bits(parts.condition),
-        jump_on_zero(parts) => {
+        #jump_on_zero(parts) => {
             let base: u32 = if (parts.when_zero) 0xB4000000 else 0xB5000000
             let source: u32 = parts.source
 
             base | (distance_bits(distance, 19) << 5) | source
         },
-        call(symbol) => 0x94000000 | distance_bits(distance, 26),
+        #call(symbol) => 0x94000000 | distance_bits(distance, 26),
         code.give => 0xD65F03C0,
         code.trap => 0xD4200020
     }
@@ -947,8 +947,8 @@ const finished = (image: assembled.t, places: assembled.places): []u8!string {
 
     for (found in image.fixups) {
         let target = match (starts.get(found.symbol)) {
-            some(start) => start,
-            none => return err("a call is to {found.symbol}, which is not in the program")
+            #some(start) => start,
+            #none => return #err("a call is to {found.symbol}, which is not in the program")
         }
 
         let place: int = found.place
@@ -982,7 +982,7 @@ const finished = (image: assembled.t, places: assembled.places): []u8!string {
     finish_all(var code_bytes, image.constant_fixups, places.code, places.constant)
     finish_all(var code_bytes, image.data_fixups, places.code, places.data)
 
-    ok(code_bytes)
+    #ok(code_bytes)
 }
 
 /** Finishes the instructions that reach one kind of thing, all of which starts at `start`. */
@@ -1359,7 +1359,7 @@ test "the address of a function is taken by its page, then its place in the page
 
 test "the address of a function is taken however far from it the function is" {
     // The function is three megabytes on, further than one instruction reaches.
-    let unfinished: []u8 = {}
+    let unfinished: []u8 = []
     var code_bytes = unfinished
 
     assembled.push_word(var code_bytes, encode(code.function_page({ target = 9, name = "" }), 0))
@@ -1367,17 +1367,17 @@ test "the address of a function is taken however far from it the function is" {
 
     let image: assembled.t = {
         code = code_bytes,
-        symbols = { { name = "_far", start = 0x300010 } },
-        fixups = {
+        symbols = [{ name = "_far", start = 0x300010 }],
+        fixups = [
             { place = 0, symbol = "_far", takes_address = true, is_page = true },
             { place = 4, symbol = "_far", takes_address = true, is_page = false }
-        },
-        text = {},
-        text_fixups = {},
-        outside = {},
-        outside_fixups = {},
+        ],
+        text = [],
+        text_fixups = [],
+        outside = [],
+        outside_fixups = [],
         data_size = 0,
-        data_fixups = {}
+        data_fixups = []
     }
 
     let made = finished(image, { code = 0x1000, text = 0, slots = 0, constant = 0, data = 0 })!

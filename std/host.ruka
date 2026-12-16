@@ -108,14 +108,14 @@ const text_from_c = (bytes: raw.ptr(u8)): string {
 }
 
 /** The number of the clock that only goes forward, which the two systems number apart. */
-const monotonic_clock: i32 = const if ($target().os == linux) 1 else 6
+const monotonic_clock: i32 = const if ($target().os == #linux) 1 else 6
 
 /**
  * The reading of the clock that only goes forward, in nanoseconds from a point the
  * system chose. C gives it as whole seconds and the nanoseconds after them.
  */
 const clock_now = (): int {
-    var reading: [2]i64 = { 0, 0 }
+    var reading: [2]i64 = [0, 0]
     let _ = system_clock(monotonic_clock, raw.address_of(var reading).cast(raw.ptr(i64)))
 
     let seconds: int = $cast(reading[0])
@@ -133,7 +133,7 @@ const is_there_already: i32 = 17
 
 /** The number of the failure of the last call of the system that failed. */
 const failure_code = (): i32 {
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         linux_error().value
     } else {
         macos_error().value
@@ -169,7 +169,7 @@ const first_read: uint = 65536
 
 /** Reads every byte of a file. */
 const read_file = (path: string): file_bytes!string {
-    let file = system_open(c_text(path), c_text("r")) or return err(reason())
+    let file = system_open(c_text(path), c_text("r")) or return #err(reason())
     var capacity = first_read
     var bytes = allocate(capacity)
     var length: uint = 0
@@ -193,60 +193,60 @@ const read_file = (path: string): file_bytes!string {
         let why = reason()
         let _ = system_close(file)
 
-        return err(why)
+        return #err(why)
     }
 
     let _ = system_close(file)
 
-    ok({ bytes, length = $cast(length), capacity = $cast(capacity) })
+    #ok({ bytes, length = $cast(length), capacity = $cast(capacity) })
 }
 
 /** Writes bytes as the whole of a file, which is made if it is not there. */
 const write_file = (path: string, bytes: raw.ptr(u8), count: uint): void!string {
-    let file = system_open(c_text(path), c_text("w")) or return err(reason())
+    let file = system_open(c_text(path), c_text("w")) or return #err(reason())
 
     if (system_put(bytes, 1, count, file) != count) {
         let why = reason()
         let _ = system_close(file)
 
-        return err(why)
+        return #err(why)
     }
 
-    if (system_close(file) != 0) return err(reason())
+    if (system_close(file) != 0) return #err(reason())
 
-    ok(void)
+    #ok(void)
 }
 
 /** The text of a file. */
 const read_text = (path: string): string!string {
     match (read_file(path)) {
-        ok(found) => {
+        #ok(found) => {
             let text: strand = raw.text(found.bytes, found.length)
 
-            ok(text.to_string())
+            #ok(text.to_string())
         },
-        err(why) => err(why)
+        #err(why) => #err(why)
     }
 }
 
 /** The bytes of a file, in an array that grows. */
 const read_bytes = (path: string): []u8!string {
     match (read_file(path)) {
-        ok(found) => {
-            var made: []u8 = {}
+        #ok(found) => {
+            var made: []u8 = []
 
             // The array is given the room the bytes were read into.
             let kept = raw.address_of(var made).cast(raw.ptr(raw.ptr(array))).value
 
             kept.value = {
-                items = some(found.bytes),
+                items = #some(found.bytes),
                 length = found.length,
                 capacity = found.capacity
             }
 
-            ok(made)
+            #ok(made)
         },
-        err(why) => err(why)
+        #err(why) => #err(why)
     }
 }
 
@@ -272,12 +272,12 @@ const write_program = (path: string, bytes: [&]u8): void!string {
     let _ = system_remove(c_text(path))
 
     write_file(path, raw.items(bytes), $cast(bytes.len())) catch (why) {
-        return err(why)
+        return #err(why)
     }
 
-    if (system_set_mode(c_text(path), program_mode) != 0) return err(reason())
+    if (system_set_mode(c_text(path), program_mode) != 0) return #err(reason())
 
-    ok(void)
+    #ok(void)
 }
 
 /** What may be done with a new folder, before the user's own limits are applied. */
@@ -285,10 +285,10 @@ const folder_mode: u16 = 511
 
 /** Makes one folder. That it is there already is not a failure. */
 const make_one_folder = (path: strand): void!string {
-    if (system_make_folder(c_text(path), folder_mode) == 0) return ok(void)
-    if (failure_code() == is_there_already) return ok(void)
+    if (system_make_folder(c_text(path), folder_mode) == 0) return #ok(void)
+    if (failure_code() == is_there_already) return #ok(void)
 
-    err(reason())
+    #err(reason())
 }
 
 /** Makes a folder, and each folder above it that is not there. */
@@ -297,7 +297,7 @@ const make_folder = (path: strand): void!string {
         if (path[place] != '/') continue
 
         make_one_folder(path[0..place]) catch (why) {
-            return err(why)
+            return #err(why)
         }
     }
 
@@ -309,7 +309,7 @@ const make_folder = (path: strand): void!string {
  * program's arguments and its environment. There are none when it cannot be read.
  */
 const texts_in = (path: string): []raw.ptr(u8) {
-    var found: []raw.ptr(u8) = {}
+    var found: []raw.ptr(u8) = []
 
     let held = read_file(path) catch (why) {
         return found
@@ -329,9 +329,9 @@ const texts_in = (path: string): []raw.ptr(u8) {
 
 /** What the program was given on its command line, after its name. */
 const arguments = (): [&]string {
-    var found: []string = {}
+    var found: []string = []
 
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         let given = texts_in("/proc/self/cmdline")
 
         for (place in 1..given.len()) {
@@ -369,7 +369,7 @@ const path = (): string {
     let room: uint = longest_path
     let block = allocate(room)
 
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         let length = linux_read_link(c_text("/proc/self/exe"), block, room)
 
         if (length < 0) return ""
@@ -393,8 +393,8 @@ const exit = (code: int): never {
  * Where the parts of an entry of a folder are, in what the system gives for one:
  * what kind of thing it is, and its name, which ends with a zero byte.
  */
-const entry_kind = const if ($target().os == linux) 18 else 20
-const entry_name = const if ($target().os == linux) 19 else 21
+const entry_kind = const if ($target().os == #linux) 18 else 20
+const entry_name = const if ($target().os == #linux) 19 else 21
 
 /** The kind the system gives an entry that is a folder. */
 const kind_of_folder: u8 = 4
@@ -405,10 +405,10 @@ const kind_of_folder: u8 = 4
  * folder ends with `/`.
  */
 const list_folder = (path: string): []string!string {
-    let folder = system_open_folder(c_text(path)) or return err(reason())
-    var names: []string = {}
+    let folder = system_open_folder(c_text(path)) or return #err(reason())
+    var names: []string = []
 
-    while (some(found) = system_next_entry(folder)) {
+    while (#some(found) = system_next_entry(folder)) {
         let name = text_from_c(found.offset(entry_name)) + ""
 
         if (name == "." or name == "..") continue
@@ -422,7 +422,7 @@ const list_folder = (path: string): []string!string {
 
     let _ = system_close_folder(folder)
 
-    ok(names)
+    #ok(names)
 }
 
 /** The exit code the shell gives a program that a signal ended: this, and the signal. */
@@ -444,20 +444,20 @@ const in_use = (): int {
  * pointers, so the texts are kept while the list is.
  */
 const c_list = (texts: [&]raw.ptr(u8)): raw.ptr(raw.ptr(u8)) {
-    var made: []?raw.ptr(u8) = {}
+    var made: []?raw.ptr(u8) = []
 
     for (text in texts) {
-        made.push(some(text))
+        made.push(#some(text))
     }
 
-    made.push(none)
+    made.push(#none)
 
     raw.items(made).cast(raw.ptr(raw.ptr(u8)))
 }
 
 /** The environment the program was started with, as C takes one. */
 const environment = (): raw.ptr(raw.ptr(u8)) {
-    const if ($target().os == linux) {
+    const if ($target().os == #linux) {
         c_list(texts_in("/proc/self/environ"))
     } else {
         macos_environment().value
@@ -470,7 +470,7 @@ const environment = (): raw.ptr(raw.ptr(u8)) {
  */
 const run_program = (path: string, arguments: [&]string): int!string {
     // What a program is given starts with its own path.
-    var texts: []raw.ptr(u8) = { c_text(path) }
+    var texts: []raw.ptr(u8) = [c_text(path)]
 
     for (argument in arguments) {
         texts.push(c_text(argument))
@@ -479,23 +479,23 @@ const run_program = (path: string, arguments: [&]string): int!string {
     let given = c_list(texts)
     var started: i32 = 0
     let failed =
-        system_start(raw.address_of(var started), given.value, none, none, given, environment())
+        system_start(raw.address_of(var started), given.value, #none, #none, given, environment())
 
-    if (failed != 0) return err(reason_of(failed))
+    if (failed != 0) return #err(reason_of(failed))
 
     var status: i32 = 0
 
-    if (system_wait(started, raw.address_of(var status), 0) < 0) return err(reason())
+    if (system_wait(started, raw.address_of(var status), 0) < 0) return #err(reason())
 
     // The low seven bits say which signal ended the program, and are zero when it
     // ended itself; its exit code is the byte above them.
     let signal: int = status & 127
 
-    if (signal != 0) return ok(ended_by_signal + signal)
+    if (signal != 0) return #ok(ended_by_signal + signal)
 
     let code: int = (status >> 8) & 255
 
-    ok(code)
+    #ok(code)
 }
 
 /**
@@ -503,7 +503,7 @@ const run_program = (path: string, arguments: [&]string): int!string {
  * read or there are no more. Fewer than `count` means the end was reached.
  */
 const read = (handle: int, count: int): []u8 {
-    var found: []u8 = {}
+    var found: []u8 = []
 
     if (count <= 0) return found
 
@@ -524,7 +524,7 @@ const read = (handle: int, count: int): []u8 {
     // The array is given the room the bytes were read into.
     let kept = raw.address_of(var found).cast(raw.ptr(raw.ptr(array))).value
 
-    kept.value = { items = some(block), length, capacity = count }
+    kept.value = { items = #some(block), length, capacity = count }
 
     found
 }
@@ -534,7 +534,7 @@ const first_line: uint = 128
 
 /**
  * Reads one line from a handle, without the `\n` or `\r\n` that ends it, or gives
- * `none` when there is nothing more to read. A last line with no end is still given.
+ * `#none` when there is nothing more to read. A last line with no end is still given.
  * It reads one byte at a time, so that nothing after the line is taken from the
  * handle: what follows may be for `read`, or for another program.
  */
@@ -566,7 +566,7 @@ const read_line = (handle: int): ?string {
         capacity = capacity * 2
     }
 
-    if (has_ended and length == 0) return none
+    if (has_ended and length == 0) return #none
 
     var count: int = $cast(length)
 
@@ -576,7 +576,7 @@ const read_line = (handle: int): ?string {
 
     let text: strand = raw.text(block, count)
 
-    some(text.to_string())
+    #some(text.to_string())
 }
 
 /**
@@ -589,13 +589,13 @@ const read_line = (handle: int): ?string {
 const in_copy = (work: () -> void): int!string {
     // The stack the runtime says that the stack ran out on, which macOS does not give the copy.
     var signal_stack: [3]uint = $fill(0)
-    let _ = system_signal_stack(none, some(raw.items(signal_stack)))
+    let _ = system_signal_stack(#none, #some(raw.items(signal_stack)))
     let copy = system_fork()
 
-    if (copy < 0) return err(reason())
+    if (copy < 0) return #err(reason())
 
     if (copy == 0) {
-        let _ = system_signal_stack(some(raw.items(signal_stack)), none)
+        let _ = system_signal_stack(#some(raw.items(signal_stack)), #none)
 
         work()
 
@@ -604,22 +604,22 @@ const in_copy = (work: () -> void): int!string {
 
     var status: i32 = 0
 
-    if (system_wait(copy, raw.address_of(var status), 0) < 0) return err(reason())
+    if (system_wait(copy, raw.address_of(var status), 0) < 0) return #err(reason())
 
     let signal: int = status & 127
 
-    if (signal != 0) return ok(ended_by_signal + signal)
+    if (signal != 0) return #ok(ended_by_signal + signal)
 
     let code: int = (status >> 8) & 255
 
-    ok(code)
+    #ok(code)
 }
 
 /** Removes a file, a link, or a folder that holds nothing. */
 const remove = (path: string): void!string {
-    if (system_remove(c_text(path)) != 0) return err(reason())
+    if (system_remove(c_text(path)) != 0) return #err(reason())
 
-    ok(void)
+    #ok(void)
 }
 
 /**
@@ -627,9 +627,9 @@ const remove = (path: string): void!string {
  * as it is written, so one that is not a full path is found from the link's folder.
  */
 const link = (target: string, path: string): void!string {
-    if (system_link(c_text(target), c_text(path)) != 0) return err(reason())
+    if (system_link(c_text(target), c_text(path)) != 0) return #err(reason())
 
-    ok(void)
+    #ok(void)
 }
 
 /**
@@ -642,21 +642,21 @@ const real_path = (path: strand): string!string {
     // program without symbol versions is given is glibc's first, which makes no room
     // of its own.
     var room: [4096]u8 = $fill(0)
-    let found = system_real_path(c_text(path), raw.items(room)) or return err(reason())
+    let found = system_real_path(c_text(path), raw.items(room)) or return #err(reason())
 
-    ok(text_from_c(found))
+    #ok(text_from_c(found))
 }
 
-/** What a variable of the program's environment holds, or `none` when it is not set. */
+/** What a variable of the program's environment holds, or `#none` when it is not set. */
 const variable = (name: string): ?string {
     let found = system_variable(c_text(name))?
 
-    some(text_from_c(found))
+    #some(text_from_c(found))
 }
 
 /** A pipe that holds `text` and nothing more: the handle it is read from. */
 const pipe_holding = (text: string): int {
-    var ends: [2]i32 = { 0, 0 }
+    var ends: [2]i32 = [0, 0]
     let _ = system_pipe(raw.items(ends))
     let written = system_write_handle(ends[1], raw.bytes(text), $cast(text.len()))
     let closed = system_close_handle(ends[1])
@@ -689,7 +689,7 @@ test "a text given to C and the bytes of a file are in the heap, which the colle
     let read_before = in_use()
 
     let bytes = read_bytes(folder + "/kept.txt") catch (why) {
-        return err(why)
+        return #err(why)
     }
 
     check.equal(bytes.len(), written.len())?
@@ -702,13 +702,13 @@ test "a text given to C and the bytes of a file are in the heap, which the colle
 test "lines are read one at a time, and bytes by count" {
     let handle = pipe_holding("first\r\nsecond\n\nbytes and the rest")
 
-    check.equal(read_line(handle), some("first"))?
-    check.equal(read_line(handle), some("second"))?
-    check.equal(read_line(handle), some(""))?
+    check.equal(read_line(handle), #some("first"))?
+    check.equal(read_line(handle), #some("second"))?
+    check.equal(read_line(handle), #some(""))?
     check.equal(raw.text(raw.items(read(handle, 5)), 5), "bytes")?
     check.equal(read(handle, 0).len(), 0)?
-    check.equal(read_line(handle), some(" and the rest"))?
-    check.equal(read_line(handle), none)?
+    check.equal(read_line(handle), #some(" and the rest"))?
+    check.equal(read_line(handle), #none)?
     check.equal(read(handle, 4).len(), 0)?
 }
 
@@ -723,8 +723,8 @@ test "code run in a copy gives its exit code, and changes nothing here" {
         exit(7)
     })
 
-    check.equal(ended, ok(0))?
-    check.equal(left, ok(7))?
+    check.equal(ended, #ok(0))?
+    check.equal(left, #ok(7))?
     check.equal(count, 1)?
 }
 
@@ -736,17 +736,17 @@ test "a link stands for a file, and both are removed" {
     let linked = link("kept.txt", folder + "/link")
 
     let text = match (read_text(folder + "/link")) {
-        ok(found) => found,
-        err(why) => why
+        #ok(found) => found,
+        #err(why) => why
     }
 
-    check.equal(linked, ok(void))?
+    check.equal(linked, #ok(void))?
     check.equal(text, "through")?
-    check.equal(link("kept.txt", folder + "/link"), err("File exists"))?
-    check.equal(remove(folder + "/link"), ok(void))?
-    check.equal(remove(folder + "/kept.txt"), ok(void))?
-    check.equal(remove(folder), ok(void))?
-    check.equal(remove(folder), err("not_found"))?
+    check.equal(link("kept.txt", folder + "/link"), #err("File exists"))?
+    check.equal(remove(folder + "/link"), #ok(void))?
+    check.equal(remove(folder + "/kept.txt"), #ok(void))?
+    check.equal(remove(folder), #ok(void))?
+    check.equal(remove(folder), #err("not_found"))?
 }
 
 test "a file's real path is the same however it is reached" {
@@ -757,13 +757,13 @@ test "a file's real path is the same however it is reached" {
     let linked = link("kept.txt", folder + "/link")
 
     let direct = real_path(folder + "/kept.txt") catch (why) {
-        return err(why)
+        return #err(why)
     }
 
     check.equal(direct.len() > 0 and direct[0] == '/', true)?
-    check.equal(real_path(folder + "/link"), ok(direct))?
-    check.equal(real_path(folder + "/../real/./kept.txt"), ok(direct))?
-    check.equal(real_path(folder + "/missing.txt"), err("not_found"))?
+    check.equal(real_path(folder + "/link"), #ok(direct))?
+    check.equal(real_path(folder + "/../real/./kept.txt"), #ok(direct))?
+    check.equal(real_path(folder + "/missing.txt"), #err("not_found"))?
 
     let removed = remove(folder + "/link")
     let gone = remove(folder + "/kept.txt")
@@ -774,13 +774,13 @@ test "a variable of the environment is read, and one that is not set is none" {
     let home = variable("HOME") or ""
 
     check.equal(home.len() > 0, true)?
-    check.equal(variable("RUKA_IS_NOT_SET_ANYWHERE"), none)?
+    check.equal(variable("RUKA_IS_NOT_SET_ANYWHERE"), #none)?
 }
 
 test "a file that is not there is not found" {
     let reason = match (read_text("no/such/file.txt")) {
-        ok(text) => "",
-        err(why) => why
+        #ok(text) => "",
+        #err(why) => why
     }
 
     check.equal(reason, "not_found")?
@@ -792,27 +792,27 @@ test "what is written to a file in a new folder is read back and listed" {
     let written = write_text(folder + "/note.txt", "kept")
 
     let text = match (read_text(folder + "/note.txt")) {
-        ok(found) => found,
-        err(why) => why
+        #ok(found) => found,
+        #err(why) => why
     }
 
-    let nothing: []string = {}
+    let nothing: []string = []
 
     let names = match (list_folder("/tmp/ruka-host-test")) {
-        ok(found) => found,
-        err(why) => nothing
+        #ok(found) => found,
+        #err(why) => nothing
     }
 
-    check.equal(made, ok(void))?
-    check.equal(written, ok(void))?
+    check.equal(made, #ok(void))?
+    check.equal(written, #ok(void))?
     check.equal(text, "kept")?
-    check.equal(names, { "inner/" })?
+    check.equal(names, ["inner/"])?
 }
 
 test "a program that is run gives its exit code" {
-    let code = match (run_program("/bin/sh", { "-c", "exit 3" })) {
-        ok(found) => found,
-        err(why) => -1
+    let code = match (run_program("/bin/sh", ["-c", "exit 3"])) {
+        #ok(found) => found,
+        #err(why) => -1
     }
 
     check.equal(code, 3)?
@@ -821,7 +821,7 @@ test "a program that is run gives its exit code" {
 test "a program that is run is given this program's environment" {
     let home = variable("HOME") or ""
 
-    check.equal(run_program("/bin/sh", { "-c", "test \"$HOME\" = \"$0\"", home }), ok(0))?
+    check.equal(run_program("/bin/sh", ["-c", "test \"$HOME\" = \"$0\"", home]), #ok(0))?
 }
 
 test "texts that each end with a zero byte are taken apart, empty ones too" {
@@ -853,7 +853,7 @@ test "the path of the running program is a file that can be read" {
     check.equal(found.len() > 0 and found[0] == '/', true)?
 
     let held = read_file(found) catch (why) {
-        return err(why)
+        return #err(why)
     }
 
     check.equal(held.length > 0, true)?

@@ -39,7 +39,7 @@ const listed = record {
 
 /** The parts of a text that `/` sets apart. */
 const parts_of = (text: strand): []string {
-    var parts: []string = {}
+    var parts: []string = []
     var start = 0
 
     for (place in 0..=text.len()) {
@@ -88,7 +88,7 @@ const find = (
 
         if (not is_source(one.name)) continue
 
-        var sections: []string = {}
+        var sections: []string = []
 
         for (heading in above) sections.push(heading)
         for (heading in parts_of(way[0..way.len() - 5])) sections.push(heading)
@@ -103,22 +103,22 @@ const find = (
  * the path names, or the one file it names.
  */
 const files_of = (path: ?string): []listed {
-    var found: []listed = {}
+    var found: []listed = []
 
     let given = match (path) {
-        some(written) => load.normalize(written),
-        none => {
-            find(var found, "src", "", "src/", {})
-            find(var found, "tests", "", "tests/", {})
+        #some(written) => load.normalize(written),
+        #none => {
+            find(var found, "src", "", "src/", [])
+            find(var found, "tests", "", "tests/", [])
 
             return found
         }
     }
 
     if (is_source(given)) {
-        found.push({ path = given, shown = given, sections = {} })
+        found.push({ path = given, shown = given, sections = [] })
     } else {
-        find(var found, given, "", given + "/", {})
+        find(var found, given, "", given + "/", [])
     }
 
     found
@@ -151,19 +151,19 @@ const find_faults = (
     }
 
     let top = match (checked.unit.tree.nodes[checked.unit.tree.root]) {
-        file(found) => checked.unit.tree.children(found),
-        else => return none
+        #file(found) => checked.unit.tree.children(found),
+        else => return #none
     }
 
-    var whole: ?runner.file_problem = none
+    var whole: ?runner.file_problem = #none
 
     for (found in checked.unit.errors) {
         let reason = "it does not check: {found.message}"
 
         if (lay_to_functions(checked, top, found.start, reason, file, lowered, var faults)) continue
 
-        if (whole == none) {
-            whole = some({ stage = "check", message = found.message, start = found.start })
+        if (whole == #none) {
+            whole = #some({ stage = "check", message = found.message, start = found.start })
         }
     }
 
@@ -180,12 +180,12 @@ const find_faults = (
             continue
         }
 
-        if (whole == none) {
-            whole = some({ stage = "build", message = found.message, start = found.start })
+        if (whole == #none) {
+            whole = #some({ stage = "build", message = found.message, start = found.start })
         }
     }
 
-    let problem = whole or return none
+    let problem = whole or return #none
 
     lay_to_file(problem, file, lowered, var faults)
 }
@@ -217,14 +217,14 @@ const error_used = (every: [&]check.t, checked: check.t, top: [&]u32, start: u32
 
                 let name = checked.types.tables.names.text(declaration.name)
 
-                return some("it uses {name}, which does not check: {found.message}")
+                return #some("it uses {name}, which does not check: {found.message}")
             }
         }
 
-        return none
+        return #none
     }
 
-    none
+    #none
 }
 
 /**
@@ -255,8 +255,8 @@ const lay_to_functions = (
 
             is_placed = true
 
-            if (faults[place] == none) {
-                faults[place] = some(reason)
+            if (faults[place] == #none) {
+                faults[place] = #some(reason)
             }
         }
     }
@@ -272,12 +272,12 @@ const lay_to_file = (
     var faults: []?string
 ): ?runner.file_problem {
     for (place in 0..faults.len()) {
-        if (lowered.homes[place] == file and faults[place] == none) {
-            faults[place] = some("its file does not {problem.stage}: {problem.message}")
+        if (lowered.homes[place] == file and faults[place] == #none) {
+            faults[place] = #some("its file does not {problem.stage}: {problem.message}")
         }
     }
 
-    some(problem)
+    #some(problem)
 }
 
 /** Says that a run has no tests, and ends the tool with the code for failure. */
@@ -304,7 +304,7 @@ const run = (
     if (wanted.len() == 0) no_tests(path)
 
     // Every file is part of one program, which carries the runtime as any does.
-    var also: []string = {}
+    var also: []string = []
 
     for (place in 1..wanted.len()) also.push(wanted[place].path)
 
@@ -324,10 +324,10 @@ const run = (
     progress.show("lowering")
 
     let lowered = lower.program(every)
-    var faults: []?string = {}
-    var files: []runner.tested_file = {}
+    var faults: []?string = []
+    var files: []runner.tested_file = []
 
-    for (one in lowered.program.functions) faults.push(none)
+    for (one in lowered.program.functions) faults.push(#none)
 
     for (place in 0..every.len()) {
         let problem = find_faults(every, $cast(place), lowered, var faults)
@@ -356,7 +356,7 @@ const run = (
 
     // The files are reported in the order they were found, not the order they
     // were loaded in.
-    var ordered: []runner.tested_file = {}
+    var ordered: []runner.tested_file = []
 
     for (one in wanted) {
         for (found in files) {
@@ -408,7 +408,7 @@ const run = (
 
     progress.clear()
 
-    let ended = std.process.run(program, {})?
+    let ended = std.process.run(program, [])?
 
     std.process.exit($cast(ended))
 }
@@ -427,30 +427,30 @@ test "a test that uses a function that does not check says what is wrong with th
         | \}
         |"
 
-    let every = { check.file(parse.file(source)) }
+    let every = [check.file(parse.file(source))]
     let lowered = lower.program(every)
-    var faults: []?string = {}
+    var faults: []?string = []
 
-    for (one in lowered.program.functions) faults.push(none)
+    for (one in lowered.program.functions) faults.push(#none)
 
     let whole = find_faults(every, 0, lowered, var faults)
-    var listed: []string = {}
+    var listed: []string = []
 
     for (block in lowered.tests) listed.push(faults[block.function] or "nothing")
 
-    let expected: []string = {
+    let expected: []string = [
         "it uses a, which does not check: the type of n cannot be told from how it is used",
         "nothing"
-    }
+    ]
 
     std.check.equal(listed, expected)?
 }
 
 test "with no path, the tests are those under src and tests" {
-    var own: []string = {}
+    var own: []string = []
     var elsewhere = 0
 
-    for (one in files_of(none)) {
+    for (one in files_of(#none)) {
         if (one.path == "src/test/run.ruka") {
             own = one.sections
         }
@@ -462,7 +462,7 @@ test "with no path, the tests are those under src and tests" {
         }
     }
 
-    let sections: []string = { "test", "run" }
+    let sections: []string = ["test", "run"]
 
     std.check.equal(own, sections)?
     std.check.equal(elsewhere, 0)?
@@ -475,26 +475,26 @@ test "a path names the folder or the file whose tests are run" {
     let second = std.files.write(folder + "/lib/inner/a.ruka", "")
     let third = std.files.write(folder + "/lib/notes.txt", "")
 
-    var paths: []string = {}
-    var headings: []string = {}
+    var paths: []string = []
+    var headings: []string = []
 
-    for (one in files_of(some(folder + "/lib/"))) {
+    for (one in files_of(#some(folder + "/lib/"))) {
         paths.push(one.path)
 
         for (heading in one.sections) headings.push(heading)
     }
 
-    let expected_paths: []string = { folder + "/lib/b.ruka", folder + "/lib/inner/a.ruka" }
-    let expected_headings: []string = { "b", "inner", "a" }
+    let expected_paths: []string = [folder + "/lib/b.ruka", folder + "/lib/inner/a.ruka"]
+    let expected_headings: []string = ["b", "inner", "a"]
 
     std.check.equal(paths, expected_paths)?
     std.check.equal(headings, expected_headings)?
 
-    let one_file = files_of(some(folder + "/lib/b.ruka"))
+    let one_file = files_of(#some(folder + "/lib/b.ruka"))
 
     std.check.equal(one_file.len(), 1)?
     std.check.equal(one_file[0].sections.len(), 0)?
-    std.check.equal(files_of(some(folder + "/missing")).len(), 0)?
+    std.check.equal(files_of(#some(folder + "/missing")).len(), 0)?
 
     let removed = std.files.remove(folder + "/lib/inner/a.ruka")
     let inner = std.files.remove(folder + "/lib/inner")

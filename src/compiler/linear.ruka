@@ -369,11 +369,11 @@ const declared_name = (name: string): string {
 /** An operand as text: `t3`, `10`, `-1` or `true`. */
 const print_operand = (value: operand): string {
     match (value) {
-        held(number) => "t{number}",
-        whole(written) =>
+        #held(number) => "t{number}",
+        #whole(written) =>
             if (written.is_negative) "-{written.magnitude}" else "{written.magnitude}",
-        decimal(written) => written,
-        truth(written) => if (written) "true" else "false",
+        #decimal(written) => written,
+        #truth(written) => if (written) "true" else "false",
         operand.nothing => "nothing"
     }
 }
@@ -443,13 +443,13 @@ const escaped = (written: string): string {
 }
 
 /**
- * The name of the tag at `place`. An option is `none` then `some`, and a result is
- * `ok` then `err`.
+ * The name of the tag at `place`. An option is `#none` then `#some`, and a result is
+ * `#ok` then `#err`.
  */
 const tag_name (self: program) = (owner: type_id, place: u32): string {
     match (self.types.kind_of(owner)) {
-        option(inner) => if (place == 0) "none" else "some",
-        result(parts) => if (place == 0) "ok" else "err",
+        #option(inner) => if (place == 0) "none" else "some",
+        #result(parts) => if (place == 0) "ok" else "err",
         else => self.types.tables.names.text(self.types.tags_of(owner)[place].name)
     }
 }
@@ -457,20 +457,20 @@ const tag_name (self: program) = (owner: type_id, place: u32): string {
 /** One instruction as text, without its indentation. */
 const print_instruction (self: program) = (one: instruction): string {
     match (one) {
-        constant(parts) => "t{parts.target} = constant {print_operand(parts.value)}",
-        copy(parts) => "t{parts.target} = copy {print_operand(parts.source)}",
-        binary(parts) => {
+        #constant(parts) => "t{parts.target} = constant {print_operand(parts.value)}",
+        #copy(parts) => "t{parts.target} = copy {print_operand(parts.source)}",
+        #binary(parts) => {
             let mode = if (has_mode(parts.operation)) mode_word(parts.mode) else ""
 
             "t{parts.target} = {binary_word(parts.operation)} {mode}" +
                 "{print_operand(parts.left)}, {print_operand(parts.right)}"
         },
-        unary(parts) => match (parts.operation) {
+        #unary(parts) => match (parts.operation) {
             unary_operation.negate =>
                 "t{parts.target} = negate {mode_word(parts.mode)}{print_operand(parts.source)}",
             unary_operation.invert => "t{parts.target} = not {print_operand(parts.source)}"
         },
-        convert(parts) => {
+        #convert(parts) => {
             let word = match (parts.operation) {
                 conversion.widen => "widen",
                 conversion.narrow => "narrow",
@@ -481,29 +481,29 @@ const print_instruction (self: program) = (one: instruction): string {
 
             "t{parts.target} = {word} {print_operand(parts.source)}"
         },
-        field(parts) =>
+        #field(parts) =>
             "t{parts.target} = field {print_operand(parts.source)}, " +
                 self.field_name(parts.owner, parts.place),
-        set_field(parts) =>
+        #set_field(parts) =>
             "set_field t{parts.target}, {self.field_name(parts.owner, parts.place)}, " +
                 print_operand(parts.value),
-        text(parts) => "t{parts.target} = string \"{escaped(parts.value)}\"",
-        constant_data(parts) => "t{parts.target} = data {parts.data}",
-        length(parts) => "t{parts.target} = length {print_operand(parts.source)}",
-        shared(parts) => "t{parts.target} = shared {print_operand(parts.source)}",
-        check_index(parts) =>
+        #text(parts) => "t{parts.target} = string \"{escaped(parts.value)}\"",
+        #constant_data(parts) => "t{parts.target} = data {parts.data}",
+        #length(parts) => "t{parts.target} = length {print_operand(parts.source)}",
+        #shared(parts) => "t{parts.target} = shared {print_operand(parts.source)}",
+        #check_index(parts) =>
             "check_index {print_operand(parts.index)}, {print_operand(parts.length)}",
-        check_range(parts) =>
+        #check_range(parts) =>
             "check_range {print_operand(parts.from)}, {print_operand(parts.to)}, " +
                 print_operand(parts.length),
-        start_items(target) => "t{target} = items",
-        item_address(parts) =>
+        #start_items(target) => "t{target} = items",
+        #item_address(parts) =>
             "t{parts.target} = item_address {print_operand(parts.source)}, " +
                 print_operand(parts.index),
-        call_runtime(parts) => {
+        #call_runtime(parts) => {
             var printed = "call runtime.{parts.name}("
 
-            if (some(target) = parts.target) {
+            if (#some(target) = parts.target) {
                 printed = "t{target} = " + printed
             }
 
@@ -517,16 +517,16 @@ const print_instruction (self: program) = (one: instruction): string {
 
             printed + ")"
         },
-        call_outside(parts) => {
+        #call_outside(parts) => {
             var printed = "call outside.{parts.name}("
 
-            if (some(target) = parts.target) {
+            if (#some(target) = parts.target) {
                 printed = "t{target} = " + printed
             }
 
             // The arguments that vary are set apart from the function's own by `;`.
             for (place in 0..parts.arguments.len()) {
-                if (parts.fixed == some($cast(u32, place))) {
+                if (parts.fixed == #some($cast(u32, place))) {
                     printed = printed + "; "
                 } else if (place > 0) {
                     printed = printed + ", "
@@ -537,7 +537,7 @@ const print_instruction (self: program) = (one: instruction): string {
 
             printed + ")"
         },
-        make_variant(parts) => {
+        #make_variant(parts) => {
             let held = match (parts.payload) {
                 operand.nothing => "",
                 else => ", " + print_operand(parts.payload)
@@ -545,23 +545,23 @@ const print_instruction (self: program) = (one: instruction): string {
 
             "t{parts.target} = make_variant {self.tag_name(parts.owner, parts.place)}{held}"
         },
-        tag(parts) => "t{parts.target} = tag {print_operand(parts.source)}",
-        payload(parts) =>
+        #tag(parts) => "t{parts.target} = tag {print_operand(parts.source)}",
+        #payload(parts) =>
             "t{parts.target} = payload {print_operand(parts.source)}, " +
                 self.tag_name(parts.owner, parts.place),
-        address_of(parts) => "t{parts.target} = address_of t{parts.source}",
-        variable_address(parts) => {
+        #address_of(parts) => "t{parts.target} = address_of t{parts.source}",
+        #variable_address(parts) => {
             "t{parts.target} = variable_address {self.variables[parts.variable].name}"
         },
-        field_address(parts) =>
+        #field_address(parts) =>
             "t{parts.target} = field_address {print_operand(parts.source)}, " +
                 self.field_name(parts.owner, parts.place),
-        payload_address(parts) =>
+        #payload_address(parts) =>
             "t{parts.target} = payload_address {print_operand(parts.source)}, " +
                 self.tag_name(parts.owner, parts.place),
-        load(parts) => "t{parts.target} = load {print_operand(parts.source)}",
-        store(parts) => "store {print_operand(parts.address)}, {print_operand(parts.value)}",
-        call(parts) => {
+        #load(parts) => "t{parts.target} = load {print_operand(parts.source)}",
+        #store(parts) => "store {print_operand(parts.address)}, {print_operand(parts.value)}",
+        #call(parts) => {
             var printed = "call {self.functions[parts.callee].name}("
 
             for (place in 0..parts.arguments.len()) {
@@ -575,11 +575,11 @@ const print_instruction (self: program) = (one: instruction): string {
             printed = printed + ")"
 
             match (parts.target) {
-                some(target) => "t{target} = " + printed,
-                none => printed
+                #some(target) => "t{target} = " + printed,
+                #none => printed
             }
         },
-        function_value(parts) => {
+        #function_value(parts) => {
             let name = self.functions[parts.callee].name
 
             match (parts.captured) {
@@ -587,8 +587,8 @@ const print_instruction (self: program) = (one: instruction): string {
                 else => "t{parts.target} = function {name}, with {print_operand(parts.captured)}"
             }
         },
-        environment(target) => "t{target} = environment",
-        call_value(parts) => {
+        #environment(target) => "t{target} = environment",
+        #call_value(parts) => {
             var printed = "call_value {print_operand(parts.callee)}("
 
             for (place in 0..parts.arguments.len()) {
@@ -602,18 +602,18 @@ const print_instruction (self: program) = (one: instruction): string {
             printed = printed + ")"
 
             match (parts.target) {
-                some(target) => "t{target} = " + printed,
-                none => printed
+                #some(target) => "t{target} = " + printed,
+                #none => printed
             }
         },
-        jump(target) => "jump block{target}",
-        branch(parts) =>
+        #jump(target) => "jump block{target}",
+        #branch(parts) =>
             "branch {print_operand(parts.condition)}, block{parts.then}, block{parts.otherwise}",
-        give(value) => match (value) {
+        #give(value) => match (value) {
             operand.nothing => "return",
             else => "return {print_operand(value)}"
         },
-        panic(message) => "panic {print_operand(message)}"
+        #panic(message) => "panic {print_operand(message)}"
     }
 }
 
@@ -670,18 +670,18 @@ test "a function is printed as its blocks of instructions" {
 
     let made: program = {
         types = table,
-        variables = {},
-        data = {},
-        functions = {
+        variables = [],
+        data = [],
+        functions = [
             {
                 name = "double",
                 is_test = false,
                 parameter_count = 1,
-                temporaries = { types.int_type, types.int_type, types.bool_type },
+                temporaries = [types.int_type, types.int_type, types.bool_type],
                 result = types.int_type,
-                blocks = {
+                blocks = [
                     {
-                        instructions = {
+                        instructions = [
                             instruction.binary({
                                 target = 1,
                                 operation = binary_operation.multiply,
@@ -701,27 +701,27 @@ test "a function is printed as its blocks of instructions" {
                                 then = 1,
                                 otherwise = 2
                             })
-                        }
+                        ]
                     },
                     {
-                        instructions = {
+                        instructions = [
                             instruction.give(operand.whole({ magnitude = 0, is_negative = false }))
-                        }
+                        ]
                     },
                     {
-                        instructions = {
+                        instructions = [
                             instruction.call({
-                                target = some(1),
+                                target = #some(1),
                                 callee = 0,
-                                arguments = { operand.held(1) }
+                                arguments = [operand.held(1)]
                             }),
                             instruction.give(operand.held(1))
-                        }
+                        ]
                     },
-                    { instructions = {} }
-                }
+                    { instructions = [] }
+                ]
             }
-        }
+        ]
     }
 
     std.check.equal(

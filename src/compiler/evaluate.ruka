@@ -57,7 +57,7 @@ const value = record {
     /** The value's own bytes, then the blocks it reaches, as a data block of the linear form has them. */
     bytes: []u8,
     /** Where the pointers are in `bytes`, each written as how far into `bytes` it points. */
-    pointers: []u64 = {}
+    pointers: []u64 = []
 }
 
 /**
@@ -170,20 +170,20 @@ const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64): outcome {
     var running = new_machine(lowered.program, limit, lowering.runtime_functions)
     let size = running.size_of(result)
     let target = running.allocate(size)
-    let outside: frame = { function = entry, places = {} }
+    let outside: frame = { function = entry, places = [] }
 
-    running.call(outside, entry, {}, some(target))
+    running.call(outside, entry, [], #some(target))
 
-    if (some(why) = running.stopped) {
+    if (#some(why) = running.stopped) {
         return match (why) {
-            failed(message) => outcome.failed(message),
+            #failed(message) => outcome.failed(message),
             stop.left_out => outcome.left_out
         }
     }
 
     match (running.capture(result, target)) {
-        some(found) => outcome.worked_out(found),
-        none => outcome.left_out
+        #some(found) => outcome.worked_out(found),
+        #none => outcome.left_out
     }
 }
 
@@ -194,10 +194,10 @@ const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64): outcome {
 const holds_handle = (store: types.t, found: type_id): bool {
     store.has_part(found, (part: type_kind): types.search_step {
         match (part) {
-            dynamic_array(element) or view(element) => matches,
+            #dynamic_array(element) or #view(element) => #matches,
             // A function that takes or gives a handle holds none.
-            function(parts) => pass_over,
-            else => look_inside
+            #function(parts) => #pass_over,
+            else => #look_inside
         }
     })
 }
@@ -212,18 +212,18 @@ const is_data = (store: types.t, found: type_id): bool {
     // The search is for a part that is not data.
     not store.has_part(found, (part: type_kind): types.search_step {
         match (part) {
-            integer(parts) => if (parts.bits <= 64) look_inside else matches,
-            boolean or character or text or text_view or type_kind.nothing => look_inside,
+            #integer(parts) => if (parts.bits <= 64) #look_inside else #matches,
+            #boolean or #character or #text or #text_view or type_kind.nothing => #look_inside,
             // A type is its number in the table of types, as a run holds it.
-            type_kind.type_value => look_inside,
-            floating(bits) => look_inside,
-            option(inner) => look_inside,
-            result(parts) => look_inside,
-            dynamic_array(element) or view(element) => look_inside,
-            fixed_array(parts) => look_inside,
-            record_of(place) or variant_of(place) => look_inside,
-            range_of(element) => look_inside,
-            else => matches
+            type_kind.type_value => #look_inside,
+            #floating(bits) => #look_inside,
+            #option(inner) => #look_inside,
+            #result(parts) => #look_inside,
+            #dynamic_array(element) or #view(element) => #look_inside,
+            #fixed_array(parts) => #look_inside,
+            #record_of(place) or #variant_of(place) => #look_inside,
+            #range_of(element) => #look_inside,
+            else => #matches
         }
     })
 }
@@ -236,19 +236,19 @@ const is_data = (store: types.t, found: type_id): bool {
  */
 const capture (var self: machine) = (held_as: type_id, address: u64): ?value {
     let size = self.size_of(held_as)
-    var bytes: []u8 = {}
+    var bytes: []u8 = []
 
     for (place in 0..size) {
         bytes.push(self.memory[address + place])
     }
 
-    var captured: value = { held_as, bytes, pointers = {} }
+    var captured: value = { held_as, bytes, pointers = [] }
 
     self.capture_parts(var captured, held_as, 0, address)
 
-    if (self.is_stopped()) return none
+    if (self.is_stopped()) return #none
 
-    some(captured)
+    #some(captured)
 }
 
 /**
@@ -268,7 +268,7 @@ const capture_parts (var self: machine) = (
 
     match (store.kind_of(held_as)) {
         // A string's header is copied with room for its bytes alone, and the bytes after it.
-        text => {
+        #text => {
             let header = self.read_word(address, 8)
             let length = self.read_word(header + array_length, 8)
             let from = self.read_word(header + array_items, 8)
@@ -284,11 +284,11 @@ const capture_parts (var self: machine) = (
 
             let _ = self.capture_block(var captured, copied + array_items, from, length, 0)
         },
-        text_view => {
+        #text_view => {
             let from = self.read_word(address, 8)
             let _ = self.capture_block(var captured, place, from, self.read_word(address + 8, 8), 0)
         },
-        view(element) => {
+        #view(element) => {
             let size = self.size_of(element)
             let length = self.read_word(address + 8, 8)
             let from = self.read_word(address, 8)
@@ -300,7 +300,7 @@ const capture_parts (var self: machine) = (
             }
         },
         // The array's header is copied with room for its items alone, and the items after it.
-        dynamic_array(element) => {
+        #dynamic_array(element) => {
             let size = self.size_of(element)
             let header = self.read_word(address, 8)
             let length = self.read_word(header + array_length, 8)
@@ -322,14 +322,14 @@ const capture_parts (var self: machine) = (
                 self.capture_parts(var captured, element, items + index * size, from + index * size)
             }
         },
-        fixed_array(parts) => {
+        #fixed_array(parts) => {
             let size = self.size_of(parts.element)
 
             for (index in 0..parts.length) {
                 self.capture_parts(var captured, parts.element, place + index * size, address + index * size)
             }
         },
-        record_of(number) or range_of(number) => {
+        #record_of(number) or #range_of(number) => {
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
@@ -338,7 +338,7 @@ const capture_parts (var self: machine) = (
                 self.capture_part(var captured, fields[index].field_type, part, place, address)
             }
         },
-        option or result or variant_of => self.capture_tagged(var captured, held_as, place, address),
+        #option or #result or #variant_of => self.capture_tagged(var captured, held_as, place, address),
         else => {
             if (not is_data(store, held_as)) self.leave_out()
         }
@@ -369,7 +369,7 @@ const capture_tagged (var self: machine) = (var captured: value, owner: type_id,
     let shape = self.layouts.tagged_layout(owner)
     let payloads = self.layouts.payloads_of(owner)
 
-    // An option with no flag is what it holds, or zero for `none`.
+    // An option with no flag is what it holds, or zero for `#none`.
     if (shape.tag_size == 0) {
         if (self.read_word(address, 8) != 0) {
             self.capture_parts(var captured, payloads[1], place, address)
@@ -438,16 +438,16 @@ const get_bytes = (bytes: [&]u8, place: u64, size: u64): u64 {
 /** Whether values of a type fit in one register: numbers, bools and runes. */
 const is_scalar = (store: types.t, found: type_id): bool {
     match (store.kind_of(found)) {
-        integer(parts) => parts.bits <= 64,
-        floating(bits) => true,
-        boolean or character => true,
+        #integer(parts) => parts.bits <= 64,
+        #floating(bits) => true,
+        #boolean or #character => true,
         else => false
     }
 }
 
 const is_float = (store: types.t, found: type_id): bool {
     match (store.kind_of(found)) {
-        floating(bits) => true,
+        #floating(bits) => true,
         else => false
     }
 }
@@ -455,17 +455,17 @@ const is_float = (store: types.t, found: type_id): bool {
 /** How many bits a scalar type has. */
 const bits_of = (store: types.t, found: type_id): u16 {
     match (store.kind_of(found)) {
-        integer(parts) => parts.bits,
-        floating(bits) => bits,
-        boolean => 1,
-        character => 32,
+        #integer(parts) => parts.bits,
+        #floating(bits) => bits,
+        #boolean => 1,
+        #character => 32,
         else => 64
     }
 }
 
 const is_signed = (store: types.t, found: type_id): bool {
     match (store.kind_of(found)) {
-        integer(parts) => parts.is_signed,
+        #integer(parts) => parts.is_signed,
         else => false
     }
 }
@@ -484,16 +484,16 @@ const word_of_value = (store: types.t, found: value): u64 {
 /** The whole number a value holds, when it is an integer that fits in an `i64`. */
 const whole_of = (store: types.t, found: value): ?i64 {
     match (store.kind_of(found.held_as)) {
-        integer(parts) => {},
-        else => return none
+        #integer(parts) => {},
+        else => return #none
     }
 
     let word = word_of_value(store, found)
 
-    if (is_signed(store, found.held_as)) return some(word.truncate(i64))
-    if (word.truncate(i64) < 0) return none
+    if (is_signed(store, found.held_as)) return #some(word.truncate(i64))
+    if (word.truncate(i64) < 0) return #none
 
-    some(word.truncate(i64))
+    #some(word.truncate(i64))
 }
 
 /** A whole number as a value of a scalar type. */
@@ -501,7 +501,7 @@ const from_whole = (store: types.t, held_as: type_id, number: i64): value {
     var layouts = layout.new(store)
     let size = layouts.of(held_as).size
     let word = number.truncate(u64)
-    var bytes: []u8 = {}
+    var bytes: []u8 = []
 
     for (place in 0..size) {
         bytes.push((word >> (8 * place)).truncate(u8))
@@ -511,8 +511,8 @@ const from_whole = (store: types.t, held_as: type_id, number: i64): value {
 }
 
 /**
- * A value as it is written in source: `9`, `'a'`, `"text"`, `\{ 1, 2 \}`,
- * `\{ x = 1, y = 2 \}` or `some(3)`.
+ * A value as it is written in source: `9`, `'a'`, `"text"`, `[1, 2]`,
+ * `\{ x = 1, y = 2 \}` or `#some(3)`.
  */
 const print_value = (store: types.t, found: value): string {
     var layouts = layout.new(store)
@@ -545,7 +545,7 @@ const known = variant {
 /** The value of type `held_as` that a known value is, laid out as the target lays it out. */
 const encode = (store: types.t, held_as: type_id, found: known): value {
     var layouts = layout.new(store)
-    var made: value = { held_as, bytes = {}, pointers = {} }
+    var made: value = { held_as, bytes = [], pointers = [] }
 
     let size = layouts.of(held_as).size
 
@@ -605,13 +605,13 @@ const encode_part = (
     found: known
 ) {
     match (found) {
-        whole(number) => {
+        #whole(number) => {
             let size = layouts.of(held_as).size
 
             put_word(var made.bytes, place, number.truncate(u64), size)
         },
         // A string is laid out as an array that grows, and a strand as a view.
-        text(written) => {
+        #text(written) => {
             let length: u64 = $cast(written.len())
 
             let is_string = match (store.kind_of(held_as)) {
@@ -648,11 +648,11 @@ const encode_part = (
             point_to(var made, place, block)
             set_bytes(var made.bytes, place + 8, length)
         },
-        items(each) => {
+        #items(each) => {
             let element = match (store.kind_of(held_as)) {
-                dynamic_array(inner) => inner,
-                view(inner) => inner,
-                fixed_array(parts) => parts.element,
+                #dynamic_array(inner) => inner,
+                #view(inner) => inner,
+                #fixed_array(parts) => parts.element,
                 else => return
             }
 
@@ -662,8 +662,8 @@ const encode_part = (
             // A fixed array holds its items itself, a view points at them, and a
             // growing array points at a header that points at them.
             let items_at = match (store.kind_of(held_as)) {
-                fixed_array(parts) => place,
-                view(inner) => {
+                #fixed_array(parts) => place,
+                #view(inner) => {
                     let block = add_block(var made, count * size, layouts.shape_of(element))
 
                     point_to(var made, place, block)
@@ -692,7 +692,7 @@ const encode_part = (
                 encode_part(store, var layouts, var made, element, items_at + index * size, each[index])
             }
         },
-        parts(each) => {
+        #parts(each) => {
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
@@ -703,14 +703,14 @@ const encode_part = (
                 encode_placed(store, var layouts, var made, fields[index].field_type, part, place, each[index])
             }
         },
-        tagged(shape) => {
+        #tagged(shape) => {
             let tagging = layouts.tagged_layout(held_as)
             let payloads = layouts.payloads_of(held_as)
             let tag: u64 = $cast(shape.tag)
 
-            // An option with no flag is what it holds, or zero for `none`.
+            // An option with no flag is what it holds, or zero for `#none`.
             if (tagging.tag_size == 0) {
-                if (some(inner) = shape.payload) {
+                if (#some(inner) = shape.payload) {
                     encode_part(store, var layouts, var made, payloads[1], place, inner)
                 }
 
@@ -719,7 +719,7 @@ const encode_part = (
 
             put_word(var made.bytes, place, tag, tagging.tag_size)
 
-            if (some(inner) = shape.payload) {
+            if (#some(inner) = shape.payload) {
                 let part = layouts.payload_at(held_as, shape.tag)
 
                 encode_placed(store, var layouts, var made, payloads[tag], part, place, inner)
@@ -764,7 +764,7 @@ const decode_part = (
     place: u64
 ): ?known {
     match (store.kind_of(held_as)) {
-        integer(parts) => {
+        #integer(parts) => {
             let size = layouts.of(held_as).size
             var word = get_bytes(bytes, place, size)
 
@@ -773,28 +773,28 @@ const decode_part = (
                 word = word | (0xFFFF_FFFF_FFFF_FFFF << (size * 8))
             }
 
-            some(known.whole(word.truncate(i64)))
+            #some(known.whole(word.truncate(i64)))
         },
-        type_kind.boolean => some(known.whole(get_bytes(bytes, place, 1).truncate(i64))),
-        type_kind.character => some(known.whole(get_bytes(bytes, place, 4).truncate(i64))),
-        type_kind.type_value => some(known.whole(get_bytes(bytes, place, 8).truncate(i64))),
-        text or text_view => some(known.text(text_at(store, bytes, held_as, place))),
-        dynamic_array(element) => {
+        type_kind.boolean => #some(known.whole(get_bytes(bytes, place, 1).truncate(i64))),
+        type_kind.character => #some(known.whole(get_bytes(bytes, place, 4).truncate(i64))),
+        type_kind.type_value => #some(known.whole(get_bytes(bytes, place, 8).truncate(i64))),
+        #text or #text_view => #some(known.text(text_at(store, bytes, held_as, place))),
+        #dynamic_array(element) => {
             let header = get_bytes(bytes, place, 8)
             let count = get_bytes(bytes, header + array_length, 8)
             let from = get_bytes(bytes, header + array_items, 8)
 
             decode_items(store, var layouts, bytes, element, from, count)
         },
-        view(element) => {
+        #view(element) => {
             let from = get_bytes(bytes, place, 8)
             let count = get_bytes(bytes, place + 8, 8)
 
             decode_items(store, var layouts, bytes, element, from, count)
         },
-        fixed_array(parts) => decode_items(store, var layouts, bytes, parts.element, place, parts.length),
-        record_of(number) or range_of(number) => {
-            var each: []known = {}
+        #fixed_array(parts) => decode_items(store, var layouts, bytes, parts.element, place, parts.length),
+        #record_of(number) or #range_of(number) => {
+            var each: []known = []
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
@@ -804,10 +804,10 @@ const decode_part = (
                 each.push(decode_part(store, var layouts, bytes, fields[index].field_type, at)?)
             }
 
-            some(known.parts(each))
+            #some(known.parts(each))
         },
-        option or result or variant_of => decode_tagged(store, var layouts, bytes, held_as, place),
-        else => none
+        #option or #result or #variant_of => decode_tagged(store, var layouts, bytes, held_as, place),
+        else => #none
     }
 }
 
@@ -822,25 +822,25 @@ const decode_tagged = (
     let tagging = layouts.tagged_layout(held_as)
     let payloads = layouts.payloads_of(held_as)
 
-    // An option with no flag is what it holds, or zero for `none`.
+    // An option with no flag is what it holds, or zero for `#none`.
     if (tagging.tag_size == 0) {
-        if (get_bytes(bytes, place, 8) == 0) return some(known.tagged({ tag = 0, payload = none }))
+        if (get_bytes(bytes, place, 8) == 0) return #some(known.tagged({ tag = 0, payload = #none }))
 
         let held = decode_part(store, var layouts, bytes, payloads[1], place)?
 
-        return some(known.tagged({ tag = 1, payload = some(held) }))
+        return #some(known.tagged({ tag = 1, payload = #some(held) }))
     }
 
     let tag: u32 = $cast(get_bytes(bytes, place, tagging.tag_size))
 
-    if (tag >= payloads.len()) return none
-    if (payloads[tag] == types.void_type) return some(known.tagged({ tag, payload = none }))
+    if (tag >= payloads.len()) return #none
+    if (payloads[tag] == types.void_type) return #some(known.tagged({ tag, payload = #none }))
 
     let part = layouts.payload_at(held_as, tag)
     let at = if (part.is_boxed) get_bytes(bytes, place + part.offset, 8) else place + part.offset
     let held = decode_part(store, var layouts, bytes, payloads[tag], at)?
 
-    some(known.tagged({ tag, payload = some(held) }))
+    #some(known.tagged({ tag, payload = #some(held) }))
 }
 
 /** The known values of `count` items of type `element` from `from` in the bytes of a value. */
@@ -852,14 +852,14 @@ const decode_items = (
     from: u64,
     count: u64
 ): ?known {
-    var each: []known = {}
+    var each: []known = []
     let size = layouts.of(element).size
 
     for (index in 0..count) {
         each.push(decode_part(store, var layouts, bytes, element, from + index * size)?)
     }
 
-    some(known.items(each))
+    #some(known.items(each))
 }
 
 /** The text a value of type `string` holds. */
@@ -876,7 +876,7 @@ const text_at = (store: types.t, bytes: [&]u8, held_as: type_id, place: u64): st
     var length: u64 = 0
 
     match (store.kind_of(held_as)) {
-        text => {
+        #text => {
             let header = from
 
             length = get_bytes(bytes, header + array_length, 8)
@@ -887,7 +887,7 @@ const text_at = (store: types.t, bytes: [&]u8, held_as: type_id, place: u64): st
         }
     }
 
-    var copied: []u8 = {}
+    var copied: []u8 = []
 
     for (index in 0..length) {
         copied.push(bytes[from + index])
@@ -912,22 +912,22 @@ const print_part = (
     place: u64
 ): string {
     match (store.kind_of(held_as)) {
-        text or text_view => "\"" + text_at(store, bytes, held_as, place) + "\"",
-        dynamic_array(element) => {
+        #text or #text_view => "\"" + text_at(store, bytes, held_as, place) + "\"",
+        #dynamic_array(element) => {
             let header = get_bytes(bytes, place, 8)
             let items = get_bytes(bytes, header + array_items, 8)
             let length = get_bytes(bytes, header + array_length, 8)
 
             print_items(store, var layouts, bytes, element, items, length)
         },
-        view(element) => {
+        #view(element) => {
             let items = get_bytes(bytes, place, 8)
             let length = get_bytes(bytes, place + 8, 8)
 
             print_items(store, var layouts, bytes, element, items, length)
         },
-        fixed_array(parts) => print_items(store, var layouts, bytes, parts.element, place, parts.length),
-        record_of(number) or range_of(number) => {
+        #fixed_array(parts) => print_items(store, var layouts, bytes, parts.element, place, parts.length),
+        #record_of(number) or #range_of(number) => {
             let fields = store.fields_of(held_as)
 
             if (fields.len() == 0) return "\{\}"
@@ -948,40 +948,40 @@ const print_part = (
 
             printed + " \}"
         },
-        option(inner) => {
+        #option(inner) => {
             let shape = layouts.tagged_layout(held_as)
 
-            // An option with no flag is what it holds, or zero for `none`.
+            // An option with no flag is what it holds, or zero for `#none`.
             if (shape.tag_size == 0) {
-                if (get_bytes(bytes, place, 8) == 0) return "none"
+                if (get_bytes(bytes, place, 8) == 0) return "#none"
 
-                return "some({print_part(store, var layouts, bytes, inner, place)})"
+                return "#some({print_part(store, var layouts, bytes, inner, place)})"
             }
 
-            if (get_bytes(bytes, place, shape.tag_size) == 0) return "none"
+            if (get_bytes(bytes, place, shape.tag_size) == 0) return "#none"
 
-            "some({print_tagged(store, var layouts, bytes, held_as, 1, place)})"
+            "#some({print_tagged(store, var layouts, bytes, held_as, 1, place)})"
         },
-        result(parts) => {
+        #result(parts) => {
             let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
             let shown = print_tagged(store, var layouts, bytes, held_as, $cast(tag), place)
 
-            if (tag == 0) "ok({shown})" else "err({shown})"
+            if (tag == 0) "#ok({shown})" else "#err({shown})"
         },
-        variant_of(number) => {
+        #variant_of(number) => {
             let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
             let found = store.tags_of(held_as)[tag]
             let name = store.tables.names.text(found.name)
 
-            if (found.payload == types.void_type) return name
+            if (found.payload == types.void_type) return "#{name}"
 
-            "{name}({print_tagged(store, var layouts, bytes, held_as, $cast(tag), place)})"
+            "#{name}({print_tagged(store, var layouts, bytes, held_as, $cast(tag), place)})"
         },
         else => print_scalar(store, held_as, get_bytes(bytes, place, layouts.of(held_as).size))
     }
 }
 
-/** The items of an array at `items` in the bytes of a value, as `\{ 1, 2 \}`. */
+/** The items of an array at `items` in the bytes of a value, as `[1, 2]`. */
 const print_items = (
     store: types.t,
     var layouts: layout.t,
@@ -990,10 +990,8 @@ const print_items = (
     items: u64,
     length: u64
 ): string {
-    if (length == 0) return "\{\}"
-
     let size = layouts.of(element).size
-    var printed = "\{ "
+    var printed = "["
 
     for (index in 0..length) {
         if (index > 0) {
@@ -1003,7 +1001,7 @@ const print_items = (
         printed = printed + print_part(store, var layouts, bytes, element, items + index * size)
     }
 
-    printed + " \}"
+    printed + "]"
 }
 
 /** What a value of a variant, an option or a result holds under the tag at `tag`. */
@@ -1041,20 +1039,20 @@ const print_scalar = (store: types.t, held_as: type_id, word: u64): string {
     let number = normalized(word, bits_of(store, held_as), is_signed(store, held_as))
 
     match (store.kind_of(held_as)) {
-        boolean => if (number == 0) "false" else "true",
-        character => "'{$cast(rune, $cast(u32, number))}'",
-        floating(bits) => "{float_of(number, bits)}",
+        #boolean => if (number == 0) "false" else "true",
+        #character => "'{$cast(rune, $cast(u32, number))}'",
+        #floating(bits) => "{float_of(number, bits)}",
         else => if (is_signed(store, held_as)) "{number.truncate(i64)}" else "{number}"
     }
 }
 
 /** A value as an operand of the linear form, when it can be written in place. */
 const operand_of = (store: types.t, found: value): ?operand {
-    if (not is_scalar(store, found.held_as)) return none
+    if (not is_scalar(store, found.held_as)) return #none
 
     let word = word_of_value(store, found)
 
-    if (store.kind_of(found.held_as) == type_kind.boolean) return some(operand.truth(word != 0))
+    if (store.kind_of(found.held_as) == type_kind.boolean) return #some(operand.truth(word != 0))
 
     // A number with a fraction is written as the fewest digits that are that number,
     // which Emit reads back as it is. One that is not finite has no such digits.
@@ -1062,19 +1060,19 @@ const operand_of = (store: types.t, found: value): ?operand {
         let number = float_of(word, bits_of(store, found.held_as))
         let text = "{number}"
 
-        if (number != number or number - number != 0.0) return none
+        if (number != number or number - number != 0.0) return #none
 
         for (place in 0..text.len()) {
-            if (text[place] == 'e') return none
+            if (text[place] == 'e') return #none
         }
 
-        return some(operand.decimal(text))
+        return #some(operand.decimal(text))
     }
 
     let is_negative = is_signed(store, found.held_as) and word.truncate(i64) < 0
     let magnitude = if (is_negative) 0 -% word else word
 
-    some(operand.whole({ magnitude, is_negative }))
+    #some(operand.whole({ magnitude, is_negative }))
 }
 
 /**
@@ -1155,7 +1153,7 @@ const new_machine = (
     let panic_function = runtime_functions.get("runtime.panic_text")
     let allocate_function = runtime_functions.get("runtime.allocate")
 
-    var memory: []u8 = {}
+    var memory: []u8 = []
 
     for (0..8) {
         memory.push(0)
@@ -1168,8 +1166,8 @@ const new_machine = (
         used = 8,
         steps = 0,
         limit,
-        calls = {},
-        stopped = none,
+        calls = [],
+        stopped = #none,
         runtime_functions,
         panic_function,
         allocate_function
@@ -1179,8 +1177,8 @@ const new_machine = (
 /** Whether the run has stopped. */
 const is_stopped (self: machine) = (): bool {
     match (self.stopped) {
-        some(why) => true,
-        none => false
+        #some(why) => true,
+        #none => false
     }
 }
 
@@ -1188,7 +1186,7 @@ const is_stopped (self: machine) = (): bool {
 const fail (var self: machine) = (message: string) {
     if (self.is_stopped()) return
 
-    var calls: []string = {}
+    var calls: []string = []
     var place = self.calls.len()
 
     while (place > 1) {
@@ -1196,13 +1194,13 @@ const fail (var self: machine) = (message: string) {
         calls.push(self.program.functions[self.calls[place]].name)
     }
 
-    self.stopped = some(stop.failed({ message, calls }))
+    self.stopped = #some(stop.failed({ message, calls }))
 }
 
 /** Stops the run, which needs something the interpreter does not do yet. */
 const leave_out (var self: machine) = () {
     if (not self.is_stopped()) {
-        self.stopped = some(stop.left_out)
+        self.stopped = #some(stop.left_out)
     }
 }
 
@@ -1294,7 +1292,7 @@ const type_of (self: machine) = (running: frame, held: temporary): type_id {
 /** The type an operand has, or `otherwise` for one written in place. */
 const type_of_operand (self: machine) = (running: frame, given: operand, otherwise: type_id): type_id {
     match (given) {
-        held(number) => self.type_of(running, number),
+        #held(number) => self.type_of(running, number),
         else => otherwise
     }
 }
@@ -1302,16 +1300,16 @@ const type_of_operand (self: machine) = (running: frame, given: operand, otherwi
 /** What an operand holds, as a whole number of 64 bits with its sign carried up. */
 const word_of (var self: machine) = (running: frame, given: operand): u64 {
     match (given) {
-        held(number) => {
+        #held(number) => {
             let held_as = self.type_of(running, number)
             let store = self.program.types
             let word = self.read_word(running.places[number], self.size_of(held_as))
 
             normalized(word, bits_of(store, held_as), is_signed(store, held_as))
         },
-        whole(written) => if (written.is_negative) 0 -% written.magnitude else written.magnitude,
-        truth(written) => if (written) 1 else 0,
-        decimal(written) => decimal_bits(written),
+        #whole(written) => if (written.is_negative) 0 -% written.magnitude else written.magnitude,
+        #truth(written) => if (written) 1 else 0,
+        #decimal(written) => decimal_bits(written),
         operand.nothing => 0
     }
 }
@@ -1321,7 +1319,7 @@ const float_value (var self: machine) = (running: frame, given: operand, held_as
     let bits = bits_of(self.program.types, held_as)
 
     match (given) {
-        held(number) => {
+        #held(number) => {
             let own_bits = bits_of(self.program.types, self.type_of(running, number))
 
             float_of(self.word_of(running, given), own_bits)
@@ -1336,8 +1334,8 @@ const put (var self: machine) = (running: frame, given: operand, address: u64, h
     let size = self.size_of(held_as)
 
     match (given) {
-        held(number) => self.copy_bytes(running.places[number], address, size),
-        decimal(written) => {
+        #held(number) => self.copy_bytes(running.places[number], address, size),
+        #decimal(written) => {
             let bits = bits_of(self.program.types, held_as)
             let nearest = float_of(decimal_bits(written), 64)
 
@@ -1362,7 +1360,7 @@ const call (var self: machine) = (
     if (function.blocks.len() == 0) return self.leave_out()
 
     let base = self.used
-    var places: []u64 = {}
+    var places: []u64 = []
 
     self.calls.push(callee)
 
@@ -1380,7 +1378,7 @@ const call (var self: machine) = (
     var current: block_id = 0
 
     while (not self.is_stopped()) {
-        var next: ?block_id = none
+        var next: ?block_id = #none
 
         for (one in function.blocks[current].instructions) {
             self.steps = self.steps + 1
@@ -1393,8 +1391,8 @@ const call (var self: machine) = (
 
             match (self.run(running, one, target)) {
                 exit.carry_on => continue,
-                go_to(block) => {
-                    next = some(block)
+                #go_to(block) => {
+                    next = #some(block)
 
                     break
                 },
@@ -1403,10 +1401,10 @@ const call (var self: machine) = (
         }
 
         match (next) {
-            some(block) => {
+            #some(block) => {
                 current = block
             },
-            none => break
+            #none => break
         }
     }
 
@@ -1421,20 +1419,20 @@ const call (var self: machine) = (
 /** Runs one instruction of a frame, whose result goes to `target` when it gives one. */
 const run (var self: machine) = (running: frame, one: instruction, target: ?u64): exit {
     match (one) {
-        constant(parts) => self.put_in(running, parts.target, parts.value),
-        copy(parts) => self.put_in(running, parts.target, parts.source),
-        binary(parts) => self.binary(running, parts.target, parts.operation, parts.mode, parts.left, parts.right),
-        unary(parts) => self.unary(running, parts.target, parts.operation, parts.mode, parts.source),
-        convert(parts) => self.convert(running, parts.target, parts.operation, parts.source),
-        text(parts) => self.text(running, parts.target, parts.value),
-        constant_data(parts) => self.load_data(running, parts.target, self.program.data[parts.data]),
-        field(parts) => self.read_field(running, parts.target, parts.source, parts.owner, parts.place),
-        set_field(parts) => self.write_field(running, parts.target, parts.owner, parts.place, parts.value),
-        make_variant(parts) => self.make_variant(running, parts.target, parts.owner, parts.place, parts.payload),
-        tag(parts) => self.read_tag(running, parts.target, parts.source),
-        payload(parts) => self.read_payload(running, parts.target, parts.source, parts.owner, parts.place),
-        address_of(parts) => self.set_word(running, parts.target, running.places[parts.source]),
-        field_address(parts) => {
+        #constant(parts) => self.put_in(running, parts.target, parts.value),
+        #copy(parts) => self.put_in(running, parts.target, parts.source),
+        #binary(parts) => self.binary(running, parts.target, parts.operation, parts.mode, parts.left, parts.right),
+        #unary(parts) => self.unary(running, parts.target, parts.operation, parts.mode, parts.source),
+        #convert(parts) => self.convert(running, parts.target, parts.operation, parts.source),
+        #text(parts) => self.text(running, parts.target, parts.value),
+        #constant_data(parts) => self.load_data(running, parts.target, self.program.data[parts.data]),
+        #field(parts) => self.read_field(running, parts.target, parts.source, parts.owner, parts.place),
+        #set_field(parts) => self.write_field(running, parts.target, parts.owner, parts.place, parts.value),
+        #make_variant(parts) => self.make_variant(running, parts.target, parts.owner, parts.place, parts.payload),
+        #tag(parts) => self.read_tag(running, parts.target, parts.source),
+        #payload(parts) => self.read_payload(running, parts.target, parts.source, parts.owner, parts.place),
+        #address_of(parts) => self.set_word(running, parts.target, running.places[parts.source]),
+        #field_address(parts) => {
             let part = self.layouts.field_at(parts.owner, parts.place)
 
             if (part.is_boxed) {
@@ -1443,7 +1441,7 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
                 self.set_word(running, parts.target, self.word_of(running, parts.source) + part.offset)
             }
         },
-        payload_address(parts) => {
+        #payload_address(parts) => {
             let part = self.layouts.payload_at(parts.owner, parts.place)
 
             if (part.is_boxed) {
@@ -1452,15 +1450,15 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
                 self.set_word(running, parts.target, self.word_of(running, parts.source) + part.offset)
             }
         },
-        load(parts) => {
+        #load(parts) => {
             let size = self.size_of(self.type_of(running, parts.target))
 
             self.copy_bytes(self.word_of(running, parts.source), running.places[parts.target], size)
         },
-        store(parts) => {
+        #store(parts) => {
             let held_as = match (parts.address) {
-                held(number) => match (self.program.types.kind_of(self.type_of(running, number))) {
-                    pointer(inner) => inner,
+                #held(number) => match (self.program.types.kind_of(self.type_of(running, number))) {
+                    #pointer(inner) => inner,
                     else => return self.stopped_with_left_out()
                 },
                 else => return self.stopped_with_left_out()
@@ -1468,7 +1466,7 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
 
             self.put(running, parts.value, self.word_of(running, parts.address), held_as)
         },
-        variable_address(parts) => {
+        #variable_address(parts) => {
             let name = self.program.variables[parts.variable].name
 
             self.fail(
@@ -1478,19 +1476,19 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
 
             return exit.finished
         },
-        length(parts) => self.set_word(running, parts.target, self.length_of(running, parts.source)),
-        shared(parts) => {
+        #length(parts) => self.set_word(running, parts.target, self.length_of(running, parts.source)),
+        #shared(parts) => {
             let block = self.word_of(running, parts.source)
 
             self.set_word(running, parts.target, self.read_word(block -% layout.word, layout.word) & layout.shared_mark)
         },
         // An index below zero is a very large number when it is read without a sign.
-        check_index(parts) => {
+        #check_index(parts) => {
             if (self.word_of(running, parts.index) >= self.word_of(running, parts.length)) {
                 self.fail(index_message)
             }
         },
-        check_range(parts) => {
+        #check_range(parts) => {
             let from = self.word_of(running, parts.from)
             let to = self.word_of(running, parts.to)
 
@@ -1499,19 +1497,19 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
             }
         },
         // A run has room for every temporary from its start, and collects nothing.
-        start_items(target) => {},
-        item_address(parts) => {
+        #start_items(target) => {},
+        #item_address(parts) => {
             let held_as = self.pointed_at(self.type_of(running, parts.target))
             let start = self.start_of(running, parts.source)
             let step = self.word_of(running, parts.index) *% self.size_of(held_as)
 
             self.set_word(running, parts.target, start +% step)
         },
-        call_outside(parts) => self.call_outside(running, parts.target, parts.name, parts.arguments),
-        call_runtime(parts) => self.call_runtime(running, parts.target, parts.name, parts.arguments),
-        call(parts) => {
+        #call_outside(parts) => self.call_outside(running, parts.target, parts.name, parts.arguments),
+        #call_runtime(parts) => self.call_runtime(running, parts.target, parts.name, parts.arguments),
+        #call(parts) => {
             // The runtime's panic prints, so a run stops with its message itself.
-            if (some(callee) = self.panic_function) {
+            if (#some(callee) = self.panic_function) {
                 if (parts.callee == callee) {
                     self.fail(self.read_text(running, parts.arguments[0]))
 
@@ -1519,7 +1517,7 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
                 }
             }
 
-            if (some(callee) = self.allocate_function) {
+            if (#some(callee) = self.allocate_function) {
                 if (parts.callee == callee and parts.arguments.len() == 2) {
                     let size = self.word_of(running, parts.arguments[0])
                     let block = self.allocate_block(size, self.word_of(running, parts.arguments[1]))
@@ -1532,20 +1530,20 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
 
             self.call(running, parts.callee, parts.arguments, place_of(running, parts.target))
         },
-        jump(block) => return exit.go_to(block),
-        branch(parts) => {
+        #jump(block) => return exit.go_to(block),
+        #branch(parts) => {
             let block = if (self.word_of(running, parts.condition) != 0) parts.then else parts.otherwise
 
             return exit.go_to(block)
         },
-        give(given) => {
-            if (some(address) = target) {
+        #give(given) => {
+            if (#some(address) = target) {
                 self.put(running, given, address, self.program.functions[running.function].result)
             }
 
             return exit.finished
         },
-        panic(message) => {
+        #panic(message) => {
             self.fail(self.read_text(running, message))
 
             return exit.finished
@@ -1563,15 +1561,15 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
 /** Where the value of a temporary is kept, if there is one. */
 const place_of = (running: frame, held: ?temporary): ?u64 {
     match (held) {
-        some(number) => some(running.places[number]),
-        none => none
+        #some(number) => #some(running.places[number]),
+        #none => #none
     }
 }
 
 /** What a pointer type points at, or the type itself for any other. */
 const pointed_at (self: machine) = (found: type_id): type_id {
     match (self.program.types.kind_of(found)) {
-        pointer(target) or reference(target) => target,
+        #pointer(target) or #reference(target) => target,
         else => found
     }
 }
@@ -1579,7 +1577,7 @@ const pointed_at (self: machine) = (found: type_id): type_id {
 /** The address of the first item of a string, a view or an array, as Emit finds it. */
 const start_of (var self: machine) = (running: frame, source: operand): u64 {
     let held = match (source) {
-        held(number) => number,
+        #held(number) => number,
         else => {
             self.leave_out()
 
@@ -1591,10 +1589,10 @@ const start_of (var self: machine) = (running: frame, source: operand): u64 {
 
     match (self.program.types.kind_of(self.type_of(running, held))) {
         // A fixed array holds its items itself.
-        fixed_array(parts) => from,
+        #fixed_array(parts) => from,
         // The runtime keeps where the items of an array that grows are, and a
         // string is laid out as one.
-        dynamic_array(_) or text => self.read_word(self.read_word(from, 8) + array_items, 8),
+        #dynamic_array(_) or #text => self.read_word(self.read_word(from, 8) + array_items, 8),
         else => self.read_word(from, 8)
     }
 }
@@ -1602,7 +1600,7 @@ const start_of (var self: machine) = (running: frame, source: operand): u64 {
 /** How many items a string, a view or an array holds. */
 const length_of (var self: machine) = (running: frame, source: operand): u64 {
     let held = match (source) {
-        held(number) => number,
+        #held(number) => number,
         else => {
             self.leave_out()
 
@@ -1613,8 +1611,8 @@ const length_of (var self: machine) = (running: frame, source: operand): u64 {
     let from = running.places[held]
 
     match (self.program.types.kind_of(self.type_of(running, held))) {
-        fixed_array(parts) => parts.length,
-        dynamic_array(_) or text => self.read_word(self.read_word(from, 8) + array_length, 8),
+        #fixed_array(parts) => parts.length,
+        #dynamic_array(_) or #text => self.read_word(self.read_word(from, 8) + array_length, 8),
         else => self.read_word(from + 8, 8)
     }
 }
@@ -1622,15 +1620,15 @@ const length_of (var self: machine) = (running: frame, source: operand): u64 {
 /** How many bytes each item of a string, a view or an array takes. */
 const item_size (var self: machine) = (found: type_id): u64 {
     match (self.program.types.kind_of(found)) {
-        fixed_array(parts) => self.size_of(parts.element),
-        view(element) or dynamic_array(element) => self.size_of(element),
+        #fixed_array(parts) => self.size_of(parts.element),
+        #view(element) or #dynamic_array(element) => self.size_of(element),
         else => 1
     }
 }
 
 /** Puts a whole number in a temporary, if there is one to put it in. */
 const give_word (var self: machine) = (running: frame, target: ?temporary, word: u64) {
-    if (some(held) = target) {
+    if (#some(held) = target) {
         self.set_word(running, held, word)
     }
 }
@@ -1730,8 +1728,8 @@ const call_runtime (var self: machine) = (
     if (name == "box" or name == "text_of") return self.stopped_with_left_out()
 
     match (self.runtime_functions.get("runtime." + linear.declared_name(name))) {
-        some(found) => self.call(running, found, arguments, place_of(running, target)),
-        none => return self.stopped_with_left_out()
+        #some(found) => self.call(running, found, arguments, place_of(running, target)),
+        #none => return self.stopped_with_left_out()
     }
 
     exit.carry_on
@@ -1763,7 +1761,7 @@ const runs_in_place (var self: machine) = (
 
     if ((name == "append_at" or name == "push_rune_at") and arguments.len() == 2) {
         let header = self.owned_at(running, arguments[0], 1, 0)
-        var bytes: []u8 = {}
+        var bytes: []u8 = []
 
         if (name == "append_at") {
             let from = self.start_of(running, arguments[1])
@@ -1799,8 +1797,8 @@ const runs_in_place (var self: machine) = (
     }
 
     let kept = match (target) {
-        some(found) => found,
-        none => return false
+        #some(found) => found,
+        #none => return false
     }
 
     let place = running.places[kept]
@@ -1819,12 +1817,12 @@ const runs_in_place (var self: machine) = (
         }
 
         match (read) {
-            worked_out(found) => {
+            #worked_out(found) => {
                 let made = encode(self.program.types, self.type_of(running, kept), found)
 
                 self.load_data(running, kept, { bytes = made.bytes, pointers = made.pointers })
             },
-            failed(message) => self.fail(message)
+            #failed(message) => self.fail(message)
         }
 
         return true
@@ -1832,7 +1830,7 @@ const runs_in_place (var self: machine) = (
 
     if (name == "fill" and arguments.len() == 1) {
         match (self.program.types.kind_of(self.type_of(running, kept))) {
-            fixed_array(shape) => {
+            #fixed_array(shape) => {
                 let size = self.size_of(shape.element)
 
                 for (index in 0..shape.length) {
@@ -1978,7 +1976,7 @@ const runs_in_place (var self: machine) = (
  */
 const push (var self: machine) = (running: frame, array: operand, item: operand) {
     let element = match (self.program.types.kind_of(self.type_of_operand(running, array, types.unknown_type))) {
-        dynamic_array(found) => found,
+        #dynamic_array(found) => found,
         else => return self.leave_out()
     }
 
@@ -2069,29 +2067,29 @@ const append_bytes (var self: machine) = (header: u64, bytes: []u8) {
 
 /** A rune as the one to four bytes UTF-8 writes it with. */
 const rune_bytes = (code: u32): []u8 {
-    if (code < 0x80) return { code.truncate(u8) }
+    if (code < 0x80) return [code.truncate(u8)]
 
     if (code < 0x800) {
-        return { (0xC0 | (code >> 6)).truncate(u8), (0x80 | (code & 0x3F)).truncate(u8) }
+        return [(0xC0 | (code >> 6)).truncate(u8), (0x80 | (code & 0x3F)).truncate(u8)]
     }
 
     if (code < 0x10000) {
-        return {
+        return [
             (0xE0 | (code >> 12)).truncate(u8),
             (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
             (0x80 | (code & 0x3F)).truncate(u8)
-        }
+        ]
     }
 
-    {
+    [
         (0xF0 | (code >> 18)).truncate(u8),
         (0x80 | ((code >> 12) & 0x3F)).truncate(u8),
         (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
         (0x80 | (code & 0x3F)).truncate(u8)
-    }
+    ]
 }
 
-/** Makes the option a temporary holds `none`. */
+/** Makes the option a temporary holds `#none`. */
 const put_none (var self: machine) = (running: frame, target: temporary) {
     let place = running.places[target]
     let size = self.size_of(self.type_of(running, target))
@@ -2102,7 +2100,7 @@ const put_none (var self: machine) = (running: frame, target: temporary) {
     }
 }
 
-/** Makes the option a temporary holds `some` of a copy of the value at `from`. */
+/** Makes the option a temporary holds `#some` of a copy of the value at `from`. */
 const put_some_from (var self: machine) = (running: frame, target: temporary, from: u64) {
     let owner = self.type_of(running, target)
     let shape = self.layouts.tagged_layout(owner)
@@ -2144,7 +2142,7 @@ const read_field (var self: machine) = (
     let part = self.layouts.field_at(owner, place)
 
     let from = match (source) {
-        held(number) => running.places[number],
+        #held(number) => running.places[number],
         else => return self.leave_out()
     }
 
@@ -2190,7 +2188,7 @@ const make_variant (var self: machine) = (
         self.memory[to + offset] = 0
     }
 
-    // An option with no flag is what it holds, or zero for `none`.
+    // An option with no flag is what it holds, or zero for `#none`.
     if (shape.tag_size == 0) {
         if (place != 0) {
             self.put(running, payload, to, held_as)
@@ -2206,14 +2204,14 @@ const make_variant (var self: machine) = (
 /** The number of the tag a value of a variant, an option or a result has. */
 const read_tag (var self: machine) = (running: frame, target: temporary, source: operand) {
     let held = match (source) {
-        held(number) => number,
+        #held(number) => number,
         else => return self.leave_out()
     }
 
     let from = running.places[held]
     let tag_size = self.layouts.tagged_layout(self.type_of(running, held)).tag_size
 
-    // An option with no flag is `some` when what it holds is not zero.
+    // An option with no flag is `#some` when what it holds is not zero.
     if (tag_size == 0) {
         return self.set_word(running, target, truth(self.read_word(from, 8) != 0))
     }
@@ -2232,7 +2230,7 @@ const read_payload (var self: machine) = (
     let part = self.layouts.payload_at(owner, place)
 
     let from = match (source) {
-        held(number) => running.places[number],
+        #held(number) => running.places[number],
         else => return self.leave_out()
     }
 
@@ -2293,11 +2291,11 @@ const binary (var self: machine) = (
 
     let answer: ?u64 = match (operation) {
         linear.binary_operation.add =>
-            if (is_checked) checked_add(a, b, has_sign) else some(a +% b),
+            if (is_checked) checked_add(a, b, has_sign) else #some(a +% b),
         linear.binary_operation.subtract =>
-            if (is_checked) checked_subtract(a, b, has_sign) else some(a -% b),
+            if (is_checked) checked_subtract(a, b, has_sign) else #some(a -% b),
         linear.binary_operation.multiply =>
-            if (is_checked) checked_multiply(a, b, has_sign) else some(a *% b),
+            if (is_checked) checked_multiply(a, b, has_sign) else #some(a *% b),
         linear.binary_operation.divide => {
             if (b == 0) return self.fail(divisor_message)
 
@@ -2306,43 +2304,43 @@ const binary (var self: machine) = (
         linear.binary_operation.remainder => {
             if (b == 0) return self.fail(divisor_message)
 
-            some(remainder_of(a, b, has_sign))
+            #some(remainder_of(a, b, has_sign))
         },
-        linear.binary_operation.bit_and => some(a & b),
-        linear.binary_operation.bit_or => some(a | b),
-        linear.binary_operation.bit_xor => some(a ^ b),
+        linear.binary_operation.bit_and => #some(a & b),
+        linear.binary_operation.bit_or => #some(a | b),
+        linear.binary_operation.bit_xor => #some(a ^ b),
         linear.binary_operation.shift_left => {
             if (is_checked and b >= $cast(u64, bits)) return self.fail(shift_message)
 
-            some(a << (b % 64))
+            #some(a << (b % 64))
         },
         linear.binary_operation.shift_right => {
             if (is_checked and b >= $cast(u64, bits)) return self.fail(shift_message)
 
-            if (has_sign) some((a.truncate(i64) >> $cast(i64, b % 64)).truncate(u64))
-            else some(a >> (b % 64))
+            if (has_sign) #some((a.truncate(i64) >> $cast(i64, b % 64)).truncate(u64))
+            else #some(a >> (b % 64))
         },
-        linear.binary_operation.equal => some(truth(a == b)),
-        linear.binary_operation.not_equal => some(truth(a != b)),
+        linear.binary_operation.equal => #some(truth(a == b)),
+        linear.binary_operation.not_equal => #some(truth(a != b)),
         linear.binary_operation.less =>
-            some(truth(if (has_sign) a.truncate(i64) < b.truncate(i64) else a < b)),
+            #some(truth(if (has_sign) a.truncate(i64) < b.truncate(i64) else a < b)),
         linear.binary_operation.less_equal =>
-            some(truth(if (has_sign) a.truncate(i64) <= b.truncate(i64) else a <= b)),
+            #some(truth(if (has_sign) a.truncate(i64) <= b.truncate(i64) else a <= b)),
         linear.binary_operation.greater =>
-            some(truth(if (has_sign) a.truncate(i64) > b.truncate(i64) else a > b)),
+            #some(truth(if (has_sign) a.truncate(i64) > b.truncate(i64) else a > b)),
         linear.binary_operation.greater_equal =>
-            some(truth(if (has_sign) a.truncate(i64) >= b.truncate(i64) else a >= b))
+            #some(truth(if (has_sign) a.truncate(i64) >= b.truncate(i64) else a >= b))
     }
 
     if (is_comparison) {
-        if (some(found) = answer) self.set_word(running, target, found)
+        if (#some(found) = answer) self.set_word(running, target, found)
 
         return
     }
 
     let exact = match (answer) {
-        some(found) => found,
-        none => return self.fail(overflow_message)
+        #some(found) => found,
+        #none => return self.fail(overflow_message)
     }
 
     if (is_checked and not fits(exact, bits, has_sign)) return self.fail(overflow_message)
@@ -2393,8 +2391,8 @@ const checked_add = (a: u64, b: u64, has_sign: bool): ?u64 {
     if (not has_sign) return a.checked_add(b)
 
     match (a.truncate(i64).checked_add(b.truncate(i64))) {
-        some(sum) => some(sum.truncate(u64)),
-        none => none
+        #some(sum) => #some(sum.truncate(u64)),
+        #none => #none
     }
 }
 
@@ -2402,8 +2400,8 @@ const checked_subtract = (a: u64, b: u64, has_sign: bool): ?u64 {
     if (not has_sign) return a.checked_sub(b)
 
     match (a.truncate(i64).checked_sub(b.truncate(i64))) {
-        some(difference) => some(difference.truncate(u64)),
-        none => none
+        #some(difference) => #some(difference.truncate(u64)),
+        #none => #none
     }
 }
 
@@ -2411,8 +2409,8 @@ const checked_multiply = (a: u64, b: u64, has_sign: bool): ?u64 {
     if (not has_sign) return a.checked_mul(b)
 
     match (a.truncate(i64).checked_mul(b.truncate(i64))) {
-        some(product) => some(product.truncate(u64)),
-        none => none
+        #some(product) => #some(product.truncate(u64)),
+        #none => #none
     }
 }
 
@@ -2421,19 +2419,19 @@ const checked_multiply = (a: u64, b: u64, has_sign: bool): ?u64 {
  * 64 bits, which only the least `i64` divided by -1 does not.
  */
 const quotient = (a: u64, b: u64, has_sign: bool): ?u64 {
-    if (not has_sign) return some(a / b)
+    if (not has_sign) return #some(a / b)
 
     let dividend = a.truncate(i64)
     let divisor = b.truncate(i64)
 
     if (divisor == -1) {
         return match ($cast(i64, 0).checked_sub(dividend)) {
-            some(negated) => some(negated.truncate(u64)),
-            none => none
+            #some(negated) => #some(negated.truncate(u64)),
+            #none => #none
         }
     }
 
-    some((dividend / divisor).truncate(u64))
+    #some((dividend / divisor).truncate(u64))
 }
 
 /** What is left over by a quotient, with the sign of the dividend. */
@@ -2483,8 +2481,8 @@ const unary (var self: machine) = (
             }
 
             let negated = match (checked_subtract(0, a, true)) {
-                some(found) => found,
-                none => return self.fail(overflow_message)
+                #some(found) => found,
+                #none => return self.fail(overflow_message)
             }
 
             if (not fits(negated, bits, has_sign)) return self.fail(overflow_message)
@@ -2643,13 +2641,13 @@ const load_data (var self: machine) = (running: frame, target: temporary, block:
 /** The text a string or a strand operand holds. */
 const read_text (var self: machine) = (running: frame, given: operand): string {
     match (given) {
-        held(number) => {},
+        #held(number) => {},
         else => return ""
     }
 
     let address = self.start_of(running, given)
     let length = self.length_of(running, given)
-    var bytes: []u8 = {}
+    var bytes: []u8 = []
 
     for (place in 0..length) {
         bytes.push(self.memory[address + place])
@@ -2669,11 +2667,11 @@ private worked_out = (source: string): string {
     for (found in checked.program.declarations) {
         let name = checked.types.tables.names.text(found.name)
 
-        if (some(known) = found.value) {
+        if (#some(known) = found.value) {
             printed = printed + "{name} = {print_value(checked.types, known)}\n"
         }
 
-        if (some(known) = found.first_value) {
+        if (#some(known) = found.first_value) {
             printed = printed + "var {name} = {print_value(checked.types, known)}\n"
         }
     }
@@ -2687,10 +2685,10 @@ private worked_out = (source: string): string {
 
 /** What `worked_out` gives for a file checked with a runtime of its own. */
 private worked_out_with = (source: string, runtime: string): string {
-    let files: []load.source_file = {
+    let files: []load.source_file = [
         { path = "main.ruka", tree = parse.file(source) },
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
-    }
+    ]
 
     let checked = check.program(files)[0]
     var printed = ""
@@ -2698,7 +2696,7 @@ private worked_out_with = (source: string, runtime: string): string {
     for (found in checked.program.declarations) {
         if (found.file != 0) continue
 
-        if (some(known) = found.value) {
+        if (#some(known) = found.value) {
             let name = checked.types.tables.names.text(found.name)
 
             printed = printed + "{name} = {print_value(checked.types, known)}\n"
@@ -2760,7 +2758,7 @@ private helps = (source: string): string {
     var printed = ""
 
     for (problem in check.file(parse.file(source)).unit.errors) {
-        if (some(help) = problem.help) {
+        if (#some(help) = problem.help) {
             printed = printed + help + "\n"
         }
     }
@@ -2778,11 +2776,11 @@ private limited = (source: string, name: string, limit: u64): string {
     for (id in 0..checked.program.declarations.len()) {
         if (checked.types.tables.names.text(checked.program.declarations[id].name) != name) continue
 
-        var lowering = $ref(lower.new_lowerer({ checked }))
+        var lowering = $ref(lower.new_lowerer([checked]))
 
-        return match (constant(var lowering, { checked }, $cast(id), limit)) {
-            worked_out(found) => print_value(checked.types, found),
-            failed(stopped) => stopped.message,
+        return match (constant(var lowering, [checked], $cast(id), limit)) {
+            #worked_out(found) => print_value(checked.types, found),
+            #failed(stopped) => stopped.message,
             outcome.left_out => "left out"
         }
     }
@@ -3019,9 +3017,9 @@ test "records, variants, options and results are worked out" {
         |
         | const area = (s: shape): int \{
         |     match (s) \{
-        |         circle(radius) => 3 * radius * radius,
-        |         square(side) => side * side,
-        |         empty => 0
+        |         #circle(radius) => 3 * radius * radius,
+        |         #square(side) => side * side,
+        |         #empty => 0
         |     \}
         | \}
         |
@@ -3030,11 +3028,11 @@ test "records, variants, options and results are worked out" {
         |         if (n % 2 == 0) return n
         |     \}
         |
-        |     none
+        |     #none
         | \}
         |
         | const halve = (n: int): int!string \{
-        |     if (n % 2 == 0) ok(n / 2) else err("odd")
+        |     if (n % 2 == 0) #ok(n / 2) else #err("odd")
         | \}
         |
         | const quarter = (n: int): int!string \{
@@ -3045,8 +3043,8 @@ test "records, variants, options and results are worked out" {
         |
         | const quarter_or_zero = (n: int): int \{
         |     match (quarter(n)) \{
-        |         ok(found) => found,
-        |         err(reason) => 0
+        |         #ok(found) => found,
+        |         #err(reason) => 0
         |     \}
         | \}
         |
@@ -3200,7 +3198,7 @@ test "strings and fixed arrays are measured, read, cut and filled" {
         | \}
         |
         | const sum_of_squares = (): int \{
-        |     var items: [4]int = \{1, 2, 3, 4\}
+        |     var items: [4]int = [1, 2, 3, 4]
         |
         |     items[0] = 5
         |
@@ -3239,7 +3237,7 @@ test "an index outside an array is an error while the program is built" {
     let source =
         |"
         | const item_at = (place: int): int \{
-        |     let items: [3]int = \{1, 2, 3\}
+        |     let items: [3]int = [1, 2, 3]
         |
         |     items[place]
         | \}
@@ -3305,7 +3303,7 @@ test "strings, records, fixed arrays and options are worked out with what they r
         | \}
         |
         | const pick = (wanted: bool): ?string \{
-        |     if (wanted) some("yes"[0..2].to_string()) else none
+        |     if (wanted) #some("yes"[0..2].to_string()) else #none
         | \}
         |
         | const made = make(3)
@@ -3319,9 +3317,9 @@ test "strings, records, fixed arrays and options are worked out with what they r
         worked_out(source),
         "made = \{ x = 6, label = \"bc\" \}\n" +
             "word = \"world\"\n" +
-            "table = \{ 0, 1, 4 \}\n" +
-            "picked = some(\"ye\")\n" +
-            "missing = none\n"
+            "table = [0, 1, 4]\n" +
+            "picked = #some(\"ye\")\n" +
+            "missing = #none\n"
     )?
 }
 
@@ -3329,16 +3327,16 @@ test "a var in a loop or a pattern changes what it is in while the program is bu
     let source =
         |"
         | const bumped = (): int \{
-        |     var found: ?int = some(4)
+        |     var found: ?int = #some(4)
         |
         |     match (found) \{
-        |         some(var held) => \{
+        |         #some(var held) => \{
         |             held = held + 1
         |         \},
-        |         none => \{\}
+        |         #none => \{\}
         |     \}
         |
-        |     var numbers: [2]int = \{1, 2\}
+        |     var numbers: [2]int = [1, 2]
         |
         |     for (var number in numbers) \{
         |         number = number * 10
@@ -3427,12 +3425,12 @@ test "the blocks of a value worked out when the program is built start with head
         | \}
         |
         | const pick = (wanted: bool): ?string \{
-        |     if (wanted) some("yes"[0..2].to_string()) else none
+        |     if (wanted) #some("yes"[0..2].to_string()) else #none
         | \}
         |
         | const made = make(3)
         | const picked = pick(true)
-        | const table: [2]string = \{"one", "two"\}
+        | const table: [2]string = ["one", "two"]
         |"
 
     // A string is a record laid out as an array's, then its bytes.

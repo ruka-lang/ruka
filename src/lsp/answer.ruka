@@ -74,11 +74,11 @@ const checked = (
     var held: kept
 ): []check.t {
     let reads = load.read_by_name(read)
-    let files = load.program_keeping(entry, { load.runtime_root }, set.around, reads, var held.trees)
+    let files = load.program_keeping(entry, [load.runtime_root], set.around, reads, var held.trees)
 
-    if (files.len() == 0) return {}
+    if (files.len() == 0) return []
 
-    if (some(found) = held.programs.get(entry)) {
+    if (#some(found) = held.programs.get(entry)) {
         var state = found
 
         let is_usable = not state.is_worn() and state.is_set_as(set.around, set.step_limit)
@@ -98,10 +98,10 @@ const checked = (
  * away the errors it showed before.
  */
 const errors_of = (every: [&]check.t): []file_errors {
-    var found: []file_errors = {}
+    var found: []file_errors = []
 
     for (one in every) {
-        var errors: []error.t = {}
+        var errors: []error.t = []
 
         for (made in one.unit.tree.errors) errors.push(made)
         for (made in one.unit.errors) errors.push(made)
@@ -118,13 +118,13 @@ const errors_of = (every: [&]check.t): []file_errors {
  * in it, since that is where a cursor at the end of a word is.
  */
 const name_at = (checked: check.t, byte: int): ?reference {
-    var best: ?reference = none
+    var best: ?reference = #none
     var best_length = 0
 
     for (node in 0..checked.unit.references.len()) {
         let declared = match (checked.unit.references[node]) {
-            some(found) => found,
-            none => continue
+            #some(found) => found,
+            #none => continue
         }
 
         let start: int = checked.unit.tree.spans[node].start
@@ -133,12 +133,12 @@ const name_at = (checked: check.t, byte: int): ?reference {
         if (byte < start or byte > end) continue
 
         let is_first = match (best) {
-            some(held) => false,
-            none => true
+            #some(held) => false,
+            #none => true
         }
 
         if (is_first or end - start < best_length) {
-            best = some({ node = $cast(node), declared })
+            best = #some({ node = $cast(node), declared })
             best_length = end - start
         }
     }
@@ -166,12 +166,12 @@ const member_at = (every: [&]check.t, byte: int): ?listed_member {
 
     for (node in 0..=parsed.root) {
         match (parsed.nodes[node]) {
-            interface_member(parts) => {
+            #interface_member(parts) => {
                 if (not is_on(parsed, parts.name, byte)) continue
 
-                return some({ home = parsed, path = checked.path, node = $cast(node), name = parts.name })
+                return #some({ home = parsed, path = checked.path, node = $cast(node), name = parts.name })
             },
-            field(parts) => {
+            #field(parts) => {
                 if (not is_on(parsed, parts.name, byte)) continue
 
                 let target_type = checked.unit.node_types[parts.target]
@@ -185,15 +185,15 @@ const member_at = (every: [&]check.t, byte: int): ?listed_member {
         }
     }
 
-    none
+    #none
 }
 
 /** The name of the `const` parameter a type is, or is the type of, when an interface constrains it. */
 const constrained_name = (store: types.t, found: types.type_id): ?string {
     match (store.kind_of(found)) {
-        constrained(parts) => some(store.tables.names.text(parts.name)),
-        meta(inner) => constrained_name(store, inner),
-        else => none
+        #constrained(parts) => #some(store.tables.names.text(parts.name)),
+        #meta(inner) => constrained_name(store, inner),
+        else => #none
     }
 }
 
@@ -202,12 +202,12 @@ const constrained_name = (store: types.t, found: types.type_id): ?string {
  * function around a byte that has one.
  */
 const constraint_of = (parsed: tree.t, name: string, byte: int): ?tree.node_id {
-    var best: ?tree.node_id = none
+    var best: ?tree.node_id = #none
     var best_length = 0
 
     for (node in 0..=parsed.root) {
         let written = match (parsed.nodes[node]) {
-            function_literal(parts) => parts.parameters,
+            #function_literal(parts) => parts.parameters,
             else => continue
         }
 
@@ -215,11 +215,11 @@ const constraint_of = (parsed: tree.t, name: string, byte: int): ?tree.node_id {
         let end: int = parsed.spans[node].end
 
         if (byte < start or byte > end) continue
-        if (best != none and end - start >= best_length) continue
+        if (best != #none and end - start >= best_length) continue
 
         for (one in parsed.children(written)) {
             let parameter = match (parsed.nodes[one]) {
-                parameter(found) => found,
+                #parameter(found) => found,
                 else => continue
             }
 
@@ -250,38 +250,38 @@ const member_listed = (
     let parsed = home.unit.tree
 
     match (parsed.nodes[written]) {
-        interface_type(members) => {
+        #interface_type(members) => {
             for (one in parsed.children(members)) {
                 let found: ?listed_member = match (parsed.nodes[one]) {
-                    interface_member(parts) => {
+                    #interface_member(parts) => {
                         if (parsed.token_text(parts.name) != name) continue
 
-                        some({ home = parsed, path = home.path, node = one, name = parts.name })
+                        #some({ home = parsed, path = home.path, node = one, name = parts.name })
                     },
                     else => member_listed(every, home, one, name, var seen)
                 }
 
-                if (found != none) return found
+                if (found != #none) return found
             }
 
-            none
+            #none
         },
-        joined_type(parts) => listed_in_either(every, home, parts.left, parts.right, name, var seen),
-        binary(parts) => listed_in_either(every, home, parts.left, parts.right, name, var seen),
-        call_type(parts) => member_listed(every, home, parts.callee, name, var seen),
-        call(parts) => member_listed(every, home, parts.callee, name, var seen),
-        function_literal(parts) => member_listed(every, home, parts.body, name, var seen),
-        block(statements) => {
+        #joined_type(parts) => listed_in_either(every, home, parts.left, parts.right, name, var seen),
+        #binary(parts) => listed_in_either(every, home, parts.left, parts.right, name, var seen),
+        #call_type(parts) => member_listed(every, home, parts.callee, name, var seen),
+        #call(parts) => member_listed(every, home, parts.callee, name, var seen),
+        #function_literal(parts) => member_listed(every, home, parts.body, name, var seen),
+        #block(statements) => {
             let items = parsed.children(statements)
 
-            if (items.len() == 0) return none
+            if (items.len() == 0) return #none
 
             member_listed(every, home, items[items.len() - 1], name, var seen)
         },
         else => {
             let declared = home.unit.references[written]?
 
-            if (seen.has(declared)) return none
+            if (seen.has(declared)) return #none
 
             seen.add(declared)
 
@@ -289,8 +289,8 @@ const member_listed = (
             let file = every[made.file]
 
             match (file.unit.tree.nodes[made.node]) {
-                declaration(parts) => member_listed(every, file, parts.value, name, var seen),
-                else => none
+                #declaration(parts) => member_listed(every, file, parts.value, name, var seen),
+                else => #none
             }
         }
     }
@@ -305,20 +305,20 @@ const listed_in_either = (
     name: strand,
     var seen: std.set(check.declaration_id)
 ): ?listed_member {
-    if (some(found) = member_listed(every, home, left, name, var seen)) return some(found)
+    if (#some(found) = member_listed(every, home, left, name, var seen)) return #some(found)
 
     member_listed(every, home, right, name, var seen)
 }
 
 /** Where the name at a byte of a checked program's first file is declared, if it is a name. */
 const definition = (every: [&]check.t, byte: int): ?location {
-    if (every.len() == 0) return none
+    if (every.len() == 0) return #none
 
-    if (some(member) = member_at(every, byte)) {
+    if (#some(member) = member_at(every, byte)) {
         let token = member.home.tokens[member.name]
         let start: int = token.start
 
-        return some({ path = member.path, source = member.home.source, start, end = start + token.length })
+        return #some({ path = member.path, source = member.home.source, start, end = start + token.length })
     }
 
     let found = name_at(every[0], byte)?
@@ -326,7 +326,7 @@ const definition = (every: [&]check.t, byte: int): ?location {
     let home = every[declared.file]
     let place = home.unit.tree.spans[declared.name_node]
 
-    some({ path = home.path, source = home.unit.tree.source, start = place.start, end = place.end })
+    #some({ path = home.path, source = home.unit.tree.source, start = place.start, end = place.end })
 }
 
 /** Whether a byte is a space, a tab or part of a line end. */
@@ -394,7 +394,7 @@ const comment_above = (source: string, byte: int): string {
 
     // Each line loses its `*`, and the empty lines at either end are left out.
     let inside = source[start..end - 2]
-    var lines: []string = {}
+    var lines: []string = []
     var line_from = 0
 
     for (place in 0..inside.len() + 1) {
@@ -439,7 +439,7 @@ const most_lines = 10
  * are both shown.
  */
 const shortened = (text: strand): string {
-    var lines: []string = {}
+    var lines: []string = []
     var line_start = 0
 
     for (place in 0..text.len() + 1) {
@@ -493,7 +493,7 @@ const described_member = (member: listed_member): description {
 /** Whether a type is the type of a type: what a name declared as one has. */
 const is_type = (store: types.t, found: types.type_id): bool {
     match (store.kind_of(found)) {
-        meta(inner) => true,
+        #meta(inner) => true,
         else => false
     }
 }
@@ -524,7 +524,7 @@ const type_at = (every: [&]check.t, found: reference): types.type_id {
     let declared = checked.program.declarations[found.declared].declared_type
 
     match (checked.unit.tree.nodes[found.node]) {
-        field(parts) => {
+        #field(parts) => {
             let named = checked.unit.found_types[found.node]
 
             if (named == types.unknown_type) declared else named
@@ -542,14 +542,14 @@ const described_declaration = (every: [&]check.t, found: reference): ?descriptio
     let home = every[declared.file]
     let name = every[0].types.tables.names.text(declared.name)
 
-    if (name.len() == 0) return none
+    if (name.len() == 0) return #none
 
     var signature = name + ": " + every[0].types.print(type_at(every, found))
 
     // A parameter that stands for a type is shown with the interface that says what it has.
-    if (constrained_name(every[0].types, declared.declared_type) != none) {
+    if (constrained_name(every[0].types, declared.declared_type) != #none) {
         match (home.unit.tree.nodes[declared.name_node]) {
-            parameter(parts) => {
+            #parameter(parts) => {
                 if (check.is_const_parameter(home.unit.tree, declared.name_node)) {
                     signature = text_of(home.unit.tree, declared.name_node).to_string()
                 }
@@ -560,7 +560,7 @@ const described_declaration = (every: [&]check.t, found: reference): ?descriptio
 
     if (declared.is_file_level and is_type(every[0].types, declared.declared_type)) {
         match (home.unit.tree.nodes[declared.node]) {
-            declaration(parts) => {
+            #declaration(parts) => {
                 signature = shortened(text_of(home.unit.tree, declared.node))
             },
             else => {}
@@ -573,7 +573,7 @@ const described_declaration = (every: [&]check.t, found: reference): ?descriptio
             comment_above(home.unit.tree.source, home.unit.tree.spans[declared.name_node].start)
         } else ""
 
-    some({ signature, documentation })
+    #some({ signature, documentation })
 }
 
 /**
@@ -586,8 +586,8 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
     let store = checked.types
 
     let signature = match (parsed.nodes[node]) {
-        field(parts) => {
-            if (not is_on(parsed, parts.name, byte)) return none
+        #field(parts) => {
+            if (not is_on(parsed, parts.name, byte)) return #none
 
             let name = parsed.token_text(parts.name)
 
@@ -597,82 +597,82 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
             // from, so what it does comes from the server's own table.
             let methods: [&]prelude.method = match (store.kind_of(checked.unit.node_types[parts.target])) {
                 // A tag named on its variant, as `shape.circle`, is described by what it holds.
-                meta(inner) => {
+                #meta(inner) => {
                     let tag = store.find_tag(inner, store.tables.names.find(name)?)?
 
                     let held =
                         if (tag.payload == types.void_type) name.to_string()
                         else name + ": " + store.print(tag.payload)
 
-                    return some({ signature = held, documentation = "" })
+                    return #some({ signature = held, documentation = "" })
                 },
-                text or text_view => prelude.string_methods,
-                integer(found) => prelude.integer_methods,
-                dynamic_array(found) or view(found) => prelude.array_methods,
-                fixed_array(found) => prelude.array_methods,
-                else => return some({ signature = typed, documentation = "" })
+                #text or #text_view => prelude.string_methods,
+                #integer(found) => prelude.integer_methods,
+                #dynamic_array(found) or #view(found) => prelude.array_methods,
+                #fixed_array(found) => prelude.array_methods,
+                else => return #some({ signature = typed, documentation = "" })
             }
 
-            return some({ signature = typed, documentation = prelude.method_of(methods, name) or "" })
+            return #some({ signature = typed, documentation = prelude.method_of(methods, name) or "" })
         },
-        field_definition(parts) => {
-            if (not is_on(parsed, parts.name, byte)) return none
+        #field_definition(parts) => {
+            if (not is_on(parsed, parts.name, byte)) return #none
 
             text_of(parsed, node).to_string()
         },
-        tag_definition(parts) => {
-            if (not is_on(parsed, parts.name, byte)) return none
+        #tag_definition(parts) => {
+            if (not is_on(parsed, parts.name, byte)) return #none
 
             text_of(parsed, node).to_string()
         },
-        tag_pattern(parts) => {
+        #tag_pattern(parts) => {
             let last: tree.token_id = parts.path.first + parts.path.names - 1
 
-            if (not is_on(parsed, last, byte)) return none
+            if (not is_on(parsed, last, byte)) return #none
 
             let name = parsed.token_text(last)
 
             match (parts.payload) {
-                some(payload) => name + ": " + store.print(checked.unit.node_types[payload]),
-                none => name.to_string()
+                #some(payload) => name + ": " + store.print(checked.unit.node_types[payload]),
+                #none => name.to_string()
             }
         },
-        self_value => "self: " + store.print(checked.unit.node_types[node]),
-        self_receiver(parts) => match (parts.declared_type) {
-            some(written) => "self: " + text_of(parsed, written),
-            none => "self: " + store.print(checked.unit.node_types[node])
+        #self_value => "self: " + store.print(checked.unit.node_types[node]),
+        #self_receiver(parts) => match (parts.declared_type) {
+            #some(written) => "self: " + text_of(parsed, written),
+            #none => "self: " + store.print(checked.unit.node_types[node])
         },
-        prelude_name(token) => return from_prelude(parsed.token_text(token)),
-        name(token) or bare_tag(token) => return from_prelude(parsed.token_text(token)),
-        named_type(path) => {
-            if (path.names != 1) return none
+        #prelude_name(token) => return from_prelude(parsed.token_text(token)),
+        #name(token) or #bare_tag(token) => return from_prelude(parsed.token_text(token)),
+        #named_type(path) => {
+            if (path.names != 1) return #none
 
             return from_prelude(parsed.token_text(path.first))
         },
-        else => return none
+        else => return #none
     }
 
-    some({ signature, documentation = "" })
+    #some({ signature, documentation = "" })
 }
 
 /** What the server says of a name of the prelude, if it is one. */
 const from_prelude = (name: strand): ?description {
     let found = prelude.entry_of(name)?
 
-    some({ signature = found.signature, documentation = found.documentation })
+    #some({ signature = found.signature, documentation = found.documentation })
 }
 
 /** What the name at a byte of a checked program's first file is, if it is a name. */
 const describe = (every: [&]check.t, byte: int): ?description {
-    if (every.len() == 0) return none
+    if (every.len() == 0) return #none
 
-    if (some(found) = member_at(every, byte)) return some(described_member(found))
-    if (some(found) = name_at(every[0], byte)) return described_declaration(every, found)
+    if (#some(found) = member_at(every, byte)) return #some(described_member(found))
+    if (#some(found) = name_at(every[0], byte)) return described_declaration(every, found)
 
     // Where no name refers to a declaration, the smallest node there that can be
     // described is.
     let checked = every[0]
-    var best: ?description = none
+    var best: ?description = #none
     var best_length = 0
 
     for (node in 0..checked.unit.tree.nodes.len()) {
@@ -680,10 +680,10 @@ const describe = (every: [&]check.t, byte: int): ?description {
         let end: int = checked.unit.tree.spans[node].end
 
         if (byte < start or byte > end) continue
-        if (best != none and end - start >= best_length) continue
+        if (best != #none and end - start >= best_length) continue
 
-        if (some(found) = described_node(checked, $cast(node), byte)) {
-            best = some(found)
+        if (#some(found) = described_node(checked, $cast(node), byte)) {
+            best = #some(found)
             best_length = end - start
         }
     }
@@ -722,19 +722,19 @@ const hint_settings = record {
  * is, has none, since it is not written in the file.
  */
 const hints = (every: [&]check.t, start: int, end: int, settings: hint_settings): []hint {
-    if (every.len() == 0) return {}
+    if (every.len() == 0) return []
 
     let checked = every[0]
     let parsed = checked.unit.tree
-    var found: []hint = {}
+    var found: []hint = []
 
     // A name a declaration binds shows its type as a name, and not as a pattern.
     var declared_names = std.set(tree.node_id).empty()
 
     for (node in 0..=parsed.root) {
         match (parsed.nodes[node]) {
-            declaration(parts) => match (parsed.nodes[parts.pattern]) {
-                bind_pattern(bound) => declared_names.add(parts.pattern),
+            #declaration(parts) => match (parsed.nodes[parts.pattern]) {
+                #bind_pattern(bound) => declared_names.add(parts.pattern),
                 else => {}
             },
             else => {}
@@ -743,23 +743,23 @@ const hints = (every: [&]check.t, start: int, end: int, settings: hint_settings)
 
     for (node in 0..=parsed.root) {
         match (parsed.nodes[node]) {
-            declaration(parts) => {
-                if (not settings.types or parts.declared_type != none or parts.receiver != none) continue
+            #declaration(parts) => {
+                if (not settings.types or parts.declared_type != #none or parts.receiver != #none) continue
                 if (not declared_names.has(parts.pattern) or states_type(checked, parts.value)) continue
 
                 let name = match (parsed.nodes[parts.pattern]) {
-                    bind_pattern(bound) => bound.name,
+                    #bind_pattern(bound) => bound.name,
                     else => continue
                 }
 
                 add_type(var found, checked, parts.pattern, name)
             },
-            parameter(parts) => {
-                if (settings.parameter_types and parts.declared_type == none) {
+            #parameter(parts) => {
+                if (settings.parameter_types and parts.declared_type == #none) {
                     add_type(var found, checked, $cast(node), parts.name)
                 }
             },
-            bind_pattern(parts) => {
+            #bind_pattern(parts) => {
                 if (not settings.patterns or declared_names.has($cast(node))) continue
 
                 // A name in a pattern may be a tag or a constant, which it matches and
@@ -770,14 +770,14 @@ const hints = (every: [&]check.t, start: int, end: int, settings: hint_settings)
 
                 add_type(var found, checked, $cast(node), parts.name)
             },
-            call(parts) => {
+            #call(parts) => {
                 if (settings.parameter_names) add_names(var found, every, parts.callee, parts.arguments)
             },
             else => {}
         }
     }
 
-    var asked: []hint = {}
+    var asked: []hint = []
 
     for (one in found) {
         if (one.byte >= start and one.byte <= end) asked.push(one)
@@ -792,16 +792,16 @@ const hints = (every: [&]check.t, start: int, end: int, settings: hint_settings)
  */
 const states_type = (checked: check.t, value: tree.node_id): bool {
     match (checked.unit.tree.nodes[value]) {
-        function_literal(parts) => return true,
-        data_literal(parts) => return parts.prefix != none,
-        comprehension(parts) => return parts.prefix != none,
+        #function_literal(parts) => return true,
+        #data_literal(parts) => return parts.prefix != #none,
+        #comprehension(parts) => return parts.prefix != #none,
         else => {}
     }
 
     match (checked.types.kind_of(checked.unit.node_types[value])) {
-        meta(inner) => true,
-        module(found) => true,
-        raw_module or host_module or type_value => true,
+        #meta(inner) => true,
+        #module(found) => true,
+        #raw_module or #host_module or #type_value => true,
         else => false
     }
 }
@@ -810,9 +810,9 @@ const states_type = (checked: check.t, value: tree.node_id): bool {
 const is_known = (store: types.t, found: types.type_id): bool {
     let has_unknown = store.has_part(found, (part: types.kind): types.search_step {
         match (part) {
-            types.kind.unknown => matches,
-            variable(number) => matches,
-            else => look_inside
+            types.kind.unknown => #matches,
+            #variable(number) => #matches,
+            else => #look_inside
         }
     })
 
@@ -822,8 +822,8 @@ const is_known = (store: types.t, found: types.type_id): bool {
 /** Adds the hint of the type of the name a node binds, after the name's token, if its type is known. */
 const add_type = (var found: []hint, checked: check.t, node: tree.node_id, name: tree.token_id) {
     let held = match (checked.unit.references[node]) {
-        some(declared) => checked.program.declarations[declared].declared_type,
-        none => checked.unit.node_types[node]
+        #some(declared) => checked.program.declarations[declared].declared_type,
+        #none => checked.unit.node_types[node]
     }
 
     if (not is_known(checked.types, held)) return
@@ -854,12 +854,12 @@ const add_names = (
     let home = every[made.file].unit.tree
 
     let value = match (home.nodes[made.node]) {
-        declaration(parts) => parts.value,
+        #declaration(parts) => parts.value,
         else => return
     }
 
     let parameters = match (home.nodes[value]) {
-        function_literal(parts) => home.children(parts.parameters),
+        #function_literal(parts) => home.children(parts.parameters),
         else => return
     }
 
@@ -869,20 +869,20 @@ const add_names = (
 
     for (place in 0..given.len()) {
         let name = match (home.nodes[parameters[place]]) {
-            parameter(parts) => home.token_text(parts.name),
+            #parameter(parts) => home.token_text(parts.name),
             else => return
         }
 
         let argument = given[place]
 
         let written = match (parsed.nodes[argument]) {
-            argument(parts) => parts.value,
+            #argument(parts) => parts.value,
             else => argument
         }
 
         let is_said = match (parsed.nodes[written]) {
-            name(token) or bare_tag(token) => parsed.token_text(token) == name,
-            field(parts) => parsed.token_text(parts.name) == name,
+            #name(token) or #bare_tag(token) => parsed.token_text(token) == name,
+            #field(parts) => parsed.token_text(parts.name) == name,
             else => false
         }
 
@@ -901,7 +901,7 @@ const sorted_hints = (found: [&]hint): []hint {
     let middle = found.len() / 2
     let left = sorted_hints(found[0..middle])
     let right = sorted_hints(found[middle..found.len()])
-    var merged: []hint = {}
+    var merged: []hint = []
     var from_left = 0
     var from_right = 0
 
@@ -969,10 +969,10 @@ private checked_by = (entry: string, read: (string) -> ?string): []check.t {
 
 /** Reads the two files of the tests, and nothing else. */
 const read = (path: string): ?string {
-    if (path == "main.ruka") return some(main)
-    if (path == "shapes.ruka") return some(shapes)
+    if (path == "main.ruka") return #some(main)
+    if (path == "shapes.ruka") return #some(shapes)
 
-    none
+    #none
 }
 
 /** The byte a text is first found at in another, or -1. */
@@ -998,10 +998,10 @@ test "the errors of every file of a program are given, with the files that have 
 /** What reads the two files the tests are about, with `main_text` for the first. */
 private reader = (main_text: string): (string) -> ?string {
     (path: string): ?string {
-        if (path == "main.ruka") return some(main_text)
-        if (path == "shapes.ruka") return some(shapes)
+        if (path == "main.ruka") return #some(main_text)
+        if (path == "shapes.ruka") return #some(shapes)
 
-        none
+        #none
     }
 }
 
@@ -1016,7 +1016,7 @@ test "a program kept from one check to the next is checked again only where a fi
     // The edit changes one declaration, whose type is what it was.
     let fixed = main[0..find(main, "missing")] + "1" + main[find(main, "missing") + 7..main.len()]
     let second = errors_of(checked("main.ruka", package.alone("main.ruka"), reader(fixed), var held))
-    let program = held.programs.get("main.ruka") or return err("the program is not kept")
+    let program = held.programs.get("main.ruka") or return #err("the program is not kept")
 
     std.check.equal(second[0].errors.len(), 0)?
     std.check.equal(program.checked_again, 1)?
@@ -1030,9 +1030,9 @@ test "a program kept from one check to the next is checked again only where a fi
 
 test "a file that does not parse gives the errors of reading it" {
     let broken = (path: string): ?string {
-        if (path == "main.ruka") return some("const f = (\n")
+        if (path == "main.ruka") return #some("const f = (\n")
 
-        none
+        #none
     }
 
     let found = errors_of(checked_by("main.ruka", broken))
@@ -1058,13 +1058,13 @@ test "a name leads to where it is declared, in its own file or another" {
 
 test "what is not a name leads nowhere" {
     let nowhere = match (definition(checked_by("main.ruka", read), find(main, "1, y"))) {
-        some(found) => found.path,
-        none => "none"
+        #some(found) => found.path,
+        #none => "none"
     }
 
     let unknown = match (definition(checked_by("main.ruka", read), find(main, "missing") + 1)) {
-        some(found) => found.path,
-        none => "none"
+        #some(found) => found.path,
+        #none => "none"
     }
 
     std.check.equal(nowhere, "none")?
@@ -1130,8 +1130,8 @@ const figures =
     | /** How big the shape is. */
     | const size (self: shape) = (): int \{
     |     match (self) \{
-    |         circle(radius) => radius,
-    |         square(found) => found.x,
+    |         #circle(radius) => radius,
+    |         #square(found) => found.x,
     |         else => 0
     |     \}
     | \}
@@ -1144,7 +1144,7 @@ const figures =
     |
     | const pieces = (text: string): []int \{
     |     let kept = text[1..].to_string()
-    |     let numbers = \{kept.len(), 2\}
+    |     let numbers = [kept.len(), 2]
     |
     |     numbers[0..1].to_array()
     | \}
@@ -1164,14 +1164,14 @@ const figures =
 /** What a hover shows at the first place a text is found in `figures`, so many bytes into it. */
 private shown_at = (wanted: string, into: int): string {
     let reading = (path: string): ?string {
-        if (path == "figures.ruka") return some(figures)
+        if (path == "figures.ruka") return #some(figures)
 
-        none
+        #none
     }
 
     match (describe(checked_by("figures.ruka", reading), find(figures, wanted) + into)) {
-        some(found) => found.signature,
-        none => "nothing"
+        #some(found) => found.signature,
+        #none => "nothing"
     }
 }
 
@@ -1219,9 +1219,9 @@ test "a method of a type in another file is described where it is called" {
 
 test "the prelude's functions and types are described" {
     let reading = (path: string): ?string {
-        if (path == "figures.ruka") return some(figures)
+        if (path == "figures.ruka") return #some(figures)
 
-        none
+        #none
     }
 
     let printing = describe(checked_by("figures.ruka", reading), find(figures, "$println") + 1)!
@@ -1238,14 +1238,14 @@ test "the prelude's functions and types are described" {
 /** What a hover shows at a place in `figures`, with its documentation after a line of `--`. */
 private described_at = (wanted: string, into: int): string {
     let reading = (path: string): ?string {
-        if (path == "figures.ruka") return some(figures)
+        if (path == "figures.ruka") return #some(figures)
 
-        none
+        #none
     }
 
     match (describe(checked_by("figures.ruka", reading), find(figures, wanted) + into)) {
-        some(found) => found.signature + "\n--\n" + found.documentation,
-        none => "nothing"
+        #some(found) => found.signature + "\n--\n" + found.documentation,
+        #none => "nothing"
     }
 }
 
@@ -1291,8 +1291,8 @@ const hinted =
     |     let sized = area(3, corner.y)
     |     var width = 4
     |     let again = area(width, sized)
-    |     let found: ?int = some(2)
-    |     let summed = if (some(held) = found) held else 0
+    |     let found: ?int = #some(2)
+    |     let summed = if (#some(held) = found) held else 0
     |
     |     for (item in 0..3) \{
     |         width = width + item
@@ -1302,8 +1302,8 @@ const hinted =
     |     let adder = (x) \{ x + summed \}
     |
     |     match (found) \{
-    |         some(value) => value,
-    |         none => 0
+    |         #some(value) => value,
+    |         #none => 0
     |     \}
     |
     |     again + double(sized) + adder(1)
@@ -1346,8 +1346,8 @@ test "a name, a parameter and what a pattern binds show their types, and an argu
         |     let sized<: int> = area(<width:>3, <height:>corner.y)
         |     var width<: int> = 4
         |     let again<: int> = area(width, <height:>sized)
-        |     let found: ?int = some(2)
-        |     let summed<: int> = if (some(held<: int>) = found) held else 0
+        |     let found: ?int = #some(2)
+        |     let summed<: int> = if (#some(held<: int>) = found) held else 0
         |
         |     for (item<: int> in 0..3) \{
         |         width = width + item
@@ -1357,8 +1357,8 @@ test "a name, a parameter and what a pattern binds show their types, and an argu
         |     let adder = (x<: int>) \{ x + summed \}
         |
         |     match (found) \{
-        |         some(value<: int>) => value,
-        |         none => 0
+        |         #some(value<: int>) => value,
+        |         #none => 0
         |     \}
         |
         |     again + double(<n:>sized) + adder(<x:>1)
@@ -1411,8 +1411,8 @@ test "an unnamed record shows briefly in a hint" {
         |
         | const size = (found: shape): int \{
         |     match (found) \{
-        |         box(parts) => parts.width,
-        |         dot => 0
+        |         #box(parts) => parts.width,
+        |         #dot => 0
         |     \}
         | \}
         |"
@@ -1517,10 +1517,10 @@ const sizes =
 /** The program of `sizes`, checked. */
 private sizes_checked = (): []check.t {
     checked_by("sizes.ruka", (path: string): ?string {
-        if (path == "sizes.ruka") return some(sizes)
-        if (path == "measures.ruka") return some(measures)
+        if (path == "sizes.ruka") return #some(sizes)
+        if (path == "measures.ruka") return #some(measures)
 
-        none
+        #none
     })
 }
 
@@ -1530,8 +1530,8 @@ private sizes_checked = (): []check.t {
  */
 private size_shown = (every: [&]check.t, wanted: string, into: int): string {
     match (describe(every, find(sizes, wanted) + into)) {
-        some(found) => found.signature + "\n--\n" + found.documentation,
-        none => "nothing"
+        #some(found) => found.signature + "\n--\n" + found.documentation,
+        #none => "nothing"
     }
 }
 
@@ -1622,17 +1622,17 @@ test "a member used through an interface is found after an edit, and in a progra
 
     var held = nothing_kept()
 
-    for (above in { "", "/** A line more. */\nconst more = \{1, 2\}\n\n", "" }) {
+    for (above in ["", "/** A line more. */\nconst more = [1, 2]\n\n", ""]) {
         let source = above + both
 
         let every = checked("main.ruka", package.alone("main.ruka"), (path: string): ?string {
-            if (path == "main.ruka") some(source) else none
+            if (path == "main.ruka") #some(source) else #none
         }, var held)
 
         let found = definition(every, find(source, "item.area") + 6)!
 
         std.check.equal(found.start, find(source, "area: (self)"))?
         std.check.equal(found.end - found.start, 4)?
-        std.check.equal(definition(every, find(source, "missing") + 1) == none, true)?
+        std.check.equal(definition(every, find(source, "missing") + 1) == #none, true)?
     }
 }

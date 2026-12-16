@@ -90,7 +90,7 @@ const new_temporary (var self: writer) = (held: type_id): temporary {
 
 /** A new, empty block. */
 const new_block (var self: writer) = (): u32 {
-    self.blocks.push({ instructions = {} })
+    self.blocks.push({ instructions = [] })
 
     $cast(self.blocks.len() - 1)
 }
@@ -107,13 +107,13 @@ const set_text (var self: writer) = (target: temporary, value: string) {
 
 /** Calls a function of the runtime that gives nothing. */
 const tell (var self: writer) = (called: string, arguments: []operand) {
-    self.add(instruction.call_runtime({ target = none, name = called, arguments }))
+    self.add(instruction.call_runtime({ target = #none, name = called, arguments }))
 }
 
 /** Prints a line of the report that is known already. */
 const print_line (var self: writer) = (text: string) {
     self.set_text(self.line, text)
-    self.tell("test_line", { operand.held(self.line) })
+    self.tell("test_line", [operand.held(self.line)])
 }
 
 /**
@@ -123,12 +123,12 @@ const print_line (var self: writer) = (text: string) {
 const not_run (var self: writer) = (indent: string, text: string) {
     self.set_text(self.indent, indent)
     self.set_text(self.line, text)
-    self.tell("test_not_run", { operand.held(self.run), operand.held(self.indent), operand.held(self.line) })
+    self.tell("test_not_run", [operand.held(self.run), operand.held(self.indent), operand.held(self.line)])
 }
 
 /** The temporary the result of a test goes in, which tests of one result type share. */
 const holder_of (var self: writer) = (result: type_id): temporary {
-    if (some(found) = self.result_holders.get(result)) return found
+    if (#some(found) = self.result_holders.get(result)) return found
 
     let made = self.new_temporary(result)
 
@@ -164,9 +164,9 @@ const run_test (var self: writer) = (
     let after = self.new_block()
 
     self.add(instruction.call_runtime({
-        target = some(self.answer),
+        target = #some(self.answer),
         name = "test_start",
-        arguments = { run, held_indent, held_label, operand.held(self.place) }
+        arguments = [run, held_indent, held_label, operand.held(self.place)]
     }))
 
     self.add(instruction.branch({
@@ -178,11 +178,11 @@ const run_test (var self: writer) = (
     self.current = runs
 
     let error_type = match (self.store.kind_of(result)) {
-        result(parts) => parts.error,
+        #result(parts) => parts.error,
         // A test that gives no result cannot fail.
         else => {
-            self.add(instruction.call({ target = none, callee, arguments = {} }))
-            self.tell("test_passed", { run, held_indent, held_label })
+            self.add(instruction.call({ target = #none, callee, arguments = [] }))
+            self.tell("test_passed", [run, held_indent, held_label])
             self.add(instruction.jump(after))
             self.current = after
 
@@ -194,7 +194,7 @@ const run_test (var self: writer) = (
     let passed = self.new_block()
     let failed = self.new_block()
 
-    self.add(instruction.call({ target = some(outcome), callee, arguments = {} }))
+    self.add(instruction.call({ target = #some(outcome), callee, arguments = [] }))
     self.add(instruction.tag({ target = self.number, source = operand.held(outcome) }))
 
     self.add(instruction.binary({
@@ -212,7 +212,7 @@ const run_test (var self: writer) = (
     }))
 
     self.current = passed
-    self.tell("test_passed", { run, held_indent, held_label })
+    self.tell("test_passed", [run, held_indent, held_label])
     self.add(instruction.jump(after))
 
     self.current = failed
@@ -236,10 +236,10 @@ const run_test (var self: writer) = (
         shown = operand.held(problem)
     }
 
-    self.add(instruction.call_runtime({ target = some(self.box), name = "box", arguments = { shown } }))
+    self.add(instruction.call_runtime({ target = #some(self.box), name = "box", arguments = [shown] }))
     self.tell(
         "test_failed",
-        { run, held_indent, held_label, operand.held(self.box), operand.held(self.place) }
+        [run, held_indent, held_label, operand.held(self.box), operand.held(self.place)]
     )
     self.add(instruction.jump(after))
 
@@ -262,15 +262,15 @@ private heading_of = (sections: [&]string): string {
 }
 
 /**
- * Why each function cannot be built, or `none`: the error in its source, what the
+ * Why each function cannot be built, or `#none`: the error in its source, what the
  * survey found wrong in it, or that it calls a function that cannot be built, which
  * is then named with what is wrong in that one.
  */
 const reasons_of = (lowered: lower.t, found: emit.surveyed, faults: [&]?string): []?string {
-    var reasons: []?string = {}
+    var reasons: []?string = []
 
     for (place in 0..lowered.program.functions.len()) {
-        if (faults[place] != none) {
+        if (faults[place] != #none) {
             reasons.push(faults[place])
         } else {
             reasons.push(found.problems[place])
@@ -285,18 +285,18 @@ const reasons_of = (lowered: lower.t, found: emit.surveyed, faults: [&]?string):
         has_changed = false
 
         for (place in 0..reasons.len()) {
-            if (reasons[place] != none) continue
+            if (reasons[place] != #none) continue
 
             for (callee in found.calls[place]) {
                 let cause = reasons[callee] or continue
                 let called = lowered.program.functions[callee].name
 
                 // What a function further off is missing is passed on as it is.
-                let is_own = found.problems[callee] != none or faults[callee] != none
+                let is_own = found.problems[callee] != #none or faults[callee] != #none
 
                 reasons[place] =
-                    if (is_own) some("{called} is not built: {cause}")
-                    else some(cause)
+                    if (is_own) #some("{called} is not built: {cause}")
+                    else #some(cause)
 
                 has_changed = true
 
@@ -324,8 +324,8 @@ const with_runner = (
 
     var made: writer = {
         store,
-        temporaries = {},
-        blocks = {},
+        temporaries = [],
+        blocks = [],
         current = 0,
         run = 0,
         line = 0,
@@ -354,7 +354,7 @@ const with_runner = (
     var count = 0
 
     for (one in files) {
-        if (one.problem != none) {
+        if (one.problem != #none) {
             not_run = not_run + 1
             count = count + 1
 
@@ -366,7 +366,7 @@ const with_runner = (
 
             count = count + 1
 
-            if (reasons[block.function] != none) {
+            if (reasons[block.function] != #none) {
                 not_run = not_run + 1
             }
         }
@@ -374,21 +374,21 @@ const with_runner = (
 
     // The variables of every file have their first values before any test runs,
     // and each test changes only its own copy of them.
-    if (some(setter) = lowered.sets_variables) {
-        made.add(instruction.call({ target = none, callee = setter, arguments = {} }))
+    if (#some(setter) = lowered.sets_variables) {
+        made.add(instruction.call({ target = #none, callee = setter, arguments = [] }))
     }
 
     made.add(instruction.call_runtime({
-        target = some(made.run),
+        target = #some(made.run),
         name = "tests_begin",
-        arguments = { operand.whole({ magnitude = $cast(not_run), is_negative = false }) }
+        arguments = [operand.whole({ magnitude = $cast(not_run), is_negative = false })]
     }))
 
     var first_heading = ""
 
     for (one in files) {
         var width = name_width
-        var has_tests = one.problem != none
+        var has_tests = one.problem != #none
 
         for (block in lowered.tests) {
             if (block.file != one.file) continue
@@ -422,7 +422,7 @@ const with_runner = (
 
         let detail = indent + "      "
 
-        if (some(problem) = one.problem) {
+        if (#some(problem) = one.problem) {
             let line = lower.line_of(one.source, problem.start)
 
             made.not_run(indent, "the file does not {problem.stage}")
@@ -434,10 +434,10 @@ const with_runner = (
 
         // The runtime pads each name to the column, and cuts one that would make
         // its line wider than the terminal, which only the runtime can ask about.
-        made.tell("test_column", {
+        made.tell("test_column", [
             operand.held(made.run),
             operand.whole({ magnitude = $cast(width), is_negative = false })
-        })
+        ])
 
         for (block in lowered.tests) {
             if (block.file != one.file) continue
@@ -446,11 +446,11 @@ const with_runner = (
             let line = lower.line_of(one.source, block.start)
             let place = "{one.shown}:{line}"
 
-            if (some(reason) = reasons[block.function]) {
+            if (#some(reason) = reasons[block.function]) {
                 made.not_run(indent, written.name)
                 // What is wrong in a function the test calls already says which.
                 let is_own =
-                    found.problems[block.function] != none or faults[block.function] != none
+                    found.problems[block.function] != #none or faults[block.function] != #none
 
                 made.print_line(if (is_own) "{detail}not built: {reason}" else detail + reason)
                 made.print_line(detail + place)
@@ -465,14 +465,14 @@ const with_runner = (
     let code = made.new_temporary(types.int_type)
 
     made.add(instruction.call_runtime({
-        target = some(code),
+        target = #some(code),
         name = "tests_end",
-        arguments = { operand.held(made.run) }
+        arguments = [operand.held(made.run)]
     }))
 
     made.add(instruction.give(operand.held(code)))
 
-    var functions: []linear.function = {}
+    var functions: []linear.function = []
 
     for (one in lowered.program.functions) functions.push(one)
 
@@ -499,20 +499,20 @@ const with_runner = (
 /** The function that runs the tests of one file, written out, for a test to read. */
 private written = (source: string, problem: ?file_problem): string {
     let checked = check.file(parse.file(source))
-    let lowered = lower.program({ checked })
-    let found = emit.survey(lowered.program, { arch = aarch64, os = macos })
+    let lowered = lower.program([checked])
+    let found = emit.survey(lowered.program, { arch = #aarch64, os = #macos })
 
-    var faults: []?string = {}
+    var faults: []?string = []
 
-    for (one in lowered.program.functions) faults.push(none)
+    for (one in lowered.program.functions) faults.push(#none)
 
-    let made = with_runner(lowered, found, faults, {{
+    let made = with_runner(lowered, found, faults, [{
         file = 0,
         shown = "tests/sums.ruka",
-        sections = { "tests", "sums" },
+        sections = ["tests", "sums"],
         source,
         problem
-    }})
+    }])
 
     let printed = made.program.print()
     var start = 0
@@ -531,12 +531,12 @@ test "a test is called, and its pass or its error goes to the runtime" {
     let source =
         |"
         | test "one is one" \{
-        |     if (1 != 1) return err("no")
+        |     if (1 != 1) return #err("no")
         | \}
         |"
 
     std.check.equal(
-        written(source, none),
+        written(source, #none),
         "1 listed\n" +
             "function runtime.run_tests(): int\n" +
             "block0:\n" +
@@ -591,7 +591,7 @@ test "a test that cannot be built is reported and not called" {
         |"
 
     std.check.equal(
-        written(source, none),
+        written(source, #none),
         "1 listed\n" +
             "function runtime.run_tests(): int\n" +
             "block0:\n" +
@@ -620,7 +620,7 @@ test "the tests of a file with errors are one failure" {
         |"
 
     std.check.equal(
-        written(source, some({ stage = "check", message = "something is wrong", start = 3 })),
+        written(source, #some({ stage = "check", message = "something is wrong", start = 3 })),
         "1 listed\n" +
             "function runtime.run_tests(): int\n" +
             "block0:\n" +

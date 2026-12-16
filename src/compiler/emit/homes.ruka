@@ -110,7 +110,7 @@ const of = (routine: linear.function, known: facts): t {
     let blocks = routine.blocks
     let count = routine.temporaries.len()
 
-    var numbers: []int = {}
+    var numbers: []int = []
 
     for (held in 0..count) {
         numbers.push(held)
@@ -119,7 +119,7 @@ const of = (routine: linear.function, known: facts): t {
     let flow = roots.flow_of(blocks, numbers, count)
 
     // Where each block's instructions start among the places.
-    var firsts: []u32 = {}
+    var firsts: []u32 = []
     var total: u32 = 0
 
     for (found in blocks) {
@@ -128,8 +128,8 @@ const of = (routine: linear.function, known: facts): t {
     }
 
     let fused = fused_of(routine, known, flow, firsts)
-    var found_spans: spans = { starts = {}, ends = {} }
-    var is_read: []bool = {}
+    var found_spans: spans = { starts = [], ends = [] }
+    var is_read: []bool = []
 
     for (0..count) {
         found_spans.starts.push(no_place)
@@ -142,7 +142,7 @@ const of = (routine: linear.function, known: facts): t {
         found_spans.reach(parameter, 0)
     }
 
-    var held_read: []temporary = {}
+    var held_read: []temporary = []
 
     for (place in 0..blocks.len()) {
         let instructions = blocks[place].instructions
@@ -171,12 +171,12 @@ const of = (routine: linear.function, known: facts): t {
 
             // A fused branch reads what nothing stored.
             let is_fused_branch = match (one) {
-                branch => is_fused,
+                #branch => is_fused,
                 else => false
             }
 
             if (not is_fused_branch) {
-                held_read = {}
+                held_read = []
                 roots.read_into(var held_read, one)
 
                 for (held in held_read) {
@@ -187,13 +187,13 @@ const of = (routine: linear.function, known: facts): t {
 
             match (one) {
                 // What a closure captured is stored as the function starts.
-                environment(target) => found_spans.reach(target, 0),
+                #environment(target) => found_spans.reach(target, 0),
                 else => {}
             }
 
             if (is_fused) continue
 
-            if (some(target) = roots.written(one)) {
+            if (#some(target) = roots.written(one)) {
                 found_spans.reach(target, at)
             }
         }
@@ -201,7 +201,7 @@ const of = (routine: linear.function, known: facts): t {
 
     let crossing = crossing_of(routine, flow, numbers, count)
 
-    var addressed: []bool = {}
+    var addressed: []bool = []
 
     for (0..count) {
         addressed.push(false)
@@ -210,7 +210,7 @@ const of = (routine: linear.function, known: facts): t {
     for (found in blocks) {
         for (one in found.instructions) {
             match (one) {
-                address_of(parts) => {
+                #address_of(parts) => {
                     addressed[parts.source] = true
                 },
                 else => {}
@@ -234,7 +234,7 @@ private fused_of = (
     flow: roots.flow,
     firsts: [&]u32
 ): []bool {
-    var fused: []bool = {}
+    var fused: []bool = []
 
     for (0..known.compares.len()) {
         fused.push(false)
@@ -254,8 +254,8 @@ private fused_of = (
         let compared = roots.written(instructions[size - 2]) or continue
 
         let decided = match (instructions[size - 1]) {
-            branch(parts) => match (parts.condition) {
-                held(found) => found == compared,
+            #branch(parts) => match (parts.condition) {
+                #held(found) => found == compared,
                 else => false
             },
             else => false
@@ -310,7 +310,7 @@ private crossing_of = (
                 }
             }
 
-            if (some(target) = roots.written(one)) {
+            if (#some(target) = roots.written(one)) {
                 live.remove(target)
             }
 
@@ -333,7 +333,7 @@ private joined_of = (
     addressed: [&]bool,
     firsts: [&]u32
 ): []temporary {
-    var joined: []temporary = {}
+    var joined: []temporary = []
 
     for (held in 0..routine.temporaries.len()) {
         joined.push($cast(held))
@@ -346,12 +346,12 @@ private joined_of = (
 
         for (index in 1..instructions.len()) {
             let parts = match (instructions[index]) {
-                copy(found) => found,
+                #copy(found) => found,
                 else => continue
             }
 
             let source = match (parts.source) {
-                held(found) => found,
+                #held(found) => found,
                 else => continue
             }
 
@@ -394,10 +394,10 @@ private homes_of = (
     let count = joined.len()
 
     // What is known of each value made in a temporary, gathered there from those joined to it.
-    var reaches: spans = { starts = {}, ends = {} }
-    var fits_all: []bool = {}
-    var read_any: []bool = {}
-    var points_across: []bool = {}
+    var reaches: spans = { starts = [], ends = [] }
+    var fits_all: []bool = []
+    var read_any: []bool = []
+    var points_across: []bool = []
 
     for (0..count) {
         reaches.starts.push(no_place)
@@ -429,9 +429,9 @@ private homes_of = (
     }
 
     // The values that may have a register, and their ranges.
-    var homes: []home = {}
-    var wanting: []temporary = {}
-    var ranges: []range = {}
+    var homes: []home = []
+    var wanting: []temporary = []
+    var ranges: []range = []
 
     for (held in 0..count) {
         homes.push(home.slot($cast(held)))
@@ -454,7 +454,7 @@ private homes_of = (
     var used: u8 = 0
 
     for (index in 0..wanting.len()) {
-        if (some(register) = given[index]) {
+        if (#some(register) = given[index]) {
             homes[wanting[index]] = home.register(register)
 
             if (register + 1 > used) {
@@ -481,24 +481,24 @@ private homes_of = (
  * the place its range ends. With none free, the range that ends last goes without.
  */
 const allocate = (ranges: [&]range, registers: u8): []?u8 {
-    var given: []?u8 = {}
-    var is_free: []bool = {}
+    var given: []?u8 = []
+    var is_free: []bool = []
 
     for (0..ranges.len()) {
-        given.push(none)
+        given.push(#none)
     }
 
     for (0..registers) {
         is_free.push(true)
     }
 
-    var active: []int = {}
+    var active: []int = []
 
     for (index in by_start(ranges)) {
         let current = ranges[index]
 
         // A register whose range ends where this one starts, or before, is free again.
-        var still: []int = {}
+        var still: []int = []
 
         for (other in active) {
             if (ranges[other].end > current.start) {
@@ -507,25 +507,25 @@ const allocate = (ranges: [&]range, registers: u8): []?u8 {
                 continue
             }
 
-            if (some(register) = given[other]) {
+            if (#some(register) = given[other]) {
                 is_free[register] = true
             }
         }
 
         active = still
 
-        var free: ?u8 = none
+        var free: ?u8 = #none
 
         for (register in 0..registers) {
             if (is_free[register]) {
-                free = some($cast(register))
+                free = #some($cast(register))
 
                 break
             }
         }
 
-        if (some(register) = free) {
-            given[index] = some(register)
+        if (#some(register) = free) {
+            given[index] = #some(register)
             is_free[register] = false
             active.push(index)
 
@@ -544,7 +544,7 @@ const allocate = (ranges: [&]range, registers: u8): []?u8 {
         if (latest < 0 or ranges[active[latest]].end <= current.end) continue
 
         given[index] = given[active[latest]]
-        given[active[latest]] = none
+        given[active[latest]] = #none
         active[latest] = index
     }
 
@@ -566,7 +566,7 @@ const by_start = (ranges: [&]range): []int {
     }
 
     // How many start at each place, then where the first of those goes.
-    var places: []int = {}
+    var places: []int = []
 
     for (0..latest + 2) {
         places.push(0)
@@ -580,7 +580,7 @@ const by_start = (ranges: [&]range): []int {
         places[place] = places[place] + places[place - 1]
     }
 
-    var order: []int = {}
+    var order: []int = []
 
     for (0..ranges.len()) {
         order.push(0)
@@ -597,19 +597,19 @@ const by_start = (ranges: [&]range): []int {
 }
 
 test "ranges are given the lowest free register, which is free again where its range ends" {
-    let given = allocate({ { start = 0, end = 2 }, { start = 2, end = 5 }, { start = 1, end = 3 } }, 2)
+    let given = allocate([{ start = 0, end = 2 }, { start = 2, end = 5 }, { start = 1, end = 3 }], 2)
 
-    std.check.equal(given, { some(0), some(0), some(1) })?
+    std.check.equal(given, [#some(0), #some(0), #some(1)])?
 }
 
 test "with no register free, the range that ends last keeps its slot" {
-    let given = allocate({ { start = 0, end = 10 }, { start = 1, end = 3 }, { start = 2, end = 4 } }, 2)
+    let given = allocate([{ start = 0, end = 10 }, { start = 1, end = 3 }, { start = 2, end = 4 }], 2)
 
-    std.check.equal(given, { none, some(1), some(0) })?
+    std.check.equal(given, [#none, #some(1), #some(0)])?
 
-    std.check.equal(allocate({ { start = 0, end = 3 }, { start = 1, end = 9 } }, 1), { some(0), none })?
+    std.check.equal(allocate([{ start = 0, end = 3 }, { start = 1, end = 9 }], 1), [#some(0), #none])?
 }
 
 test "ranges are taken in the order they start" {
-    std.check.equal(by_start({ { start = 3, end = 3 }, { start = 0, end = 4 }, { start = 3, end = 5 } }), { 1, 0, 2 })?
+    std.check.equal(by_start([{ start = 3, end = 3 }, { start = 0, end = 4 }, { start = 3, end = 5 }]), [1, 0, 2])?
 }
