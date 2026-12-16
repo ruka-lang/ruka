@@ -21,7 +21,9 @@ const answer = $import("answer.ruka")
 const error = $import("../compiler/error.ruka")
 const protocol = $import("protocol.ruka")
 const load = $import("../compiler/load.ruka")
+const manifest = $import("../package/manifest.ruka")
 const position = $import("../compiler/position.ruka")
+const version = $import("../version.ruka")
 
 const json = std.json
 
@@ -293,6 +295,19 @@ const publish (var self: t) = (
 
     for (root in roots) {
         if (covered.has(root)) continue
+
+        // A manifest is not a program, and what is wrong with it is found by reading it.
+        if (manifest.is_manifest(root)) {
+            let source = read(root) or continue
+
+            sent.push(self.diagnostics_of({
+                path = root,
+                source,
+                errors = manifest.read(source, version.number).errors
+            }))
+
+            continue
+        }
 
         for (found in answer.errors_of(answer.checked(root, read, var self.kept))) {
             if (covered.has(found.path)) continue
@@ -831,6 +846,34 @@ test "opening and changing a file sends its errors, and closing it takes them aw
             "arams\":\{\"uri\":\"file:///work/main.ruka\",\"diagnostics\":[]\}\}\n"
     )?
     std.check.equal(server.documents.len(), 0)?
+}
+
+test "a package's manifest is sent the errors of a manifest, and not those of a program" {
+    var server = new("/tools/")
+
+    let right =
+        "const package = \{ name = \"a\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
+            "const build = \{ program = \"src/a.ruka\" \}\n"
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening("file:///work/package.ruka", right))),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///work/package.ruka\",\"diagnostics\":[]\}\}\n"
+    )?
+
+    let wrong = right + "const strip = true\n"
+
+    var other = new("/tools/")
+
+    std.check.equal(
+        other.sent_for(told("textDocument/didOpen", opening("file:///work/package.ruka", wrong))),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///work/package.ruka\",\"diagnostics\":[\{\"range\"" +
+            ":\{\"start\":\{\"line\":2,\"character\":6\},\"end\":\{\"line\":2,\"char" +
+            "acter\":11\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"a manifest" +
+            " has no `strip`: it has `package`, `build` and `dependencies`\\nhelp: " +
+            "`strip` is a field of `build`: const build = \{ strip = … \}\"\}]\}\}\n"
+    )?
 }
 
 test "a name is found where it is declared, and described, through an open file" {

@@ -1,0 +1,180 @@
+/*!
+ * Finds the package a file is in, and what that says of how the file is built.
+ *
+ * A file in a `src` or a `tests` folder is in the package whose manifest is beside that
+ * folder. Any other is on its own, and is built as it would be with nothing set.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const error = $import("../compiler/error.ruka")
+const evaluate = $import("../compiler/evaluate.ruka")
+const load = $import("../compiler/load.ruka")
+const manifest = $import("manifest.ruka")
+const version = $import("../version.ruka")
+
+/** What is set for a program, by its package or by its being in none. */
+const settings = record {
+    /** The folder `.ruka` goes in, with its last `/`, or empty for the one the tool runs in. */
+    root: string,
+    /** The folder compile-time code may read below, with its last `/`. */
+    boundary: string,
+    step_limit: u64 = evaluate.step_limit,
+    is_stripped: bool = false,
+    stack_megabytes: u16 = 0
+}
+
+/** A package that was found: the folder it is in, with its last `/`, and its manifest. */
+const package = record {
+    root: string,
+    manifest: manifest.t
+}
+
+/** A manifest that has mistakes in it, to be printed. */
+const mistaken = record {
+    path: string,
+    source: string,
+    errors: []error.t
+}
+
+/** What is set for a program that starts in the file at `path`, and is in no package. */
+const alone = (path: string): settings {
+    { root = "", boundary = load.folder_of(path) }
+}
+
+/** What a package sets for its programs and its tests. */
+const settings_of (self: package) = (): settings {
+    {
+        root = self.root,
+        boundary = self.root,
+        step_limit = self.manifest.step_limit or evaluate.step_limit,
+        is_stripped = self.manifest.is_stripped,
+        stack_megabytes = self.manifest.stack_megabytes
+    }
+}
+
+/** The folder of the package the tool runs in, when it runs where a manifest is. */
+const here = (): ?string {
+    if (has_manifest("")) some("") else none
+}
+
+/** Whether a folder has a manifest in it. */
+private has_manifest = (root: string): bool {
+    match (std.files.real_path(root + manifest.file_name)) {
+        ok(place) => true,
+        err(problem) => false
+    }
+}
+
+/**
+ * The folder of the package that the file or the folder at `path` is in, with its last `/`,
+ * if it is in one: where the nearest `src` or `tests` folder it is in has a manifest beside it.
+ */
+const root_of = (path: string): ?string {
+    let folder = std.files.real_path(".") catch return none
+
+    for (steps in climbs_of(folder, path)) {
+        let root = above(path, steps)
+
+        if (has_manifest(root)) return some(root)
+    }
+
+    none
+}
+
+/**
+ * How many names to take from the end of a path to leave the folder that a `src` or a
+ * `tests` folder it goes through is in, the nearest first. `folder` is the one the path is
+ * from, whose own names count, since the tool may be run inside a `src` folder.
+ */
+private climbs_of = (folder: string, path: string): []int {
+    let whole = load.normalize(if (path.len() > 0 and path[0] == '/') path else folder + "/" + path)
+    var found: []int = {}
+    var names = 0
+    var end = whole.len()
+
+    for (back in 0..whole.len()) {
+        let place = whole.len() - 1 - back
+
+        if (whole[place] != '/') continue
+
+        let name = whole[place + 1..end]
+
+        names = names + 1
+        end = place
+
+        if (name == "src" or name == "tests") found.push(names)
+    }
+
+    found
+}
+
+/** The folder a path is in once `steps` names are taken from its end, with its last `/`. */
+private above = (path: string, steps: int): string {
+    var climbed = path
+
+    for (step in 0..steps) {
+        climbed = climbed + "/.."
+    }
+
+    let folder = load.normalize(climbed)
+
+    if (folder != "") return folder + "/"
+
+    // Nothing is left of a path from the top folder, which is not the one the tool runs in.
+    if (path[0] == '/') "/" else ""
+}
+
+/**
+ * The package in a folder that has a manifest, or what is wrong with that. The files it
+ * starts from have to be there.
+ */
+const open = (root: string): package!mistaken {
+    let path = root + manifest.file_name
+
+    let source = std.files.read(path) catch (problem) {
+        let message = "the manifest cannot be read: {problem}"
+
+        return err({ path, source = "", errors = { error.t.new(message, 0, 0) } })
+    }
+
+    let read = manifest.read(source, version.number)
+    var errors = read.errors
+
+    if (errors.len() == 0) {
+        var starts = read.manifest.programs
+
+        if (some(library) = read.manifest.library) starts.push(library)
+
+        for (one in starts) {
+            let place = std.files.real_path(root + one.path) catch ""
+
+            if (place != "") continue
+
+            errors.push(error.t.new("there is no file at {one.path}", one.place.start, one.place.end))
+        }
+    }
+
+    if (errors.len() > 0) return err({ path, source, errors })
+
+    ok({ root, manifest = read.manifest })
+}
+
+test "the folders a package may be in are those a src or a tests folder is in, the nearest first" {
+    std.check.equal(climbs_of("/home/shapes", "src/main.ruka"), { 2 })?
+    std.check.equal(climbs_of("/home/shapes/src/parts", "circle.ruka"), { 3 })?
+    std.check.equal(climbs_of("/home", "/work/src/shapes/src/a/main.ruka"), { 3, 5 })?
+    std.check.equal(climbs_of("/home/shapes", "tests"), { 1 })?
+    std.check.equal(climbs_of("/home/shapes", "main.ruka"), {})?
+    std.check.equal(climbs_of("/home/src/shapes", "../notes.ruka"), { 2 })?
+}
+
+test "a package's folder is said from where the tool runs" {
+    std.check.equal(above("src/main.ruka", 2), "")?
+    std.check.equal(above("circle.ruka", 3), "../../")?
+    std.check.equal(above("../shapes/tests/a/b.ruka", 3), "../shapes/")?
+    std.check.equal(above("/work/src/main.ruka", 2), "/work/")?
+    std.check.equal(above("/src/main.ruka", 2), "/")?
+}

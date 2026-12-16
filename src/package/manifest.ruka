@@ -1,0 +1,1120 @@
+/*!
+ * A package's manifest, `package.ruka`: what the package is, how it is built, and the
+ * packages it imports.
+ *
+ * A manifest is a Ruka file of `const` declarations whose values are all literals, so it is
+ * read from its syntax tree and nothing in it is run. Whatever else it holds is an error
+ * that says what goes there, since a setting that is misspelled and left out in silence
+ * would be looked for elsewhere.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const check = $import("../compiler/check.ruka")
+const error = $import("../compiler/error.ruka")
+const parse = $import("../compiler/parse.ruka")
+const position = $import("../compiler/position.ruka")
+const targets = $import("../compiler/target.ruka")
+const tree = $import("../compiler/tree.ruka")
+
+const node_id = tree.node_id
+
+/** The name of the file a package's manifest is in. */
+const file_name = "package.ruka"
+
+/** Whether the file at a path is a manifest, which is read and not checked as a program is. */
+const is_manifest = (path: string): bool {
+    let start = path.len() - file_name.len()
+
+    if (start < 0 or path[start..path.len()] != file_name) return false
+
+    start == 0 or path[start - 1] == '/'
+}
+
+/** A file the package says to start from, with where the manifest names it. */
+const start_file = record {
+    /** The name of the program it makes, or of the package for its library. */
+    name: string,
+    /** The file, from the manifest's folder. */
+    path: string,
+    place: tree.span
+}
+
+/** A package this one imports, and where it lives. */
+const dependency = variant {
+    git: record { name: string, url: string, version: string },
+    path: record { name: string, folder: string }
+}
+
+/** What a manifest says. A setting that is left out has what it is without it. */
+const t = record {
+    name: string = "",
+    version: string = "",
+    /** The oldest version of Ruka that builds the package. */
+    ruka: string = "",
+    programs: []start_file = {},
+    library: ?start_file = none,
+    /** What `ruka build` builds for, or nothing for the machine it runs on. */
+    targets: []targets.t = {},
+    /** How many steps compile-time code may take, in place of the tool's own limit. */
+    step_limit: ?u64 = none,
+    is_stripped: bool = false,
+    /** How much stack its programs reserve, or 0 to use what the system gives. */
+    stack_megabytes: u16 = 0,
+    dependencies: []dependency = {}
+}
+
+/** A manifest that was read, with its source and what is wrong with it. */
+const outcome = record {
+    manifest: t,
+    source: string,
+    errors: []error.t
+}
+
+/** One setting of a record: its name, where that is written, and its value. */
+const setting = record {
+    name: string,
+    place: tree.span,
+    value: node_id
+}
+
+/** The fields `package` and `build` have, in the order the documents list them. */
+const package_fields = [_]string { "name", "version", "ruka" }
+const build_fields = [_]string {
+    "program", "programs", "library", "targets", "step_limit", "strip", "stack_megabytes"
+}
+
+/** The fields a dependency has, by where it lives, its name first. */
+const git_fields = [_]string { "name", "url", "version" }
+const path_fields = [_]string { "name", "folder" }
+
+/** The most megabytes a program may ask for, which is what one instruction holds. */
+const most_stack: u64 = 65535
+
+/** What a manifest is read with. */
+const reader = record {
+    tree: tree.t,
+    errors: []error.t = {}
+}
+
+/** The text of a manifest, read by the tool whose version is `tool_version`. */
+const read = (source: string, tool_version: string): outcome {
+    let parsed = parse.file(source)
+
+    if (parsed.errors.len() > 0) return { manifest = {}, source, errors = parsed.errors }
+
+    var reading: reader = { tree = parsed }
+    let declared = reading.declarations()
+
+    // What an older tool does not know may be what the package needs a newer one for, so
+    // that is said alone.
+    if (some(newer) = reading.needs_newer(declared, tool_version)) {
+        return { manifest = {}, source, errors = { newer } }
+    }
+
+    let manifest = reading.manifest_of(declared)
+
+    { manifest, source, errors = reading.errors }
+}
+
+/** Notes a mistake in what is written at a place. */
+const fail_at (var self: reader) = (place: tree.span, message: string, help: ?string) {
+    self.errors.push({ message, start = place.start, length = place.end - place.start, help })
+}
+
+/** Notes a mistake in a node. */
+const fail (var self: reader) = (id: node_id, message: string, help: ?string) {
+    self.fail_at(self.tree.spans[id], message, help)
+}
+
+/** The stretch of source a token is. */
+const place_of (self: reader) = (id: tree.token_id): tree.span {
+    let found = self.tree.tokens[id]
+
+    { start = found.start, end = found.start + found.length }
+}
+
+/** The declarations of the manifest, each as a setting. Anything else in it is an error. */
+const declarations (var self: reader) = (): []setting {
+    let written = match (self.tree.nodes[self.tree.root]) {
+        file(found) => self.tree.children(found).to_array(),
+        else => return {}
+    }
+
+    var found: []setting = {}
+
+    for (id in written) {
+        match (self.declared(id)) {
+            some(one) => {
+                if (is_named(found, one.name)) {
+                    self.fail_at(one.place, "{one.name} is declared twice", none)
+                } else {
+                    found.push(one)
+                }
+            },
+            none => self.fail(
+                id,
+                "a manifest holds only `const` declarations of a name and a value",
+                some("it is read without running it, so it has no functions, imports or variables")
+            )
+        }
+    }
+
+    found
+}
+
+/** A declaration as a setting, when it is a `const` that gives one name a value. */
+const declared (self: reader) = (id: node_id): ?setting {
+    let parts = match (self.tree.nodes[id]) {
+        declaration(found) => found,
+        else => return none
+    }
+
+    let is_plain =
+        self.tree.token_text(parts.keyword) == "const" and
+        not parts.is_local and
+        parts.receiver == none and
+        parts.declared_type == none
+
+    if (not is_plain) return none
+
+    match (self.tree.nodes[parts.pattern]) {
+        bind_pattern(bound) => some({
+            name = self.tree.token_text(bound.name).to_string(),
+            place = self.place_of(bound.name),
+            value = parts.value
+        }),
+        else => none
+    }
+}
+
+/** Whether one of the settings has a name. */
+private is_named = (settings: [&]setting, name: strand): bool {
+    for (one in settings) {
+        if (one.name == name) return true
+    }
+
+    false
+}
+
+/** The value of the setting with a name, if there is one. */
+private value_of = (settings: [&]setting, name: strand): ?node_id {
+    for (one in settings) {
+        if (one.name == name) return some(one.value)
+    }
+
+    none
+}
+
+/**
+ * The error of a package that needs a newer Ruka than this tool, if it does. What is not
+ * written as it should be is left for the reading of the whole manifest to report.
+ */
+const needs_newer (self: reader) = (declared: [&]setting, tool_version: string): ?error.t {
+    let package = value_of(declared, "package")?
+
+    for (one in self.items_of(package)?) {
+        let field = self.named_item(one) or continue
+
+        if (field.name != "ruka") continue
+
+        let written = self.plain_text(field.value)?
+        let needed = numbered_of(written)?
+        let here = numbered_of(tool_version)?
+
+        if (not here.is_before(needed)) return none
+
+        let place = self.tree.spans[field.value]
+
+        return some({
+            message = "this package needs ruka {written} or newer, and this is {tool_version}",
+            start = place.start,
+            length = place.end - place.start,
+            help = some("`rukaup install` installs the newest")
+        })
+    }
+
+    none
+}
+
+/** What the manifest's declarations say. */
+const manifest_of (var self: reader) = (declared: [&]setting): t {
+    var found: t = {}
+
+    for (one in declared) {
+        if (one.name == "package") {
+            self.read_package(one.value, var found)
+        } else if (one.name == "dependencies") {
+            found.dependencies = self.dependencies_of(one.value)
+        } else if (one.name != "build") {
+            self.fail_at(
+                one.place,
+                "a manifest has no `{one.name}`: it has `package`, `build` and `dependencies`",
+                home_of(one.name)
+            )
+        }
+    }
+
+    if (not is_named(declared, "package")) {
+        self.fail_at(
+            { start = 0, end = 0 },
+            "a manifest declares its `package`",
+            some("write const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}")
+        )
+    }
+
+    // A program is named for its package, which may be declared after its build.
+    if (some(build) = value_of(declared, "build")) self.read_build(build, var found)
+
+    if (not is_named(declared, "build") and self.errors.len() == 0) {
+        self.fail_at(
+            { start = 0, end = 0 },
+            "a manifest says what to `build`: a program, a library, or both",
+            some("write const build = \{ program = \"src/main.ruka\" \}")
+        )
+    }
+
+    found
+}
+
+/** Where a setting goes that was declared on its own, when it is a field of a record. */
+private home_of = (name: string): ?string {
+    if (has(package_fields, name)) return some("`{name}` is a field of `package`: const package = \{ {name} = … \}")
+    if (has(build_fields, name)) return some("`{name}` is a field of `build`: const build = \{ {name} = … \}")
+
+    none
+}
+
+/** Whether a text is one of several. */
+private has = (every: [&]string, text: strand): bool {
+    for (one in every) {
+        if (one == text) return true
+    }
+
+    false
+}
+
+/** Names as they are listed in a sentence. */
+private listed = (every: [&]string): string {
+    var names = ""
+
+    for (place in 0..every.len()) {
+        if (place > 0) {
+            names = names + (if (place + 1 == every.len()) " and " else ", ")
+        }
+
+        names = names + "`{every[place]}`"
+    }
+
+    names
+}
+
+/** Reads the record `package`, every field of which is required. */
+const read_package (var self: reader) = (id: node_id, var found: t) {
+    let fields = self.fields_of(id, "`package`", package_fields) or return
+
+    for (name in package_fields) {
+        if (not is_named(fields, name)) self.fail(id, "`package` has no `{name}`", some(needs(name)))
+    }
+
+    for (one in fields) {
+        let text = self.text_of(one.value, "`{one.name}`") or continue
+
+        if (one.name == "name") {
+            if (self.is_name(one.value, text)) {
+                found.name = text
+            }
+
+            continue
+        }
+
+        if (numbered_of(text) == none) {
+            self.fail(
+                one.value,
+                "`{one.name}` is three numbers with dots between, as \"0.1.0\", and this is \"{text}\"",
+                none
+            )
+
+            continue
+        }
+
+        if (one.name == "version") {
+            found.version = text
+        } else {
+            found.ruka = text
+        }
+    }
+}
+
+/** What a required field of `package` is for. */
+private needs = (name: string): string {
+    if (name == "name") return "it is the name the package is imported by, as name = \"shapes\""
+    if (name == "version") return "it is the package's own version, as version = \"0.1.0\""
+
+    "it is the oldest version of Ruka that builds the package, as ruka = \"0.6.0\""
+}
+
+/** Reads the record `build`. */
+const read_build (var self: reader) = (id: node_id, var found: t) {
+    let fields = self.fields_of(id, "`build`", build_fields) or return
+
+    if (is_named(fields, "program") and is_named(fields, "programs")) {
+        self.fail(
+            value_of(fields, "programs") or id,
+            "`build` has both `program` and `programs`",
+            some("put each program in `programs`, as \{ name = \"shapes\", file = \"src/main.ruka\" \}")
+        )
+    }
+
+    let has_start = is_named(fields, "program") or is_named(fields, "programs") or is_named(fields, "library")
+
+    if (not has_start) {
+        self.fail(
+            id,
+            "`build` has no `program`, `programs` or `library`, so there is nothing to build",
+            some("write program = \"src/main.ruka\"")
+        )
+    }
+
+    for (one in fields) {
+        if (one.name == "program") {
+            if (some(path) = self.source_of(one.value, "program")) {
+                found.programs.push({ name = found.name, path, place = self.tree.spans[one.value] })
+            }
+        } else if (one.name == "programs") {
+            found.programs = self.programs_of(one.value)
+        } else if (one.name == "library") {
+            if (some(path) = self.source_of(one.value, "library")) {
+                found.library = some({ name = found.name, path, place = self.tree.spans[one.value] })
+            }
+        } else if (one.name == "targets") {
+            found.targets = self.targets_of(one.value)
+        } else if (one.name == "strip") {
+            found.is_stripped = self.truth_of(one.value, "strip")
+        } else if (one.name == "step_limit") {
+            found.step_limit = self.number_of(one.value, "step_limit", "10_000_000", 0xFFFF_FFFF_FFFF_FFFF)
+        } else {
+            let asked = self.number_of(one.value, "stack_megabytes", "256", most_stack) or continue
+
+            found.stack_megabytes = $cast(asked)
+        }
+    }
+}
+
+/** The programs of a package that has more than one. */
+const programs_of (var self: reader) = (id: node_id): []start_file {
+    var found: []start_file = {}
+
+    for (one in self.list_of(id, "programs", "\{ name = \"shapes\", file = \"src/main.ruka\" \}")) {
+        let allowed = [_]string { "name", "file" }
+        let fields = self.fields_of(one, "a program", allowed) or continue
+        let name_at = value_of(fields, "name")
+        let file_at = value_of(fields, "file")
+
+        if (name_at == none or file_at == none) {
+            self.fail(
+                one,
+                "a program has a `name` and the `file` it starts in",
+                some("write \{ name = \"shapes\", file = \"src/main.ruka\" \}")
+            )
+
+            continue
+        }
+
+        let name = self.text_of(name_at!, "`name`") or continue
+        let path = self.source_of(file_at!, "file") or continue
+
+        if (not self.is_name(name_at!, name)) continue
+
+        var is_taken = false
+
+        for (other in found) {
+            if (other.name == name) {
+                is_taken = true
+            }
+        }
+
+        if (is_taken) {
+            self.fail(name_at!, "two programs are named {name}, and one would be written over the other", none)
+
+            continue
+        }
+
+        found.push({ name, path, place = self.tree.spans[file_at!] })
+    }
+
+    found
+}
+
+/** The targets a package lists, each once. */
+const targets_of (var self: reader) = (id: node_id): []targets.t {
+    var found: []targets.t = {}
+
+    for (one in self.list_of(id, "targets", "\"aarch64-macos\"")) {
+        let name = self.text_of(one, "a target") or continue
+
+        match (targets.named(name)) {
+            some(wanted) => found.push(wanted),
+            none => self.fail(one, "there is no target named {name}: there are {targets.listed()}", none)
+        }
+    }
+
+    found
+}
+
+/** The packages this one imports. */
+const dependencies_of (var self: reader) = (id: node_id): []dependency {
+    let example = "git(\{ name = \"geometry\", url = \"https://example.com/geometry\", version = \"1.2.0\" \})"
+    var found: []dependency = {}
+    var names = std.set(string).empty()
+
+    for (one in self.list_of(id, "dependencies", example)) {
+        let made = self.dependency_of(one) or continue
+
+        let name = match (made) {
+            git(parts) => parts.name,
+            path(parts) => parts.name
+        }
+
+        if (names.has(name)) {
+            self.fail(one, "`{name}` is already one of the dependencies", none)
+
+            continue
+        }
+
+        names.add(name)
+        found.push(made)
+    }
+
+    found
+}
+
+/** One package this one imports, as `git(…)` or `path(…)`. */
+const dependency_of (var self: reader) = (id: node_id): ?dependency {
+    let parts = match (self.tree.nodes[id]) {
+        call(found) => some(found),
+        else => none
+    }
+
+    var kind = ""
+    var given: []node_id = {}
+
+    if (some(written) = parts) {
+        given = self.tree.children(written.arguments).to_array()
+
+        match (self.tree.nodes[written.callee]) {
+            name(token) => {
+                kind = self.tree.token_text(token).to_string()
+            },
+            else => {}
+        }
+    }
+
+    if ((kind != "git" and kind != "path") or given.len() != 1) {
+        self.fail(
+            id,
+            "a dependency is `git(…)` or `path(…)`, which says where the package lives",
+            some("write path(\{ name = \"units\", folder = \"../units\" \}), or git(…) with a `name`, a `url` and a `version`")
+        )
+
+        return none
+    }
+
+    let wanted: [&]string = if (kind == "git") git_fields else path_fields
+
+    let record_at = match (self.tree.nodes[given[0]]) {
+        argument(written) => written.value,
+        else => given[0]
+    }
+
+    let fields = self.fields_of(record_at, "`{kind}(…)`", wanted)?
+    var texts: []string = {}
+
+    for (name in wanted) {
+        let value = value_of(fields, name)
+
+        if (value == none) {
+            self.fail(record_at, "`{kind}(…)` has no `{name}`", none)
+
+            return none
+        }
+
+        texts.push(self.text_of(value!, "`{name}`")?)
+    }
+
+    if (not self.is_name(value_of(fields, "name") or record_at, texts[0])) return none
+    if (kind == "path") return some(dependency.path({ name = texts[0], folder = texts[1] }))
+
+    if (numbered_of(texts[2]) == none) {
+        self.fail(
+            value_of(fields, "version") or record_at,
+            "`version` is three numbers with dots between, as \"1.2.0\", and this is \"{texts[2]}\"",
+            some("a dependency is at one exact version, so there are no ranges")
+        )
+
+        return none
+    }
+
+    some(dependency.git({ name = texts[0], url = texts[1], version = texts[2] }))
+}
+
+/** The items of a literal in braces, or none for any other value. */
+const items_of (self: reader) = (id: node_id): ?[]node_id {
+    match (self.tree.nodes[id]) {
+        data_literal(parts) => {
+            if (parts.prefix != none) return none
+
+            some(self.tree.children(parts.items).to_array())
+        },
+        else => none
+    }
+}
+
+/** An item of a literal as a setting, when it has a name. */
+const named_item (self: reader) = (id: node_id): ?setting {
+    let parts = match (self.tree.nodes[id]) {
+        item(found) => found,
+        else => return none
+    }
+
+    let name = parts.name?
+
+    some({ name = self.tree.token_text(name).to_string(), place = self.place_of(name), value = parts.value })
+}
+
+/**
+ * The fields of the record `what`, each of which is one of `allowed`. One that is not, or
+ * is there twice, is an error and is left out.
+ */
+const fields_of (var self: reader) = (id: node_id, what: string, allowed: [&]string): ?[]setting {
+    let items = self.items_of(id)
+
+    if (items == none) {
+        self.fail(id, "{what} is a record, with {listed(allowed)}", none)
+
+        return none
+    }
+
+    var found: []setting = {}
+
+    for (one in items!) {
+        let named = self.named_item(one)
+
+        if (named == none) {
+            self.fail(one, "{what} is a record, so each value in it has a name", some("it has {listed(allowed)}"))
+
+            continue
+        }
+
+        let field = named!
+
+        if (not has(allowed, field.name)) {
+            self.fail_at(field.place, "{what} has no `{field.name}`", some("it has {listed(allowed)}"))
+
+            continue
+        }
+
+        if (is_named(found, field.name)) {
+            self.fail_at(field.place, "`{field.name}` is written twice", none)
+
+            continue
+        }
+
+        found.push(field)
+    }
+
+    some(found)
+}
+
+/** The values of the array a setting is, as `example` is one of. */
+const list_of (var self: reader) = (id: node_id, what: string, example: string): []node_id {
+    var found: []node_id = {}
+
+    let items = self.items_of(id)
+
+    if (items == none) {
+        self.fail(id, "`{what}` is an array, as \{ {example} \}", none)
+
+        return found
+    }
+
+    for (one in items!) {
+        if (self.named_item(one) != none) {
+            self.fail(one, "`{what}` is an array, so a value in it has no name", some("write \{ {example} \}"))
+
+            continue
+        }
+
+        match (self.tree.nodes[one]) {
+            item(parts) => found.push(parts.value),
+            else => found.push(one)
+        }
+    }
+
+    found
+}
+
+/** The text a value is, when it is a string with no code in its braces. */
+const plain_text (self: reader) = (id: node_id): ?string {
+    let pieces = match (self.tree.nodes[id]) {
+        string_literal(found) => self.tree.children(found),
+        else => return none
+    }
+
+    var text = ""
+
+    for (piece in pieces) {
+        match (self.tree.nodes[piece]) {
+            string_text(literal) => {
+                text = text + tree.unescape(self.tree.token_text(literal), true)
+            },
+            else => return none
+        }
+    }
+
+    some(text)
+}
+
+/** The text of the setting `what`, which is not empty. */
+const text_of (var self: reader) = (id: node_id, what: string): ?string {
+    let text = self.plain_text(id)
+
+    if (text == none) {
+        self.fail(
+            id,
+            "{what} is text in quotes",
+            some("a manifest is read without running it, so each value is written out")
+        )
+
+        return none
+    }
+
+    if (text! == "") {
+        self.fail(id, "{what} is empty", none)
+
+        return none
+    }
+
+    text
+}
+
+/** The whole number a setting is, from 1 to `most`. */
+const number_of (var self: reader) = (id: node_id, what: string, example: string, most: u64): ?u64 {
+    let written = match (self.tree.nodes[id]) {
+        integer_literal(literal) => check.literal_value(self.tree.token_text(literal)),
+        else => {
+            self.fail(
+                id,
+                "`{what}` is a whole number, as {example}",
+                some("a manifest is read without running it, so each value is written out")
+            )
+
+            return none
+        }
+    }
+
+    let value = written or 0
+
+    if (value == 0 or value > most) {
+        self.fail(id, "`{what}` is from 1 to {most}", none)
+
+        return none
+    }
+
+    some(value)
+}
+
+/** Whether a setting is `true`. */
+const truth_of (var self: reader) = (id: node_id, what: string): bool {
+    match (self.tree.nodes[id]) {
+        boolean_literal(value) => value,
+        else => {
+            self.fail(id, "`{what}` is true or false", none)
+
+            false
+        }
+    }
+}
+
+/** The file a setting names, which is one of the package's own, in its `src` folder. */
+const source_of (var self: reader) = (id: node_id, what: string): ?string {
+    let path = self.text_of(id, "`{what}`")?
+    let ends_rightly = path.len() > 9 and path[path.len() - 5..path.len()] == ".ruka"
+
+    if (not ends_rightly or path[0..4] != "src/" or climbs(path)) {
+        self.fail(
+            id,
+            "`{what}` is a Ruka file in the package's `src` folder, as \"src/main.ruka\", and this is \"{path}\"",
+            none
+        )
+
+        return none
+    }
+
+    some(path)
+}
+
+/** Whether a path has a `..` or a `.` in it, and so may leave the folder it starts with. */
+private climbs = (path: string): bool {
+    var start = 0
+
+    for (place in 0..=path.len()) {
+        if (place < path.len() and path[place] != '/') continue
+
+        let part = path[start..place]
+
+        if (part == ".." or part == ".") return true
+
+        start = place + 1
+    }
+
+    false
+}
+
+/**
+ * Whether a text may name a package or a program, which is the name of a file that is
+ * built and what `$import` is given. What may not is reported.
+ */
+const is_name (var self: reader) = (id: node_id, text: string): bool {
+    var is_right = is_letter(text[0])
+
+    for (place in 0..text.len()) {
+        let byte = text[place]
+        let is_digit = byte >= '0' and byte <= '9'
+
+        if (not is_letter(byte) and not is_digit and byte != '_' and byte != '-') {
+            is_right = false
+        }
+    }
+
+    if (not is_right) {
+        self.fail(
+            id,
+            "a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"{text}\"",
+            none
+        )
+
+        return false
+    }
+
+    if (text == "std") {
+        self.fail(id, "`std` is the name of the standard library", none)
+
+        return false
+    }
+
+    // Builds of these are written to folders of those names, beside the programs.
+    if (text == "release" or targets.named(text) != none) {
+        self.fail(id, "`{text}` is the name of a folder that builds are written to", some("choose another name"))
+
+        return false
+    }
+
+    true
+}
+
+/** Whether a byte is a letter of the alphabet. */
+private is_letter = (byte: u8): bool {
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+}
+
+/** A version, as its three numbers. */
+const numbered = record {
+    major: u32,
+    minor: u32,
+    patch: u32
+}
+
+/** The version a text is, when it is three numbers with dots between. */
+const numbered_of = (text: strand): ?numbered {
+    var numbers: []u32 = {}
+    var value: u32 = 0
+    var digits = 0
+
+    for (place in 0..=text.len()) {
+        if (place == text.len() or text[place] == '.') {
+            if (digits == 0) return none
+
+            numbers.push(value)
+            value = 0
+            digits = 0
+
+            continue
+        }
+
+        let byte = text[place]
+
+        // Nine digits always fit, and a number does not start with a zero it does not need.
+        if (byte < '0' or byte > '9' or digits == 9 or (digits == 1 and value == 0)) return none
+
+        value = value * 10 + $cast(u32, byte - '0')
+        digits = digits + 1
+    }
+
+    if (numbers.len() != 3) return none
+
+    some({ major = numbers[0], minor = numbers[1], patch = numbers[2] })
+}
+
+/** Whether a version came before another. */
+const is_before (self: numbered) = (other: numbered): bool {
+    if (self.major != other.major) return self.major < other.major
+    if (self.minor != other.minor) return self.minor < other.minor
+
+    self.patch < other.patch
+}
+
+/** What is wrong with a manifest, each as its line and message, with the help under it. */
+private faults = (source: string): string {
+    let found = read(source, "0.6.0")
+    let lines = position.of(source)
+    var shown = ""
+
+    for (one in found.errors) {
+        if (shown != "") {
+            shown = shown + "\n"
+        }
+
+        shown = shown + "{lines.line_of($cast(one.start)) + 1}: {one.message}"
+
+        if (some(help) = one.help) {
+            shown = shown + "\n   {help}"
+        }
+    }
+
+    shown
+}
+
+/** A manifest whose `build` has these fields, and a `package` with nothing wrong. */
+private with_build = (fields: string): string {
+    "const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}\nconst build = \{ {fields} \}"
+}
+
+test "a manifest is read without running it" {
+    let source =
+        |"
+        | const package = \{
+        |     name = "shapes",
+        |     version = "0.1.0",
+        |     ruka = "0.6.0"
+        | \}
+        |
+        | const build = \{
+        |     program = "src/main.ruka",
+        |     library = "src/shapes.ruka",
+        |     targets = \{ "aarch64-macos", "x86_64-linux" \},
+        |     step_limit = 20_000_000,
+        |     strip = true,
+        |     stack_megabytes = 256
+        | \}
+        |
+        | const dependencies = \{
+        |     git(\{ name = "geometry", url = "https://example.com/geometry", version = "1.2.0" \}),
+        |     path(\{ name = "units", folder = "../units" \})
+        | \}
+        |"
+
+    std.check.equal(faults(source), "")?
+
+    let found = read(source, "0.6.0").manifest
+
+    std.check.equal("{found.name} {found.version} {found.ruka}", "shapes 0.1.0 0.6.0")?
+    std.check.equal(found.programs.len(), 1)?
+    std.check.equal("{found.programs[0].name} {found.programs[0].path}", "shapes src/main.ruka")?
+    std.check.equal(found.library!.path, "src/shapes.ruka")?
+    std.check.equal("{found.targets[0].name()} {found.targets[1].name()}", "aarch64-macos x86_64-linux")?
+    std.check.equal(found.step_limit, some(20000000))?
+    std.check.equal(found.is_stripped, true)?
+    std.check.equal(found.stack_megabytes, 256)?
+
+    std.check.equal(
+        "{found.dependencies}",
+        "\{ git(\{ name = \"geometry\", url = \"https://example.com/geometry\", version = \"1.2.0\" \}), path(\{ name = \"units\", folder = \"../units\" \}) \}"
+    )?
+}
+
+test "what a manifest leaves out has what it is without it" {
+    let found = read(with_build("program = \"src/main.ruka\""), "0.6.0").manifest
+
+    std.check.equal(found.targets.len(), 0)?
+    std.check.equal(found.step_limit, none)?
+    std.check.equal(found.is_stripped, false)?
+    std.check.equal(found.stack_megabytes, 0)?
+}
+
+test "a package may have several programs, each with a name" {
+    let source = with_build("programs = \{ \{ name = \"a\", file = \"src/a.ruka\" \}, \{ name = \"b\", file = \"src/b.ruka\" \} \}")
+    let found = read(source, "0.6.0").manifest
+
+    std.check.equal(faults(source), "")?
+    std.check.equal("{found.programs[0].path} {found.programs[1].name}", "src/a.ruka b")?
+
+    std.check.equal(
+        faults(with_build("programs = \{ \{ name = \"a\", file = \"src/a.ruka\" \}, \{ name = \"a\", file = \"src/b.ruka\" \} \}")),
+        "2: two programs are named a, and one would be written over the other"
+    )?
+
+    std.check.equal(
+        faults(with_build("programs = \{ \{ name = \"a\" \} \}")),
+        "2: a program has a `name` and the `file` it starts in\n   write \{ name = \"shapes\", file = \"src/main.ruka\" \}"
+    )?
+}
+
+test "a package that needs a newer ruka says only that" {
+    let source = "const package = \{ name = \"shapes\", ruka = \"0.7.0\" \}\nconst later = 1"
+
+    std.check.equal(
+        faults(source),
+        "1: this package needs ruka 0.7.0 or newer, and this is 0.6.0\n   `rukaup install` installs the newest"
+    )?
+}
+
+test "what is missing from a manifest is said" {
+    std.check.equal(
+        faults("const build = \{ program = \"src/main.ruka\" \}"),
+        "1: a manifest declares its `package`\n   write const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}"
+    )?
+
+    std.check.equal(
+        faults("const package = \{ name = \"shapes\", version = \"0.1.0\" \}\nconst build = \{ library = \"src/shapes.ruka\" \}"),
+        "1: `package` has no `ruka`\n   it is the oldest version of Ruka that builds the package, as ruka = \"0.6.0\""
+    )?
+
+    std.check.equal(
+        faults("const package = \{ name = \"shapes\", version = \"0.1.0\", ruka = \"0.6.0\" \}"),
+        "1: a manifest says what to `build`: a program, a library, or both\n   write const build = \{ program = \"src/main.ruka\" \}"
+    )?
+
+    std.check.equal(
+        faults(with_build("strip = true")),
+        "2: `build` has no `program`, `programs` or `library`, so there is nothing to build\n   write program = \"src/main.ruka\""
+    )?
+}
+
+test "what a manifest does not have is said, with what it has" {
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\", stripped = true")),
+        "2: `build` has no `stripped`\n   it has `program`, `programs`, `library`, `targets`, `step_limit`, `strip` and `stack_megabytes`"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\"") + "\nconst version = \"0.1.0\""),
+        "3: a manifest has no `version`: it has `package`, `build` and `dependencies`\n   `version` is a field of `package`: const package = \{ version = … \}"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\"") + "\nconst std = $import(\"std\")"),
+        "3: a manifest has no `std`: it has `package`, `build` and `dependencies`"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\"") + "\nvar a = 1"),
+        "3: a manifest holds only `const` declarations of a name and a value\n   it is read without running it, so it has no functions, imports or variables"
+    )?
+}
+
+test "a value of a manifest that is not what it should be is said" {
+    let literal = "a manifest is read without running it, so each value is written out"
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\", stack_megabytes = 64 * 4")),
+        "2: `stack_megabytes` is a whole number, as 256\n   {literal}"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\", stack_megabytes = 0")),
+        "2: `stack_megabytes` is from 1 to 65535"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\", strip = \"yes\"")),
+        "2: `strip` is true or false"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"main.ruka\"")),
+        "2: `program` is a Ruka file in the package's `src` folder, as \"src/main.ruka\", and this is \"main.ruka\""
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/../main.ruka\"")),
+        "2: `program` is a Ruka file in the package's `src` folder, as \"src/main.ruka\", and this is \"src/../main.ruka\""
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\", targets = \{ \"windows\" \}")),
+        "2: there is no target named windows: there are aarch64-macos, aarch64-linux and x86_64-linux"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/main.ruka\", targets = \"x86_64-linux\"")),
+        "2: `targets` is an array, as \{ \"aarch64-macos\" \}"
+    )?
+
+    std.check.equal(
+        faults(with_build("program = \"src/a.ruka\", programs = \{\}")),
+        "2: `build` has both `program` and `programs`\n   put each program in `programs`, as \{ name = \"shapes\", file = \"src/main.ruka\" \}"
+    )?
+}
+
+test "a name is one that a program's file and an import may have" {
+    let named = (name: string): string {
+        faults("const package = \{ name = \"{name}\", version = \"0.1.0\", ruka = \"0.6.0\" \}\nconst build = \{ library = \"src/a.ruka\" \}")
+    }
+
+    std.check.equal(named("two_shapes-2"), "")?
+
+    std.check.equal(
+        named("my/shapes"),
+        "1: a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"my/shapes\""
+    )?
+
+    std.check.equal(named("std"), "1: `std` is the name of the standard library")?
+
+    std.check.equal(
+        named("release"),
+        "1: `release` is the name of a folder that builds are written to\n   choose another name"
+    )?
+}
+
+test "a dependency that is not written rightly is said" {
+    let with_dependency = (written: string): string {
+        faults(with_build("program = \"src/main.ruka\"") + "\nconst dependencies = \{ {written} \}")
+    }
+
+    std.check.equal(
+        with_dependency("\"geometry\""),
+        "3: a dependency is `git(…)` or `path(…)`, which says where the package lives\n   write path(\{ name = \"units\", folder = \"../units\" \}), or git(…) with a `name`, a `url` and a `version`"
+    )?
+
+    std.check.equal(with_dependency("path(\{ name = \"units\" \})"), "3: `path(…)` has no `folder`")?
+
+    std.check.equal(
+        with_dependency("git(\{ name = \"a\", url = \"b\", version = \"^1.2\" \})"),
+        "3: `version` is three numbers with dots between, as \"1.2.0\", and this is \"^1.2\"\n   a dependency is at one exact version, so there are no ranges"
+    )?
+
+    std.check.equal(
+        with_dependency("path(\{ name = \"a\", folder = \"b\" \}), path(\{ name = \"a\", folder = \"c\" \})"),
+        "3: `a` is already one of the dependencies"
+    )?
+}
+
+test "a manifest is known by the name of its file" {
+    std.check.equal(is_manifest("package.ruka"), true)?
+    std.check.equal(is_manifest("/work/shapes/package.ruka"), true)?
+    std.check.equal(is_manifest("src/my_package.ruka"), false)?
+    std.check.equal(is_manifest("a.ruka"), false)?
+}
+
+test "a version is three numbers, and is before one whose first number that differs is larger" {
+    std.check.equal(numbered_of("1.20.3"), some({ major = 1, minor = 20, patch = 3 }))?
+    std.check.equal(numbered_of("1.2"), none)?
+    std.check.equal(numbered_of("1.2.x"), none)?
+    std.check.equal(numbered_of("1.02.3"), none)?
+    std.check.equal(numbered_of("1..3"), none)?
+    std.check.equal(numbered_of("0.5.9")!.is_before(numbered_of("0.10.0")!), true)?
+    std.check.equal(numbered_of("1.0.0")!.is_before(numbered_of("1.0.0")!), false)?
+}

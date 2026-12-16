@@ -63,7 +63,7 @@ self_build='
 
     work=$(mktemp -d)
 
-    cp -R src std runtime scripts "$work"
+    cp -R package.ruka src std runtime scripts "$work"
     mkdir "$work/bin"
     cp "$1/bin/ruka" "$work/bin/ruka"
 

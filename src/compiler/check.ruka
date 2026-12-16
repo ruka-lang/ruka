@@ -508,8 +508,13 @@ const checker = record {
     platform: ?platform_types = none,
     /** Why a file cannot be read, as the prelude's `file_error`, made the first time it is needed. */
     file_error: ?type_id = none,
-    /** The folder compile-time code may read below: that of the program's start file, until packages. */
+    /**
+     * The folder compile-time code may read below: that of the package, or of the start file
+     * of a program that is in none.
+     */
     boundary: string = "",
+    /** How many steps working out one value may take. */
+    step_limit: u64 = evaluate.step_limit,
     /** What the program is built for, which `$target()` gives. */
     built_for: targets.t = targets.this_machine(),
     /** Each function with a `const` parameter, for each set of `const` arguments it was called with. */
@@ -904,11 +909,12 @@ const program_within = (
     boundary: string,
     built_for: targets.t
 ): []t {
-    program_reporting(files, boundary, built_for, (done: int, total: int) {})
+    program_reporting(files, boundary, built_for, evaluate.step_limit, (done: int, total: int) {})
 }
 
 /**
- * Checks the files of a program together, as `program_within` does, and calls
+ * Checks the files of a program together, as `program_within` does, with the most steps
+ * that working out one of its values may take, and calls
  * `report` as each file is checked, with how many are done and how many there are.
  * Only the last pass over the files is counted, since it takes nearly all the time.
  */
@@ -916,11 +922,12 @@ const program_reporting = (
     files: [&]load.source_file,
     boundary: string,
     built_for: targets.t,
+    step_limit: u64,
     report: (int, int) -> void
 ): []t {
     if (files.len() == 0) return {}
 
-    var state = checked_state(files, boundary, built_for, false, report)
+    var state = checked_state(files, boundary, built_for, step_limit, false, report)
 
     state.finish()
 }
@@ -934,6 +941,7 @@ const kept_program = (files: [&]load.source_file): checker {
         files,
         load.folder_of(files[0].path),
         targets.this_machine(),
+        evaluate.step_limit,
         true,
         (done: int, total: int) {}
     )
@@ -960,6 +968,7 @@ private checked_state = (
     files: [&]load.source_file,
     boundary: string,
     built_for: targets.t,
+    step_limit: u64,
     is_kept: bool,
     report: (int, int) -> void
 ): checker {
@@ -969,6 +978,7 @@ private checked_state = (
 
     state.boundary = boundary
     state.built_for = built_for
+    state.step_limit = step_limit
 
     for (place in 0..files.len()) {
         state.enter($cast(place))
@@ -3916,7 +3926,7 @@ const run_value (var self: checker) = (id: node_id, held_as: type_id): ?evaluate
     let checked = self.checked_so_far()
 
     var lowering = self.shared_lowerer(checked)
-    let found_out = evaluate.expression(var lowering, checked, self.current, id, self.settled(held_as), evaluate.step_limit)
+    let found_out = evaluate.expression(var lowering, checked, self.current, id, self.settled(held_as), self.step_limit)
 
     match (found_out) {
         worked_out(found) => some(found),
@@ -5841,7 +5851,7 @@ const work_out (var self: checker) = (id: declaration_id, value: node_id) {
     let checked = self.checked_so_far()
 
     var lowering = self.shared_lowerer(checked)
-    let found_out = evaluate.constant(var lowering, checked, id, evaluate.step_limit)
+    let found_out = evaluate.constant(var lowering, checked, id, self.step_limit)
 
     match (found_out) {
         worked_out(found) => self.keep_value(id, found),
@@ -7052,7 +7062,7 @@ const gives_left_names (var self: checker) = (checking: attempt, takes_default: 
 
         var earlier = match (self.recalled.get(one.owner)) {
             some(found) => found,
-            none => { names = {}, root = one.owner, renewed_in = 0 }
+            none => recalled_names { names = {}, root = one.owner, renewed_in = 0 }
         }
 
         if (is_sure_name(earlier.names, one.key)) continue
@@ -14391,7 +14401,7 @@ const constrained_member (var self: checker) = (
         if (is_on_value) {
             // A method that changes what it is called on needs something that can be changed.
             match (taken) {
-                types.self_kind.var_self => self.require_mutable(target),
+                types.self_kind.var_self => self.require_held(target, text),
                 else => {}
             }
 
@@ -17038,6 +17048,26 @@ const check_self (var self: checker) = (id: node_id): type_id {
 }
 
 /**
+ * Reports a value that the method `name` would change when it cannot be changed, or when
+ * nothing holds it, as one that was just made. `target` has been checked already.
+ */
+const require_held (var self: checker) = (target: node_id, name: strand) {
+    if (self.unit.node_types[target] == types.unknown_type) return
+
+    if (self.written_view(target) == none and not self.is_held(target)) {
+        self.fail_with_help(
+            target,
+            "nothing holds this value, so the change {name} makes to it would be lost",
+            "put it in a var, and call {name} on that"
+        )
+
+        return
+    }
+
+    self.require_mutable(target)
+}
+
+/**
  * Reports a place that cannot be changed: one reached through a name that is not a
  * `var`, or through `self` in a method that is not declared with `(var self)`.
  * `target` has been checked already.
@@ -17227,6 +17257,36 @@ const is_through_pointer (self: checker) = (target: node_id): bool {
                     else => {}
                 }
 
+                current = parts.target
+            },
+            index(parts) => {
+                current = parts.target
+            },
+            else => return false
+        }
+    }
+
+    false
+}
+
+/**
+ * Whether something holds the value `target` gives once it is used: a name it is reached
+ * from, or a reference or a pointer, which another may hold too.
+ */
+const is_held (self: checker) = (target: node_id): bool {
+    if (self.place_root(target) != none) return true
+
+    var current = target
+
+    while (true) {
+        match (self.store.kind_of(self.resolve(self.unit.node_types[current]))) {
+            reference(shared) => return true,
+            pointer(pointed) => return true,
+            else => {}
+        }
+
+        match (self.unit.tree.nodes[current]) {
+            field(parts) => {
                 current = parts.target
             },
             index(parts) => {
@@ -17480,7 +17540,7 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
 
     // A method that changes what it is called on needs something that can be changed.
     if (found.changes_self) {
-        self.require_mutable(target)
+        self.require_held(target, name)
     }
 
     self.unit.references[id] = some(found.declaration)
@@ -17570,7 +17630,7 @@ const prelude_method (var self: checker) = (
 ): ?type_id {
     let found = self.prelude_member(target_type, text) or return none
 
-    if (found.changes_self) self.require_mutable(target)
+    if (found.changes_self) self.require_held(target, text)
 
     some(found.signature)
 }
@@ -20161,7 +20221,7 @@ test "functions that call each other in a large circle are checked a few times e
     }
 
     let files: []load.source_file = { { path = "circle.ruka", tree = parse.file(source) } }
-    let state = checked_state(files, "", targets.this_machine(), false, (done: int, total: int) {})
+    let state = checked_state(files, "", targets.this_machine(), evaluate.step_limit, false, (done: int, total: int) {})
 
     std.check.equal(state.units[0].errors.len(), 0)?
     std.check.equal(state.passes_made < count * 10, true)?
@@ -22979,6 +23039,7 @@ test "checking a program reports each file as it is checked, and how many there 
         { { path = "a.ruka", tree = parse.file(first) }, { path = "b.ruka", tree = parse.file(second) } },
         "",
         targets.this_machine(),
+        evaluate.step_limit,
         (done: int, total: int) {
             reported.push("{done} of {total}")
         }
@@ -23534,6 +23595,41 @@ test "what is passed to a var parameter is something that holds the change" {
         messages(source),
         "nothing holds this value, so the change made to it would be lost\n" +
             "nothing holds this value, so the change made to it would be lost\n"
+    )?
+}
+
+test "a method that changes a value is not called on one that was just made" {
+    let source =
+        |"
+        | const counter = record \{ count: int \}
+        |
+        | const bump (var self: counter) = (): int \{
+        |     self.count = self.count + 1
+        |     self.count
+        | \}
+        |
+        | const made = (): counter \{ \{ count = 1 \} \}
+        | const list = (): []int \{ \{ 1, 2 \} \}
+        |
+        | const right = () \{
+        |     var held = made()
+        |
+        |     held.bump()
+        |     $ref(made()).bump()
+        | \}
+        |
+        | const wrong = () \{
+        |     made().bump()
+        |     list().push(3)
+        | \}
+        |"
+
+    std.check.equal(
+        messages_with_help(source),
+        "nothing holds this value, so the change bump makes to it would be lost\n" +
+            "help: put it in a var, and call bump on that\n" +
+            "nothing holds this value, so the change push makes to it would be lost\n" +
+            "help: put it in a var, and call push on that\n"
     )?
 }
 

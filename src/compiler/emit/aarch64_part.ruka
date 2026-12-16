@@ -212,7 +212,24 @@ const adjust_stack (var self: writer) = (amount: u64, makes_room: bool) {
         self.add(code.adjust_stack({ amount = amount - within, makes_room }))
     }
 
-    self.add(code.adjust_stack({ amount = within, makes_room }))
+    if (within > 0) self.add(code.adjust_stack({ amount = within, makes_room }))
+}
+
+/**
+ * Moves the stack pointer down for a frame. A large one is touched on the way, so that it
+ * does not step over the guard below the stack.
+ */
+const make_room (var self: writer) = (frame: u64) {
+    var rest = frame
+
+    while (rest > steps.untouched) {
+        self.adjust_stack(steps.untouched, true)
+        self.add(code.store({ source = arm.zero, base = stack_register, offset = 0, size = 8 }))
+
+        rest = rest - steps.untouched
+    }
+
+    self.adjust_stack(rest, true)
 }
 
 /** Puts a number in a register, 16 bits at a time. Parts that are zero are left out. */
@@ -367,7 +384,7 @@ const write (var self: writer) = (found: steps.step) {
         enter(frame) => {
             self.add(code.push_frame)
             self.add(code.frame_pointer)
-            self.adjust_stack(frame, true)
+            self.make_room(frame)
         },
         leave(frame) => {
             self.adjust_stack(frame, false)
@@ -859,18 +876,20 @@ const add_stack_maps = (
 
 /**
  * The code of the function the system calls as C's `main`, which calls the
- * program's own. It is at `place` and the program's at `main_start`, both in bytes. With
- * the function that reserves a stack at `stack_start`, it calls that first and runs the
- * program on the stack it gives.
+ * program's own. It is at `place` and the program's at `main_start`, both in bytes. With a
+ * call that readies a stack, it makes that first and runs the program on the stack it gives.
  */
-const main_code = (place: int, main_start: int, stack_start: ?int, gives_code: bool): []u8 {
+const main_code = (place: int, main_start: int, stack: ?assembled.stack_call, gives_code: bool): []u8 {
     var words: []u32 = {}
 
     words.push(arm.encode(code.push_frame, 0))
     words.push(arm.encode(code.frame_pointer, 0))
 
-    if (some(start) = stack_start) {
-        words.push(arm.encode(code.call(""), (start - (place + 8)) / 4))
+    if (some(ready) = stack) {
+        let asked = code.move_wide({ target = 0, value = ready.megabytes, shift = 0, keeps_rest = false })
+
+        words.push(arm.encode(asked, 0))
+        words.push(arm.encode(code.call(""), (ready.start - (place + 12)) / 4))
         words.push(arm.encode(stack_from(0), 0))
     }
 
@@ -886,7 +905,7 @@ const main_code = (place: int, main_start: int, stack_start: ?int, gives_code: b
     }
 
     // The frame is on the stack the system gave, where the frame pointer still says it is.
-    if (stack_start != none) words.push(arm.encode(stack_from(frame_register), 0))
+    if (stack != none) words.push(arm.encode(stack_from(frame_register), 0))
 
     words.push(arm.encode(code.pop_frame, 0))
     words.push(arm.encode(code.give, 0))
@@ -1081,14 +1100,33 @@ test "a program for Linux starts by handing itself to glibc" {
     }
 }
 
-test "a program is started on the stack it reserves, and ends on the system's" {
-    let made = main_code(100, 0, some(40), true)
+test "a large frame is touched on the way down, so that it does not step over the guard" {
+    let found: steps.routine = {
+        symbol = "_f",
+        lines = { steps.line.step(steps.step.enter(0x8_0010)) }
+    }
 
-    std.check.equal(made.len(), 32)?
-    std.check.equal(assembled.word_at(made, 8), arm.encode(code.call(""), (40 - 108) / 4))?
+    std.check.equal(
+        print_routine(found),
+        "_f:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #128, lsl #12\n" +
+            "    str xzr, [sp]\n" +
+            "    sub sp, sp, #16"
+    )?
+}
+
+test "a program is started on the stack it reserves, and ends on the system's" {
+    let made = main_code(100, 0, some({ start = 40, megabytes = 256 }), true)
+
+    // `mov x0, #256`, and the call of what reserves the stack.
+    std.check.equal(made.len(), 36)?
+    std.check.equal(assembled.word_at(made, 8), 0xD2802000)?
+    std.check.equal(assembled.word_at(made, 12), arm.encode(code.call(""), (40 - 112) / 4))?
 
     // `add sp, x0, #0`, the call of `main`, and `add sp, x29, #0`.
-    std.check.equal(assembled.word_at(made, 12), 0x9100001F)?
-    std.check.equal(assembled.word_at(made, 16), arm.encode(code.call(""), (0 - 116) / 4))?
-    std.check.equal(assembled.word_at(made, 20), 0x910003BF)?
+    std.check.equal(assembled.word_at(made, 16), 0x9100001F)?
+    std.check.equal(assembled.word_at(made, 20), arm.encode(code.call(""), (0 - 120) / 4))?
+    std.check.equal(assembled.word_at(made, 24), 0x910003BF)?
 }

@@ -49,10 +49,9 @@ seed_archive="ruka-$seed_version-$machine.tar.gz"
 seed_address="https://github.com/ruka-lang/ruka/releases/download/$seed_release/$seed_archive"
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
-tool_source="$repository/src/main.ruka"
 installed="$repository/bin/ruka"
 
-# Where `ruka build` leaves the program it makes, under the folder it is run from.
+# Where `ruka build` leaves the program it makes of `src/main.ruka`, in the package's folder.
 built_program=".ruka/build/main"
 
 from_seed=false
@@ -124,7 +123,8 @@ elif [ ! -x "$installed" ]; then
     starting="$work/seed/bin/ruka"
 fi
 
-# Builds the tool's source with the compiler given, in a folder of its own, and
+# Builds the tool's source with the compiler given, in a folder of its own that has
+# the package's manifest and source by links, so that what is built goes there, and
 # leaves a toolchain folder there for the program it made: the program is run from
 # its own folder, so that a tool that turns out wrong never takes the place of one
 # that works.
@@ -133,8 +133,10 @@ build_stage() {
     stage=$2
 
     mkdir -p "$work/$stage/build" "$work/$stage/toolchain/bin"
+    ln -s "$repository/package.ruka" "$work/$stage/build/package.ruka"
+    ln -s "$repository/src" "$work/$stage/build/src"
 
-    if ! (cd "$work/$stage/build" && "$compiler" build "$tool_source"); then
+    if ! (cd "$work/$stage/build" && "$compiler" build src/main.ruka); then
         echo "$stage did not build, so bin/ruka is left as it was" >&2
 
         exit 1

@@ -30,8 +30,18 @@ const return_place = record {
  */
 const stack_maps_symbol = "_runtime:stack_maps"
 
-/** The symbol of the function that reserves the stack a program runs on. */
+/** The symbol of the function that readies the stack a program runs on. */
 const start_stack_symbol = "_runtime.start_stack"
+
+/**
+ * The call that readies a program's stack, which the code a program starts with makes: where
+ * the function is, in bytes, and how many megabytes it is asked for, none for the stack the
+ * system gives.
+ */
+const stack_call = record {
+    start: int,
+    megabytes: u16
+}
 
 /** How many places calls return to share one fixed entry of the table of maps, which a search starts from. */
 const group_size = 32
@@ -269,7 +279,9 @@ const t = record {
      * The instructions that reach a value in `constant`, which are finished as those
      * that reach a text are. `offset` is where the value is in `constant`.
      */
-    constant_fixups: []reach = {}
+    constant_fixups: []reach = {},
+    /** How many megabytes of stack the program reserves for itself, or 0 to use what the system gives. */
+    stack_megabytes: u16 = 0
 }
 
 /**
@@ -316,6 +328,13 @@ const named_code_of (self: t) = (entry_size: int): []named_code {
     found.push({ name = entry_name, start = self.code.len(), size = entry_size })
 
     found
+}
+
+/** The call that readies the program's stack, or none for a program with no runtime. */
+const call_for_stack (self: t) = (): ?stack_call {
+    let start = self.starts().get(start_stack_symbol)?
+
+    some({ start, megabytes = self.stack_megabytes })
 }
 
 /** Where each symbol's code starts, in bytes. The first of a name counts. */

@@ -3,7 +3,7 @@
  * runs it.
  *
  * The files are those under `src` and `tests` in the folder the command is run
- * in, or those under the folder a path names, or the one file it names. A test is
+ * in, which is a package's or any other, or those under the folder a path names, or the one file it names. A test is
  * reported under the folders its file is in, below the folder searched:
  * `src/compiler/scan.ruka` is reported as `compiler`, then `scan`.
  *
@@ -20,12 +20,13 @@ const emit = $import("../compiler/emit/emit.ruka")
 const load = $import("../compiler/load.ruka")
 const lower = $import("../compiler/lower.ruka")
 const parse = $import("../compiler/parse.ruka")
+const package = $import("../package/find.ruka")
 const progress = $import("../progress.ruka")
 const write = $import("../compiler/write/write.ruka")
 const runner = $import("runner.ruka")
 const targets = $import("../compiler/target.ruka")
 
-/** Where the program of a run of tests is written, in the folder the run is in. */
+/** Where the program of a run of tests is written, in the package's folder or the one the run is in. */
 const program_folder = ".ruka/build"
 const program_path = ".ruka/build/tests"
 
@@ -290,9 +291,14 @@ const no_tests = (path: ?string): never {
 /**
  * Runs the tests of the folder the tool is run in, or those under the folder or in
  * the file `path` names, and ends the tool with the code the test program gave.
- * `read` gives the source of a file of the program, and where it really is.
+ * The tests are built with what `set` says. `read` gives the source of a file of the
+ * program, and where it really is.
  */
-const run = (path: ?string, read: (string) -> ?load.found_source): void!std.files.error {
+const run = (
+    path: ?string,
+    set: package.settings,
+    read: (string) -> ?load.found_source
+): void!std.files.error {
     let wanted = files_of(path)
 
     if (wanted.len() == 0) no_tests(path)
@@ -311,8 +317,7 @@ const run = (path: ?string, read: (string) -> ?load.found_source): void!std.file
 
     let loaded = load.program(wanted[0].path, also, read)
 
-    // The tests are under the folder the tool runs in, which is what they may read below.
-    let every = check.program_reporting(loaded, "", machine, (done: int, total: int) {
+    let every = check.program_reporting(loaded, set.boundary, machine, set.step_limit, (done: int, total: int) {
         progress.show("checking {done} of {total} files")
     })
 
@@ -386,18 +391,24 @@ const run = (path: ?string, read: (string) -> ?load.found_source): void!std.file
 
     progress.show("writing")
 
-    let bytes = write.executable(machine, code.assemble(), entry, "tests", true, true) catch (message) {
+    var image = code.assemble()
+
+    image.stack_megabytes = set.stack_megabytes
+
+    let bytes = write.executable(machine, image, entry, "tests", true, true) catch (message) {
         progress.clear()
         std.console.error.println("the tests are not built: {message}")
         std.process.exit(1)
     }
 
-    std.files.make_folder(program_folder)?
-    std.files.write_program(program_path, bytes)?
+    let program = set.root + program_path
+
+    std.files.make_folder(set.root + program_folder)?
+    std.files.write_program(program, bytes)?
 
     progress.clear()
 
-    let ended = std.process.run(program_path, {})?
+    let ended = std.process.run(program, {})?
 
     std.process.exit($cast(ended))
 }

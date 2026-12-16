@@ -121,7 +121,7 @@ The [packages](./toolchain.md#packages) of the toolchain, the server working on 
 - **A space inside braces on one line,** in the code, the documents and what a program prints.
 - **The names of functions in every program,** for debuggers and profilers, and two [build modes](./toolchain.md#build-modes): debug, and a release with `--release`, which a project may strip of its names.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
-- **A stack of 256 MB for every program,** which it reserves for itself, and a panic that says the stack ran out.
+- **A panic that says the stack ran out,** and a stack as large as a package asks for in its manifest.
 - **Emit saves and restores the registers a function keeps values in two at a time.**
 
 ### 0.7.0: asynchronous code
