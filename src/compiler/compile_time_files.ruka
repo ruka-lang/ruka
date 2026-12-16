@@ -28,31 +28,10 @@ const outcome = variant {
 const target_of = (boundary: string, reader: string, written: string): ?string {
     let target = load.normalize(load.folder_of(reader) + written)
 
-    if (within(boundary, target)) some(target) else none
-}
+    if (not load.is_within(boundary, target)) return none
 
-/**
- * Whether a path, with every `..` it can lose taken out, is below a folder. A path
- * from the root, of the standard library, or that still climbs is not, unless the
- * folder is one of those too.
- */
-const within = (boundary: string, target: string): bool {
-    if (target.len() < boundary.len() or target[0..boundary.len()] != boundary) return false
-
-    let rest = target[boundary.len()..target.len()]
-
-    if (rest == ".." or rest == "" or (rest.len() >= 3 and rest[0..3] == "../")) return false
-
-    // Outside any folder, only a path from where the tool runs is below it.
-    if (boundary == "") {
-        if (rest[0] == '/') return false
-
-        for (place in 0..rest.len()) {
-            if (rest[place] == ':') return false
-        }
-    }
-
-    true
+    // The folder the tool runs in has no name of its own in a path.
+    some(if (target == "") "." else target)
 }
 
 /** The message for a path that is outside the boundary. */
@@ -166,5 +145,8 @@ test "a path is from the folder of the file that reads it, and below the boundar
     std.check.equal(target_of("", "main.ruka", "../secret.txt"), none)?
     std.check.equal(target_of("", "main.ruka", "/etc/hosts"), none)?
     std.check.equal(target_of("src/", "std:root.ruka", "files.ruka"), none)?
+    std.check.equal(target_of("../", "main.ruka", "../notes.txt"), some("../notes.txt"))?
+    std.check.equal(target_of("../", "main.ruka", "."), some("."))?
+    std.check.equal(target_of("../", "main.ruka", "../../notes.txt"), none)?
     std.check.equal(target_of("/work/", "/work/main.ruka", "a.txt"), some("/work/a.txt"))?
 }

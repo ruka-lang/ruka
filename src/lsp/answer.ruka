@@ -14,6 +14,7 @@ const std = $import("std")
 const check = $import("../compiler/check.ruka")
 const error = $import("../compiler/error.ruka")
 const load = $import("../compiler/load.ruka")
+const package = $import("../package/find.ruka")
 const prelude = $import("prelude.ruka")
 const tree = $import("../compiler/tree.ruka")
 const types = $import("../compiler/types.ruka")
@@ -61,23 +62,31 @@ const nothing_kept = (): kept {
 }
 
 /**
- * The program that starts at `entry`, checked, its files read by `read`. A file
+ * The program that starts at `entry`, checked as `set` says, its files read by `read`. A file
  * whose text is what `held` holds for it is not parsed again. A program checked
- * before with the same files is checked again only where a file changed, unless
+ * before with the same files and settings is checked again only where a file changed, unless
  * checking it again has left so much behind that it is better checked whole.
  */
-const checked = (entry: string, read: (string) -> ?string, var held: kept): []check.t {
-    let files = load.program_keeping(entry, { load.runtime_root }, load.read_by_name(read), var held.trees)
+const checked = (
+    entry: string,
+    set: package.settings,
+    read: (string) -> ?string,
+    var held: kept
+): []check.t {
+    let reads = load.read_by_name(read)
+    let files = load.program_keeping(entry, { load.runtime_root }, set.around, reads, var held.trees)
 
     if (files.len() == 0) return {}
 
     if (some(found) = held.programs.get(entry)) {
         var state = found
 
-        if (not state.is_worn() and state.has_files(files)) return state.check_files(files)
+        let is_usable = not state.is_worn() and state.is_set_as(set.around, set.step_limit)
+
+        if (is_usable and state.has_files(files)) return state.check_files(files)
     }
 
-    let made = $ref(check.kept_program(files))
+    let made = $ref(check.kept_program_within(files, set.around, set.step_limit))
 
     held.programs.set(entry, made)
     made.results()
@@ -951,14 +960,14 @@ const main =
     | \}
     |"
 
-/** Reads the two files of the tests, and nothing else. */
 /** The program that starts at `entry`, checked, with nothing kept from before. */
 private checked_by = (entry: string, read: (string) -> ?string): []check.t {
     var held = nothing_kept()
 
-    checked(entry, read, var held)
+    checked(entry, package.alone(entry), read, var held)
 }
 
+/** Reads the two files of the tests, and nothing else. */
 const read = (path: string): ?string {
     if (path == "main.ruka") return some(main)
     if (path == "shapes.ruka") return some(shapes)
@@ -999,21 +1008,21 @@ private reader = (main_text: string): (string) -> ?string {
 test "a program kept from one check to the next is checked again only where a file changed" {
     var held = nothing_kept()
 
-    let first = errors_of(checked("main.ruka", reader(main), var held))
+    let first = errors_of(checked("main.ruka", package.alone("main.ruka"), reader(main), var held))
 
     std.check.equal(first[0].errors[0].message, "nothing here is named missing")?
     std.check.equal(held.programs.len(), 1)?
 
     // The edit changes one declaration, whose type is what it was.
     let fixed = main[0..find(main, "missing")] + "1" + main[find(main, "missing") + 7..main.len()]
-    let second = errors_of(checked("main.ruka", reader(fixed), var held))
+    let second = errors_of(checked("main.ruka", package.alone("main.ruka"), reader(fixed), var held))
     let program = held.programs.get("main.ruka") or return err("the program is not kept")
 
     std.check.equal(second[0].errors.len(), 0)?
     std.check.equal(program.checked_again, 1)?
 
     // Without its import, the program has other files, and is checked whole again.
-    let alone = errors_of(checked("main.ruka", reader("const one = 1\n"), var held))
+    let alone = errors_of(checked("main.ruka", package.alone("main.ruka"), reader("const one = 1\n"), var held))
 
     std.check.equal(alone.len(), 1)?
     std.check.equal(alone[0].errors.len(), 0)?
@@ -1616,7 +1625,7 @@ test "a member used through an interface is found after an edit, and in a progra
     for (above in { "", "/** A line more. */\nconst more = \{1, 2\}\n\n", "" }) {
         let source = above + both
 
-        let every = checked("main.ruka", (path: string): ?string {
+        let every = checked("main.ruka", package.alone("main.ruka"), (path: string): ?string {
             if (path == "main.ruka") some(source) else none
         }, var held)
 

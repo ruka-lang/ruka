@@ -22,8 +22,8 @@ const error = $import("../compiler/error.ruka")
 const protocol = $import("protocol.ruka")
 const load = $import("../compiler/load.ruka")
 const manifest = $import("../package/manifest.ruka")
+const package = $import("../package/find.ruka")
 const position = $import("../compiler/position.ruka")
-const version = $import("../version.ruka")
 
 const json = std.json
 
@@ -42,6 +42,8 @@ const t = record {
     toolchain: string,
     /** Every file read and parsed so far, and each program checked, by the file it starts at. */
     kept: answer.kept,
+    /** The manifests whose errors the editor shows, which are taken away once they are right. */
+    mistaken: []string = {},
     /** Which kinds of inlay hint the editor shows. */
     settings: answer.hint_settings,
     /** Whether the editor answers when it is asked for its settings. */
@@ -167,6 +169,34 @@ const text_of (self: t) = (path: string, read_disk: (string) -> ?string): ?strin
     read_disk(real)
 }
 
+/** What reads a file as `text_of` does, for what reads more than one. */
+const reading (self: t) = (read_disk: (string) -> ?string): (string) -> ?string {
+    let documents = self.documents
+    let toolchain = self.toolchain
+
+    (path: string): ?string {
+        let real = real_path(toolchain, path)
+
+        for (one in documents) {
+            if (one.path == real) return some(one.text)
+        }
+
+        read_disk(real)
+    }
+}
+
+/**
+ * What is set for the file at `path`, by the package it is in, or what is wrong with that
+ * one's manifest or with that of a package it imports.
+ */
+const settings_at = (path: string, read: (string) -> ?string): package.settings!package.mistaken {
+    let root =
+        if (manifest.is_manifest(path)) load.folder_of(path)
+        else package.root_of(path, "", read) or return ok(package.alone(path))
+
+    package.open(root, read)?.settings_of("", read)
+}
+
 /** Gives an open file a new text, or opens it. */
 const set_text (var self: t) = (path: string, text: string) {
     for (place in 0..self.documents.len()) {
@@ -278,38 +308,42 @@ const publish (var self: t) = (
 
     roots.push(changed)
 
-    let documents = self.documents
     let toolchain = self.toolchain
-
-    let read = (path: string): ?string {
-        let real = real_path(toolchain, path)
-
-        for (one in documents) {
-            if (one.path == real) return some(one.text)
-        }
-
-        read_disk(real)
-    }
+    let read = self.reading(read_disk)
 
     var covered = std.set(string).empty()
+    var mistaken: []string = {}
 
     for (root in roots) {
         if (covered.has(root)) continue
 
-        // A manifest is not a program, and what is wrong with it is found by reading it.
-        if (manifest.is_manifest(root)) {
-            let source = read(root) or continue
+        let set = match (settings_at(root, read)) {
+            ok(found) => found,
+            err(problem) => {
+                // No file of the package can be checked before its manifest is right.
+                if (not covered.has(problem.path)) {
+                    covered.add(problem.path)
+                    mistaken.push(problem.path)
+                    sent.push(self.diagnostics_of({
+                        path = problem.path,
+                        source = problem.source,
+                        errors = problem.errors
+                    }))
+                }
 
-            sent.push(self.diagnostics_of({
-                path = root,
-                source,
-                errors = manifest.read(source, version.number).errors
-            }))
+                continue
+            }
+        }
+
+        // A manifest is not a program, so there is nothing more to find in it.
+        if (manifest.is_manifest(root)) {
+            covered.add(root)
+            sent.push(self.diagnostics_of({ path = root, source = "", errors = {} }))
 
             continue
         }
 
-        for (found in answer.errors_of(answer.checked(root, read, var self.kept))) {
+        for (found in answer.errors_of(answer.checked(root, set, read, var self.kept))) {
             if (covered.has(found.path)) continue
 
             covered.add(found.path)
@@ -322,6 +356,12 @@ const publish (var self: t) = (
             }
         }
     }
+
+    for (path in self.mistaken) {
+        if (not covered.has(path)) sent.push(self.diagnostics_of({ path, source = "", errors = {} }))
+    }
+
+    self.mistaken = mistaken
 }
 
 /** What the server says it can do, in answer to `initialize`. */
@@ -427,20 +467,10 @@ const answer_hints (var self: t) = (parameters: json.value, read_disk: (string) 
     let start = byte_at("start") or return json.value.null
     let end = byte_at("end") or return json.value.null
 
-    let documents = self.documents
-    let toolchain = self.toolchain
+    let read = self.reading(read_disk)
 
-    let read = (wanted: string): ?string {
-        let real = real_path(toolchain, wanted)
-
-        for (one in documents) {
-            if (one.path == real) return some(one.text)
-        }
-
-        read_disk(real)
-    }
-
-    let every = answer.checked(path, read, var self.kept)
+    let set = settings_at(path, read) catch return json.value.null
+    let every = answer.checked(path, set, read, var self.kept)
     var items: []json.value = {}
 
     // The protocol's kinds of hint.
@@ -498,20 +528,11 @@ const answer_place (var self: t) = (
         none => return json.value.null
     }
 
-    let documents = self.documents
     let toolchain = self.toolchain
+    let read = self.reading(read_disk)
 
-    let read = (path: string): ?string {
-        let real = real_path(toolchain, path)
-
-        for (one in documents) {
-            if (one.path == real) return some(one.text)
-        }
-
-        read_disk(real)
-    }
-
-    let every = answer.checked(asked.path, read, var self.kept)
+    let set = settings_at(asked.path, read) catch return json.value.null
+    let every = answer.checked(asked.path, set, read, var self.kept)
 
     if (method == "textDocument/definition") {
         let found = match (answer.definition(every, asked.byte)) {
@@ -709,6 +730,17 @@ const on_disk = (path: string): ?string {
         return some("/** How far along. */\nconst along = (x: int): int \{\n    x\n\}\n")
     }
 
+    // A package `a`, which imports the package `b` beside it.
+    if (path == "/packages/a/src/a.ruka") return some("const main = () \{\}\n")
+    if (path == "/packages/b/src/b.ruka") return some("const two = 2\n")
+
+    if (path == "/packages/b/package.ruka") {
+        return some(
+            "const package = \{ name = \"b\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
+                "const build = \{ library = \"src/b.ruka\" \}\n"
+        )
+    }
+
     none
 }
 
@@ -848,31 +880,75 @@ test "opening and changing a file sends its errors, and closing it takes them aw
     std.check.equal(server.documents.len(), 0)?
 }
 
+/** A manifest of the package `a`, which lists a dependency on the package in a folder beside it. */
+private manifest_of_a = (folder: string): string {
+    "const package = \{ name = \"a\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
+        "const build = \{ program = \"src/a.ruka\" \}\n" +
+        "const dependencies = \{ path(\{ name = \"b\", folder = \"../{folder}\" \}) \}\n"
+}
+
+/** The message that says a file has no errors. */
+private none_in = (path: string): string {
+    "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+        "arams\":\{\"uri\":\"file://{path}\",\"diagnostics\":[]\}\}\n"
+}
+
 test "a package's manifest is sent the errors of a manifest, and not those of a program" {
     var server = new("/tools/")
-
-    let right =
-        "const package = \{ name = \"a\", version = \"0.1.0\", ruka = \"0.5.0\" \}\n" +
-            "const build = \{ program = \"src/a.ruka\" \}\n"
+    let address = "file:///packages/a/package.ruka"
 
     std.check.equal(
-        server.sent_for(told("textDocument/didOpen", opening("file:///work/package.ruka", right))),
-        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
-            "arams\":\{\"uri\":\"file:///work/package.ruka\",\"diagnostics\":[]\}\}\n"
+        server.sent_for(told("textDocument/didOpen", opening(address, manifest_of_a("b")))),
+        none_in("/packages/a/package.ruka")
     )?
 
-    let wrong = right + "const strip = true\n"
-
-    var other = new("/tools/")
-
     std.check.equal(
-        other.sent_for(told("textDocument/didOpen", opening("file:///work/package.ruka", wrong))),
+        server.sent_for(told("textDocument/didOpen", opening(address, manifest_of_a("b") + "const strip = true\n"))),
         "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
-            "arams\":\{\"uri\":\"file:///work/package.ruka\",\"diagnostics\":[\{\"range\"" +
-            ":\{\"start\":\{\"line\":2,\"character\":6\},\"end\":\{\"line\":2,\"char" +
+            "arams\":\{\"uri\":\"file:///packages/a/package.ruka\",\"diagnostics\":[\{\"range\"" +
+            ":\{\"start\":\{\"line\":3,\"character\":6\},\"end\":\{\"line\":3,\"char" +
             "acter\":11\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"a manifest" +
             " has no `strip`: it has `package`, `build` and `dependencies`\\nhelp: " +
             "`strip` is a field of `build`: const build = \{ strip = … \}\"\}]\}\}\n"
+    )?
+}
+
+test "a file of a package imports another by its name, as the open manifest lists it" {
+    var server = new("/tools/")
+    let manifest_address = "file:///packages/a/package.ruka"
+    let source = "const b = $import(\"b\")\n\nconst main = () \{\n    $println(b.two)\n\}\n"
+
+    let _ = server.sent_for(told("textDocument/didOpen", opening(manifest_address, manifest_of_a("b"))))
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening("file:///packages/a/src/a.ruka", source))),
+        none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka")
+    )?
+
+    // A name that is not there, and then is, leaves nothing behind of the mistake.
+    let misspelled = "const b = $import(\"bee\")\n\nconst main = () \{\n    $println(b.two)\n\}\n"
+    let wrongly = server.sent_for(told("textDocument/didOpen", opening("file:///packages/a/src/a.ruka", misspelled)))
+
+    std.check.equal(wrongly == none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka"), false)?
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening("file:///packages/a/src/a.ruka", source))),
+        none_in("/packages/a/package.ruka") + none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka")
+    )?
+
+    // Only the manifest is spoken of while it is wrong, and the file again once it is right.
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening(manifest_address, manifest_of_a("c")))),
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"p" +
+            "arams\":\{\"uri\":\"file:///packages/a/package.ruka\",\"diagnostics\":[\{\"range\"" +
+            ":\{\"start\":\{\"line\":2,\"character\":23\},\"end\":\{\"line\":2,\"char" +
+            "acter\":60\}\},\"severity\":1,\"source\":\"ruka\",\"message\":\"there is no" +
+            " package in /packages/c/, which has no package.ruka\"\}]\}\}\n"
+    )?
+
+    std.check.equal(
+        server.sent_for(told("textDocument/didOpen", opening(manifest_address, manifest_of_a("b")))),
+        none_in("/packages/a/src/a.ruka") + none_in("/packages/b/src/b.ruka") + none_in("/packages/a/package.ruka")
     )?
 }
 

@@ -42,10 +42,17 @@ const start_file = record {
     place: tree.span
 }
 
-/** A package this one imports, and where it lives. */
-const dependency = variant {
-    git: record { name: string, url: string, version: string },
-    path: record { name: string, folder: string }
+/** Where a package this one imports lives: in a git repository, or in a folder from this manifest's. */
+const home = variant {
+    git: record { url: string, version: string },
+    path: string
+}
+
+/** A package this one imports, with where the manifest names it. */
+const dependency = record {
+    name: string,
+    home: home,
+    place: tree.span
 }
 
 /** What a manifest says. A setting that is left out has what it is without it. */
@@ -473,18 +480,13 @@ const dependencies_of (var self: reader) = (id: node_id): []dependency {
     for (one in self.list_of(id, "dependencies", example)) {
         let made = self.dependency_of(one) or continue
 
-        let name = match (made) {
-            git(parts) => parts.name,
-            path(parts) => parts.name
-        }
-
-        if (names.has(name)) {
-            self.fail(one, "`{name}` is already one of the dependencies", none)
+        if (names.has(made.name)) {
+            self.fail(one, "`{made.name}` is already one of the dependencies", none)
 
             continue
         }
 
-        names.add(name)
+        names.add(made.name)
         found.push(made)
     }
 
@@ -545,7 +547,20 @@ const dependency_of (var self: reader) = (id: node_id): ?dependency {
     }
 
     if (not self.is_name(value_of(fields, "name") or record_at, texts[0])) return none
-    if (kind == "path") return some(dependency.path({ name = texts[0], folder = texts[1] }))
+
+    let place = self.tree.spans[id]
+
+    if (kind == "path") {
+        if (texts[1][0] != '/') return some({ name = texts[0], home = home.path(texts[1]), place })
+
+        self.fail(
+            value_of(fields, "folder") or record_at,
+            "`folder` is the way from this manifest's own folder, as \"../units\", and this is \"{texts[1]}\"",
+            none
+        )
+
+        return none
+    }
 
     if (numbered_of(texts[2]) == none) {
         self.fail(
@@ -557,7 +572,7 @@ const dependency_of (var self: reader) = (id: node_id): ?dependency {
         return none
     }
 
-    some(dependency.git({ name = texts[0], url = texts[1], version = texts[2] }))
+    some({ name = texts[0], home = home.git({ url = texts[1], version = texts[2] }), place })
 }
 
 /** The items of a literal in braces, or none for any other value. */
@@ -799,8 +814,9 @@ const is_name (var self: reader) = (id: node_id, text: string): bool {
         return false
     }
 
-    if (text == "std") {
-        self.fail(id, "`std` is the name of the standard library", none)
+    // `$import` gives something else for each of these.
+    if (text == "std" or text == "raw" or text == "host") {
+        self.fail(id, "`{text}` is a name the toolchain has for itself", some("choose another name"))
 
         return false
     }
@@ -930,9 +946,10 @@ test "a manifest is read without running it" {
     std.check.equal(found.stack_megabytes, 256)?
 
     std.check.equal(
-        "{found.dependencies}",
-        "\{ git(\{ name = \"geometry\", url = \"https://example.com/geometry\", version = \"1.2.0\" \}), path(\{ name = \"units\", folder = \"../units\" \}) \}"
+        "{found.dependencies[0].name} {found.dependencies[0].home}",
+        "geometry git(\{ url = \"https://example.com/geometry\", version = \"1.2.0\" \})"
     )?
+    std.check.equal("{found.dependencies[1].name} {found.dependencies[1].home}", "units path(\"../units\")")?
 }
 
 test "what a manifest leaves out has what it is without it" {
@@ -1071,7 +1088,7 @@ test "a name is one that a program's file and an import may have" {
         "1: a name is letters, digits, `_` and `-`, and starts with a letter, and this is \"my/shapes\""
     )?
 
-    std.check.equal(named("std"), "1: `std` is the name of the standard library")?
+    std.check.equal(named("std"), "1: `std` is a name the toolchain has for itself\n   choose another name")?
 
     std.check.equal(
         named("release"),
@@ -1090,6 +1107,11 @@ test "a dependency that is not written rightly is said" {
     )?
 
     std.check.equal(with_dependency("path(\{ name = \"units\" \})"), "3: `path(…)` has no `folder`")?
+
+    std.check.equal(
+        with_dependency("path(\{ name = \"units\", folder = \"/work/units\" \})"),
+        "3: `folder` is the way from this manifest's own folder, as \"../units\", and this is \"/work/units\""
+    )?
 
     std.check.equal(
         with_dependency("git(\{ name = \"a\", url = \"b\", version = \"^1.2\" \})"),

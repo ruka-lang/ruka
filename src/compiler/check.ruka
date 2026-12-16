@@ -309,7 +309,7 @@ const pending_literal = record {
 const t = record {
     file: file_id,
     path: string,
-    /** The folder compile-time code of the program may read below. */
+    /** The folder compile-time code in the file may read below: that of its package or of the program. */
     boundary: string = "",
     /** What the program is built for, which `$target()` gives. */
     built_for: targets.t,
@@ -508,11 +508,8 @@ const checker = record {
     platform: ?platform_types = none,
     /** Why a file cannot be read, as the prelude's `file_error`, made the first time it is needed. */
     file_error: ?type_id = none,
-    /**
-     * The folder compile-time code may read below: that of the package, or of the start file
-     * of a program that is in none.
-     */
-    boundary: string = "",
+    /** The packages the files are in, and which folder compile-time code may read below. */
+    around: load.surroundings = { boundary = "" },
     /** How many steps working out one value may take. */
     step_limit: u64 = evaluate.step_limit,
     /** What the program is built for, which `$target()` gives. */
@@ -897,19 +894,19 @@ const program = (files: [&]load.source_file): []t {
 const program_for = (files: [&]load.source_file, built_for: targets.t): []t {
     if (files.len() == 0) return {}
 
-    program_within(files, load.folder_of(files[0].path), built_for)
+    program_within(files, { boundary = load.folder_of(files[0].path) }, built_for)
 }
 
 /**
- * Checks the files of a program together, as `program` does, where compile-time code
- * may read files below the folder `boundary`, as the tests of a folder may below it.
+ * Checks the files of a program together, as `program` does, among the packages that
+ * `around` has, which also says where compile-time code may read files.
  */
 const program_within = (
     files: [&]load.source_file,
-    boundary: string,
+    around: load.surroundings,
     built_for: targets.t
 ): []t {
-    program_reporting(files, boundary, built_for, evaluate.step_limit, (done: int, total: int) {})
+    program_reporting(files, around, built_for, evaluate.step_limit, (done: int, total: int) {})
 }
 
 /**
@@ -920,14 +917,14 @@ const program_within = (
  */
 const program_reporting = (
     files: [&]load.source_file,
-    boundary: string,
+    around: load.surroundings,
     built_for: targets.t,
     step_limit: u64,
     report: (int, int) -> void
 ): []t {
     if (files.len() == 0) return {}
 
-    var state = checked_state(files, boundary, built_for, step_limit, false, report)
+    var state = checked_state(files, around, built_for, step_limit, false, report)
 
     state.finish()
 }
@@ -937,11 +934,20 @@ const program_reporting = (
  * found for some of its declarations may be checked again. It has at least one file.
  */
 const kept_program = (files: [&]load.source_file): checker {
+    kept_program_within(files, { boundary = load.folder_of(files[0].path) }, evaluate.step_limit)
+}
+
+/** A program kept as `kept_program` keeps one, checked among packages and with a limit on its steps. */
+const kept_program_within = (
+    files: [&]load.source_file,
+    around: load.surroundings,
+    step_limit: u64
+): checker {
     var state = checked_state(
         files,
-        load.folder_of(files[0].path),
+        around,
         targets.this_machine(),
-        evaluate.step_limit,
+        step_limit,
         true,
         (done: int, total: int) {}
     )
@@ -966,7 +972,7 @@ const is_worn (self: checker) = (): bool {
 /** The checker that has checked every file of a program, before it is finished. */
 private checked_state = (
     files: [&]load.source_file,
-    boundary: string,
+    around: load.surroundings,
     built_for: targets.t,
     step_limit: u64,
     is_kept: bool,
@@ -976,7 +982,7 @@ private checked_state = (
 
     state.is_kept = is_kept
 
-    state.boundary = boundary
+    state.around = around
     state.built_for = built_for
     state.step_limit = step_limit
 
@@ -1079,6 +1085,11 @@ const users_of_changed (var self: checker) = (
     }
 
     next
+}
+
+/** Whether a kept program was checked among the same packages, and with the same limit on its steps. */
+const is_set_as (self: checker) = (around: load.surroundings, step_limit: u64): bool {
+    self.step_limit == step_limit and self.around.is_same(around)
 }
 
 /** Whether a kept program has these files, in this order, by their paths. */
@@ -2699,7 +2710,7 @@ const finish (var self: checker) = (): []t {
         checked.push({
             file = $cast(place),
             path = found.path,
-            boundary = self.boundary,
+            boundary = self.around.boundary_of(found.path),
             built_for = self.built_for,
             types = self.store,
             unit = found,
@@ -5438,6 +5449,32 @@ const note_use_by (var self: checker) = (used: node_place, user: node_place) {
     self.uses.push(made)
 }
 
+/** Whether a value is reached from a name whose own declaration has a mistake, which is reported there. */
+const is_from_mistake (self: checker) = (value: node_id): bool {
+    var current = value
+
+    while (true) {
+        if (some(found) = self.unit.references[current]) {
+            if (self.resolve(self.program.declarations[found].declared_type) == types.unknown_type) return true
+        }
+
+        match (self.unit.tree.nodes[current]) {
+            field(parts) => {
+                current = parts.target
+            },
+            index(parts) => {
+                current = parts.target
+            },
+            call(parts) => {
+                current = parts.callee
+            },
+            else => return false
+        }
+    }
+
+    false
+}
+
 /** Gives a name taken out of a value by a pattern the type of that part of it. */
 const take_part (var self: checker) = (id: declaration_id, whole: declaration_id) {
     self.program.declarations[id].state = progress.checking
@@ -5493,6 +5530,12 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
 
     // The variable its type was is left as it was before when what asked for it is checked again.
     self.program.declarations[id].declared_type = self.settled_open(self.program.declarations[id].declared_type)
+
+    // What is wrong with the value, or with what is taken of it, is reported already.
+    if (self.resolve(found) == types.unknown_type) {
+        self.program.declarations[id].declared_type = types.unknown_type
+    }
+
     self.program.declarations[id].state = progress.done
 }
 
@@ -5629,6 +5672,14 @@ const check_declaration (var self: checker) = (id: declaration_id) {
     if (self.unit.errors.len() == errors_before) {
         self.work_out(id, parts.value)
         self.check_override(id)
+    }
+
+    // The mistake is reported here, or where the value comes from, and each use of the
+    // name is not another.
+    let is_mistaken = self.unit.errors.len() > errors_before or self.is_from_mistake(parts.value)
+
+    if (is_mistaken and self.is_undecided(self.program.declarations[id].declared_type)) {
+        self.program.declarations[id].declared_type = types.unknown_type
     }
 
     self.visible = outer_visible
@@ -6031,7 +6082,7 @@ const checked_so_far (self: checker) = (): []t {
         checked.push({
             file = $cast(place),
             path = found.path,
-            boundary = self.boundary,
+            boundary = self.around.boundary_of(found.path),
             built_for = self.built_for,
             types = self.store,
             unit = found,
@@ -10563,11 +10614,12 @@ const check_file_read (var self: checker) = (id: node_id, name: string, given: [
     }
 
     let reader = self.units[self.current].path
+    let boundary = self.around.boundary_of(reader)
 
     let read = match (name) {
-        "$embed" => compile_time_files.embed(self.boundary, reader, path),
-        "$read_file" => compile_time_files.read_file(self.boundary, reader, path),
-        else => compile_time_files.list_dir(self.boundary, reader, path)
+        "$embed" => compile_time_files.embed(boundary, reader, path),
+        "$read_file" => compile_time_files.read_file(boundary, reader, path),
+        else => compile_time_files.list_dir(boundary, reader, path)
     }
 
     match (read) {
@@ -16463,6 +16515,8 @@ const tag_payload (self: checker) = (target: type_id, text: strand): ?type_id {
 const matches_bare_tag (var self: checker) = (name: token_id, target: type_id, is_top: bool): bool {
     let text = self.text_of(name)
 
+    // No name is ever declared `none`, so it is the tag when a mistake hides the value's type.
+    if (target == types.unknown_type and text == "none") return true
     if (self.tag_payload(target, text) == none) return false
 
     if (is_top) self.covered.push(self.store.tables.names.intern(text))
@@ -18501,7 +18555,7 @@ const check_fill (var self: checker) = (
     expected
 }
 
-/** Checks `$import(path)`, which is the file at that path. */
+/** Checks `$import(path)`, which is the file at that path, or the library of the package with that name. */
 const check_import (var self: checker) = (id: node_id, arguments: node_range): type_id {
     let written = match (load.import_path(self.unit.tree, arguments)) {
         some(found) => found,
@@ -18528,7 +18582,17 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
         return types.unknown_type
     }
 
-    let target = load.resolve(importer, written)
+    let target = match (self.around.target_of(importer, written)) {
+        ok(path) => path,
+        err(refused) => {
+            match (refused.help) {
+                some(help) => self.fail_with_help(id, refused.message, help),
+                none => self.fail(id, refused.message)
+            }
+
+            return types.unknown_type
+        }
+    }
 
     if (some(place) = self.unit_paths.get(target)) return self.store.add(type_kind.module(place))
 
@@ -20221,7 +20285,7 @@ test "functions that call each other in a large circle are checked a few times e
     }
 
     let files: []load.source_file = { { path = "circle.ruka", tree = parse.file(source) } }
-    let state = checked_state(files, "", targets.this_machine(), evaluate.step_limit, false, (done: int, total: int) {})
+    let state = checked_state(files, { boundary = "" }, targets.this_machine(), evaluate.step_limit, false, (done: int, total: int) {})
 
     std.check.equal(state.units[0].errors.len(), 0)?
     std.check.equal(state.passes_made < count * 10, true)?
@@ -23037,7 +23101,7 @@ test "checking a program reports each file as it is checked, and how many there 
 
     let checked = program_reporting(
         { { path = "a.ruka", tree = parse.file(first) }, { path = "b.ruka", tree = parse.file(second) } },
-        "",
+        { boundary = "" },
         targets.this_machine(),
         evaluate.step_limit,
         (done: int, total: int) {
@@ -23051,6 +23115,37 @@ test "checking a program reports each file as it is checked, and how many there 
     std.check.equal(reported[1], "2 of 2")?
 }
 
+test "the uses of what a wrong import would give are not mistakes of their own" {
+    let main =
+        |"
+        | const gone = $import("gone.ruka")
+        | const \{ area, ring \} = $import("gone.ruka")
+        | const copy = gone.thing
+        |
+        | const f = (p: gone.point): gone.point \{ p \}
+        |
+        | const g = () \{
+        |     let a = gone.length \{ metres = 2.5 \}
+        |     let b: gone.length = \{ metres = 1 \}
+        |     let c = area(2) + ring.x
+        |
+        |     match (gone.kind) \{
+        |         some(held) => $println(held),
+        |         none => \{\}
+        |     \}
+        |
+        |     a.doubled() + b.metres + gone.list[0] + copy.x + c
+        | \}
+        |
+        | const h = (): int \{ true \}
+        |"
+
+    std.check.equal(
+        messages_of(check_sources({ "main.ruka", main })[0]),
+        "there is no file at gone.ruka\nthere is no file at gone.ruka\nexpected an int, found a bool\n"
+    )?
+}
+
 test "the mistakes of imports" {
     let main =
         |"
@@ -23058,6 +23153,7 @@ test "the mistakes of imports" {
         | const gone = $import("gone.ruka")
         | const \{nope\} = $import("math.ruka")
         | const number = $import(1)
+        | const units = $import("units")
         | const a = math.nothing
         | const b = math.secret
         | const c: math.limit = 1
@@ -23071,6 +23167,7 @@ test "the mistakes of imports" {
         "there is no file at gone.ruka\n" +
             "math.ruka declares nothing named nope\n" +
             "$import takes the path of a file, as a string\n" +
+            "there is no package units for main.ruka to import, since it is in no package itself\n" +
             "math.ruka declares nothing named nothing\n" +
             "secret is private to math.ruka\n" +
             "limit is not a type: it is an int\n" +

@@ -178,9 +178,9 @@ Settings that belong together are the fields of one record: `package` says what 
 
 A package has a `program`, a `library`, or both, and says which file in `src` each starts in. Files within a package import each other by relative path.
 
-A name, of a package or a program, is letters, digits, `_` and `-`, and starts with a letter. It is not `std`, nor `release` or a target's name, which are folders that builds are written to. What a manifest does not have, misspelled or not, is an error that says what it has.
+A name, of a package or a program, is letters, digits, `_` and `-`, and starts with a letter. It is not `std`, `raw` or `host`, which `$import` gives something else for, nor `release` or a target's name, which are folders that builds are written to. What a manifest does not have, misspelled or not, is an error that says what it has.
 
-**Built so far:** the manifest is read and all of it is checked, in `src/package/manifest.ruka`, and `ruka build`, `ruka run`, `ruka check` and `ruka test` follow it, whether they are given a file of the package or nothing. `ruka check` finds the errors of every program and the library together. The `dependencies` are read, and importing one is the next step.
+**Built so far:** the manifest is read and all of it is checked, in `src/package/manifest.ruka`, and `ruka build`, `ruka run`, `ruka check` and `ruka test` follow it, whether they are given a file of the package or nothing. `ruka check` finds the errors of every program and the library together. A dependency by `path` is found and imported, in `src/package/find.ruka` and `src/compiler/load.ruka`, and an editor follows the manifest too. One by `git` is an error that says it cannot be fetched yet.
 
 **What is set for a project is set in its manifest,** and not in the environment. An argument may stand in for what the manifest says, for one command: `ruka build --target aarch64-linux` builds for that machine alone, whether `targets` has it or not. `ruka run` and `ruka test` build for the machine they run on. The `targets`, the `step_limit`, the `stack_megabytes` and the `strip` of a dependency are not used, only those of the package being built. How often a program collects is not the manifest's to say, since the program has no manifest when it runs: that is `RUKA_GC`, read as it starts.
 
@@ -192,6 +192,8 @@ A dependency is a tag that says where it lives.
 - `path({ name, folder })` is a folder on this machine, relative to the manifest. It has no version, and is used where it is, as it is.
 
 **A package names itself.** The `name` of a dependency is the one in that package's own manifest, written here so that a reader sees what `$import("geometry")` is, and it is an error when the two differ. Two different packages of one name cannot be in the same build. A package imports only what its own manifest lists, not what its dependencies do.
+
+**`$import` takes a package by its name alone,** with no `/` and no `.`, so `$import("geometry")` is the package and `$import("geometry.ruka")` a file. It gives the public declarations of that package's `library` file. A name the importing package does not list is an error that says what it lists. Two packages may import each other, as files may. Compile-time code in a dependency reads files below its own package's folder, and not the importer's.
 
 There is no registry. One can be added later as a way to find a package's repository by name, without changing any of this.
 

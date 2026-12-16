@@ -345,8 +345,11 @@ private file_build = (wanted: build_order, path: string, set: package.settings):
  * The builds of a package's programs: each for the target that is named, or else for each
  * the package lists, or else for this machine.
  */
-private package_builds = (wanted: build_order, found: package.package): []program_build {
-    let set = found.settings_of()
+private package_builds = (
+    wanted: build_order,
+    found: package.package,
+    set: package.settings
+): []program_build {
     var places: []?targets.t = {}
 
     if (wanted.target == none) {
@@ -379,21 +382,48 @@ private refuse = (message: string): never {
     std.process.exit(2)
 }
 
+/** The text of a file, or none when there is none to read. */
+private read_text = (path: string): ?string {
+    match (std.files.read(path)) {
+        ok(text) => some(text),
+        err(problem) => none
+    }
+}
+
+/** The full path of the folder the tool runs in. */
+private current_folder = (): string {
+    std.files.real_path(".") catch ""
+}
+
+/** Prints what is wrong with a manifest, and ends the tool. */
+private refuse_mistaken = (problem: package.mistaken): never {
+    let _ = print_errors(problem.path, problem.source, problem.errors)
+
+    std.process.exit(1)
+}
+
 /** The package in a folder that has a manifest. Prints what is wrong with that, and ends the tool, if anything is. */
 private open_package = (root: string): package.package {
-    match (package.open(root)) {
+    match (package.open(root, read_text)) {
         ok(found) => found,
-        err(problem) => {
-            let _ = print_errors(problem.path, problem.source, problem.errors)
+        err(problem) => refuse_mistaken(problem)
+    }
+}
 
-            std.process.exit(1)
-        }
+/**
+ * What a package sets for its programs, with the packages it imports. Prints what is wrong
+ * with one of their manifests, and ends the tool, if anything is.
+ */
+private package_settings = (found: package.package): package.settings {
+    match (found.settings_of(current_folder(), read_text)) {
+        ok(set) => set,
+        err(problem) => refuse_mistaken(problem)
     }
 }
 
 /** The package of the folder the tool is run in, which a command that is given no file works on. */
 private package_here = (command: string): package.package {
-    match (package.here()) {
+    match (package.here(read_text)) {
         some(root) => open_package(root),
         none => refuse("there is no package.ruka in this folder: run ruka {command} in a package's folder, or give it a file")
     }
@@ -410,8 +440,8 @@ private refuse_manifest = (path: string) {
 private settings_for = (path: string): package.settings {
     refuse_manifest(path)
 
-    match (package.root_of(path)) {
-        some(root) => open_package(root).settings_of(),
+    match (package.root_of(path, current_folder(), read_text)) {
+        some(root) => package_settings(open_package(root)),
         none => package.alone(path)
     }
 }
@@ -424,12 +454,12 @@ private test_settings = (path: ?string): package.settings {
     if (some(written) = path) refuse_manifest(written)
 
     let root = match (path) {
-        some(written) => package.root_of(written),
-        none => package.here()
+        some(written) => package.root_of(written, current_folder(), read_text),
+        none => package.here(read_text)
     }
 
     match (root) {
-        some(found) => open_package(found).settings_of(),
+        some(found) => package_settings(open_package(found)),
         none => package.alone("")
     }
 }
@@ -444,7 +474,7 @@ private builds_of = (wanted: build_order): []program_build {
         refuse("{found.manifest.name} is a library and has no program to build: ruka check finds the errors in it")
     }
 
-    package_builds(wanted, found)
+    package_builds(wanted, found, package_settings(found))
 }
 
 /** The program an order to run is for. */
@@ -456,7 +486,9 @@ private program_to_run = (wanted: run_order): program_build {
     // A program is run on this machine, whichever ones the package is built for.
     found.manifest.targets = {}
 
-    match (chosen(package_builds(wanted.build, found), found.manifest.name, wanted.program)) {
+    let builds = package_builds(wanted.build, found, package_settings(found))
+
+    match (chosen(builds, found.manifest.name, wanted.program)) {
         ok(build) => build,
         err(message) => refuse(message)
     }
@@ -496,7 +528,7 @@ private check_files = (path: ?string) {
     if (some(written) = path) {
         // A manifest is not a program, and what is wrong with it is found by reading it.
         if (manifest.is_manifest(written)) {
-            let _ = open_package(load.folder_of(written))
+            let _ = package_settings(open_package(load.folder_of(written)))
 
             return
         }
@@ -515,7 +547,7 @@ private check_files = (path: ?string) {
 
     for (place in 1..starts.len()) also.push(starts[place])
 
-    let _ = check_program(starts[0], also, targets.this_machine(), found.settings_of())
+    let _ = check_program(starts[0], also, targets.this_machine(), package_settings(found))
 }
 
 /**
@@ -531,7 +563,7 @@ const check_program = (
 ): []check.t {
     progress.show("reading the files")
 
-    let files = load.program(path, also, read_source)
+    let files = load.program(path, also, set.around, read_source)
 
     if (files.len() == 0) {
         progress.clear()
@@ -539,7 +571,7 @@ const check_program = (
         std.process.exit(1)
     }
 
-    let every = check.program_reporting(files, set.boundary, built_for, set.step_limit, (done: int, total: int) {
+    let every = check.program_reporting(files, set.around, built_for, set.step_limit, (done: int, total: int) {
         progress.show("checking {done} of {total} files")
     })
 
@@ -798,6 +830,7 @@ private two_programs = (targets_listed: []targets.t, is_stripped: bool): package
 
     {
         root = "../shapes/",
+        source = "",
         manifest = {
             name = "shapes",
             programs = {
@@ -811,12 +844,19 @@ private two_programs = (targets_listed: []targets.t, is_stripped: bool): package
     }
 }
 
+/** What that package sets. */
+private settings_there = (found: package.package): package.settings {
+    let set = found.settings_of("/work", (path: string): ?string { none })
+
+    set catch package.alone("")
+}
+
 /** The builds the words after `ruka build` ask for of a package, as a line of text each. */
 private package_ordered = (arguments: [&]string, found: package.package): string {
     let wanted = read_order("build", arguments) catch (message) return message
     var shown = ""
 
-    for (one in package_builds(wanted, found)) {
+    for (one in package_builds(wanted, found, settings_there(found))) {
         shown = shown + "{one.path} {one.folder}{one.name} {one.mode} {one.set.stack_megabytes}\n"
     }
 
@@ -850,7 +890,8 @@ test "ruka build with no file builds each program of the package, for each targe
 
 test "ruka run runs the package's only program, or the one that is named" {
     let wanted = read_order("run", {})!
-    let builds = package_builds(wanted, two_programs({}, false))
+    let found = two_programs({}, false)
+    let builds = package_builds(wanted, found, settings_there(found))
 
     let name_of = (found: program_build!string): string {
         match (found) {
