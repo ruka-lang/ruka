@@ -464,7 +464,7 @@ help: a u8 holds 0 to 255
 
 - **Lines and columns count from 1,** and a column counts characters, not bytes.
 - **The marks stand under the stretch the error is about.** One that runs past its line is marked to the end of the line, and one with nothing in it, such as a `)` missing at the end of a file, has a single mark. A tab before the stretch is repeated in front of the marks, so they line up however wide a tab is shown.
-- **`ruka check`, `ruka build`, `ruka tokens` and `ruka tree` print errors this way** (`error.show`), each followed by an empty line. Notes and the trail are not built yet, and an error a test file does not build with is still one line of the test report.
+- **`ruka check`, `ruka build` and `ruka run` print errors this way** (`error.show`), each followed by an empty line. Notes and the trail are not built yet, and an error a test file does not build with is still one line of the test report.
 
 - **An error is reported where the mistake is,** not where it was noticed. A wrong argument is marked at the argument, not at the line inside the function that could not use it.
 - **One mistake, one error.** A stage that has reported a problem does not report the problems that follow from it.

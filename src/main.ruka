@@ -4,8 +4,7 @@
  * The commands are those in docs/toolchain.md, but for the ones that add and remove
  * dependencies, which are being built. `ruka new` makes a package. `ruka build`, `ruka run`,
  * `ruka check` and `ruka test` work on the package of the folder they are run in, or on a
- * file. Two more show what the first stages of the compiler make of a file: `ruka tokens
- * <file>` prints its tokens, and `ruka tree <file>` its syntax tree.
+ * file.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
@@ -20,10 +19,8 @@ const manifest = $import("package/manifest.ruka")
 const lower = $import("compiler/lower.ruka")
 const new = $import("package/new.ruka")
 const package = $import("package/find.ruka")
-const parse = $import("compiler/parse.ruka")
 const position = $import("compiler/position.ruka")
 const progress = $import("progress.ruka")
-const scan = $import("compiler/scan.ruka")
 const server = $import("lsp/server.ruka")
 const targets = $import("compiler/target.ruka")
 const testing = $import("test/run.ruka")
@@ -68,7 +65,7 @@ const main = (): !void {
     if (arguments.len() > 0 and arguments[0] == "build") {
         let wanted = read_order("build", arguments[1..]) catch (message) {
             std.console.error.println(message)
-            print_usage()
+            refuse_usage()
         }
 
         for (one in builds_of(wanted)) {
@@ -82,7 +79,7 @@ const main = (): !void {
     if (arguments.len() > 0 and arguments[0] == "run") {
         let wanted = read_run_order(arguments[1..]) catch (message) {
             std.console.error.println(message)
-            print_usage()
+            refuse_usage()
         }
 
         let program = build_program(program_to_run(wanted))?
@@ -99,45 +96,23 @@ const main = (): !void {
         return
     }
 
-    if (arguments.len() > 0 and not is_command(arguments[0])) {
+    if (arguments.len() == 0 or (arguments.len() == 1 and arguments[0] == "help")) {
+        std.console.out.println(usage)
+
+        return
+    }
+
+    if (not is_command(arguments[0])) {
         std.console.error.println("ruka has no command {arguments[0]}")
-        print_usage()
     }
 
-    if (arguments.len() != 2) {
-        print_usage()
-    }
-
-    let path = arguments[1]
-
-    let source = std.files.read(path) catch {
-        std.console.error.println("there is no file to read at {path}")
-        std.process.exit(1)
-    }
-
-    if (arguments[0] == "tokens") {
-        let scanned = scan.scan(source)
-
-        for (token in scanned.tokens) {
-            $println("{token.start} {token.kind}")
-        }
-
-        report(path, source, scanned.errors)
-    } else if (arguments[0] == "tree") {
-        let parsed = parse.file(source)
-
-        $println(parsed.print())
-
-        report(path, source, parsed.errors)
-    } else {
-        print_usage()
-    }
+    refuse_usage()
 }
 
 /** Whether a word is one of the tool's commands. */
 private is_command = (word: string): bool {
     match (word) {
-        "build" or "check" or "help" or "lsp" or "new" or "run" or "test" or "tokens" or "tree" or "version" => true,
+        "new" or "build" or "run" or "check" or "test" or "lsp" or "version" or "help" => true,
         else => false
     }
 }
@@ -751,18 +726,22 @@ const build_program = (wanted: program_build): string!std.files.error {
     #ok(wanted.folder + wanted.name)
 }
 
+/** How each command is written. */
+private usage =
+    |"
+    | usage: ruka new [--library] <name>
+    |        ruka build [--target name] [--release [--strip]] [file]
+    |        ruka run [--release [--strip]] [file or program] [-- arguments]
+    |        ruka check [file]
+    |        ruka test [path]
+    |        ruka lsp
+    |        ruka version
+    |        ruka help
+    |"
+
 /** Says how the tool is used, and ends the program as a wrong command does. */
-const print_usage = () {
-    std.console.error.println("usage: ruka tokens <file>")
-    std.console.error.println("       ruka tree <file>")
-    std.console.error.println("       ruka check [file]")
-    std.console.error.println("       ruka build [--target name] [--release [--strip]] [file]")
-    std.console.error.println("       ruka run [--release [--strip]] [file or program] [-- arguments]")
-    std.console.error.println("       ruka test [path]")
-    std.console.error.println("       ruka new [--library] <name>")
-    std.console.error.println("       ruka lsp")
-    std.console.error.println("       ruka version")
-    std.process.exit(2)
+private refuse_usage = (): never {
+    refuse(usage)
 }
 
 /**
@@ -802,13 +781,6 @@ private in_order = (errors: [&]error.t): []error.t {
     }
 
     found
-}
-
-/** Prints the errors found in a file, and ends the program if there were any. */
-const report = (path: string, source: string, errors: []error.t) {
-    if (print_errors(path, source, errors) > 0) {
-        std.process.exit(1)
-    }
 }
 
 /** An error that starts at a place, for the test of their order. */
