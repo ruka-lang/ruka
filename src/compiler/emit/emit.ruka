@@ -1541,9 +1541,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.add(step.enter(self.frame))
 
     // The registers a call keeps that the function gives out are put back as it returns.
-    for (place in 0..self.kept_in.used) {
-        self.store_word(register.saved(place), self.save_of(place))
-    }
+    self.add(step.save_registers(self.kept_registers()))
 
     self.take_environment()
     self.take_arguments()
@@ -1631,9 +1629,9 @@ const facts_of (var self: emitter) = (found: linear.function, pointing: []bool):
     { fits, may_point = pointing, compares, registers = self.machine.saved_registers }
 }
 
-/** Where a register the function saves is kept, by its place among those given out. */
-const save_of (self: emitter) = (place: u8): location {
-    { base = register.stack, offset = self.saves_at + $cast(u64, place) * layout.word }
+/** The registers the function saves, and where in its frame. */
+private kept_registers (self: emitter) = (): steps.kept_registers {
+    { count = self.kept_in.used, offset = self.saves_at }
 }
 
 /** Leaves out each jump to the line right after it, where the code goes on by itself. */
@@ -3034,10 +3032,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         #give(value) => {
             self.give_back(value)
 
-            for (place in 0..self.kept_in.used) {
-                self.load_word(self.save_of(place), register.saved(place))
-            }
-
+            self.add(step.restore_registers(self.kept_registers()))
             self.add(step.leave(self.frame))
         },
         else => self.fail("it has an instruction that emitting does not handle yet")
@@ -3544,16 +3539,14 @@ test "a function saves its frame and the registers it keeps values in, and retur
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
             "    adds x19, x19, x20\n" +
             "    b.vs L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -3572,8 +3565,7 @@ test "a number is built 16 bits at a time" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "L0:\n" +
             "    movz x19, #22136\n" +
             "    movk x19, #4660, lsl #16\n" +
@@ -3586,8 +3578,7 @@ test "a number is built 16 bits at a time" {
             "    movk x10, #1, lsl #16\n" +
             "    add x19, x19, x10\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
@@ -3612,8 +3603,7 @@ test "checked arithmetic tests for overflow, and wrapping arithmetic does not" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
@@ -3627,8 +3617,7 @@ test "checked arithmetic tests for overflow, and wrapping arithmetic does not" {
             "    subs x19, x21, x19\n" +
             "    b.vs L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    ldr x21, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -3640,8 +3629,7 @@ test "checked arithmetic tests for overflow, and wrapping arithmetic does not" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -3652,8 +3640,7 @@ test "checked arithmetic tests for overflow, and wrapping arithmetic does not" {
             "    adds x19, x20, x19\n" +
             "    b.hs L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -3728,8 +3715,7 @@ test "division stops the program on a zero divisor" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -3741,8 +3727,7 @@ test "division stops the program on a zero divisor" {
             "L2:\n" +
             "    sdiv x19, x19, x20\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -3753,8 +3738,7 @@ test "division stops the program on a zero divisor" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -3765,8 +3749,7 @@ test "division stops the program on a zero divisor" {
             "    msub x9, x11, x10, x9\n" +
             "    orr x19, xzr, x9\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -3789,8 +3772,7 @@ test "a comparison sets a bool, and a branch tests one" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
@@ -3806,8 +3788,7 @@ test "a comparison sets a bool, and a branch tests one" {
             "    movz x21, #2\n" +
             "L3:\n" +
             "    orr x0, xzr, x21\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    ldr x21, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -3847,16 +3828,14 @@ test "a call passes its arguments in registers" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
             "    adds x19, x19, x20\n" +
             "    b.vs L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -3910,8 +3889,7 @@ test "a loop keeps its values in registers, and a comparison before a branch is 
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
@@ -3926,8 +3904,7 @@ test "a loop keeps its values in registers, and a comparison before a branch is 
             "    b L1\n" +
             "L3:\n" +
             "    orr x0, xzr, x20\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    ldr x21, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -3969,8 +3946,7 @@ test "a number read after a call stays in a register the function saves, given a
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
             "    orr x0, xzr, x19\n" +
@@ -3981,8 +3957,7 @@ test "a number read after a call stays in a register the function saves, given a
             "    orr x20, xzr, x0\n" +
             "    add x19, x19, x20\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
@@ -4013,8 +3988,7 @@ test "a pointer read after a call stays in its slot, which the call's map names"
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x0, [sp, #16]\n" +
             "    orr x19, xzr, x1\n" +
             "L0:\n" +
@@ -4025,8 +3999,7 @@ test "a pointer read after a call stays in its slot, which the call's map names"
             "    ldr x20, [x20, #8]\n" +
             "    add x19, x20, x19\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
@@ -4064,15 +4037,13 @@ test "a function is encoded, with its branches finished and its calls left to fi
             "    a9bf7bfd\n" +
             "    910003fd\n" +
             "    d10043ff\n" +
-            "    f90003f3\n" +
-            "    f90007f4\n" +
+            "    a90053f3\n" +
             "    aa0003f3\n" +
             "    aa0103f4\n" +
             "    ab140273\n" +
-            "    540000e6\n" +
+            "    540000c6\n" +
             "    aa1303e0\n" +
-            "    f94003f3\n" +
-            "    f94007f4\n" +
+            "    a94053f3\n" +
             "    910043ff\n" +
             "    a8c17bfd\n" +
             "    d65f03c0\n" +
@@ -4081,8 +4052,7 @@ test "a function is encoded, with its branches finished and its calls left to fi
             "    a9bf7bfd\n" +
             "    910003fd\n" +
             "    d10043ff\n" +
-            "    f90003f3\n" +
-            "    f90007f4\n" +
+            "    a90053f3\n" +
             "    aa0003f3\n" +
             "    f1000e7f\n" +
             "    540000ca\n" +
@@ -4093,12 +4063,11 @@ test "a function is encoded, with its branches finished and its calls left to fi
             "    14000002\n" +
             "    aa1303f4\n" +
             "    aa1403e0\n" +
-            "    f94003f3\n" +
-            "    f94007f4\n" +
+            "    a94053f3\n" +
             "    910043ff\n" +
             "    a8c17bfd\n" +
             "    d65f03c0\n" +
-            "call at 104: _add"
+            "call at 92: _add"
     )?
 }
 
@@ -4118,8 +4087,7 @@ test "a narrow integer is loaded by its size and sign, and tested at its width" 
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -4140,8 +4108,7 @@ test "a narrow integer is loaded by its size and sign, and tested at its width" 
             "    lsl x19, x19, #48\n" +
             "    asr x19, x19, #48\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -4157,8 +4124,7 @@ test "arithmetic between 32 and 64 bits is tested by the flags and at its width"
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -4170,8 +4136,7 @@ test "arithmetic between 32 and 64 bits is tested by the flags and at its width"
             "    cmp x19, x12\n" +
             "    b.ne L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -4198,8 +4163,7 @@ test "a cast that may lose the value stops the program when it would" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
@@ -4217,8 +4181,7 @@ test "a cast that may lose the value stops the program when it would" {
             "    cmp x19, x12\n" +
             "    b.ne L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    ldr x21, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -4248,8 +4211,7 @@ test "a record's fields are at their offsets, and a small record travels in regi
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -4257,8 +4219,7 @@ test "a record's fields are at their offsets, and a small record travels in regi
             "    str x20, [sp, #16]\n" +
             "    ldr x0, [sp, #16]\n" +
             "    ldr x1, [sp, #24]\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -4445,15 +4406,13 @@ test "a method that changes self writes through its address" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
             "    add x19, x19, #8\n" +
             "    strb w20, [x19]\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -4592,8 +4551,7 @@ test "an argument that no register is left for is passed on the stack" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #80\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
             "    str x4, [sp, #24]\n" +
             "    str x5, [sp, #32]\n" +
@@ -4616,8 +4574,7 @@ test "an argument that no register is left for is passed on the stack" {
             "    adds x21, x20, x19\n" +
             "    b.vs L4\n" +
             "    orr x0, xzr, x21\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    ldr x21, [sp, #16]\n" +
             "    add sp, sp, #80\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -4918,8 +4875,7 @@ test "a function from outside is called through its slot, and what it gives is k
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
             "    orr x0, xzr, x19\n" +
@@ -4936,15 +4892,13 @@ test "a function from outside is called through its slot, and what it gives is k
             "L1:\n" +
             "    ldrb w20, [x19]\n" +
             "    orr x0, xzr, x20\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "L2:\n" +
             "    movz x0, #0\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -4983,8 +4937,7 @@ test "on macOS, the arguments of a function from outside that vary go on the sta
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp, #16]\n" +
-            "    str x20, [sp, #24]\n" +
+            "    stp x19, x20, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
             "    movz x9, #16376, lsl #48\n" +
@@ -5003,8 +4956,7 @@ test "on macOS, the arguments of a function from outside that vary go on the sta
             "    asr x0, x0, #32\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp, #16]\n" +
-            "    ldr x20, [sp, #24]\n" +
+            "    ldp x19, x20, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
@@ -5018,8 +4970,7 @@ test "on aarch64 Linux, the arguments of a function from outside that vary are p
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
             "    movz x9, #16376, lsl #48\n" +
@@ -5037,8 +4988,7 @@ test "on aarch64 Linux, the arguments of a function from outside that vary are p
             "    asr x0, x0, #32\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
@@ -5430,10 +5380,8 @@ test "an array that grows is a pointer: its items and length are read through it
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #112\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
-            "    str x21, [sp, #16]\n" +
-            "    str x22, [sp, #24]\n" +
+            "    stp x19, x20, [sp]\n" +
+            "    stp x21, x22, [sp, #16]\n" +
             "    str x23, [sp, #32]\n" +
             "    str x0, [sp, #40]\n" +
             "    orr x19, xzr, x1\n" +
@@ -5533,10 +5481,8 @@ test "an array that grows is a pointer: its items and length are read through it
             "    cmp x21, x12\n" +
             "    b.ne L10\n" +
             "    orr x0, xzr, x21\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
-            "    ldr x21, [sp, #16]\n" +
-            "    ldr x22, [sp, #24]\n" +
+            "    ldp x19, x20, [sp]\n" +
+            "    ldp x21, x22, [sp, #16]\n" +
             "    ldr x23, [sp, #32]\n" +
             "    add sp, sp, #112\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -5568,8 +5514,7 @@ test "a value far from the stack pointer is reached in two steps" {
             "    mov x29, sp\n" +
             "    sub sp, sp, #2, lsl #12\n" +
             "    sub sp, sp, #1824\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
             "    add x10, sp, #16\n" +
@@ -5613,8 +5558,7 @@ test "a value far from the stack pointer is reached in two steps" {
             "    orr x19, xzr, x9\n" +
             "    ldrb w19, [x19]\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #2, lsl #12\n" +
             "    add sp, sp, #1824\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -5736,10 +5680,8 @@ test "numbers with a fraction are worked on in their own registers, from the bit
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
-            "    str x21, [sp, #16]\n" +
-            "    str x22, [sp, #24]\n" +
+            "    stp x19, x20, [sp]\n" +
+            "    stp x21, x22, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
@@ -5791,10 +5733,8 @@ test "numbers with a fraction are worked on in their own registers, from the bit
             "    cset x9, mi\n" +
             "    orr x19, xzr, x9\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
-            "    ldr x21, [sp, #16]\n" +
-            "    ldr x22, [sp, #24]\n" +
+            "    ldp x19, x20, [sp]\n" +
+            "    ldp x21, x22, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
@@ -5821,10 +5761,8 @@ test "a number changes between whole and with a fraction, and stops the program 
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #32\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
-            "    str x21, [sp, #16]\n" +
-            "    str x22, [sp, #24]\n" +
+            "    stp x19, x20, [sp]\n" +
+            "    stp x21, x22, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "    orr x21, xzr, x2\n" +
@@ -5870,10 +5808,8 @@ test "a number changes between whole and with a fraction, and stops the program 
             "    b.ne L1\n" +
             "    orr x19, xzr, x9\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
-            "    ldr x21, [sp, #16]\n" +
-            "    ldr x22, [sp, #24]\n" +
+            "    ldp x19, x20, [sp]\n" +
+            "    ldp x21, x22, [sp, #16]\n" +
             "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -5906,8 +5842,7 @@ test "a variable of a file is at a place among the program's variables, found fr
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "L0:\n" +
             "    adrp x19, data+8@PAGE\n" +
             "    add x19, x19, data+8@PAGEOFF\n" +
@@ -5924,8 +5859,7 @@ test "a variable of a file is at a place among the program's variables, found fr
             "    add x19, x19, data+8@PAGEOFF\n" +
             "    ldr x19, [x19]\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
@@ -5980,8 +5914,7 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #80\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
             "    str x0, [sp, #24]\n" +
             "L0:\n" +
@@ -6009,8 +5942,7 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    blr x16\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    ldr x21, [sp, #16]\n" +
             "    add sp, sp, #80\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -6020,8 +5952,7 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    sub sp, sp, #16\n" +
-            "    str x19, [sp]\n" +
-            "    str x20, [sp, #8]\n" +
+            "    stp x19, x20, [sp]\n" +
             "    orr x20, xzr, x17\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
@@ -6036,8 +5967,7 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    adds x19, x19, x20\n" +
             "    b.vs L1\n" +
             "    orr x0, xzr, x19\n" +
-            "    ldr x19, [sp]\n" +
-            "    ldr x20, [sp, #8]\n" +
+            "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +

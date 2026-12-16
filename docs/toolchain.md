@@ -841,7 +841,7 @@ The maps are a table after the code, `_runtime:stack_maps`, on a multiple of 8 a
 
 ### Calls
 
-Ruka functions call each other much as C code does on the processor: the aarch64 procedure call standard, with Apple's variations on macOS, and the System V convention on x86-64. Calls to the C library therefore need no adapter, debuggers and profilers can read the stack, and a function saves the registers that C expects kept which it uses.
+Ruka functions call each other much as C code does on the processor: the aarch64 procedure call standard, with Apple's variations on macOS, and the System V convention on x86-64. Calls to the C library therefore need no adapter, debuggers and profilers can read the stack, and a function saves the registers that C expects kept which it uses. On aarch64 it saves them, and puts them back, two with each instruction. Other words that are side by side, as the two of a text, are read and written one by one, since reading two at once that were written one by one was measured to be slower.
 
 - The first integer or pointer arguments go in `x0` to `x7` on aarch64, and in `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9` on x86-64. The rest go on the stack by the tool's own rule, not C's (see [Emit](#emit)), so a function from outside is passed no more than the registers hold.
 - A value of up to 16 bytes is passed in one or two registers. A larger one is passed as a pointer. The standard has the caller make a copy and pass a pointer to that; a Ruka caller passes its own value's address, and copies the value first only where the call also passes an address that the function could change it through. A call into the C library with such a value will need the caller's copy, and none is made yet.

@@ -378,6 +378,43 @@ const write_whole_from_float (var self: writer) = (
     self.add(code.jump_on_zero({ source = fourth, target = otherwise, when_zero = false }))
 }
 
+/**
+ * Writes the registers a function keeps to its frame, or reads them back, two at a time. Only
+ * these are paired: reading two words at once that were written one by one is slower than
+ * reading each, and a text or a view is often written so.
+ */
+private write_kept (var self: writer) = (kept: steps.kept_registers, is_restore: bool) {
+    let word: u64 = 8
+    var place: u8 = 0
+
+    while (place < kept.count) {
+        let first = first_saved + place
+
+        // What a closure captured arrives in `far`, which is not read yet as these are saved.
+        let at = self.reached(register.stack, kept.offset + $cast(u64, place) * word, callee)
+
+        if (place + 1 < kept.count and at.offset <= arm.pair_reach) {
+            let both: arm.two_words = { first, second = first + 1, base = at.base, offset = at.offset }
+
+            self.add(if (is_restore) code.load_two(both) else code.store_two(both))
+            place = place + 2
+        } else {
+            self.add(
+                if (is_restore) code.load({
+                    target = first,
+                    base = at.base,
+                    offset = at.offset,
+                    size = word,
+                    is_signed = false
+                })
+                else code.store({ source = first, base = at.base, offset = at.offset, size = word })
+            )
+
+            place = place + 1
+        }
+    }
+}
+
 /** Writes the instructions of one step. */
 const write (var self: writer) = (found: steps.step) {
     match (found) {
@@ -386,6 +423,8 @@ const write (var self: writer) = (found: steps.step) {
             self.add(code.frame_pointer)
             self.make_room(frame)
         },
+        #save_registers(parts) => self.write_kept(parts, false),
+        #restore_registers(parts) => self.write_kept(parts, true),
         #leave(frame) => {
             self.adjust_stack(frame, false)
             self.add(code.pop_frame)
@@ -1045,6 +1084,53 @@ test "a step that reaches far, or of a large frame, takes an instruction more" {
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
+    )?
+}
+
+test "the registers a function keeps are saved and put back in pairs" {
+    let written = (count: u8, offset: u64): string {
+        print_routine({
+            symbol = "_f",
+            lines = [
+                steps.line.step(steps.step.save_registers({ count, offset })),
+                steps.line.step(steps.step.restore_registers({ count, offset }))
+            ]
+        })
+    }
+
+    std.check.equal(written(0, 0), "_f:")?
+    std.check.equal(written(1, 8), "_f:\n    str x19, [sp, #8]\n    ldr x19, [sp, #8]")?
+    std.check.equal(
+        written(5, 0),
+        "_f:\n" +
+            "    stp x19, x20, [sp]\n" +
+            "    stp x21, x22, [sp, #16]\n" +
+            "    str x23, [sp, #32]\n" +
+            "    ldp x19, x20, [sp]\n" +
+            "    ldp x21, x22, [sp, #16]\n" +
+            "    ldr x23, [sp, #32]"
+    )?
+
+    // A pair reaches less far than one register does, and x17 may hold what a closure captured.
+    std.check.equal(
+        written(2, 504),
+        "_f:\n    stp x19, x20, [sp, #504]\n    ldp x19, x20, [sp, #504]"
+    )?
+    std.check.equal(
+        written(2, 512),
+        "_f:\n" +
+            "    str x19, [sp, #512]\n" +
+            "    str x20, [sp, #520]\n" +
+            "    ldr x19, [sp, #512]\n" +
+            "    ldr x20, [sp, #520]"
+    )?
+    std.check.equal(
+        written(2, 4096),
+        "_f:\n" +
+            "    add x16, sp, #1, lsl #12\n" +
+            "    stp x19, x20, [x16]\n" +
+            "    add x16, sp, #1, lsl #12\n" +
+            "    ldp x19, x20, [x16]"
     )?
 }
 

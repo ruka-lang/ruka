@@ -87,6 +87,15 @@ const float_operation = variant {
 /** A place in a function that a branch goes to, numbered within the function. */
 const label = u32
 
+/** Two registers, and the two words of memory they are read from or written to. */
+const two_words = record {
+    first: register,
+    second: register,
+    base: register,
+    /** A whole number of words, up to `pair_reach`. */
+    offset: u64
+}
+
 /** One instruction. */
 const code = variant {
     /** Saves the caller's frame pointer and the return address on the stack. */
@@ -322,6 +331,10 @@ const code = variant {
         offset: u64,
         size: u64
     },
+    /** Reads two words side by side, the first of them `offset` bytes above the address in `base`. */
+    load_two: two_words,
+    /** Writes two registers to memory as two words side by side. */
+    store_two: two_words,
     jump: label,
     jump_if: record {
         condition: condition,
@@ -406,6 +419,9 @@ const print_label = (found: label): string {
  */
 const reach: u64 = 4095
 
+/** How far above an address the first of two words may be that one instruction reads or writes. */
+const pair_reach: u64 = 504
+
 /** Another register a function may use as it likes, for an address that is far. */
 const far: register = 17
 
@@ -427,6 +443,21 @@ const amount_bits = (amount: u64): u32 {
     let small: u32 = $cast(amount)
 
     small << 10
+}
+
+/** Two registers and the place in memory of their words, as they are written. */
+private print_two = (parts: two_words): string {
+    "{print_register(parts.first)}, {print_register(parts.second)}, {print_place(parts.base, parts.offset)}"
+}
+
+/** The bits of two registers and the place in memory of their words, which is counted in words. */
+private two_words_bits = (parts: two_words): u32 {
+    let first: u32 = parts.first
+    let second: u32 = parts.second
+    let base: u32 = parts.base
+    let words: u32 = $cast(parts.offset / 8)
+
+    (words << 15) | (second << 10) | (base << 5) | first
 }
 
 /** One instruction as it is written in assembly. */
@@ -554,6 +585,8 @@ const print = (found: code): string {
 
             "str{letter} w{held}, {slot}"
         },
+        #load_two(parts) => "ldp {print_two(parts)}",
+        #store_two(parts) => "stp {print_two(parts)}",
         #jump(target) => "b {print_label(target)}",
         #jump_if(parts) => "b.{print_condition(parts.condition)} {print_label(parts.target)}",
         #jump_on_zero(parts) => {
@@ -765,6 +798,8 @@ const encode = (found: code, distance: int): u32 {
 
             base | (offset << 10) | (to << 5) | source
         },
+        #load_two(parts) => 0xA9400000 | two_words_bits(parts),
+        #store_two(parts) => 0xA9000000 | two_words_bits(parts),
         #function_page(parts) => {
             let target: u32 = parts.target
             let pages = distance_bits(distance, 21)
@@ -1290,6 +1325,20 @@ test "a load or a store may start from the address in a register" {
 
     std.check.equal(encode(clear, 0), 0xF90003FF)?
     std.check.equal(print(clear), "str xzr, [sp]")?
+}
+
+test "two words side by side are read or written by one instruction" {
+    let write = code.store_two({ first = 19, second = 20, base = stack, offset = 0 })
+    let read = code.load_two({ first = 9, second = 10, base = 11, offset = 504 })
+    let clear = code.store_two({ first = zero, second = zero, base = 10, offset = 8 })
+
+    std.check.equal(encode(write, 0), 0xA90053F3)?
+    std.check.equal(encode(read, 0), 0xA95FA969)?
+    std.check.equal(encode(clear, 0), 0xA900FD5F)?
+
+    std.check.equal(print(write), "stp x19, x20, [sp]")?
+    std.check.equal(print(read), "ldp x9, x10, [x11, #504]")?
+    std.check.equal(print(clear), "stp xzr, xzr, [x10, #8]")?
 }
 
 test "an address is a register and an offset from it" {
