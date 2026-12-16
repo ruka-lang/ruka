@@ -117,10 +117,11 @@ The [packages](./toolchain.md#packages) of the toolchain, the server working on 
 - **The manifest,** `package.ruka`, with its programs, library and dependencies.
 - **`ruka new`, `ruka add` and `ruka remove`,** and a command with no file working on the package the folder is in, `ruka run` with a program's name among them.
 - **The lock file,** and fetched packages kept in the project's `.ruka` folder.
-- **Types are inferred from use and from scope,** so that one is written only where there is a choice to settle, for style, or to pick an array or a number that is not the default. A record literal takes the one record in scope with exactly its fields, all of them public; a bare tag takes its variant; a parameter takes its type from the fields, methods and tags its function uses on it, and from what is done with it, as `x + 2` makes `x` an `int`; and a bare `self` is found the same way. A choice left open is an error that asks for an annotation. The type of a `const` parameter, and of a parameter that uses one, is always written, as in `(const t: type, x: t)`.
+- **Types are inferred from use and from scope,** so that one is written only where there is a choice to settle, for style, or to pick an array or a number that is not the default. A record literal takes the one record in scope with exactly its fields, all of them public; a bare tag takes its variant; and a parameter takes its type from the fields, methods and tags its function uses on it, and from what is done with it, as `x + 2` makes `x` an `int`. A bare `self` stays the one type declared in its scope. A choice left open is an error that asks for an annotation. The type of a `const` parameter, and of a parameter that uses one, is always written, as in `(const t: type, x: t)`.
 - **A space inside braces on one line,** in the code, the documents and what a program prints.
 - **The names of functions in every program,** for debuggers and profilers, and two [build modes](./toolchain.md#build-modes): debug, and a release with `--release`, which a project may strip of its names.
 - **The language server works on a package,** and has the rows the first release left out: find references, rename and completion, of fields and methods among the rest. It also answers only the last of several changes that arrive together.
+- **A stack of 256 MB for every program,** which it reserves for itself, and a panic that says the stack ran out.
 - **Emit saves and restores the registers a function keeps values in two at a time.**
 
 ### 0.7.0: asynchronous code
@@ -132,6 +133,7 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 - **Lifetime and cancellation,** and awaiting several tasks.
 - **Waiting without blocking:** file and other waiting operations hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux).
 - **Emit does not load a value again just after it stored it** in its slot.
+- **Temporaries share slots** when they are not needed at the same time, so that frames are smaller: that of the tool's `check_binary` is 20 KB at 0.6.0. It comes with tasks, each of which needs a stack.
 
 ### 0.8.0: the remaining gaps
 

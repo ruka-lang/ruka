@@ -267,10 +267,14 @@ const binding = variant {
     bound: type_id
 }
 
-/** What a value that must be a whole number is used for. */
+/** What a value that must be a whole number, or a number below zero, is used for. */
 const whole_use = variant {
     index,
     range_end,
+    /** It has `-` in front, which a number with a fraction may too, but not one with no negative values. */
+    negated,
+    /** A value of this type is converted to it with `$cast`, which need not give a number. */
+    converted: type_id,
     /** An operand of this operator, which `not` takes a `bool` for too. */
     operand: token_id
 }
@@ -375,6 +379,10 @@ const unit = record {
     file_names: std.map(name_id, declaration_id),
     tests: []node_id,
     unattached: []declaration_id,
+    /** The names written as the types that those of `unattached` are declared on. */
+    receivers: std.set(name_id) = std.set(name_id).empty(),
+    /** Those of `file_level` that name types, once something looked for the types in scope. */
+    type_names: ?[]declaration_id = none,
     /**
      * The declarations and tests at the top of the file, as the nodes they are, in
      * the order written. Nodes are numbered as they are read, so the nodes of one
@@ -577,6 +585,10 @@ const checker = record {
     open_uses: []open_use = {},
     /** The record literals and the bare tags of the pass whose types nothing has decided. */
     open_literals: []open_literal = {},
+    /** The names that were given where a narrower type than theirs is wanted, with that type. */
+    narrower: []found_name = {},
+    /** By its number, whether a type holds no variable, and so is the same however it is settled. */
+    closed_types: []bool = {},
     /** The types found for names by a pass over the function they are in, for the next one. */
     found_names: []found_name = {},
     /** The types declared in the functions being checked, which keep their types between passes. */
@@ -604,6 +616,25 @@ const checker = record {
      */
     leaning: []declaration_id = {},
     is_leaning: []bool = {},
+    /** For each of those, at its number, what it was checked with, and all of that together. */
+    leans_on: [][]declaration_id = {},
+    noted_leans: std.set(lean) = std.set(lean).empty(),
+    /** What was found in those, for when they are checked again. */
+    recalled: std.map(declaration_id, recalled_names) = std.map(declaration_id, recalled_names).empty(),
+    /** The pass each declaration that is being checked is in, and how many there were in all. */
+    running: std.map(declaration_id, running_pass) = std.map(declaration_id, running_pass).empty(),
+    passes_made: int = 0,
+    /** The functions whose results are to be wrapped, since they use `?` after giving a plain value. */
+    wrapped_results: std.map(name_key, bool) = std.map(name_key, bool).empty(),
+    /** How many times one was found that has to be checked again for it. */
+    wraps_noted: int = 0,
+    /** Whether the result of the function being checked is not written, and is found from its body. */
+    result_is_open: bool = false,
+    /** The names left for a function around to say the types of, and the types that were given. */
+    left_names: []left_name = {},
+    given_types: std.set(given_type) = std.set(given_type).empty(),
+    /** The declarations that started from a default which something now says is another type. */
+    doubted: std.set(declaration_id) = std.set(declaration_id).empty(),
     /** Whether anything was ever reported. */
     has_errors: bool = false,
     /** How many times code was run while the program was built. */
@@ -651,9 +682,22 @@ const open_use = record {
 const use_of_open = variant {
     member: name_id,
     indexed,
+    /** Part of it was taken, which is of this type. */
+    sliced: type_id,
     looped,
     /** A pattern it was matched with names this tag. */
     matched: matched_tag,
+    /** What it holds was taken with `!` or `?`, so it is an option or a result. */
+    unwrapped,
+    /** It was given a fallback with `or`, so it is a bool or an option. */
+    fallen_back,
+    called,
+    /** It was worked with by an operator that only some types have, as `*` and `<`. */
+    operated,
+    /** It stands beside a rune that was written, which an integer may too. */
+    beside_rune,
+    /** It is compared with text, which a string and a strand both may be. */
+    beside_text,
     /** It is a record literal or a bare tag, whose type is to be found. */
     filled
 }
@@ -678,7 +722,58 @@ const open_literal = record {
 /** The type a name was found to have. */
 const found_name = record {
     key: name_key,
+    held_as: type_id,
+    /** Whether it is only what the name is when nothing says more, and a wider type may be what is meant. */
+    is_default: bool = false,
+    /** Whether a function around said so twice, and checking from nothing does not change it. */
+    is_sure: bool = false
+}
+
+/**
+ * A name of a function at the top of a file that was used before its type was known, and
+ * whose type a function around it decides, as the two call each other.
+ */
+const left_name = record {
+    owner: declaration_id,
+    key: name_key,
     held_as: type_id
+}
+
+/** A type that was given to such a name. */
+const given_type = record {
+    owner: declaration_id,
+    key: name_key,
+    held_as: type_id
+}
+
+/** That `user` was checked with the type of `used` when that was not known yet, or with what was. */
+const lean = record {
+    user: declaration_id,
+    used: declaration_id
+}
+
+/** A pass over a declaration that is being checked: how far in that is, and a number no other pass has. */
+const running_pass = record {
+    depth: int,
+    number: int
+}
+
+/**
+ * What was found in a declaration that is to be checked again with one around it, which it
+ * then starts from.
+ */
+const recalled_names = record {
+    names: []found_name,
+    /** The outermost of the declarations it leans on. */
+    root: declaration_id,
+    /** The pass over that one in which it was last checked from nothing. */
+    renewed_in: int
+}
+
+/** A type that a name was tried with in place of the first it was given to, and what was found for it before. */
+const narrowed_name = record {
+    key: name_key,
+    earlier: ?type_id
 }
 
 /** What was known of a variable before it was decided. */
@@ -716,10 +811,13 @@ const attempt = record {
     begun: int,
     leaning: int,
     decided_before: int,
+    left_names: int,
+    wraps_noted: int,
     open_names: int,
     open_uses: int,
     open_literals: int,
     found_names: int,
+    narrower: int,
     runs_made: int,
     /** How many errors each file had, or nothing when none had any. */
     errors: []int,
@@ -727,6 +825,12 @@ const attempt = record {
     choices: []found_name,
     /** The one of them being tried on its own, after a pass with them all did not go well. */
     tried: ?int,
+    /** The names being tried with a narrower type than the first they were given to. */
+    narrowed: []narrowed_name,
+    /** Whether narrower types were tried and did not do, so that the first ones stand. */
+    keeps_first: bool,
+    /** Whether the pass started from what was found when the declaration was checked before. */
+    is_recalled: bool,
     /** The types that were looked at in scope. */
     looked_at: []type_id,
     looked_in_scope: bool,
@@ -1083,6 +1187,13 @@ const close_batch (var self: checker) = (var batch: std.set(node_place), takes_a
  * the order it was first checked in.
  */
 const check_batch (var self: checker) = (batch: std.set(node_place)) {
+    // A name may be that of a type of another file, which is what changed.
+    for (place in 0..self.units.len()) {
+        var found = self.units[place]
+
+        found.type_names = none
+    }
+
     for (place in 0..self.units.len()) {
         self.enter($cast(place))
 
@@ -1841,6 +1952,7 @@ const move_file (var self: checker) = (
     found.items = {}
     found.file_level = {}
     found.unattached = {}
+    found.receivers = std.set(name_id).empty()
     found.tests = {}
     found.file_names = std.map(name_id, declaration_id).empty()
     found.chosen = std.map(node_id, []node_id).empty()
@@ -4113,6 +4225,16 @@ const note_failure (var self: checker) = (given: type_id) {
 }
 
 /**
+ * The type of the value that a function which uses `?` gives when it goes well. It is
+ * `never` when the function never does, as one that always ends in `$panic`.
+ */
+const value_to_give (var self: checker) = (): type_id {
+    self.failures.push($cast(self.bindings.len()))
+
+    self.fresh(binding.free, none)
+}
+
+/**
  * Makes `never` the error type of each function noted since `variables_before` whose
  * body gives no error. One that a function around this one shares is left for it.
  */
@@ -4208,7 +4330,22 @@ const settled_open (var self: checker) = (id: type_id): type_id {
  * defaults to, or `unknown`.
  */
 const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id {
+    if (id < self.closed_types.len() and self.closed_types[id]) return id
+
     let top = self.resolve(id)
+    let found = self.settled_parts(top, keeps_open)
+
+    if (found == id and not self.store.holds_variable(id)) {
+        while (self.closed_types.len() <= id) self.closed_types.push(false)
+
+        self.closed_types[id] = true
+    }
+
+    found
+}
+
+/** A type that is no variable bound to another, settled part by part as `settled_as` settles it. */
+const settled_parts (var self: checker) = (top: type_id, keeps_open: bool): type_id {
 
     match (self.store.kind_of(top)) {
         // A number nothing has pinned down yet is shown as what it will default to.
@@ -4279,6 +4416,11 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
 
             if (settled_inner == inner) top else self.store.add(type_kind.move_parameter(settled_inner))
         },
+        pointer(held) => {
+            let settled_held = self.settled_as(held, keeps_open)
+
+            if (settled_held == held) top else self.store.add(type_kind.pointer(settled_held))
+        },
         range_of(element) => {
             let settled_element = self.settled_as(element, keeps_open)
 
@@ -4304,6 +4446,12 @@ const describe (var self: checker) = (id: type_id): string {
             else => "a value of unknown type"
         },
         type_kind.nothing => "no value",
+        result(parts) => {
+            let found = self.settled(top)
+
+            // It is that of a function that uses `?`, before anything said what else it gives.
+            if (self.is_undecided(parts.value)) "a result" else self.store.describe(found)
+        },
         else => {
             let found = self.settled(top)
 
@@ -4453,6 +4601,10 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         },
         reference(target) => match (right_kind) {
             reference(other) => self.unify(target, other),
+            else => false
+        },
+        pointer(held) => match (right_kind) {
+            pointer(other) => self.unify(held, other),
             else => false
         },
         // What a function changes is the caller's, so the two are exactly the same.
@@ -4682,7 +4834,13 @@ const literal_expectation (self: checker) = (id: node_id, wanted: expectation): 
  * it at `id` when it cannot. Gives the type the value has there.
  */
 const accept (var self: checker) = (id: node_id, found: type_id, wanted: type_id): type_id {
-    if (self.fits(found, wanted)) return wanted
+    if (self.gives_value(id, found, wanted)) return wanted
+
+    if (self.fits(found, wanted)) {
+        self.note_doubt(id, wanted)
+
+        return wanted
+    }
 
     match (self.wraps(found, wanted)) {
         wrapping.one_side => return wanted,
@@ -4697,6 +4855,8 @@ const accept (var self: checker) = (id: node_id, found: type_id, wanted: type_id
         },
         wrapping.neither => {}
     }
+
+    self.note_narrower(id, found, wanted)
 
     let message = "expected {self.describe(wanted)}, found {self.describe(found)}"
 
@@ -4713,12 +4873,75 @@ const accept (var self: checker) = (id: node_id, found: type_id, wanted: type_id
         help = self.failure_help(found, wanted)
     }
 
+    if (help == none) {
+        help = self.result_help(wanted)
+    }
+
     match (help) {
         some(text) => self.fail_with_help(id, message, text),
         none => self.fail(id, message)
     }
 
     wanted
+}
+
+/**
+ * Whether a value is what a function gives when it goes well, where the function does not
+ * write its result and uses `?`: it is then wrapped in `some` or `ok`, whatever its type. An
+ * error is always written with `err`.
+ */
+const gives_value (var self: checker) = (id: node_id, found: type_id, wanted: type_id): bool {
+    if (not self.result_is_open or self.resolve(wanted) != self.resolve(self.return_type)) return false
+
+    let top = self.resolve(found)
+
+    if (top == types.never_type or top == types.unknown_type or top == self.resolve(wanted)) return false
+
+    // What a call gives may be found to be an option or a result itself.
+    if (self.is_undecided(found)) {
+        match (self.unit.tree.nodes[id]) {
+            name(literal) => {},
+            else => return false
+        }
+    }
+
+    match (self.store.kind_of(self.resolve(wanted))) {
+        option(inner) => match (self.store.kind_of(top)) {
+            option(held) => false,
+            else => self.fits(found, inner)
+        },
+        result(parts) => match (self.store.kind_of(top)) {
+            result(held) => false,
+            else => {
+                // One that only widens to the value, and is exactly the error, could be either.
+                let is_value = self.resolve(parts.value) == top or not self.is_decided(parts.value)
+                let could_be_either = not is_value and self.resolve(parts.error) == top
+
+                not could_be_either and self.fits(found, parts.value)
+            }
+        },
+        else => false
+    }
+}
+
+/**
+ * What to suggest when a value is given where a result is wanted: `ok` when only the error
+ * of the result is known, and `err` when what a function gave before was most likely meant
+ * as its error.
+ */
+const result_help (self: checker) = (wanted: type_id): ?string {
+    let parts = match (self.store.kind_of(self.resolve(wanted))) {
+        result(written) => written,
+        else => return none
+    }
+
+    if (self.is_undecided(parts.value)) return some("write ok(…) for a result")
+
+    let is_own = self.result_is_open and self.resolve(wanted) == self.resolve(self.return_type)
+
+    if (not is_own or self.resolve(parts.value) != self.resolve(parts.error)) return none
+
+    some("what this function gives plainly is its value, so write err(…) around what is an error")
 }
 
 /**
@@ -4940,6 +5163,8 @@ const declare_file (var self: checker) = () {
 
                     self.program.declarations[made].is_private = is_private
                     self.unit.unattached.push(made)
+
+                    if (some(named) = self.receiver_name(made)) self.unit.receivers.add(named)
 
                     continue
                 }
@@ -5255,6 +5480,9 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
     // The name refers to its own declaration, not to the one it was taken from.
     self.unit.references[name_node] = some(id)
     self.unify(self.program.declarations[id].declared_type, found)
+
+    // The variable its type was is left as it was before when what asked for it is checked again.
+    self.program.declarations[id].declared_type = self.settled_open(self.program.declarations[id].declared_type)
     self.program.declarations[id].state = progress.done
 }
 
@@ -5831,6 +6059,7 @@ const settle (var self: checker) = (variables_before: int, literals_before: int,
     }
 
     self.settle_failures(variables_before, shared)
+    self.refuse_open_casts(variables_before, wholes_before, shared)
 
     // A name is reported when its type ends at a variable that is still free, which
     // may be another name's: `w * h` leaves both without a type.
@@ -5922,6 +6151,8 @@ const default_indexes (var self: checker) = (wholes_before: int, shared: [&]u32)
 
         match (one.used) {
             operand(operator) => continue,
+            negated => continue,
+            converted(from) => continue,
             index or range_end => {}
         }
 
@@ -5963,6 +6194,15 @@ const check_wholes (var self: checker) = (wholes_before: int, shared: [&]u32) {
 
         self.enter(one.file)
 
+        match (one.used) {
+            converted(from) => {
+                let _ = self.check_conversion(one.blame, from, top)
+
+                continue
+            },
+            else => {}
+        }
+
         if (not self.may_be_whole(top, one.used)) {
             // A number that was written took its type from what is beside it, which is to blame.
             match (self.unit.tree.nodes[one.blame]) {
@@ -5995,6 +6235,7 @@ const check_wholes (var self: checker) = (wholes_before: int, shared: [&]u32) {
 
 /** Whether a value of this type may be used as a whole number is used here. */
 const may_be_whole (self: checker) = (held_as: type_id, used: whole_use): bool {
+    if (used == whole_use.negated) return self.is_numeric(held_as) and not self.is_unsigned(held_as)
     if (self.is_integer(held_as)) return true
 
     match (used) {
@@ -6003,7 +6244,68 @@ const may_be_whole (self: checker) = (held_as: type_id, used: whole_use): bool {
 
             takes_bool and self.resolve(held_as) == types.bool_type
         },
-        index or range_end => false
+        else => false
+    }
+}
+
+/**
+ * Reports each `$cast` to a type that nothing says. When it is also that of a name, as of
+ * a `{}` that what it gives was added to, the name is reported and not the `$cast`.
+ */
+const refuse_open_casts (var self: checker) = (variables_before: int, wholes_before: int, shared: [&]u32) {
+    let asking = self.current
+
+    for (place in wholes_before..self.wholes.len()) {
+        let one = self.wholes[place]
+
+        match (one.used) {
+            converted(from) => {},
+            else => continue
+        }
+
+        let number = match (self.store.kind_of(self.resolve(one.held_as))) {
+            variable(found) => found,
+            else => continue
+        }
+
+        if (self.bindings[number] != binding.free or holds_number(shared, number)) continue
+        if (self.is_of_name(number, variables_before)) continue
+
+        self.enter(one.file)
+        self.refuse_cast(one.blame)
+        self.enter(asking)
+        self.set_binding(number, binding.bound(types.unknown_type))
+    }
+}
+
+/** Whether a variable made since `variables_before` that a name is of ends at this one. */
+const is_of_name (var self: checker) = (number: u32, variables_before: int): bool {
+    for (place in variables_before..self.bindings.len()) {
+        if (self.origins[place] == none) continue
+
+        match (self.store.kind_of(self.resolve(self.store.add(type_kind.variable($cast(place)))))) {
+            variable(other) => if (other == number) return true,
+            else => {}
+        }
+    }
+
+    false
+}
+
+/** Reports a `$cast` that nothing says the type for. */
+const refuse_cast (var self: checker) = (id: node_id) {
+    self.fail_with_help(
+        id,
+        "$cast needs to know the type to convert to",
+        "name the type first, as in $cast(u8, value), or give what it is assigned to a type"
+    )
+}
+
+/** Whether a type is that of whole numbers that are never below zero. */
+const is_unsigned (self: checker) = (held_as: type_id): bool {
+    match (self.store.kind_of(self.resolve(held_as))) {
+        integer(parts) => not parts.is_signed,
+        else => false
     }
 }
 
@@ -6014,6 +6316,11 @@ const refuse_whole (var self: checker) = (id: node_id, held_as: type_id, used: w
     let message = match (used) {
         index => "an index is a whole number, not {found}",
         range_end => "a range runs over whole numbers, not {found}",
+        negated =>
+            if (self.is_unsigned(held_as)) "- cannot be used on {found}, which has no negative values"
+            else "- cannot be used on {found}",
+        // `check_conversion` says why one value is not converted to another.
+        converted(from) => "{self.describe(from)} cannot be converted to {found}",
         operand(operator) => "{self.text_of(operator)} cannot be used on {found}"
     }
 
@@ -6067,7 +6374,8 @@ const variables_shared (self: checker) = (): []u32 {
     for (place in 0..self.names_floor) {
         let name = self.open_names[place]
 
-        match (self.store.kind_of(self.resolve(name.held_as))) {
+        // Of an option or an array, what it holds is what may still be open.
+        match (self.store.kind_of(self.innermost(name.held_as))) {
             variable(number) => {
                 if (name.is_parameter or self.bindings[number] != binding.free) found.push(number)
             },
@@ -6076,6 +6384,16 @@ const variables_shared (self: checker) = (): []u32 {
     }
 
     found
+}
+
+/** What an option or an array holds in the end, however many are inside one another, or the type itself. */
+const innermost (self: checker) = (held_as: type_id): type_id {
+    let top = self.resolve(held_as)
+
+    match (self.store.kind_of(top)) {
+        option(inner) or dynamic_array(inner) or view(inner) => self.innermost(inner),
+        else => top
+    }
 }
 
 /** Whether a variable is among these. */
@@ -6091,9 +6409,15 @@ private holds_number = (numbers: [&]u32, wanted: u32): bool {
 const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open) {
     let what = match (used) {
         member(name) => "its fields are used",
-        indexed => "it is indexed",
+        indexed or sliced => "it is indexed",
         looped => "it is looped over",
         matched(tag) => "it is matched",
+        unwrapped => "what it holds is taken",
+        fallen_back => "it is given a fallback",
+        called => "it is called",
+        operated => "an operator is used on it",
+        beside_rune => "it is compared with a rune",
+        beside_text => "it is compared with text",
         filled => "it is made"
     }
 
@@ -6206,6 +6530,29 @@ const holds_only_unknown (self: checker) = (id: type_id): bool {
     }
 }
 
+/** Whether a type is that of an option or an array, and nothing is settled of what it holds. */
+const holds_only_variable (self: checker) = (id: type_id): bool {
+    let held = match (self.store.kind_of(id)) {
+        dynamic_array(element) or view(element) or option(element) => element,
+        else => return false
+    }
+
+    match (self.store.kind_of(held)) {
+        variable(number) => true,
+        else => false
+    }
+}
+
+/** An option or an array as one whose name was found to be that, with what it holds still to be found. */
+const with_unknown (var self: checker) = (id: type_id): type_id {
+    match (self.store.kind_of(id)) {
+        dynamic_array(element) => self.store.add(type_kind.dynamic_array(types.unknown_type)),
+        view(element) => self.store.add(type_kind.view(types.unknown_type)),
+        option(element) => self.store.add(type_kind.option(types.unknown_type)),
+        else => id
+    }
+}
+
 /** Whether a type is an option. */
 const is_option (self: checker) = (id: type_id): bool {
     match (self.store.kind_of(id)) {
@@ -6262,13 +6609,70 @@ const note_leaning (var self: checker) = (used: declaration_id) {
 
     let user = self.requiring or return
 
-    if (user == used or self.leans(user)) return
+    if (user == used or self.noted_leans.has({ user, used })) return
     if (not is_checked and not self.holds_open(self.program.declarations[used].declared_type)) return
 
+    var seen = std.set(declaration_id).empty()
+
+    // What leans on nothing but the declaration itself, as one it calls in a circle, is
+    // checked again with it alone.
+    if (not self.leans_past(used, user, var seen)) return
+
+    self.noted_leans.add({ user, used })
+
     while (self.is_leaning.len() <= user) self.is_leaning.push(false)
+    while (self.leans_on.len() <= user) self.leans_on.push({})
+
+    self.leans_on[user].push(used)
+
+    if (self.is_leaning[user]) return
 
     self.is_leaning[user] = true
     self.leaning.push(user)
+}
+
+/** Whether a declaration is one still being checked that is not `user`, or leans on such a one. */
+const leans_past (self: checker) = (
+    id: declaration_id,
+    user: declaration_id,
+    var seen: std.set(declaration_id)
+): bool {
+    if (id == user or seen.has(id)) return false
+
+    seen.add(id)
+
+    if (self.program.declarations[id].state == progress.checking) return true
+    if (id >= self.leans_on.len()) return false
+
+    for (one in self.leans_on[id]) {
+        if (self.leans_past(one, user, var seen)) return true
+    }
+
+    false
+}
+
+/** The outermost declaration still being checked that this one leans on, if it leans on one. */
+const root_of (self: checker) = (id: declaration_id, var seen: std.set(declaration_id)): ?declaration_id {
+    var root: ?declaration_id = none
+    var depth = 0
+
+    if (id >= self.leans_on.len() or seen.has(id)) return none
+
+    seen.add(id)
+
+    for (one in self.leans_on[id]) {
+        let is_checking = self.program.declarations[one].state == progress.checking
+        let found = if (is_checking) some(one) else self.root_of(one, var seen)
+        let other = found or continue
+        let pass = self.running.get(other) or continue
+
+        if (root == none or pass.depth < depth) {
+            root = some(other)
+            depth = pass.depth
+        }
+    }
+
+    root
 }
 
 /** Whether a declaration is one that `note_leaning` noted. */
@@ -6281,6 +6685,12 @@ const forget_leaning (var self: checker) = (count: int) {
     while (self.leaning.len() > count) {
         if (some(id) = self.leaning.pop()) {
             self.is_leaning[id] = false
+
+            for (used in self.leans_on[id]) {
+                let _ = self.noted_leans.remove({ user = id, used })
+            }
+
+            self.leans_on[id] = {}
         }
     }
 }
@@ -6298,7 +6708,7 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
         for (one in self.units) errors.push(one.errors.len())
     }
 
-    let made = attempt {
+    var made = attempt {
         owner,
         base = match (id) {
             some(found) => some({ id = found, base = self.program.declarations[found] }),
@@ -6318,13 +6728,19 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
         begun = self.begun.len(),
         leaning = self.leaning.len(),
         decided_before = self.decided_before.len(),
+        left_names = self.left_names.len(),
+        wraps_noted = self.wraps_noted,
         open_names = self.open_names.len(),
         open_uses = self.open_uses.len(),
         open_literals = self.open_literals.len(),
         found_names = self.found_names.len(),
+        narrower = self.narrower.len(),
         runs_made = self.runs_made,
         errors,
         choices = {},
+        narrowed = {},
+        keeps_first = false,
+        is_recalled = false,
         tried = none,
         looked_at = {},
         looked_in_scope = false,
@@ -6338,7 +6754,216 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
     self.variables_floor = made.variables
     self.nodes_floor = self.unit.tree.nodes.len()
 
+    let declared = id or return made
+
+    self.note_pass(declared)
+
+    if (some(earlier) = self.recalled.get(declared)) {
+        for (one in earlier.names) self.found_names.push(one)
+
+        made.is_recalled = true
+    }
+
     made
+}
+
+/** Notes that a pass over a declaration begins. */
+const note_pass (var self: checker) = (id: declaration_id) {
+    self.passes_made = self.passes_made + 1
+    self.running.set(id, { depth = self.attempt_depth, number = self.passes_made })
+
+    let _ = self.doubted.remove(id)
+}
+
+/**
+ * Whether a declaration that started from what was found in it before is to be checked
+ * from nothing, since what is known now does not go with that. It is done once in each
+ * pass over the outermost declaration it leans on: were it done each time, functions that
+ * call one another in a large circle would take twice as long for each one more.
+ */
+const starts_over (var self: checker) = (var checking: attempt): bool {
+    if (not checking.is_recalled) return false
+
+    checking.is_recalled = false
+
+    let base = checking.base or return false
+    let id = base.id
+    var earlier = self.recalled.get(id) or return false
+    let pass = self.running.get(earlier.root)
+    let number = if (some(found) = pass) found.number else 0
+
+    if (earlier.renewed_in == number) return false
+    if (not self.doubted.has(id) and not self.went_wrong(checking)) return false
+
+    earlier.renewed_in = number
+    self.recalled.set(id, earlier)
+
+    while (self.found_names.len() > checking.found_names) self.found_names.pop()
+
+    for (one in earlier.names) {
+        if (one.is_sure) self.found_names.push(one)
+    }
+
+    self.start_pass(var checking)
+
+    true
+}
+
+/**
+ * Keeps what was found in a declaration that leans on one around it, for when it is
+ * checked again with that one. When it leans on none, what leans on it is done as it is, and
+ * so is everything that was decided since it began.
+ */
+const close_attempt (var self: checker) = (checking: attempt) {
+    let base = checking.base or return
+    var seen = std.set(declaration_id).empty()
+
+    let _ = self.running.remove(base.id)
+
+    let root = match (self.root_of(base.id, var seen)) {
+        some(found) => found,
+        none => {
+            self.forget_leaning(checking.leaning)
+
+            while (self.decided_before.len() > checking.decided_before) self.decided_before.pop()
+
+            return
+        }
+    }
+
+    if (self.found_names.len() == checking.found_names) return
+
+    var names: []found_name = {}
+
+    for (place in checking.found_names..self.found_names.len()) names.push(self.found_names[place])
+
+    let earlier = self.recalled.get(base.id)
+    let renewed_in = if (some(found) = earlier) found.renewed_in else 0
+
+    self.recalled.set(base.id, { names, root, renewed_in })
+}
+
+/**
+ * Notes that a name which started from a default is used where another type is wanted,
+ * which its own goes to but which it would have been had that been known at first.
+ */
+const note_doubt (var self: checker) = (id: node_id, wanted: type_id) {
+    if (self.recalled.len() == 0) return
+
+    let user = self.requiring or return
+
+    if (not self.recalled.has(user)) return
+
+    match (self.unit.tree.nodes[id]) {
+        name(literal) => {},
+        else => return
+    }
+
+    let declared = self.unit.references[id] or return
+    let node = self.program.declarations[declared].node
+
+    for (index in self.names_floor..self.open_names.len()) {
+        let name = self.open_names[index]
+
+        if (name.node != node or name.key.file != self.current or name.key.depth > 0) continue
+        if (self.resolve(name.held_as) == self.resolve(wanted)) return
+
+        for (one in self.found_names) {
+            if (one.is_default and one.key == name.key) self.doubted.add(user)
+        }
+
+        return
+    }
+}
+
+/**
+ * Whether a declaration is to be checked again, and makes it ready to be: to try a
+ * narrower type for a name, to find more types, or to go back to the first types when the
+ * narrower ones did not do.
+ */
+const needs_another_pass (var self: checker) = (var checking: attempt): bool {
+    if (self.wraps_noted > checking.wraps_noted) {
+        self.start_pass(var checking)
+
+        return true
+    }
+
+    if (self.starts_over(var checking)) return true
+    if (self.tries_narrower(var checking) or self.finds_more(var checking)) return true
+    if (checking.narrowed.len() == 0 or checking.keeps_first or not self.went_wrong(checking)) return false
+
+    checking.keeps_first = true
+
+    while (checking.narrowed.len() > 0) {
+        if (some(one) = checking.narrowed.pop()) self.put_found(one.key, one.earlier)
+    }
+
+    self.start_pass(var checking)
+
+    true
+}
+
+/**
+ * Tries the names that the last pass gave where a narrower type than theirs is wanted with
+ * that type, which goes wherever the wider one does: given to a `strand` and then to a
+ * `string`, a parameter is a `string`, as it is the other way around. Gives whether there
+ * are any. Each is narrower than the one before it, so there is a last one.
+ */
+const tries_narrower (var self: checker) = (var checking: attempt): bool {
+    if (checking.keeps_first or self.narrower.len() == checking.narrower) return false
+
+    for (place in checking.narrower..self.narrower.len()) {
+        let one = self.narrower[place]
+
+        checking.narrowed.push({ key = one.key, earlier = self.found_type(one.key) })
+        self.put_found(one.key, some(one.held_as))
+    }
+
+    self.start_pass(var checking)
+
+    true
+}
+
+/** Puts the type found for a name in place of the one there is, or takes that away. */
+const put_found (var self: checker) = (key: name_key, held_as: ?type_id) {
+    var kept: []found_name = {}
+
+    for (one in self.found_names) {
+        if (one.key != key) kept.push(one)
+    }
+
+    if (some(found) = held_as) kept.push({ key, held_as = found })
+
+    self.found_names = kept
+}
+
+/**
+ * Notes that a parameter whose type is found by its use was given where `wanted` is wanted,
+ * and its type does not go there, when a value of `wanted` goes wherever it went before.
+ */
+const note_narrower (var self: checker) = (id: node_id, found: type_id, wanted: type_id) {
+    if (self.attempt_depth == 0 or self.store.holds_variable(self.settled_open(wanted))) return
+
+    match (self.unit.tree.nodes[id]) {
+        name(literal) => {},
+        else => return
+    }
+
+    let declared = self.unit.references[id] or return
+    let node = self.program.declarations[declared].node
+
+    for (index in self.names_floor..self.open_names.len()) {
+        let name = self.open_names[index]
+
+        if (name.node != node or name.key.file != self.current) continue
+        if (not name.is_parameter or name.key.depth > 0) continue
+
+        let goes_there = self.converts(wanted, found) or self.wraps(wanted, found) == wrapping.one_side
+
+        if (goes_there) self.narrower.push({ key = name.key, held_as = self.settled_open(wanted) })
+
+        return
+    }
 }
 
 /**
@@ -6347,8 +6972,22 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
  * type was found since. What use decided comes first, then the types in scope, then the default of a
  * number. Each pass finds a type that no earlier one did, so there is a last one.
  */
-const needs_another_pass (var self: checker) = (var checking: attempt): bool {
-    if (self.open_uses.len() == checking.open_uses and checking.choices.len() == 0) return false
+const finds_more (var self: checker) = (var checking: attempt): bool {
+    if (self.gives_left_names(checking, false)) {
+        self.start_pass(var checking)
+
+        return true
+    }
+
+    let has_open_uses = self.open_uses.len() > checking.open_uses
+
+    if (not has_open_uses and checking.choices.len() == 0) {
+        if (not self.gives_left_names(checking, true)) return false
+
+        self.start_pass(var checking)
+
+        return true
+    }
 
     let decided = self.names_decided_by_use(checking)
 
@@ -6377,13 +7016,123 @@ const needs_another_pass (var self: checker) = (var checking: attempt): bool {
 
     let found = if (checking.choices.len() == 0) self.names_by_default(checking) else checking.choices
 
-    if (found.len() == 0) return false
+    if (found.len() == 0 and not self.gives_left_names(checking, true)) return false
 
     for (one in found) self.found_names.push(one)
 
     self.start_pass(var checking)
 
     true
+}
+
+/**
+ * Gives the names that functions checked in this pass left open the types that were found
+ * since, for when those functions are checked again. With `takes_default`, one that is a
+ * number is of the type a number has when nothing says which. Gives whether there was one.
+ */
+const gives_left_names (var self: checker) = (checking: attempt, takes_default: bool): bool {
+    if (self.left_names.len() == checking.left_names) return false
+
+    let shared = self.variables_shared()
+    var is_given = false
+
+    for (place in checking.left_names..self.left_names.len()) {
+        let one = self.left_names[place]
+        var held_as = self.settled_open(one.held_as)
+        var is_default = false
+
+        if (takes_default and not self.is_shared(held_as, shared)) {
+            if (some(usual) = self.default_of(held_as)) {
+                held_as = usual
+                is_default = true
+            }
+        }
+
+        if (self.store.holds_variable(held_as) or self.store.holds_unknown(held_as)) continue
+
+        var earlier = match (self.recalled.get(one.owner)) {
+            some(found) => found,
+            none => { names = {}, root = one.owner, renewed_in = 0 }
+        }
+
+        if (is_sure_name(earlier.names, one.key)) continue
+
+        // What was given before and left out since, as it did not do, is what it is after all.
+        let given: given_type = { owner = one.owner, key = one.key, held_as }
+        var names: []found_name = {}
+
+        for (known in earlier.names) {
+            if (known.key != one.key) names.push(known)
+        }
+
+        names.push({ key = one.key, held_as, is_default, is_sure = self.given_types.has(given) })
+        earlier.names = names
+
+        self.given_types.add(given)
+        self.recalled.set(one.owner, earlier)
+
+        is_given = true
+    }
+
+    is_given
+}
+
+/** The type a number has when nothing says which, when this is the type of one. */
+const default_of (self: checker) = (held_as: type_id): ?type_id {
+    match (self.store.kind_of(self.resolve(held_as))) {
+        variable(number) => match (self.bindings[number]) {
+            binding.any_number => some(types.int_type),
+            binding.any_fraction => some(types.float_type),
+            else => none
+        },
+        else => none
+    }
+}
+
+/** Whether a name is among those whose type is sure. */
+private is_sure_name = (names: [&]found_name, key: name_key): bool {
+    for (one in names) {
+        if (one.is_sure and one.key == key) return true
+    }
+
+    false
+}
+
+/**
+ * Notes each name that was used before its type was known when a function around this one
+ * has the same type still to find, as the two call each other.
+ */
+const leave_names (var self: checker) = (checking: attempt) {
+    let base = checking.base or return
+
+    if (self.open_uses.len() == checking.open_uses) return
+    if (not self.program.declarations[base.id].is_file_level) return
+
+    let shared = self.variables_shared()
+
+    if (shared.len() == 0) return
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let top = self.resolve(self.open_uses[place].held_as)
+
+        if (not self.is_shared(top, shared)) continue
+
+        for (index in checking.open_names..self.open_names.len()) {
+            let name = self.open_names[index]
+
+            if (self.resolve(name.held_as) != top or self.found_type(name.key) != none) continue
+
+            self.left_names.push({ owner = base.id, key = name.key, held_as = top })
+        }
+    }
+}
+
+/** Whether a type is still to be found by a function around the one being checked. */
+const is_shared (self: checker) = (held_as: type_id, shared: [&]u32): bool {
+    match (self.store.kind_of(self.innermost(held_as))) {
+        variable(number) => holds_number(shared, number),
+        else => false
+    }
 }
 
 /**
@@ -6395,9 +7144,12 @@ const names_decided_by_use (var self: checker) = (checking: attempt): []found_na
 
     for (place in checking.open_uses..self.open_uses.len()) {
         let top = self.resolve(self.open_uses[place].held_as)
-        let held_as = self.settled_open(top)
+        var held_as = self.settled_open(top)
 
-        if (self.store.holds_variable(held_as) or self.store.holds_unknown(held_as)) continue
+        // What an option or an array holds is found on its own once it is known to be one.
+        if (self.holds_only_variable(held_as)) {
+            held_as = self.with_unknown(held_as)
+        } else if (self.store.holds_variable(held_as) or self.store.holds_unknown(held_as)) continue
 
         for (index in checking.open_names..self.open_names.len()) {
             let name = self.open_names[index]
@@ -6487,8 +7239,19 @@ const names_in_scope (var self: checker) = (var checking: attempt): []found_name
         if (not name.is_parameter or not self.is_undecided(name.held_as)) continue
         if (holds_name(found, name.key)) continue
 
+        if (self.is_used_for(checking, name.held_as, use_of_open.beside_text)) {
+            let texts = self.texts_that_fit(checking, name.held_as)
+
+            found.push({ key = name.key, held_as = self.text_for(name, texts), is_default = true })
+
+            continue
+        }
+
         if (self.is_used_as_array(checking, name.held_as)) {
-            found.push({ key = name.key, held_as = self.array_for(name) })
+            let texts = self.texts_that_fit(checking, name.held_as)
+
+            if (texts.len() == 0) found.push({ key = name.key, held_as = self.array_for(name) })
+            if (texts.len() > 0) found.push({ key = name.key, held_as = self.text_for(name, texts) })
 
             continue
         }
@@ -6515,6 +7278,12 @@ const names_in_scope (var self: checker) = (var checking: attempt): []found_name
         if (fitting.fits.len() == 1 and not fitting.fits_array) {
             found.push({ key = name.key, held_as = fitting.fits[0] })
         }
+
+        let is_text = fitting.fits.len() == 2 and self.are_texts(fitting.fits)
+
+        if (is_text and not fitting.fits_array) {
+            found.push({ key = name.key, held_as = self.text_for(name, fitting.fits) })
+        }
     }
 
     found
@@ -6530,14 +7299,80 @@ const is_used_as_array (self: checker) = (checking: attempt, held_as: type_id): 
         if (self.resolve(one.held_as) != top) continue
 
         match (one.used) {
-            member(name) => {},
-            indexed or looped => return true,
-            matched(tag) => {},
-            filled => {}
+            indexed or looped or sliced => return true,
+            else => {}
         }
     }
 
     false
+}
+
+/**
+ * The kinds of text that a value which was indexed may be, when what else is done with it
+ * says that it is text and no array: a method that only text has, or a part of it that is
+ * used as text. There are none when nothing says so.
+ */
+const texts_that_fit (var self: checker) = (checking: attempt, held_as: type_id): []type_id {
+    let top = self.resolve(held_as)
+    let used = self.names_used_on(checking, top)
+    var is_text = used.len() > 0 and not self.array_has_every(used)
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        if (self.resolve(one.held_as) != top) continue
+
+        match (one.used) {
+            looped => return {},
+            beside_text => {
+                is_text = true
+            },
+            sliced(part) => {
+                let of_part = self.names_used_on(checking, part)
+
+                if (self.store.is_text(self.resolve(part))) {
+                    is_text = true
+                }
+
+                if (of_part.len() > 0 and not self.array_has_every(of_part)) {
+                    is_text = is_text or self.has_every(types.strand_type, of_part)
+                }
+            },
+            else => {}
+        }
+    }
+
+    var texts: []type_id = {}
+
+    if (not is_text) return texts
+
+    for (text in { types.string_type, types.strand_type }) {
+        if (self.has_every(text, used)) texts.push(text)
+    }
+
+    texts
+}
+
+/** Whether each of these types is a kind of text. */
+const are_texts (self: checker) = (held: [&]type_id): bool {
+    for (one in held) {
+        if (not self.store.is_text(one)) return false
+    }
+
+    true
+}
+
+/**
+ * The kind of text a parameter is when nothing says which of `fitting` it is: a strand,
+ * which a string can be given for with no copy, unless the function changes it or takes
+ * it over, as an array is a view. What an array holds is a string.
+ */
+const text_for (self: checker) = (name: open_name, fitting: [&]type_id): type_id {
+    if (fitting.len() == 1) return fitting[0]
+
+    let is_own = name.key.depth > 0 or self.is_var_parameter(name.node) or self.is_move_parameter(name.node)
+
+    if (is_own) types.string_type else types.strand_type
 }
 
 /**
@@ -6553,12 +7388,52 @@ const array_for (var self: checker) = (name: open_name): type_id {
     self.store.add(type_kind.view(types.unknown_type))
 }
 
-/** The numbers whose methods were used before anything said their types, with the default of each. */
+/** Whether a pass used a value of a type that was not known for one thing, which holds nothing. */
+const is_used_for (self: checker) = (checking: attempt, held_as: type_id, wanted: use_of_open): bool {
+    let top = self.resolve(held_as)
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        if (one.used == wanted and self.resolve(one.held_as) == top) return true
+    }
+
+    false
+}
+
+/** Whether a type is that of a name that a later pass may find, and nothing is known of it yet. */
+const is_to_find (self: checker) = (held_as: type_id): bool {
+    if (self.attempt_depth == 0 or not self.is_undecided(held_as)) return false
+
+    let top = self.resolve(held_as)
+
+    for (index in self.names_floor..self.open_names.len()) {
+        if (self.resolve(self.open_names[index].held_as) == top) return true
+    }
+
+    false
+}
+
+/**
+ * The names whose types nothing else said, with the default of each: that of a number
+ * whose methods were used, a rune for what stands beside one, and a bool for what `or` is
+ * used on.
+ */
 const names_by_default (self: checker) = (checking: attempt): []found_name {
     var found: []found_name = {}
 
     for (index in checking.open_names..self.open_names.len()) {
         let name = self.open_names[index]
+
+        if (self.is_undecided(name.held_as)) {
+            if (self.is_used_for(checking, name.held_as, use_of_open.beside_rune)) {
+                found.push({ key = name.key, held_as = types.rune_type })
+            } else if (self.is_used_for(checking, name.held_as, use_of_open.fallen_back)) {
+                found.push({ key = name.key, held_as = types.bool_type })
+            }
+
+            continue
+        }
 
         let is_used =
             self.names_used_on(checking, name.held_as).len() > 0 or
@@ -6572,7 +7447,7 @@ const names_by_default (self: checker) = (checking: attempt): []found_name {
         }
 
         match (self.bindings[number]) {
-            binding.any_number => found.push({ key = name.key, held_as = types.int_type }),
+            binding.any_number => found.push({ key = name.key, held_as = types.int_type, is_default = true }),
             binding.any_fraction => found.push({ key = name.key, held_as = types.float_type }),
             else => {}
         }
@@ -6731,6 +7606,26 @@ private holds_type = (listed: [&]type_id, wanted: type_id): bool {
 }
 
 /**
+ * The declarations at the top of the file being checked that name types. That is told from
+ * what is written, so they are the same for everything in the file until a file changes.
+ */
+const names_of_types (var self: checker) = (): []declaration_id {
+    if (some(found) = self.unit.type_names) return found
+
+    var found: []declaration_id = {}
+
+    for (index in 0..self.unit.file_level.len()) {
+        let id = self.unit.file_level[index]
+
+        if (self.names_type(id, 0)) found.push(id)
+    }
+
+    self.unit.type_names = some(found)
+
+    found
+}
+
+/**
  * The records, variants and copies the file being checked names, after those declared in
  * the functions around a place, `types_around`. What is checked depends on them all.
  */
@@ -6739,11 +7634,7 @@ const types_in_scope (var self: checker) = (var checking: attempt, types_around:
 
     checking.looked_in_scope = true
 
-    for (index in 0..self.unit.file_level.len()) {
-        let id = self.unit.file_level[index]
-
-        if (not self.names_type(id, 0)) continue
-
+    for (id in self.names_of_types()) {
         self.require(id)
 
         match (self.store.kind_of(self.resolve(self.program.declarations[id].declared_type))) {
@@ -7749,6 +8640,8 @@ const start_pass (var self: checker) = (var checking: attempt) {
     while (self.open_names.len() > checking.open_names) self.open_names.pop()
     while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
     while (self.open_literals.len() > checking.open_literals) self.open_literals.pop()
+    while (self.narrower.len() > checking.narrower) self.narrower.pop()
+    while (self.left_names.len() > checking.left_names) self.left_names.pop()
 
     self.forget_leaning(checking.leaning)
 
@@ -7763,7 +8656,11 @@ const start_pass (var self: checker) = (var checking: attempt) {
     }
 
     checking.passes = checking.passes + 1
+    checking.wraps_noted = self.wraps_noted
     checking.variables = self.bindings.len()
+
+    if (some(one) = checking.base) self.note_pass(one.id)
+
     self.variables_floor = checking.variables
 }
 
@@ -7772,10 +8669,13 @@ const start_pass (var self: checker) = (var checking: attempt) {
  * rest, and takes back the instances that only an earlier pass made.
  */
 const finish_attempt (var self: checker) = (var checking: attempt) {
+    self.leave_names(checking)
     self.refuse_open_uses(var checking)
     self.settle(checking.variables, checking.literals, checking.wholes)
 
     if (checking.passes > 1) self.drop_unmade_since(checking)
+
+    self.close_attempt(checking)
 
     if (checking.looked_in_scope) {
         if (some(user) = self.owner) self.scope_users.add(user)
@@ -7786,6 +8686,7 @@ const finish_attempt (var self: checker) = (var checking: attempt) {
     while (self.open_names.len() > checking.open_names) self.open_names.pop()
     while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
     while (self.open_literals.len() > checking.open_literals) self.open_literals.pop()
+    while (self.narrower.len() > checking.narrower) self.narrower.pop()
     while (self.found_names.len() > checking.found_names) self.found_names.pop()
 
     self.names_floor = checking.outer_names_floor
@@ -7799,6 +8700,20 @@ const finish_attempt (var self: checker) = (var checking: attempt) {
     self.forget_leaning(0)
     self.decided_before = {}
 
+    if (self.recalled.len() > 0) {
+        self.recalled = std.map(declaration_id, recalled_names).empty()
+    }
+
+    while (self.left_names.len() > 0) self.left_names.pop()
+
+    if (self.wrapped_results.len() > 0) {
+        self.wrapped_results = std.map(name_key, bool).empty()
+    }
+
+    if (self.given_types.len() > 0) {
+        self.given_types = std.set(given_type).empty()
+    }
+
     if (self.local_types.len() > 0) {
         self.local_types = std.map(name_key, type_id).empty()
     }
@@ -7806,12 +8721,20 @@ const finish_attempt (var self: checker) = (var checking: attempt) {
 
 /** Reports what the last pass used values for whose types nothing said in time. */
 const refuse_open_uses (var self: checker) = (var checking: attempt) {
+    let shared = self.variables_shared()
+
     for (place in checking.open_uses..self.open_uses.len()) {
         let one = self.open_uses[place]
         let top = self.resolve(one.held_as)
 
         // It was reported with another use of the same value.
         if (top == types.unknown_type) continue
+
+        // An operator says nothing of it, and `settle` reports what it stands for.
+        if (one.used == use_of_open.operated) continue
+
+        // So is what a function around this one finds the type of, or reports.
+        if (self.is_shared(top, shared)) continue
 
         if (self.is_undecided(top) and self.is_of_literal(checking, top)) {
             self.refuse_open_literals(var checking, top)
@@ -7850,15 +8773,37 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
 
         if (some(name) = parameter) {
             let tags = self.tags_matched_with(checking, top)
-            let is_used = self.names_used_on(checking, top).len() > 0 or holds_sure_tag(tags)
+
+            let is_used =
+                self.names_used_on(checking, top).len() > 0 or
+                holds_sure_tag(tags) or
+                self.is_used_for(checking, top, use_of_open.unwrapped) or
+                self.is_used_for(checking, top, use_of_open.called) or
+                self.texts_that_fit(checking, top).len() > 0
 
             // A bare name alone in a match says nothing, and `settle` reports the parameter.
             if (not is_used) continue
 
             self.refuse_open_parameter(var checking, name)
+            self.give_up_parts(checking, top)
             self.give_up(top)
         } else if (not is_reported_later) {
             self.refuse_open_use(one.target, one.used)
+            self.give_up_parts(checking, top)
+        }
+    }
+}
+
+/** Leaves the types of the parts taken of a value that was reported unknown. */
+const give_up_parts (var self: checker) = (checking: attempt, top: type_id) {
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        if (self.resolve(one.held_as) != top) continue
+
+        match (one.used) {
+            sliced(part) => self.give_up_open(part),
+            else => {}
         }
     }
 }
@@ -7937,7 +8882,12 @@ const part_of_name (self: checker) = (name: open_name, text: string): named_part
 const refuse_open_parameter (var self: checker) = (var checking: attempt, name: open_name) {
     let used = self.names_used_on(checking, name.held_as)
     let tags = self.tags_matched_with(checking, name.held_as)
-    let fitting = self.types_that_fit(var checking, name, used, tags)
+    let texts = self.texts_that_fit(checking, name.held_as)
+
+    let fitting =
+        if (texts.len() > 0) fitting_types { fits = texts, fits_array = false }
+        else self.types_that_fit(var checking, name, used, tags)
+
     let place = self.unit.tree.spans[name.node]
     let written = self.unit.tree.source[place.start..place.end]
 
@@ -7951,6 +8901,22 @@ const refuse_open_parameter (var self: checker) = (var checking: attempt, name: 
             name.node,
             "{text} is a result, but how it is used does not say of what types",
             "write its type after the name, as in {written}: {self.written_type(name, "int!string")}"
+        )
+    }
+
+    if (used.len() == 0 and tags.len() == 0 and texts.len() == 0) {
+        let is_called = self.is_used_for(checking, name.held_as, use_of_open.called)
+
+        let message =
+            if (is_called) "{text} is called, but how it is used does not say what function it is"
+            else "{text} is an option or a result, but how it is used does not say which"
+
+        let example = if (is_called) "(int) -> int" else "?int"
+
+        return self.fail_with_help(
+            name.node,
+            message,
+            "write its type after the name, as in {written}: {self.written_type(name, example)}"
         )
     }
 
@@ -8934,23 +9900,7 @@ const check_unary (var self: checker) = (
 
     let found = self.check(operand, self.operand_expectation(wanted))
 
-    let is_unsigned = match (self.store.kind_of(self.resolve(found))) {
-        integer(parts) => not parts.is_signed,
-        else => false
-    }
-
-    if (is_unsigned) {
-        self.fail(
-            operand,
-            "- cannot be used on {self.describe(found)}, which has no negative values"
-        )
-
-        return found
-    }
-
-    if (self.is_numeric(found)) return found
-
-    self.fail(operand, "- cannot be used on {self.describe(found)}")
+    if (self.takes_whole(operand, found, whole_use.negated) or self.is_unsigned(found)) return found
 
     types.unknown_type
 }
@@ -9047,7 +9997,7 @@ const check_operands (var self: checker) = (
 ): operand_types {
     if (self.is_rune_literal(left) and not self.is_rune_literal(right)) {
         let right_type = self.check(right, wanted)
-        let left_type = self.check(left, self.beside(right_type))
+        let left_type = self.check_rune_beside(left, right_type, right)
 
         return { left = left_type, right = right_type }
     }
@@ -9055,10 +10005,18 @@ const check_operands (var self: checker) = (
     let left_type = self.check(left, wanted)
 
     if (self.is_rune_literal(right)) {
-        return { left = left_type, right = self.check(right, self.beside(left_type)) }
+        return { left = left_type, right = self.check_rune_beside(right, left_type, left) }
     }
 
     { left = left_type, right = self.check(right, wanted) }
+}
+
+/**
+ * Notes that an operator was used on a value whose type is still to be found, so that it is
+ * checked again once something says it is one the operator is not for.
+ */
+const note_operated (var self: checker) = (operand: node_id, held_as: type_id) {
+    if (self.is_to_find(held_as)) self.note_open_use(held_as, operand, use_of_open.operated)
 }
 
 /** Reports an operand an operator cannot be used on. Gives whether it reported. */
@@ -9070,9 +10028,73 @@ const refuse_operand (var self: checker) = (
 ): bool {
     if (is_allowed) return false
 
+    // A parameter that was given where an option is wanted may be what the option holds.
+    match (self.store.kind_of(self.resolve(found))) {
+        option(inner) => self.note_narrower(id, found, inner),
+        else => {}
+    }
+
     self.fail(id, "{symbol} cannot be used on {self.describe(found)}")
 
     true
+}
+
+/**
+ * Checks what stands in for a value of type `wanted` that is not there. One that leaves,
+ * as `return` does, says nothing of the type when that is still to be found.
+ */
+const check_fallback (var self: checker) = (fallback: node_id, wanted: type_id) {
+    if (not self.is_undecided(wanted)) {
+        self.check(fallback, expectation.exactly(wanted))
+
+        return
+    }
+
+    let found = self.check(fallback, expectation.anything)
+
+    if (self.resolve(found) != types.never_type) self.accept(fallback, found, wanted)
+}
+
+/**
+ * Checks the right side of an `or` whose left side is of a type that is still to be found.
+ * A fallback that is no bool makes the left an option. Any other says nothing, and the
+ * left is a bool unless something else says what it is.
+ */
+const check_open_fallback (var self: checker) = (left: node_id, left_type: type_id, right: node_id): type_id {
+    let right_type = self.resolve(self.check(right, expectation.anything))
+
+    let says_nothing =
+        right_type == types.bool_type or right_type == types.never_type or
+        right_type == types.unknown_type or self.is_undecided(right_type)
+
+    if (says_nothing) {
+        self.note_open_use(left_type, left, use_of_open.fallen_back)
+
+        return types.unknown_type
+    }
+
+    self.note_open_use(left_type, left, self.matched_with("some"))
+
+    right_type
+}
+
+/** The use of a value that a pattern with this tag of the prelude, which holds a value, would make. */
+const matched_with (var self: checker) = (tag: string): use_of_open {
+    use_of_open.matched({ name = self.store.tables.names.intern(tag), holds_value = true, is_sure = true })
+}
+
+/**
+ * The type of a rune that is written beside an operand of type `other`. When that is still
+ * to be found the rune is of the same type, since an integer may stand beside one.
+ */
+const check_rune_beside (var self: checker) = (written: node_id, other: type_id, operand: node_id): type_id {
+    if (self.is_to_find(other)) {
+        self.note_open_use(other, operand, use_of_open.beside_rune)
+
+        return other
+    }
+
+    self.check(written, self.beside(other))
 }
 
 /** Checks a binary operator and its two operands. */
@@ -9112,7 +10134,7 @@ const check_binary (var self: checker) = (
                 option(inner) => {
                     let errors_before = self.unit.errors.len()
 
-                    self.check(right, expectation.exactly(inner))
+                    self.check_fallback(right, inner)
 
                     // A fallback of the wrong type is one mistake, not also one
                     // about where the whole expression goes.
@@ -9120,8 +10142,16 @@ const check_binary (var self: checker) = (
 
                     return inner
                 },
+                // It may be either, so only what stands in for it says what the two give.
+                type_kind.unknown => {
+                    let right_type = self.check(right, expectation.anything)
+
+                    return if (self.resolve(right_type) == types.never_type) types.unknown_type else right_type
+                },
                 else => {}
             }
+
+            if (self.is_to_find(left_type)) return self.check_open_fallback(left, left_type, right)
 
             self.accept(left, left_type, types.bool_type)
             self.check(right, expectation.exactly(types.bool_type))
@@ -9135,6 +10165,7 @@ const check_binary (var self: checker) = (
 
             // Any two types may be compared: they are the same type, or they are not.
             if (self.is_type(left_type) and self.is_type(right_type)) return types.bool_type
+            if (self.is_beside_text(left, left_type, right, right_type)) return types.bool_type
 
             self.join(id, symbol, left_type, right_type)
 
@@ -9146,6 +10177,8 @@ const check_binary (var self: checker) = (
             let left_type = operands.left
             let right_type = operands.right
 
+            if (self.is_beside_text(left, left_type, right, right_type)) return types.bool_type
+
             if (self.refuse_operand(left, symbol, left_type, self.is_ordered(left_type))) {
                 return types.bool_type
             }
@@ -9155,6 +10188,8 @@ const check_binary (var self: checker) = (
             }
 
             self.join(id, symbol, left_type, right_type)
+            self.note_operated(left, left_type)
+            self.note_operated(right, right_type)
 
             types.bool_type
         },
@@ -9171,6 +10206,7 @@ const check_binary (var self: checker) = (
                 self.store.is_text(self.resolve(right_type))
 
             if (joins_text) return types.string_type
+            if (symbol == "+" and self.takes_text(left, left_type, right, right_type)) return types.string_type
 
             if (self.refuse_operand(left, symbol, left_type, self.is_numeric(left_type))) {
                 return types.unknown_type
@@ -9180,7 +10216,15 @@ const check_binary (var self: checker) = (
                 return types.unknown_type
             }
 
-            self.join(id, symbol, left_type, right_type)
+            let joined = self.join(id, symbol, left_type, right_type)
+
+            self.note_doubt(left, joined)
+            self.note_doubt(right, joined)
+
+            self.note_operated(left, left_type)
+            self.note_operated(right, right_type)
+
+            joined
         },
         token_kind.plus_wrap or token_kind.minus_wrap or token_kind.star_wrap or
         token_kind.bar or token_kind.caret or token_kind.ampersand => {
@@ -9214,6 +10258,54 @@ const check_binary (var self: checker) = (
         },
         else => self.not_handled(id)
     }
+}
+
+/**
+ * Whether one of two values that are compared or added is text and the type of the other is
+ * still to be found, which is noted: it is text as well, of either kind.
+ */
+const is_beside_text (var self: checker) = (
+    left: node_id,
+    left_type: type_id,
+    right: node_id,
+    right_type: type_id
+): bool {
+    if (self.store.is_text(self.resolve(left_type)) and self.is_to_find(right_type)) {
+        self.note_open_use(right_type, right, use_of_open.beside_text)
+
+        return true
+    }
+
+    if (self.store.is_text(self.resolve(right_type)) and self.is_to_find(left_type)) {
+        self.note_open_use(left_type, left, use_of_open.beside_text)
+
+        return true
+    }
+
+    false
+}
+
+/**
+ * Whether one of two values that are added is text and the type of the other was not known,
+ * which makes it text as well.
+ */
+const takes_text (var self: checker) = (
+    left: node_id,
+    left_type: type_id,
+    right: node_id,
+    right_type: type_id
+): bool {
+    if (self.is_beside_text(left, left_type, right, right_type)) return true
+
+    if (self.store.is_text(self.resolve(left_type)) and self.is_undecided(right_type)) {
+        return self.unify(right_type, types.string_type)
+    }
+
+    if (self.store.is_text(self.resolve(right_type)) and self.is_undecided(left_type)) {
+        return self.unify(left_type, types.string_type)
+    }
+
+    false
 }
 
 /** Whether a value of this type is itself a type that is known, as `u8` is. */
@@ -9309,6 +10401,14 @@ const check_call (var self: checker) = (
             types.unknown_type
         },
         else => {
+            if (self.is_to_find(callee_type)) {
+                self.note_open_use(callee_type, callee, use_of_open.called)
+
+                for (argument in given) self.check_argument(argument, expectation.anything)
+
+                return types.unknown_type
+            }
+
             self.fail(callee, "{self.describe(callee_type)} cannot be called")
 
             types.unknown_type
@@ -10225,17 +11325,35 @@ const check_cast (var self: checker) = (
                 target = expected
             },
             else => {
-                self.fail_with_help(
-                    id,
-                    "$cast needs to know the type to convert to",
-                    "name the type first, as in $cast(u8, value), or give what it is assigned to a type"
-                )
+                self.refuse_cast(id)
 
                 return types.unknown_type
             }
         }
     }
 
+    // Either may turn out to be no number, so it is looked at again once both are known.
+    if (self.is_open(target) or self.is_undecided(found)) {
+        let used = whole_use.converted(found)
+
+        self.wholes.push({ file = self.current, blame = id, held_as = target, used })
+
+        return target
+    }
+
+    self.check_conversion(id, found, target)
+}
+
+/** Whether a type is one that is not known yet, or known only to be that of a number. */
+const is_open (self: checker) = (id: type_id): bool {
+    match (self.store.kind_of(self.resolve(id))) {
+        variable(number) => true,
+        else => false
+    }
+}
+
+/** Checks that a value of type `found` converts to `target`, and gives the type it then has. */
+const check_conversion (var self: checker) = (id: node_id, found: type_id, target: type_id): type_id {
     if (self.is_numeric(found) and self.is_numeric(target)) return target
 
     let from = self.resolve(found)
@@ -12596,11 +13714,14 @@ const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id
                 else => false
             }
 
+            let wanted = self.return_type
+
+            if (not gives_empty_result and self.gives_value(id, types.void_type, wanted)) {
+                return types.never_type
+            }
+
             if (not gives_empty_result and not self.unify(self.return_type, types.void_type)) {
-                self.fail(
-                    id,
-                    "this function gives {self.describe(self.return_type)}, so return needs a value"
-                )
+                self.fail(id, "this function gives {self.describe(self.return_type)}, so return needs a value")
             }
         }
     }
@@ -12741,10 +13862,53 @@ const signature (var self: checker) = (id: node_id): type_id {
 
             found
         },
-        none => self.type_to_find(id, none, false)
+        none => self.result_to_find(id)
     }
 
     self.store.function(parameters, result)
+}
+
+/**
+ * The type of the result of a function that does not write it: that of what its body gives,
+ * or an option or a result of it when an earlier pass met a `?` after a plain value.
+ */
+const result_to_find (var self: checker) = (literal: node_id): type_id {
+    let earlier = if (self.attempt_depth == 0) none else self.wrapped_results.get(self.key_of_name(literal))
+    let held_as = self.type_to_find(literal, none, false)
+    let is_option = earlier or return held_as
+    let value = self.value_to_give()
+
+    let wrapped =
+        if (is_option) type_kind.option(value)
+        else type_kind.result({ value, error = self.value_to_give() })
+
+    self.unify(held_as, self.store.add(wrapped))
+
+    held_as
+}
+
+/**
+ * Whether the function being checked, whose result is not written, gave a plain value before
+ * the `?` that is being checked, so that it is checked again with what it gives wrapped in an
+ * option or a result.
+ */
+const wraps_earlier (var self: checker) = (is_option: bool): bool {
+    if (not self.result_is_open or self.attempt_depth == 0 or self.enclosures.len() == 0) return false
+
+    match (self.store.kind_of(self.resolve(self.return_type))) {
+        option(inner) => return false,
+        result(parts) => return false,
+        else => {}
+    }
+
+    let key = self.key_of_name(self.enclosures[self.enclosures.len() - 1].literal)
+
+    if (self.wrapped_results.has(key)) return false
+
+    self.wrapped_results.set(key, is_option)
+    self.wraps_noted = self.wraps_noted + 1
+
+    true
 }
 
 /**
@@ -13411,12 +14575,14 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
 
     let outer_loose = self.tail_is_loose
     let outer_may_end = self.tail_may_end
+    let outer_result_is_open = self.result_is_open
 
+    self.result_is_open = parts.return_type == none and self.holds_open(result)
     self.is_tail = true
 
     self.tail_is_loose = match (self.store.kind_of(self.resolve(result))) {
         variable(number) => true,
-        else => false
+        else => self.result_is_open
     }
 
     self.tail_may_end = match (self.store.kind_of(self.resolve(result))) {
@@ -13448,6 +14614,7 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
     self.is_tail = outer_tail
     self.tail_is_loose = outer_loose
     self.tail_may_end = outer_may_end
+    self.result_is_open = outer_result_is_open
 }
 
 /**
@@ -14263,9 +15430,11 @@ const check_propagate (var self: checker) = (id: node_id, operand: node_id): typ
 
     match (self.store.kind_of(operand_type)) {
         option(inner) => {
-            let passed_on = self.store.add(type_kind.option(self.fresh(binding.free, none)))
+            let passed_on = self.store.add(type_kind.option(self.value_to_give()))
 
-            if (not self.is_in_function or not self.unify(self.return_type, passed_on)) {
+            let is_passed = self.is_in_function and self.unify(self.return_type, passed_on)
+
+            if (not is_passed and not self.wraps_earlier(true)) {
                 self.fail_with_help(
                     id,
                     "? passes none on, so it needs a function that gives an option",
@@ -14276,14 +15445,16 @@ const check_propagate (var self: checker) = (id: node_id, operand: node_id): typ
             inner
         },
         result(parts) => {
-            let value = self.fresh(binding.free, none)
+            let value = self.value_to_give()
 
             // A function that cannot fail passes nothing on, whatever the errors of this one are.
             let cannot_fail = self.resolve(parts.error) == types.never_type
             let error = if (cannot_fail) self.fresh(binding.free, none) else parts.error
             let passed_on = self.store.add(type_kind.result({ value, error }))
 
-            if (not self.is_in_function or not self.unify(self.return_type, passed_on)) {
+            let is_passed = self.is_in_function and self.unify(self.return_type, passed_on)
+
+            if (not is_passed and not self.wraps_earlier(false)) {
                 self.fail_with_help(
                     id,
                     "? passes the error on, so it needs a function that gives a result with that error",
@@ -14295,6 +15466,12 @@ const check_propagate (var self: checker) = (id: node_id, operand: node_id): typ
         },
         type_kind.unknown => types.unknown_type,
         else => {
+            if (self.is_to_find(operand_type)) {
+                self.note_open_use(operand_type, operand, use_of_open.unwrapped)
+
+                return types.unknown_type
+            }
+
             self.fail_with_help(
                 operand,
                 "? cannot be used on {self.describe(operand_type)}",
@@ -14315,6 +15492,12 @@ const check_unwrap (var self: checker) = (id: node_id, operand: node_id): type_i
         result(parts) => parts.value,
         type_kind.unknown => types.unknown_type,
         else => {
+            if (self.is_to_find(operand_type)) {
+                self.note_open_use(operand_type, operand, use_of_open.unwrapped)
+
+                return types.unknown_type
+            }
+
             self.fail_with_help(
                 operand,
                 "! cannot be used on {self.describe(operand_type)}",
@@ -14343,7 +15526,12 @@ const check_catch (var self: checker) = (
             return types.unknown_type
         },
         else => {
-            self.fail(operand, "catch handles a result, but this is {self.describe(operand_type)}")
+            if (self.is_to_find(operand_type)) {
+                self.note_open_use(operand_type, operand, self.matched_with("ok"))
+            } else {
+                self.fail(operand, "catch handles a result, but this is {self.describe(operand_type)}")
+            }
+
             self.check_catch_body(id, error_name, body)
 
             return types.unknown_type
@@ -14356,7 +15544,7 @@ const check_catch (var self: checker) = (
         self.visible.push(self.declare(id, id, name, parts.error, false, false))
     }
 
-    self.check(body, expectation.exactly(parts.value))
+    self.check_fallback(body, parts.value)
     self.leave(depth)
 
     parts.value
@@ -14767,7 +15955,7 @@ const check_match (var self: checker) = (
 
     self.is_tail = false
 
-    let subject_type = self.resolve(self.check(subject, expectation.anything))
+    var subject_type = self.resolve(self.check(subject, expectation.anything))
 
     self.is_tail = is_tail
 
@@ -14806,6 +15994,9 @@ const check_match (var self: checker) = (
                 self.require_matched_holder(subject)
             }
         }
+
+        // A pattern that names its variant may have said what the value is.
+        subject_type = self.resolve(subject_type)
 
         // An arm with a guard may turn a value down, so it handles nothing for sure.
         if (some(guard) = parts.guard) {
@@ -15275,7 +16466,7 @@ const check_tag_pattern (var self: checker) = (
     first: token_id,
     count: u32,
     payload: ?node_id,
-    target: type_id,
+    subject: type_id,
     is_mutable: bool,
     is_top: bool
 ): bool {
@@ -15283,15 +16474,18 @@ const check_tag_pattern (var self: checker) = (
     if (count > 1) {
         let named = self.named_type(id, first, count - 1)
 
-        if (not self.unify(named, target)) {
+        if (not self.unify(named, subject)) {
             self.fail(
                 id,
-                "this pattern matches {self.describe(named)}, but the value is {self.describe(target)}"
+                "this pattern matches {self.describe(named)}, but the value is {self.describe(subject)}"
             )
 
             return false
         }
     }
+
+    // A variant that is named says the type of a value when nothing did before.
+    let target = self.resolve(subject)
 
     let text = self.text_of(first + (count - 1) * 2)
 
@@ -15470,6 +16664,7 @@ const check_test (var self: checker) = (id: node_id) {
         self.return_type = self.store.add(type_kind.result({ value = types.void_type, error = failure }))
         self.note_failure(self.return_type)
         self.is_in_function = true
+        self.result_is_open = false
         self.is_tail = true
         self.tail_is_loose = false
         self.tail_may_end = true
@@ -15649,34 +16844,32 @@ const gains_members (var self: checker) = (id: declaration_id): bool {
         else => return false
     }
 
-    for (member in self.unit.unattached) {
-        if (self.receiver_names(member, declared.name)) return true
-    }
-
-    false
+    self.unit.receivers.has(declared.name)
 }
 
-/** Whether the type a declaration with a receiver is declared on is written as a name. */
-const receiver_names (var self: checker) = (id: declaration_id, name: name_id): bool {
+/** The name that the type a declaration with a receiver is declared on is written as, if it is one name. */
+const receiver_name (var self: checker) = (id: declaration_id): ?name_id {
     let parts = match (self.unit.tree.nodes[self.program.declarations[id].node]) {
         declaration(found) => found,
-        else => return false
+        else => return none
     }
 
-    let receiver = parts.receiver or return false
+    let receiver = parts.receiver?
 
     let written = match (self.unit.tree.nodes[receiver]) {
-        self_receiver(found) => found.declared_type or return false,
+        self_receiver(found) => found.declared_type?,
         type_receiver(found) => found,
-        else => return false
+        else => return none
     }
 
     let path = match (self.unit.tree.nodes[written]) {
         named_type(found) => found,
-        else => return false
+        else => return none
     }
 
-    path.names == 1 and self.store.tables.names.intern(self.text_of(path.first)) == name
+    if (path.names != 1) return none
+
+    some(self.store.tables.names.intern(self.text_of(path.first)))
 }
 
 /** The copy an alias makes: the one it made before, if it is checked again and names the same type. */
@@ -16927,6 +18120,9 @@ const check_range (var self: checker) = (id: node_id, from: ?node_id, to: ?node_
 const check_index (var self: checker) = (id: node_id, target: node_id, index: node_id): type_id {
     let target_type = self.resolve(self.check(target, expectation.anything))
 
+    // What a part of a value of no known type is says something of the value.
+    var part_type = types.unknown_type
+
     let element = match (self.store.kind_of(target_type)) {
         dynamic_array(found) => found,
         fixed_array(parts) => parts.element,
@@ -16936,7 +18132,17 @@ const check_index (var self: checker) = (id: node_id, target: node_id, index: no
         variable(number) => {
             // A number that was written is no array, whatever says its type.
             if (self.bindings[number] == binding.free) {
-                self.note_open_use(target_type, target, use_of_open.indexed)
+                let is_part = match (self.unit.tree.nodes[index]) {
+                    range_expression(parts) => true,
+                    else => false
+                }
+
+                if (is_part and self.attempt_depth > 0) {
+                    part_type = self.fresh(binding.free, none)
+                    self.note_open_use(target_type, target, use_of_open.sliced(part_type))
+                } else {
+                    self.note_open_use(target_type, target, use_of_open.indexed)
+                }
             } else {
                 self.fail(target, "{self.describe(target_type)} cannot be indexed")
             }
@@ -16961,7 +18167,7 @@ const check_index (var self: checker) = (id: node_id, target: node_id, index: no
             }
 
             if (self.store.is_text(target_type)) return types.strand_type
-            if (element == types.unknown_type) return types.unknown_type
+            if (element == types.unknown_type) return part_type
 
             return self.store.add(type_kind.view(element))
         },
@@ -17682,6 +18888,12 @@ const check_raw_call (var self: checker) = (
 
             let found = self.resolve(self.unit.node_types[given[0]])
 
+            if (self.is_to_find(found)) {
+                self.note_open_use(found, given[0], use_of_open.indexed)
+
+                return types.unknown_type
+            }
+
             match (self.store.kind_of(found)) {
                 fixed_array(parts) => self.store.add(type_kind.pointer(parts.element)),
                 dynamic_array(element) => self.store.add(type_kind.pointer(element)),
@@ -18192,6 +19404,463 @@ test "a parameter that is looped over or indexed is a view, and one that is chan
     )?
 }
 
+test "a parameter that is indexed is text when what else is done with it says so" {
+    let source =
+        |"
+        | const copied = (text) \{
+        |     if (text[0] == 'a') return ""
+        |
+        |     text.to_string()
+        | \}
+        |
+        | const grown = (var text) \{
+        |     if (text[0] == 'a') text.append("b")
+        | \}
+        |
+        | const joined = (folder, name) \{ folder + "/" + name \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "copied: (strand) -> string\ngrown: (var string) -> void\njoined: (strand, strand) -> string"
+    )?
+
+    let uses = { "text[0..1] == \"a\"", "text[0..1].to_string()", "text[0..1] + \"a\"" }
+
+    for (one in uses) {
+        let source = "const f = (text) \{ " + one + " \}"
+
+        std.check.equal(messages(source), "")?
+        std.check.equal(signatures(source)[0..15], "f: (strand) -> ")?
+    }
+}
+
+test "a parameter is of the type a later use gives it, whatever was done with it before" {
+    let uses: []record { given: string, use: string } = {
+        { given = "?int", use = "p or 3" },
+        { given = "?int", use = "p or return" },
+        { given = "?bool", use = "p or true" },
+        { given = "bool", use = "p or true" },
+        { given = "?int", use = "p!" },
+        { given = "int!string", use = "p!" },
+        { given = "int!string", use = "p catch 3" },
+        { given = "int!string", use = "p catch (problem) \{ 3 \}" },
+        { given = "(int) -> int", use = "p(2)" },
+        { given = "u8", use = "p == 'a'" },
+        { given = "u8", use = "'a' < p" }
+    }
+
+    for (one in uses) {
+        let source =
+            "const takes = (q: {one.given}) \{\}\n\n" +
+            "const f = (p) \{\n    let a = {one.use}\n\n    takes(p)\n\}"
+
+        std.check.equal(messages(source), "")?
+    }
+}
+
+test "what is done with a parameter makes it an option, a rune or a bool when nothing else says" {
+    let source =
+        |"
+        | const first = (p) \{ p or 3 \}
+        |
+        | const second = (p) \{ p == 'a' \}
+        |
+        | const third = (p, q) \{ p or q \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "first: (?int) -> int\nsecond: (rune) -> bool\nthird: (bool, bool) -> bool"
+    )?
+}
+
+test "a parameter that is unwrapped or called, and nothing more, is asked for its type" {
+    std.check.equal(
+        messages_with_help("const f = (p) \{ p! + 1 \}"),
+        "p is an option or a result, but how it is used does not say which\n" +
+        "help: write its type after the name, as in p: ?int\n"
+    )?
+    std.check.equal(
+        messages_with_help("const f = (p) \{ p(2) + 1 \}"),
+        "p is called, but how it is used does not say what function it is\n" +
+        "help: write its type after the name, as in p: (int) -> int\n"
+    )?
+    std.check.equal(
+        messages_with_help("const f = (p) \{ p catch 3 \}"),
+        "p is a result, but how it is used does not say of what types\n" +
+        "help: write its type after the name, as in p: int!string\n"
+    )?
+}
+
+test "a tag written with its variant says the type of what it is matched with" {
+    let source =
+        |"
+        | const kind = variant \{ one, two: int \}
+        |
+        | const other = variant \{ one, two: int, three \}
+        |
+        | const first = (p) \{
+        |     match (p) \{
+        |         kind.one => 1,
+        |         two(held) => held
+        |     \}
+        | \}
+        |
+        | const second = (p) \{
+        |     match (p) \{
+        |         one => 1,
+        |         kind.two(held) => held
+        |     \}
+        | \}
+        |
+        | const third = (p) \{
+        |     if (other.two(held) = p) held else 0
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "first: (kind) -> int\nsecond: (kind) -> int\nthird: (other) -> int"
+    )?
+}
+
+test "a parameter compared with none is an option of what the rest of its use says" {
+    let source =
+        |"
+        | const f = (p) \{
+        |     if (some(held) = p) \{
+        |         let more: int = held
+        |     \}
+        |
+        |     p != none
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(signatures(source), "f: (?int) -> bool")?
+}
+
+test "a parameter is of the narrowest type it is given to, in whichever order it is" {
+    let declared =
+        "const shown = (q: strand) \{\}\nconst kept = (q: string) \{\}\n" +
+        "const seen = (q: [&]int) \{\}\nconst grown = (q: []int) \{\}\n" +
+        "const wide = (q: int) \{\}\nconst small = (q: u8) \{\}\nconst tiny = (q: ?u8) \{\}\n"
+
+    let uses: []record { calls: string, found: string } = {
+        { calls = "shown(p)\n    kept(p)", found = "string" },
+        { calls = "kept(p)\n    shown(p)", found = "string" },
+        { calls = "seen(p)\n    grown(p)", found = "[]int" },
+        { calls = "wide(p)\n    small(p)", found = "u8" },
+        { calls = "tiny(p)\n    wide(p)\n    small(p)", found = "u8" },
+        { calls = "let a = p + 1\n\n    wide(p)\n    small(p)", found = "u8" },
+        { calls = "shown(p)", found = "strand" }
+    }
+
+    for (one in uses) {
+        let source = declared + "const f = (p) \{\n    {one.calls}\n\}"
+
+        std.check.equal(messages(source), "")?
+
+        let printed = signatures(source)
+        let wanted = "f: ({one.found}) -> void"
+
+        std.check.equal(printed[printed.len() - wanted.len()..printed.len()], wanted)?
+    }
+}
+
+test "a parameter that no one type would do for is an error about the first it was given to" {
+    let source =
+        |"
+        | const shown = (q: strand) \{\}
+        |
+        | const kept = (q: string) \{\}
+        |
+        | const counted = (q: int) \{\}
+        |
+        | const f = (p) \{
+        |     shown(p)
+        |     kept(p)
+        |     counted(p)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "expected a string, found a strand\nexpected an int, found a strand\n")?
+}
+
+test "an operator is checked again once the type of what it is used on is known" {
+    let uses: []record { given: string, use: string, problem: string } = {
+        { given = "string", use = "-p", problem = "- cannot be used on a string" },
+        { given = "u8", use = "-p", problem = "- cannot be used on a u8, which has no negative values" },
+        { given = "string", use = "p * p", problem = "* cannot be used on a string" },
+        { given = "[]int", use = "p + p", problem = "+ cannot be used on []int" },
+        { given = "bool", use = "p < p", problem = "< cannot be used on a bool" },
+        { given = "int", use = "p * p < -p", problem = "" },
+        { given = "strand", use = "p + p", problem = "" }
+    }
+
+    for (one in uses) {
+        let source =
+            "const takes = (q: {one.given}) \{\}\n\n" +
+            "const f = (p) \{\n    let a = {one.use}\n\n    takes(p)\n\}"
+
+        let wanted = if (one.problem == "") "" else one.problem + "\n"
+
+        std.check.equal(messages(source), wanted)?
+    }
+
+    std.check.equal(
+        messages("const takes = (q: u8) \{\}\n\nconst f = () \{\n    let a = 3\n    let b = -a\n\n    takes(a)\n\}"),
+        "- cannot be used on a u8, which has no negative values\n"
+    )?
+}
+
+test "a cast is checked once the type it converts to is known" {
+    let reported = "$cast needs to know the type to convert to\n"
+
+    std.check.equal(messages("const f = (a: int) \{ $cast(a) \}"), reported)?
+    std.check.equal(messages("const f = (a: int) \{\n    if (a < 0) return $cast(0)\n\n    $cast(a)\n\}"), reported)?
+    std.check.equal(
+        messages("const f = (a: int) \{\n    if (a < 0) return \"a\"\n\n    $cast(a)\n\}"),
+        "an int cannot be converted to a string\n"
+    )?
+    std.check.equal(
+        messages("const on = (q: string) \{\}\n\nconst f = (p) \{\n    let a = $cast(u8, p)\n\n    on(p)\n\}"),
+        "a string cannot be converted to a u8\n"
+    )?
+    std.check.equal(
+        messages("const f = () \{\n    var items = \{\}\n\n    items.push($cast(97))\n\}"),
+        "the type of \{\} cannot be told from how it is used\n"
+    )?
+
+    let source = "const f = (a: int) \{\n    if (a < 0) return 0\n\n    $cast(a)\n\}"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(signatures(source), "f: (int) -> int")?
+}
+
+test "a fallback that leaves says nothing of what an option holds" {
+    let source =
+        |"
+        | const f = () \{
+        |     var found = none
+        |
+        |     for (place in 0..3) \{
+        |         let number = found or continue
+        |
+        |         found = some(place)
+        |     \}
+        |
+        |     found
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(signatures(source), "f: () -> ?int")?
+}
+
+/** The body of a function over `n`, and what the function is found to give. */
+private result_case = record {
+    body: string,
+    gives: string
+}
+
+test "what a function that uses ? gives is wrapped when its result is not written" {
+    let declared =
+        "const read = (n: int): int!string \{ ok(n) \}\n" +
+        "const first = (n: int): ?int \{ some(n) \}\n\n"
+
+    let written: []result_case = {
+        { body = "read(n)? + 1", gives = "int!string" },
+        { body = "let _ = read(n)?\n\n    \"x\"", gives = "string!string" },
+        { body = "let a = read(n)?\n\n    if (a == 0) return 7\n\n    a", gives = "int!string" },
+        { body = "let a = read(n)?\n\n    if (a == 0) return ok(1)\n\n    a", gives = "int!string" },
+        { body = "let a = read(n)?\n\n    if (a == 0) return 1\n\n    ok(a)", gives = "int!string" },
+        { body = "let a = read(n)?\n\n    if (a == 0) return err(\"zero\")\n\n    a", gives = "int!string" },
+        { body = "let a = read(n)?\n\n    read(a)", gives = "int!string" },
+        { body = "let a = read(n)?\n\n    if (a == 0) return\n\n    $println(a)", gives = "void!string" },
+        { body = "let a = read(n)?\n\n    \{ a, 2 \}", gives = "[]int!string" },
+        { body = "let a = read(n)?\n\n    first(a)", gives = "?int!string" },
+        { body = "first(n)? + 1", gives = "?int" },
+        { body = "let a = first(n)?\n\n    if (a == 0) return none\n\n    a", gives = "?int" },
+        { body = "let a = first(n)?\n\n    first(a)", gives = "?int" },
+        // What is given before the first `?` is wrapped too.
+        { body = "if (n == 0) return 7\n\n    read(n)?", gives = "int!string" },
+        { body = "if (n == 0) return 7\n\n    first(n)?", gives = "?int" },
+        { body = "if (n == 0) return\n\n    let _ = read(n)?", gives = "void!string" },
+        { body = "if (n == 0) return 0\n\n    let a = read(n)?\n\n    f(a - 1)", gives = "int!string" },
+        { body = "if (n == 0) return 0\n\n    let a = read(n)?\n\n    f(a - 1)? + 1", gives = "int!string" }
+    }
+
+    for (one in written) {
+        let source = declared + "const f = (n: int) \{\n    {one.body}\n\}"
+
+        std.check.equal(messages(source), "")?
+        std.check.equal(
+            signatures(source),
+            "read: (int) -> int!string\nfirst: (int) -> ?int\nf: (int) -> {one.gives}"
+        )?
+    }
+}
+
+test "the mistakes of what is wrapped when the result is not written" {
+    let declared =
+        "const read = (n: int): int!string \{ ok(n) \}\n" +
+        "const first = (n: int): ?int \{ some(n) \}\n\n"
+
+    std.check.equal(
+        messages(declared + "const f = (n: int) \{\n    if (read(n)? == 0) return 1\n\n    true\n\}"),
+        "expected int!string, found a bool\n"
+    )?
+    std.check.equal(
+        messages(declared + "const f = (n: int) \{ read(n)? + first(n)? \}"),
+        "? passes none on, so it needs a function that gives an option\n"
+    )?
+
+    // An error is written with `err`, since what is given plainly is the value.
+    let failing =
+        "const bad = variant \{ low \}\n\nconst g = (n: int): int!bad \{ n \}\n\n" +
+        "const f = (n: int) \{\n    if (g(n)? == 0) return bad.low\n\n    n\n\}"
+
+    std.check.equal(
+        messages_with_help(failing),
+        "expected bad!bad, found an int\n" +
+        "help: what this function gives plainly is its value, so write err(…) around what is an error\n"
+    )?
+
+    // Nothing is wrapped where the result is written and is not one.
+    std.check.equal(
+        messages(declared + "const f = (n: int): int \{ read(n)? \}"),
+        "? passes the error on, so it needs a function that gives a result with that error\n"
+    )?
+}
+
+test "what is compared with text is a strand unless another use wants a string" {
+    let source =
+        |"
+        | const first = (p) \{
+        |     if (p == "a") return "b"
+        |
+        |     p.to_string()
+        | \}
+        |
+        | const second = (p) \{ p == "a" and p.len() == 1 \}
+        |
+        | const third = (p) \{ "a" < p \}
+        |
+        | const takes = (s: string) \{\}
+        |
+        | const fourth = (p) \{
+        |     takes(p)
+        |     p == "a"
+        | \}
+        |
+        | const fifth = (move p) \{ p == "a" \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(
+        signatures(source),
+        "first: (strand) -> string\nsecond: (strand) -> bool\nthird: (strand) -> bool\n" +
+            "takes: (string) -> void\nfourth: (string) -> bool\nfifth: (move string) -> bool"
+    )?
+}
+
+test "a fallback for what is not known yet says nothing of it" {
+    let source =
+        |"
+        | const value = record \{ n: int \}
+        |
+        | const next (self: value) = (): ?value \{ some(self) \}
+        |
+        | const f = (found, count: int) \{
+        |     var held = found
+        |
+        |     for (0..count) \{
+        |         held = held.next() or return false
+        |     \}
+        |
+        |     held == value \{ n = 1 \}
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(signatures(source), "next: () -> ?value\nf: (value, int) -> bool")?
+}
+
+test "a parameter first given none by a function it calls is an option of what its use says" {
+    let source =
+        |"
+        | const f = (p, count: int): int \{
+        |     if (some(held) = p) \{
+        |         let found: int = held
+        |
+        |         return found
+        |     \}
+        |
+        |     g(count)
+        | \}
+        |
+        | const g = (count: int): int \{
+        |     if (count > 0) return f(none, count - 1)
+        |
+        |     count
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(signatures(source), "f: (?int, int) -> int\ng: (int) -> int")?
+}
+
+test "a function that uses ? and never gives a value gives never when it goes well" {
+    let source =
+        |"
+        | const g = (n: int): int!string \{ n \}
+        |
+        | const f = (n: int) \{
+        |     let held = g(n)?
+        |
+        |     return err("\{held\}")
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+    std.check.equal(signatures(source), "g: (int) -> int!string\nf: (int) -> never!string")?
+}
+
+test "a name taken out of a file keeps its type when the function that needed it first is checked again" {
+    let main =
+        |"
+        | const shapes = $import("shapes.ruka")
+        |
+        | const main = () \{
+        |     let size = shapes.first(shapes.point \{ x = 1 \})
+        | \}
+        |"
+
+    let shapes =
+        |"
+        | const \{ doubled \} = $import("numbers.ruka")
+        |
+        | const point = record \{ x: int \}
+        |
+        | const second = (): int \{ doubled(2) \}
+        |
+        | const first = (p) \{ doubled(p.x) \}
+        |"
+
+    let every = program({
+        { path = "main.ruka", tree = parse.file(main) },
+        { path = "shapes.ruka", tree = parse.file(shapes) },
+        { path = "numbers.ruka", tree = parse.file("const doubled = (n: int): int \{ n * 2 \}") }
+    })
+
+    for (one in every) std.check.equal(one.unit.errors.len(), 0)?
+}
+
 test "what an array holds is found from the fields, methods and types in scope as a parameter is" {
     let source =
         |"
@@ -18296,11 +19965,7 @@ test "a parameter that several types in scope fit, or none, is an error that say
         "no type this file names has x and radius, which p is used for\n" +
         "help: write its type after the name, or take that type out of its file by name\n"
     )?
-    std.check.equal(
-        scope_messages("const f = (text) \{ text.trim() \}"),
-        "the type of text could be string or strand\n" +
-        "help: write the one it is after the name, as in text: string\n"
-    )?
+    std.check.equal(scope_messages("const f = (text) \{ text.trim() \}"), "")?
     std.check.equal(
         scope_messages("const f = (items) \{ items.len() \}"),
         "the type of items could be string, strand or an array\n" +
@@ -18438,6 +20103,68 @@ test "functions that call each other are found in either order, and one error as
         messages("const first = (p) \{ second(p) \}\n\nconst second = (q) \{ first(q) \}"),
         "the type of p cannot be told from how it is used\n"
     )?
+}
+
+/** What one function says of its parameter, what another does with it, and the errors of the two. */
+private circle_case = record {
+    says: string,
+    does: string,
+    error: string
+}
+
+test "what one of three functions that call each other does is checked once another says the type" {
+    let before =
+        "const takes = (b: string) \{\}\n" +
+        "const is_true = (b: bool) \{\}\n" +
+        "const item = record \{ size: int \}\n" +
+        "const first = (p, n: int): int \{\n    if (n == 0) return 0\n\n    second(p, n - 1)\n\}\n"
+
+    let written: []circle_case = {
+        { says = "takes(p)", does = "p.len()", error = "" },
+        { says = "takes(p)", does = "p + p", error = "" },
+        { says = "takes(p)", does = "p - p", error = "- cannot be used on a string\n" },
+        { says = "is_true(p)", does = "p + p", error = "+ cannot be used on a bool\n" },
+        { says = "is_true(p)", does = "p < p", error = "< cannot be used on a bool\n" },
+        { says = "let size = p.size", does = "p * p", error = "* cannot be used on an item\n" },
+        { says = "let half = p == 0.5", does = "p.len()", error = "an f64 has no method named len\n" }
+    }
+
+    for (one in written) {
+        let second = "const second = (p, n: int): int \{\n    {one.says}\n\n    third(p, n - 1)\n\}\n"
+        let third = "const third = (p, n: int): int \{\n    let _ = {one.does}\n\n    first(p, n - 1)\n\}\n"
+
+        std.check.equal(messages(before + second + third), one.error)?
+        std.check.equal(messages(before + third + second), one.error)?
+    }
+
+    // What is a number only because nothing says otherwise is not text as well.
+    let counts = "const counts = (p, n: int): int \{\n    if (p == 0) return 1\n\n    reads(p, n - 1)\n\}\n"
+    let reads = "const reads = (p, n: int): int \{\n    if (p == \"a\") return 1\n\n    starts(p, n - 1)\n\}\n"
+    let starts = "const starts = (p, n: int): int \{\n    if (p == 0) return 1\n\n    counts(p, n - 1)\n\}\n"
+
+    std.check.equal(
+        messages(starts + counts + reads),
+        "== needs both sides to have the same type, but the left is an int and the right is a string\n"
+    )?
+}
+
+test "functions that call each other in a large circle are checked a few times each" {
+    let count = 14
+    var source = "const item = record \{ size: int, name: string \}\n"
+
+    for (place in 0..count) {
+        let next = (place + 1) % count
+
+        source =
+            source +
+            "const f{place} = (p) \{\n    if (p.size + p.name.len() == 0) return 1\n\n    f{next}(p)\n\}\n"
+    }
+
+    let files: []load.source_file = { { path = "circle.ruka", tree = parse.file(source) } }
+    let state = checked_state(files, "", targets.this_machine(), false, (done: int, total: int) {})
+
+    std.check.equal(state.units[0].errors.len(), 0)?
+    std.check.equal(state.passes_made < count * 10, true)?
 }
 
 test "a private field or method decides the type only in its own file" {
@@ -25232,7 +26959,7 @@ private scope_files = (main: string, shapes: string): []load.source_file {
 test "an edit of what is in scope checks again what was found there, as a whole check does" {
     std.check.equal(program(scope_files(scope_main, scope_shapes))[0].unit.errors.len(), 0)?
 
-    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0 }
+    let files: []int = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1 }
 
     let olds: []string = {
         "const point = record",
@@ -25249,7 +26976,8 @@ test "an edit of what is in scope checks again what was found there, as a whole 
         "const shapes = $import(\"shapes.ruka\")",
         "const start = \{ x = 1, y = 2 \}",
         "on: f64 \}",
-        "const light = variant"
+        "const light = variant",
+        "ring = record \{ inside: f64, outside: f64 \}"
     }
 
     let news: []string = {
@@ -25270,7 +26998,9 @@ test "an edit of what is in scope checks again what was found there, as a whole 
         "const start = \{ x = 1, w = 2 \}",
         // A variant that has lost a tag, and another with the same tags.
         "dim: f64 \}",
-        "const lamp = variant \{ off, on: int \}\n\nconst light = variant"
+        "const lamp = variant \{ off, on: int \}\n\nconst light = variant",
+        // A type of another file that is no type any more.
+        "ring = 3"
     }
 
     for (place in 0..olds.len()) {

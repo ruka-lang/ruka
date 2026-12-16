@@ -763,6 +763,7 @@ const holds_unknown (self: t) = (id: type_id): bool {
         view(element) => self.holds_unknown(element),
         range_of(element) => self.holds_unknown(element),
         reference(held) => self.holds_unknown(held),
+        pointer(held) => self.holds_unknown(held),
         meta(inner) => self.holds_unknown(inner),
         var_parameter(inner) => self.holds_unknown(inner),
         move_parameter(inner) => self.holds_unknown(inner),
@@ -801,6 +802,7 @@ const holds_variable (self: t) = (id: type_id): bool {
         view(element) => self.holds_variable(element),
         range_of(element) => self.holds_variable(element),
         reference(held) => self.holds_variable(held),
+        pointer(held) => self.holds_variable(held),
         meta(inner) => self.holds_variable(inner),
         var_parameter(inner) => self.holds_variable(inner),
         move_parameter(inner) => self.holds_variable(inner),
@@ -1142,15 +1144,15 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             else "uint"
         },
         floating(bits) => "f{bits}",
-        option(inner) => "?" + self.print_with(inner, is_brief),
+        option(inner) => "?" + self.print_part(inner, is_brief),
         result(parts) => match (self.tables.kinds[parts.error]) {
             kind.unknown => "!" + self.print_with(parts.value, is_brief),
             variable(number) => "!" + self.print_with(parts.value, is_brief),
-            else => self.print_with(parts.value, is_brief) + "!" + self.print_with(parts.error, is_brief)
+            else => self.print_value_part(parts.value, is_brief) + "!" + self.print_value_part(parts.error, is_brief)
         },
-        dynamic_array(element) => "[]" + self.print_with(element, is_brief),
-        fixed_array(parts) => "[{parts.length}]" + self.print_with(parts.element, is_brief),
-        view(element) => "[&]" + self.print_with(element, is_brief),
+        dynamic_array(element) => "[]" + self.print_part(element, is_brief),
+        fixed_array(parts) => "[{parts.length}]" + self.print_part(parts.element, is_brief),
+        view(element) => "[&]" + self.print_part(element, is_brief),
         function(parts) => {
             var printed = if (parts.is_once) "move (" else "("
             var first = 0
@@ -1189,7 +1191,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             some(name) => self.tables.names.text(name),
             none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
-        range_of(element) => "[..]" + self.print_with(element, is_brief),
+        range_of(element) => "[..]" + self.print_part(element, is_brief),
         copy_of(place) => self.tables.names.text(self.tables.copies[place].name),
         interface_of(place) => match (self.tables.interfaces[place].name) {
             some(name) => self.tables.names.text(name),
@@ -1203,7 +1205,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         constrained(parts) => self.tables.names.text(parts.name),
         module(place) => "file",
         pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
-        reference(target) => "&" + self.print_with(target, is_brief),
+        reference(target) => "&" + self.print_part(target, is_brief),
         kind.raw_module => "raw",
         raw_member(found) => "raw.{raw_name(found)}",
         pointer_cast(from) => "(type) -> pointer",
@@ -1213,6 +1215,38 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         kind.type_value => "type",
         meta(inner) => "type",
         variable(number) => "unknown"
+    }
+}
+
+/**
+ * A type that is written after `?`, `[]` or the like: a result in parentheses, since its
+ * `!` would take what is in front with it.
+ */
+const print_part (self: t) = (id: type_id, is_brief: bool): string {
+    let printed = self.print_with(id, is_brief)
+
+    if (self.is_result_with_error(id)) "({printed})" else printed
+}
+
+/** The value or the error of a result: a function or another result is in parentheses. */
+const print_value_part (self: t) = (id: type_id, is_brief: bool): string {
+    match (self.tables.kinds[id]) {
+        function(parts) => "({self.print_with(id, is_brief)})",
+        else => self.print_part(id, is_brief)
+    }
+}
+
+/** Whether a type is a result that is written with its error, as `int!string` is. */
+const is_result_with_error (self: t) = (id: type_id): bool {
+    let failure = match (self.tables.kinds[id]) {
+        result(parts) => parts.error,
+        else => return false
+    }
+
+    match (self.tables.kinds[failure]) {
+        kind.unknown => false,
+        variable(number) => false,
+        else => true
     }
 }
 
@@ -1459,6 +1493,23 @@ test "types print as they are written" {
     std.check.equal(table.print(named), "int!string")?
     std.check.equal(table.print(uint_type), "uint")?
     std.check.equal(table.print(float_type), "f64")?
+
+    // A `!` takes all that is in front of it, so a result inside another type is in parentheses.
+    let action = table.function({}, int_type)
+
+    std.check.equal(table.print(table.add(kind.option(named))), "?(int!string)")?
+    std.check.equal(table.print(table.add(kind.dynamic_array(named))), "[](int!string)")?
+    std.check.equal(table.print(table.add(kind.view(named))), "[&](int!string)")?
+    std.check.equal(table.print(table.add(kind.option(failing))), "?!void")?
+    std.check.equal(
+        table.print(table.add(kind.result({ value = table.add(kind.option(int_type)), error = string_type }))),
+        "?int!string"
+    )?
+    std.check.equal(
+        table.print(table.add(kind.result({ value = action, error = string_type }))),
+        "(() -> int)!string"
+    )?
+    std.check.equal(table.print(table.function({}, named)), "() -> int!string")?
 }
 
 test "a type printed briefly shows an unnamed record as record \{ ... \}, wherever it is" {

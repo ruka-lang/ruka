@@ -7,6 +7,7 @@
  */
 
 const std = $import("std")
+const raw = $import("raw")
 
 const point = record { x: f64, y: f64 }
 const circle = record { center: point, radius: f64 }
@@ -310,4 +311,111 @@ test "a tag goes where an option or a result of its variant is wanted" {
     std.check.equal(search(2), ok(signal.wait(2)))?
     std.check.equal(search(1), err(halt.broken))?
     std.check.equal(search(0), err(halt.lost("way")))?
+}
+
+const suffix_of = (name) {
+    if (name[0] == '.') return ""
+
+    for (place in 0..name.len()) {
+        if (name[place] == '.') return name[place..name.len()].to_string()
+    }
+
+    name.to_string()
+}
+
+const size_or_zero = (size) {
+    if (size == none) return 0
+
+    size or 0
+}
+
+const waits = (found) {
+    match (found) {
+        signal.wait(count) => count,
+        else => 0
+    }
+}
+
+const shown = (text: strand): int { text.len() }
+const kept = (text: string): string { text + "!" }
+
+const shown_and_kept = (text) {
+    let size = shown(text)
+
+    "{size}{kept(text)}"
+}
+
+test "text, an option, a variant and the narrower of two types are found from use" {
+    std.check.equal(suffix_of("main.ruka"), ".ruka")?
+    std.check.equal(suffix_of(".git"), "")?
+    std.check.equal(size_or_zero(some(4)), 4)?
+    std.check.equal(size_or_zero(none), 0)?
+    std.check.equal(waits(wait(3)), 3)?
+    std.check.equal(waits(stop), 0)?
+    std.check.equal(shown_and_kept("ab"), "2ab!")?
+}
+
+test "the items of an array whose type is found are reached through a pointer" {
+    let word = "ruka"
+    var bytes = {}
+
+    for (place in 0..word.len()) bytes.push(word[place])
+
+    let copied: strand = raw.text(raw.items(bytes), bytes.len())
+
+    std.check.equal(copied, "ruka")?
+}
+
+const halved = (n: int): int!string { if (n % 2 == 0) ok(n / 2) else err("odd") }
+const positive = (n: int): ?int { if (n > 0) some(n) else none }
+
+const quarter = (n: int) {
+    if (n == 0) return 0
+
+    let half = halved(n)?
+
+    halved(half)? + 0
+}
+
+const label = (n: int) {
+    let half = halved(n)?
+
+    if (half == 1) return err("one")
+
+    "half is {half}"
+}
+
+const next = (n: int) {
+    if (n > 100) return 100
+
+    positive(n)? + 1
+}
+
+const check_even = (n: int) {
+    let _ = halved(n)?
+}
+
+test "what a function that uses ? gives is wrapped when its result is not written" {
+    std.check.equal(quarter(0), ok(0))?
+    std.check.equal(quarter(8), ok(2))?
+    std.check.equal(quarter(6), err("odd"))?
+    std.check.equal(label(6), ok("half is 3"))?
+    std.check.equal(label(2), err("one"))?
+    std.check.equal(label(3), err("odd"))?
+    std.check.equal(next(200), some(100))?
+    std.check.equal(next(4), some(5))?
+    std.check.equal(next(-4), none)?
+    std.check.equal(check_even(4), ok(void))?
+    std.check.equal(check_even(5), err("odd"))?
+}
+
+const trimmed_size = (text) { text.trim().len() }
+const greeting = (name) { "hello " + name }
+
+test "a parameter that is text of either kind takes both" {
+    let line = " ruka "
+
+    std.check.equal(trimmed_size(line), 4)?
+    std.check.equal(trimmed_size(line[0..3]), 2)?
+    std.check.equal(greeting(line[1..5]), "hello ruka")?
 }
