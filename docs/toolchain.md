@@ -325,7 +325,7 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `seed-5` as the seed, it is one thing: `#min` in a manifest, which the seed does not read, so `scripts/build.sh` gives it a copy of this package's with a plain version. The next seed reads it, and the copy goes.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `v0.6.0` as the seed, nothing is.
 
 **Not used until the compiler has them:**
 
@@ -339,7 +339,7 @@ The types the prelude provides with a parameter, such as `[]t`, `?t`, `t!e` and 
 The runtime needs raw memory and functions from outside the program. Both come from `raw`, a package the compiler provides, imported like any other:
 
 ```ruka
-const raw = $import("raw")
+private raw = $import("raw")
 
 const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 ```

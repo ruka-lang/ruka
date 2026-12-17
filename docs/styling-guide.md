@@ -38,8 +38,12 @@ describing a file (section 6).
  * Created: 2026-12-06
  */
 
-const std = $import("std")
+private std = $import("std")
 ```
+
+**Imports are `private`,** in Ruka, unless the file is meant to pass them on, as `std/root.ruka` does
+with each part of `std`: what a file declares with `const` is seen through it by every file that
+imports it.
 
 ## 2. Doc comments
 

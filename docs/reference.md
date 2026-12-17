@@ -64,7 +64,7 @@ The prelude is everything the compiler provides. It is available in every file w
 Where it makes sense, a prelude function takes its type argument from the result location.
 
 ```ruka
-const math = $import("math.ruka")
+private math = $import("math.ruka")
 let small: u8 = $cast(300 / 2)
 
 $println("loaded {small}")
@@ -1264,7 +1264,7 @@ const length (self) = (): f64 {
 
 ```ruka
 // main.ruka
-const vector = $import("vector.ruka")
+private vector = $import("vector.ruka")
 
 const origin: vector.t = { x = 0.0, y = 0.0 }
 
@@ -1956,8 +1956,25 @@ const half = (const t: type, value: t): t {
 A file is a record of its public declarations. `$import("path")` returns that record, relative to the importing file. A [file-scope variable](#file-scope-variables) is a field of it that can be read and not assigned to, and a destructured one is not allowed, since the name would be a copy that no longer follows the variable. Destructuring brings names into scope.
 
 ```ruka
-const math = $import("math.ruka")
-const { clamp, lerp } = $import("math.ruka")
+private math = $import("math.ruka")
+private { clamp, lerp } = $import("math.ruka")
+```
+
+An import is a declaration like any other, so one written with `const` is public: other files reach what it holds through this file. That is how a file gathers others into one, and an import that is only for the file itself is written `private`.
+
+```ruka
+// shapes.ruka
+const circle = $import("circle.ruka")
+private math = $import("math.ruka")
+
+const quarter_turn = math.pi / 2.0
+
+// main.ruka
+private shapes = $import("shapes.ruka")
+
+const main = () {
+    $println(shapes.circle.area(2.0))
+}
 ```
 
 Files may import each other in cycles; only a definition that depends on itself is an error.
@@ -1999,7 +2016,7 @@ A test is a description and a block. Tests are built only by `ruka test`. A test
 A test's block is the body of a function that returns `!void`, with `#ok` supplied at its end: the test passes when it returns `#ok` and fails when it returns an `#err`. The functions of `std.check` return results, so each check is followed by `?` and a test stops at its first failed check.
 
 ```ruka
-const std = $import("std")
+private std = $import("std")
 
 const add = (a: int, b: int) {
     a + b
@@ -2050,7 +2067,7 @@ The **prelude** is everything the compiler provides, available in every file wit
 The **standard library** is the package `std`. It is imported like any other package and is not in scope until it is:
 
 ```ruka
-const std = $import("std")
+private std = $import("std")
 ```
 
 It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.json`, `std.time`, `std.memory`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.

@@ -9,7 +9,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 ## How a release is made
 
 - **Each milestone is a minor release.** 0.2.0, 0.3.0 and so on, each named for the one thing it adds. Fixes between them are patch releases, as is a release that brings the tool's own source up to date with the one before it, as 0.2.1 does.
-- **A milestone is planned on its own branch before work starts.** The plan says what the milestone changes in the reference and the toolchain, and the order of its steps. The branch is merged, and the work is done on a branch of its own.
+- **A milestone is planned before work starts,** on the branch the work is done on. The plan says what the milestone changes in the reference and the toolchain, and the order of its steps.
 - **Tests come first.** A feature starts as language tests in `tests/language/` that fail, and is done when they pass.
 - **A milestone is done when its tests pass and its documents say so:** the "built so far" notes in the toolchain, and the site's reference and tools page.
 - **The seed is raised after each release.** A feature the compiler has just learned cannot be used in the tool's own source until a release that has it is the seed (see [Building the tool](./toolchain.md#building-the-tool)). So the first work after a release is to raise the seed in `scripts/build.sh`, and then to use what the release added in the tool's own source. A change that breaks the tool's own source does not wait for a release: the compiler first accepts the old form and the new, that build is published as a seed between releases, `seed-N`, and once the seed is raised to it, the source moves to the new form and the old one goes.
@@ -128,10 +128,11 @@ The [packages](./toolchain.md#packages) of the toolchain, the server working on 
 
 The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 
-- **`async`, `task(t)` and `.await`.**
+- **`async`, `async T` and `.await`.**
 - **The scheduler** in the runtime, with `main` as the first task.
 - **Lifetime and cancellation,** and awaiting several tasks.
-- **Waiting without blocking:** file and other waiting operations hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux).
+- **Waiting without blocking:** connections, pipes, the terminal and timers hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux). Files on a disk block.
+- **`std.network`, `std.http` and `std.terminal`,** and programs read while they run. There is no TLS.
 - **Emit does not load a value again just after it stored it** in its slot.
 - **Temporaries share slots** when they are not needed at the same time, so that frames are smaller: that of the tool's `check_binary` is 20 KB at 0.6.0. It comes with tasks, each of which needs a stack.
 
