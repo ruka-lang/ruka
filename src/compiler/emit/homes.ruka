@@ -6,7 +6,8 @@
  * any call, and a function saves those it uses when it starts. A pointer that is
  * read after a call is kept in its slot all the same, since the collector finds
  * what a call keeps only in the frame, by the call's map. A temporary that Emit
- * reaches through its address, or that is more than a register holds, has its slot.
+ * reaches through its address, or that is more than a register holds, has its slot, which
+ * `slots.ruka` has values share that are not needed at the same time.
  *
  * Each value is live over one range of places: the instructions in the order of the
  * blocks, from 1, with 0 where the function starts and takes its arguments. A range
@@ -28,10 +29,12 @@
 private std = $import("std")
 private linear = $import("../linear.ruka")
 private roots = $import("roots.ruka")
+private slots = $import("slots.ruka")
 
 const instruction = linear.instruction
 const operand = linear.operand
 const temporary = linear.temporary
+const spans = slots.spans
 
 /** Where a temporary is kept. */
 const home = variant {
@@ -51,6 +54,8 @@ const facts = record {
     may_point: []bool,
     /** Whether each instruction, counted through the blocks from 0, compares two whole numbers. */
     compares: []bool,
+    /** What is known of how values lead to others, for how long each slot is needed. */
+    leading: slots.facts,
     /** How many registers there are to give out. */
     registers: u8
 }
@@ -64,7 +69,11 @@ const t = record {
      */
     fused: []bool,
     /** How many registers are given out, from the first. */
-    used: u8
+    used: u8,
+    /** Between which places each temporary is needed where it is kept. */
+    needed: slots.spans,
+    /** Whether the address of each is taken, so that it may be read and written through that. */
+    addressed: []bool
 }
 
 /** The places, both counted, between which a value may be needed. */
@@ -75,35 +84,6 @@ const range = record {
 
 /** Where no range starts: a temporary that has none yet. */
 const no_place: u32 = 4294967295
-
-/** The range of each temporary, as it is found. */
-const spans = record {
-    starts: []u32,
-    ends: []u32
-}
-
-/** Makes a temporary's range reach a place. */
-const reach (var self: spans) = (held: temporary, place: u32) {
-    if (place < self.starts[held]) {
-        self.starts[held] = place
-    }
-
-    if (place > self.ends[held]) {
-        self.ends[held] = place
-    }
-}
-
-/** Makes the range of each temporary in a set reach a place. */
-const reach_each (var self: spans) = (found: roots.set, place: u32) {
-    for (word in 0..found.words.len()) {
-        var rest = found.words[word]
-
-        while (rest != 0) {
-            self.reach($cast(word * 64 + roots.lowest_bit(rest)), place)
-            rest = rest & (rest - 1)
-        }
-    }
-}
 
 /** Where each temporary of a function is kept. */
 const of = (routine: linear.function, known: facts): t {
@@ -201,26 +181,10 @@ const of = (routine: linear.function, known: facts): t {
 
     let crossing = crossing_of(routine, flow, numbers, count)
 
-    var addressed: []bool = []
-
-    for (0..count) {
-        addressed.push(false)
-    }
-
-    for (found in blocks) {
-        for (one in found.instructions) {
-            match (one) {
-                #address_of(parts) => {
-                    addressed[parts.source] = true
-                },
-                else => {}
-            }
-        }
-    }
-
+    let addressed = slots.addressed(routine, known.leading)
     let joined = joined_of(routine, known, found_spans, addressed, firsts)
 
-    homes_of(known, found_spans, is_read, addressed, crossing, joined, fused)
+    homes_of(routine, known, found_spans, is_read, addressed, crossing, joined, fused)
 }
 
 /**
@@ -383,10 +347,11 @@ private joined_into = (joined: [&]temporary, held: temporary): temporary {
 
 /** Where each temporary is kept, from what is known of each of them. */
 private homes_of = (
+    routine: linear.function,
     known: facts,
     found_spans: spans,
     is_read: [&]bool,
-    addressed: [&]bool,
+    addressed: []bool,
     crossing: roots.set,
     joined: [&]temporary,
     fused: []bool
@@ -464,15 +429,21 @@ private homes_of = (
     }
 
     // A temporary joined to another is kept where that one is.
+    var kept_in: []temporary = []
+
     for (held in 0..count) {
         let into = joined_into(joined, $cast(held))
+
+        kept_in.push(into)
 
         if (into != held) {
             homes[held] = homes[into]
         }
     }
 
-    { homes, fused, used }
+    let needed = slots.needed(routine, known.leading, addressed, reaches, kept_in)
+
+    { homes, fused, used, needed, addressed }
 }
 
 /**

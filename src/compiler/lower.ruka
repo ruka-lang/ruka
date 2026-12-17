@@ -213,6 +213,8 @@ const lowerer = record {
      * type or a value that holds one, which the program itself never does.
      */
     is_for_runs: bool = false,
+    /** What the address being taken is for: the program's own, while it asks for one with `raw`. */
+    taken_for: linear.address_use = #changing,
 
     /** The names of the runtime's functions, as `runtime.concatenate`, and the place of each. */
     runtime_functions: std.map(string, function_id),
@@ -1926,7 +1928,7 @@ const passed (var self: lowerer) = (arguments: []operand): []operand {
         let source = if (passes_address) self.copy_of(one, held_type) else found
         let target = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
 
-        self.add(instruction.address_of({ target, source }))
+        self.add(instruction.address_of({ target, source, taken_for = #reading }))
         taken.push(operand.held(target))
     }
 
@@ -2098,7 +2100,7 @@ const frame_environment (var self: lowerer) = (
             let copy = self.copy_of(self.typed(value, held_type), held_type)
             let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
 
-            self.add(instruction.address_of({ target = address, source = copy }))
+            self.add(instruction.address_of({ target = address, source = copy, taken_for = #changing }))
             addresses.push(operand.held(address))
 
             continue
@@ -2113,7 +2115,7 @@ const frame_environment (var self: lowerer) = (
         let pointer_type = self.store.add(type_kind.pointer(self.temporaries[holder]))
         let address = self.new_temporary(pointer_type)
 
-        self.add(instruction.address_of({ target = address, source = holder }))
+        self.add(instruction.address_of({ target = address, source = holder, taken_for = #changing }))
         addresses.push(operand.held(address))
     }
 
@@ -2122,7 +2124,7 @@ const frame_environment (var self: lowerer) = (
     let whole = self.new_items(held_type)
     let block = self.new_temporary(slots)
 
-    self.add(instruction.address_of({ target = block, source = whole }))
+    self.add(instruction.address_of({ target = block, source = whole, taken_for = #changing }))
 
     for (place in 0..addresses.len()) {
         let index = operand.whole({ magnitude = $cast(place), is_negative = false })
@@ -3096,9 +3098,9 @@ const lower_range (var self: lowerer) = (
     let end = self.fit(last, self.lower(last), self.unit.node_types[last], element)
     let target = self.new_temporary(owner)
 
-    self.write_field(target, owner, 0, start)
-    self.write_field(target, owner, 1, end)
-    self.write_field(target, owner, 2, operand.truth(is_inclusive))
+    self.write_field(target, owner, 0, start, true)
+    self.write_field(target, owner, 1, end, false)
+    self.write_field(target, owner, 2, operand.truth(is_inclusive), false)
 
     operand.held(target)
 }
@@ -3574,7 +3576,8 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
                     target,
                     owner = own,
                     place = $cast(index),
-                    value = copied
+                    value = copied,
+                    is_first = false
                 }))
             }
 
@@ -3959,12 +3962,13 @@ const read_field (var self: lowerer) = (
     self.add(instruction.field({ target, source, owner, place }))
 }
 
-/** Puts a value in a field of the record a temporary holds. */
+/** Puts a value in a field of the record a temporary holds, which is its first with `is_first`. */
 const write_field (var self: lowerer) = (
     target: temporary,
     owner: type_id,
     place: u32,
-    value: operand
+    value: operand,
+    is_first: bool
 ) {
     let field_type = self.store.fields_of(owner)[place].field_type
     var held = value
@@ -3975,7 +3979,7 @@ const write_field (var self: lowerer) = (
         held = self.cell_of(self.typed(value, field_type), field_type)
     }
 
-    self.add(instruction.set_field({ target, owner, place, value = held }))
+    self.add(instruction.set_field({ target, owner, place, value = held, is_first }))
 }
 
 /**
@@ -4937,7 +4941,7 @@ const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
             let address = self.new_temporary(self.store.add(type_kind.pointer(held_type)))
             let count = operand.whole({ magnitude = shape.length, is_negative = false })
 
-            self.add(instruction.address_of({ target = address, source = whole }))
+            self.add(instruction.address_of({ target = address, source = whole, taken_for = #changing }))
             self.share_each(operand.held(address), count, shape.element)
         },
         #option or #result or #variant_of => {
@@ -5624,7 +5628,7 @@ const changed_argument (var self: lowerer) = (value: node_id): operand {
 
     let address = self.new_temporary(self.store.add(type_kind.pointer(view_type)))
 
-    self.add(instruction.address_of({ target = address, source = whole }))
+    self.add(instruction.address_of({ target = address, source = whole, taken_for = #changing }))
 
     operand.held(address)
 }
@@ -5664,6 +5668,22 @@ const write_address (var self: lowerer) = (id: node_id): operand {
     self.place_address(id, true)
 }
 
+/**
+ * The address of a place for a program that asks for it with `raw`, and may keep it where
+ * the compiler does not follow it.
+ */
+const raw_address (var self: lowerer) = (id: node_id, is_write: bool): operand {
+    let outer = self.taken_for
+
+    self.taken_for = #raw
+
+    let found = self.place_address(id, is_write)
+
+    self.taken_for = outer
+
+    found
+}
+
 /** The address of a place, for `lower_address` or `write_address` as `is_write` says. */
 const place_address (var self: lowerer) = (id: node_id, is_write: bool): operand {
     match (self.unit.tree.nodes[id]) {
@@ -5683,7 +5703,7 @@ const place_address (var self: lowerer) = (id: node_id, is_write: bool): operand
             let pointer_type = self.store.add(type_kind.pointer(self.temporaries[source]))
             let target = self.new_temporary(pointer_type)
 
-            self.add(instruction.address_of({ target, source }))
+            self.add(instruction.address_of({ target, source, taken_for = self.taken_for }))
 
             operand.held(target)
         },
@@ -5698,7 +5718,7 @@ const place_address (var self: lowerer) = (id: node_id, is_write: bool): operand
             let pointer_type = self.store.add(type_kind.pointer(self.temporaries[holder]))
             let target = self.new_temporary(pointer_type)
 
-            self.add(instruction.address_of({ target, source = holder }))
+            self.add(instruction.address_of({ target, source = holder, taken_for = self.taken_for }))
 
             operand.held(target)
         },
@@ -6081,6 +6101,7 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
     let given = self.unit.tree.children(items)
     let target = self.new_temporary(owner)
     var is_given: []bool = []
+    var is_first = true
 
     for (expected in self.store.fields_of(owner)) is_given.push(false)
 
@@ -6106,8 +6127,9 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
 
         let value = self.lower_kept(parts.value)
 
-        self.write_field(target, owner, place, value)
+        self.write_field(target, owner, place, value, is_first)
         is_given[place] = true
+        is_first = false
     }
 
     // A field that is left out has the value its record gives it, which is written
@@ -6124,7 +6146,8 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
         let value = self.lower(initial)
 
         self.enter(here)
-        self.write_field(target, owner, $cast(place), value)
+        self.write_field(target, owner, $cast(place), value, is_first)
+        is_first = false
     }
 
     operand.held(target)
@@ -6213,7 +6236,7 @@ const lower_record_cast (var self: lowerer) = (value: node_id, from: type_id, to
             let part = self.new_temporary(wanted.field_type)
 
             self.read_field(part, source, from, $cast(source_place))
-            self.write_field(target, to, $cast(target_place), operand.held(part))
+            self.write_field(target, to, $cast(target_place), operand.held(part), target_place == 0)
         }
     }
 
@@ -6947,7 +6970,7 @@ const lower_raw_call (var self: lowerer) = (
         // The address of a fixed array is the address of its first item, and a
         // view or an array that grows keeps the address of its items.
         types.raw_member.items => match (self.store.kind_of(self.unit.node_types[value])) {
-            #fixed_array(parts) => self.copied(self.lower_address(value), self.unit.found_types[id]),
+            #fixed_array(parts) => self.copied(self.raw_address(value, false), self.unit.found_types[id]),
             #dynamic_array(element) => {
                 let first = operand.whole({ magnitude = 0, is_negative = false })
 
@@ -6967,7 +6990,7 @@ const lower_raw_call (var self: lowerer) = (
 
             self.item_address(text, first, self.store.integer(8, false))
         },
-        types.raw_member.address_of => self.write_address(value),
+        types.raw_member.address_of => self.raw_address(value, true),
         else => self.not_handled(id)
     }
 }
@@ -7651,7 +7674,7 @@ const put (var self: lowerer) = (target: node_id, value: operand) {
                 else => return
             }
 
-            self.write_field(holder, owner, place, value)
+            self.write_field(holder, owner, place, value, false)
 
             // A local is changed where it is; anything else is put back.
             match (self.unit.tree.nodes[parts.target]) {

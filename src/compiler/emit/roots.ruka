@@ -6,8 +6,9 @@
  * the function can come to it, and read after the call on some way the function
  * can go on. One that is not written yet holds whatever the stack held, and one
  * that is not read again keeps nothing alive that the program still needs. A
- * temporary whose address is taken may be read or written through the address,
- * anywhere, so it is kept at every call once it is written.
+ * temporary whose address is taken may be read or written through the address, so it
+ * is kept once it is written at every call where anything may still lead to it, which
+ * is how long it has its slot.
  *
  * A call of a function, or of a function value, reads its arguments before it
  * calls, and the callee keeps its own copies of them. What Emit writes for the
@@ -100,6 +101,22 @@ const tracked_written = (one: instruction, numbers: [&]int): ?temporary {
     #some($cast(numbers[target]))
 }
 
+/** The places that are in a set, from the first. */
+const places (self: set) = (): []int {
+    var found: []int = []
+
+    for (word in 0..self.words.len()) {
+        var rest = self.words[word]
+
+        while (rest != 0) {
+            found.push(word * 64 + lowest_bit(rest))
+            rest = rest & (rest - 1)
+        }
+    }
+
+    found
+}
+
 /** Adds every tracked temporary that an instruction reads. */
 const reads = (var found: set, one: instruction, numbers: [&]int) {
     var held: []temporary = []
@@ -133,7 +150,8 @@ const read_into = (var found: []temporary, one: instruction) {
         #field(parts) => add_read(var found, parts.source),
         // A field is changed in the record the temporary holds, which keeps the rest.
         #set_field(parts) => {
-            found.push(parts.target)
+            if (not parts.is_first) found.push(parts.target)
+
             add_read(var found, parts.value)
         },
         #length(parts) => add_read(var found, parts.source),
@@ -151,6 +169,8 @@ const read_into = (var found: []temporary, one: instruction) {
             add_read(var found, parts.source)
             add_read(var found, parts.index)
         },
+        // What is at the address is read through it later.
+        #address_of(parts) => found.push(parts.source),
         #call_runtime(parts) => {
             for (argument in parts.arguments) {
                 add_read(var found, argument)
@@ -353,12 +373,19 @@ const kept = record {
 /**
  * What is kept at the calls of each instruction of a function. Only the
  * temporaries `tracked` says may hold a pointer are worked on, since nothing else
- * is ever kept.
+ * is ever kept. Those whose address is taken, as `has_address` says, are kept from the place in `starts` to the
+ * one in `ends`, where places are the instructions counted from 1.
  *
  * Nothing here is given back until the collector exists, so the sets are worked on
  * in place, a word at a time, and one is kept only where an instruction calls.
  */
-const of = (routine: linear.function, tracked: [&]bool): kept {
+const of = (
+    routine: linear.function,
+    tracked: [&]bool,
+    has_address: [&]bool,
+    starts: [&]u32,
+    ends: [&]u32
+): kept {
     let blocks = routine.blocks
 
     // Each tracked temporary's place in the sets, and the temporary at each place.
@@ -396,16 +423,11 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
         return none_kept
     }
 
-    // Whose address is taken: such a temporary is kept wherever it is written.
+    // Whose address is taken: such a temporary is kept for as long as it has its slot.
     var addressed = new_set(count, false)
 
-    for (found in blocks) {
-        for (one in found.instructions) {
-            match (one) {
-                #address_of(parts) => add_tracked(var addressed, parts.source, numbers),
-                else => {}
-            }
-        }
+    for (held in 0..has_address.len()) {
+        if (has_address[held]) add_tracked(var addressed, $cast(held), numbers)
     }
 
     let found_flow = flow_of(blocks, numbers, count)
@@ -456,6 +478,8 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
     var found: kept = { temporaries = [], starts = [] }
     var live = new_set(count, false)
     var known = new_set(count, false)
+    let places_addressed = addressed.places()
+    var counted = 0
 
     for (place in 0..blocks.len()) {
         let instructions = blocks[place].instructions
@@ -472,7 +496,15 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
                 var wanted = new_set(count, false)
 
                 for (word in 0..words) {
-                    wanted.words[word] = live.words[word] | addressed.words[word]
+                    wanted.words[word] = live.words[word]
+                }
+
+                let at = counted + instructions.len() - index
+
+                for (number in places_addressed) {
+                    let held = temporaries[number]
+
+                    if (starts[held] <= at and at <= ends[held]) wanted.add($cast(number))
                 }
 
                 if (keeps_arguments(one)) {
@@ -488,6 +520,8 @@ const of = (routine: linear.function, tracked: [&]bool): kept {
 
             reads(var live, one, numbers)
         }
+
+        counted = counted + instructions.len()
 
         for (word in 0..words) {
             known.words[word] = written_before[place].words[word]

@@ -40,7 +40,9 @@ private linear = $import("../linear.ruka")
 private names = $import("../names.ruka")
 private lower = $import("../lower.ruka")
 private parse = $import("../parse.ruka")
+private reloads = $import("reloads.ruka")
 private roots = $import("roots.ruka")
+private slots = $import("slots.ruka")
 private steps = $import("steps.ruka")
 private targets = $import("../target.ruka")
 private types = $import("../types.ruka")
@@ -173,6 +175,10 @@ const emitter = record {
     pointer_words_known: []?[]u64,
     /** The same, as `pointer_mask` gives it, at the type's number, once worked out. */
     pointer_masks: []?u64,
+    /** What `may_lead`, `may_store` and `holds_items` say of each type, at its number, once worked out. */
+    leading_known: []?bool,
+    storing_known: []?bool,
+    items_known: []?bool,
     /**
      * The instruction being emitted, counted through the function's blocks, whose
      * roots are kept at its calls, or `#none` where nothing the function holds is kept.
@@ -256,7 +262,7 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
         },
         lines = [],
         slots = [],
-        kept_in = { homes = [], fused = [], used = 0 },
+        kept_in = { homes = [], fused = [], used = 0, needed = { starts = [], ends = [] }, addressed = [] },
         saves_at = 0,
         frame = 0,
         result_slot = 0,
@@ -279,6 +285,9 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
         roots = { temporaries = [], starts = [] },
         pointer_words_known = [],
         pointer_masks = [],
+        leading_known = [],
+        storing_known = [],
+        items_known = [],
         kept_at = #none
     }
 
@@ -1005,8 +1014,9 @@ const slot_size (var self: emitter) = (found: type_id): u64 {
 }
 
 /**
- * Gives each temporary that is kept in its own slot a slot, the widest first, so
- * that none needs padding, and the registers the function saves a word each.
+ * Gives each temporary that is not in a register a slot, which several may share that are
+ * not needed at the same time, and the registers the function saves a word each. The
+ * widest slots come first, so that none needs padding.
  */
 const place_slots (var self: emitter) = () {
     self.slots = []
@@ -1034,24 +1044,30 @@ const place_slots (var self: emitter) = () {
     self.saves_at = offset
     offset = offset + $cast(u64, self.kept_in.used) * layout.word
 
-    var size: u64 = layout.word
+    var held_here: []temporary = []
+    var wanted: []slots.wanting = []
 
-    while (size > 0) {
-        for (place in 0..self.current.temporaries.len()) {
-            if (not self.has_own_slot($cast(place))) continue
+    for (place in 0..self.current.temporaries.len()) {
+        if (not self.has_own_slot($cast(place))) continue
 
-            let wanted = self.slot_size(self.current.temporaries[place])
+        held_here.push($cast(place))
+        wanted.push({
+            size = self.slot_size(self.current.temporaries[place]),
+            start = self.kept_in.needed.starts[place],
+            end = self.kept_in.needed.ends[place]
+        })
+    }
 
-            // Whatever takes whole words is placed with the words.
-            let group = if (wanted > layout.word or wanted == 0) layout.word else wanted
+    let given = slots.share(wanted)
+    var offsets: []u64 = []
 
-            if (group != size) continue
+    for (size in given.sizes) {
+        offsets.push(offset)
+        offset = offset + size
+    }
 
-            self.slots[place] = offset
-            offset = offset + wanted
-        }
-
-        size = size / 2
+    for (index in 0..held_here.len()) {
+        self.slots[held_here[index]] = offsets[given.slots[index]]
     }
 
     // A temporary that is copied to another as it is made has that one's slot.
@@ -1533,7 +1549,13 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.roots = { temporaries = [], starts = [] }
 
     if (self.has_collector) {
-        self.roots = roots.of(found, pointing)
+        self.roots = roots.of(
+            found,
+            pointing,
+            self.kept_in.addressed,
+            self.kept_in.needed.starts,
+            self.kept_in.needed.ends
+        )
     }
 
     self.kept_at = #none
@@ -1583,6 +1605,7 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.kept_at = #none
     self.emit_stops()
     self.drop_needless_jumps()
+    self.lines = reloads.without(self.lines)
 }
 
 /**
@@ -1626,7 +1649,114 @@ const facts_of (var self: emitter) = (found: linear.function, pointing: []bool):
         }
     }
 
-    { fits, may_point = pointing, compares, registers = self.machine.saved_registers }
+    let leading = self.leading_of(found)
+
+    { fits, may_point = pointing, compares, leading, registers = self.machine.saved_registers }
+}
+
+/** What the types of a function's temporaries say of how one leads to another. */
+private leading_of (var self: emitter) = (found: linear.function): slots.facts {
+    var known: slots.facts = { may_lead = [], may_store = [], holds_items = [] }
+
+    for (held_as in found.temporaries) {
+        known.may_lead.push(self.may_lead(held_as))
+        known.may_store.push(self.may_store(held_as))
+        known.holds_items.push(self.holds_items(held_as))
+    }
+
+    known
+}
+
+/**
+ * Whether an address of something in the frame may be in a value of a type, or in what it
+ * leads to: an address, a view, a strand or a function, or an array or a record that holds one.
+ */
+private may_lead (var self: emitter) = (held_as: type_id): bool {
+    while (self.leading_known.len() <= held_as) self.leading_known.push(#none)
+
+    if (#some(known) = self.leading_known[held_as]) return known
+
+    let found = self.has_within(held_as, #leading)
+
+    self.leading_known[held_as] = #some(found)
+
+    found
+}
+
+/** Whether something may be stored through a value of a type: an address or a function in it. */
+private may_store (var self: emitter) = (held_as: type_id): bool {
+    while (self.storing_known.len() <= held_as) self.storing_known.push(#none)
+
+    if (#some(known) = self.storing_known[held_as]) return known
+
+    let found = self.has_within(held_as, #storing)
+
+    self.storing_known[held_as] = #some(found)
+
+    found
+}
+
+/** Whether a value of a type holds a fixed array itself, and not in what it leads to. */
+private holds_items (var self: emitter) = (held_as: type_id): bool {
+    while (self.items_known.len() <= held_as) self.items_known.push(#none)
+
+    if (#some(known) = self.items_known[held_as]) return known
+
+    let found = self.has_within(held_as, #items)
+
+    self.items_known[held_as] = #some(found)
+
+    found
+}
+
+/** What `has_within` looks for in a type. */
+private looked_for = variant {
+    /** Anything that may hold an address in the frame. */
+    leading,
+    /** What something may be stored through, which a view and a strand are not. */
+    storing,
+    /** A fixed array that the value itself holds. */
+    items
+}
+
+/**
+ * Whether a type is made of one that is looked for, in what it leads to as well but for a
+ * fixed array. A type may hold itself, so each is looked at once.
+ */
+private has_within (var self: emitter) = (held_as: type_id, wanted: looked_for): bool {
+    let leads_on = wanted != looked_for.items
+    var waiting: []type_id = [held_as]
+    var seen = std.set(type_id).empty()
+
+    while (#some(found) = waiting.pop()) {
+        if (seen.has(found)) continue
+
+        seen.add(found)
+
+        match (self.program.types.kind_of(found)) {
+            #pointer or #function or type_kind.anything => if (leads_on) return true,
+            type_kind.text_view => if (wanted == looked_for.leading) return true,
+            #view(element) => {
+                if (wanted == looked_for.leading) return true
+                if (leads_on) waiting.push(element)
+            },
+            #fixed_array(parts) => {
+                if (not leads_on) return true
+
+                waiting.push(parts.element)
+            },
+            #dynamic_array(inner) or #reference(inner) => if (leads_on) waiting.push(inner),
+            #record_of or #range_of => {
+                for (one in self.program.types.fields_of(found)) waiting.push(one.field_type)
+            },
+            #variant_of or #option or #result => {
+                for (payload in self.layouts.payloads_of(found)) waiting.push(payload)
+            },
+            else => {}
+        }
+    }
+
+    false
 }
 
 /** The registers the function saves, and where in its frame. */
@@ -4217,7 +4347,7 @@ test "a record's fields are at their offsets, and a small record travels in regi
             "L0:\n" +
             "    strb w19, [sp, #24]\n" +
             "    str x20, [sp, #16]\n" +
-            "    ldr x0, [sp, #16]\n" +
+            "    orr x0, xzr, x20\n" +
             "    ldr x1, [sp, #24]\n" +
             "    ldp x19, x20, [sp]\n" +
             "    add sp, sp, #32\n" +
@@ -4330,7 +4460,7 @@ test "an option is a tag and what it holds" {
         "_half:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #48\n" +
+            "    sub sp, sp, #32\n" +
             "    str x19, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "L0:\n" +
@@ -4341,17 +4471,17 @@ test "an option is a tag and what it holds" {
             "    ldr x0, [sp, #8]\n" +
             "    ldr x1, [sp, #16]\n" +
             "    ldr x19, [sp]\n" +
-            "    add sp, sp, #48\n" +
+            "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "L2:\n" +
             "    movz x9, #1\n" +
-            "    strb w9, [sp, #24]\n" +
-            "    str x19, [sp, #32]\n" +
-            "    ldr x0, [sp, #24]\n" +
-            "    ldr x1, [sp, #32]\n" +
+            "    strb w9, [sp, #8]\n" +
+            "    str x19, [sp, #16]\n" +
+            "    ldr x0, [sp, #8]\n" +
+            "    orr x1, xzr, x19\n" +
             "    ldr x19, [sp]\n" +
-            "    add sp, sp, #48\n" +
+            "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "\n" +
@@ -4427,7 +4557,7 @@ test "a method that changes self writes through its address" {
             "    strb w9, [sp, #16]\n" +
             "    movz x9, #2\n" +
             "    str x9, [sp, #8]\n" +
-            "    ldr x12, [sp, #8]\n" +
+            "    orr x12, xzr, x9\n" +
             "    str x12, [sp, #24]\n" +
             "    ldr x12, [sp, #16]\n" +
             "    str x12, [sp, #32]\n" +
@@ -4459,20 +4589,20 @@ test "a field that holds its own record is a pointer to where it is kept" {
         "_f:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #48\n" +
+            "    sub sp, sp, #32\n" +
             "    str x19, [sp]\n" +
             "    str x0, [sp, #8]\n" +
             "    str x1, [sp, #16]\n" +
             "L0:\n" +
             "    ldr x19, [sp, #16]\n" +
             "    ldr x12, [x19]\n" +
-            "    str x12, [sp, #24]\n" +
+            "    str x12, [sp, #8]\n" +
             "    ldr x12, [x19, #8]\n" +
-            "    str x12, [sp, #32]\n" +
-            "    ldr x0, [sp, #24]\n" +
-            "    ldr x1, [sp, #32]\n" +
+            "    str x12, [sp, #16]\n" +
+            "    ldr x0, [sp, #8]\n" +
+            "    ldr x1, [sp, #16]\n" +
             "    ldr x19, [sp]\n" +
-            "    add sp, sp, #48\n" +
+            "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
     )?
@@ -4643,7 +4773,7 @@ test "a text that is written out is reached by its page, and an item is checked 
             "    movz x10, #2\n" +
             "    str x9, [sp, #8]\n" +
             "    str x10, [sp, #16]\n" +
-            "    ldr x12, [sp, #8]\n" +
+            "    orr x12, xzr, x9\n" +
             "    str x12, [sp, #24]\n" +
             "    ldr x12, [sp, #16]\n" +
             "    str x12, [sp, #32]\n" +
@@ -4683,7 +4813,7 @@ test "a part of a fixed array is checked, then is where it starts and how many i
             "    mov x29, sp\n" +
             "    sub sp, sp, #48\n" +
             "    str x19, [sp]\n" +
-            "    str x0, [sp, #8]\n" +
+            "    str x0, [sp, #24]\n" +
             "    orr x19, xzr, x1\n" +
             "L0:\n" +
             "    movz x10, #3\n" +
@@ -4692,20 +4822,20 @@ test "a part of a fixed array is checked, then is where it starts and how many i
             "    movz x9, #3\n" +
             "    cmp x10, x9\n" +
             "    b.hi L1\n" +
-            "    ldr x9, [sp, #8]\n" +
+            "    ldr x9, [sp, #24]\n" +
             "    movz x11, #8\n" +
             "    mul x10, x19, x11\n" +
             "    add x9, x9, x10\n" +
             "    movz x10, #3\n" +
             "    orr x11, xzr, x19\n" +
             "    sub x10, x10, x11\n" +
-            "    str x9, [sp, #16]\n" +
-            "    str x10, [sp, #24]\n" +
+            "    str x9, [sp, #8]\n" +
+            "    str x10, [sp, #16]\n" +
+            "    orr x12, xzr, x9\n" +
+            "    str x12, [sp, #24]\n" +
             "    ldr x12, [sp, #16]\n" +
             "    str x12, [sp, #32]\n" +
-            "    ldr x12, [sp, #24]\n" +
-            "    str x12, [sp, #40]\n" +
-            "    ldr x19, [sp, #40]\n" +
+            "    ldr x19, [sp, #32]\n" +
             "    orr x0, xzr, x19\n" +
             "    ldr x19, [sp]\n" +
             "    add sp, sp, #48\n" +
@@ -5097,7 +5227,7 @@ test "an option of a pointer has no flag: none is zero, and some is the pointer"
             "    add x9, x9, x10\n" +
             "    orr x19, xzr, x9\n" +
             "    str x19, [sp, #8]\n" +
-            "    ldr x0, [sp, #8]\n" +
+            "    orr x0, xzr, x19\n" +
             "    ldr x19, [sp]\n" +
             "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
@@ -5140,9 +5270,9 @@ test "with a runtime, a failed check says what failed, and what is left to it is
         "_greet:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #80\n" +
+            "    sub sp, sp, #48\n" +
             "    str x19, [sp]\n" +
-            "    str x0, [sp, #8]\n" +
+            "    str x0, [sp, #40]\n" +
             "    orr x19, xzr, x1\n" +
             "L0:\n" +
             "    adds x19, x19, #1\n" +
@@ -5153,33 +5283,33 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    adrp x9, text0@PAGE\n" +
             "    add x9, x9, text0@PAGEOFF\n" +
             "    movz x10, #8\n" +
-            "    str x9, [sp, #16]\n" +
-            "    str x10, [sp, #24]\n" +
-            "    ldr x0, [sp, #16]\n" +
-            "    ldr x1, [sp, #24]\n" +
+            "    str x9, [sp, #8]\n" +
+            "    str x10, [sp, #16]\n" +
+            "    orr x0, xzr, x9\n" +
+            "    ldr x1, [sp, #16]\n" +
             "    bl _runtime.panic_text\n" +
             "    brk #1\n" +
             "L2:\n" +
             "    adrp x9, text1@PAGE\n" +
             "    add x9, x9, text1@PAGEOFF\n" +
             "    movz x10, #3\n" +
-            "    str x9, [sp, #32]\n" +
-            "    str x10, [sp, #40]\n" +
-            "    ldr x9, [sp, #8]\n" +
+            "    str x9, [sp, #8]\n" +
+            "    str x10, [sp, #16]\n" +
+            "    ldr x9, [sp, #40]\n" +
             "    ldr x9, [x9]\n" +
-            "    ldr x10, [sp, #8]\n" +
+            "    ldr x10, [sp, #40]\n" +
             "    ldr x10, [x10, #8]\n" +
-            "    str x9, [sp, #48]\n" +
-            "    str x10, [sp, #56]\n" +
-            "    ldr x0, [sp, #32]\n" +
-            "    ldr x1, [sp, #40]\n" +
-            "    ldr x2, [sp, #48]\n" +
-            "    ldr x3, [sp, #56]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    str x10, [sp, #32]\n" +
+            "    ldr x0, [sp, #8]\n" +
+            "    ldr x1, [sp, #16]\n" +
+            "    ldr x2, [sp, #24]\n" +
+            "    ldr x3, [sp, #32]\n" +
             "    bl _runtime.concatenate\n" +
-            "    str x0, [sp, #64]\n" +
-            "    ldr x0, [sp, #64]\n" +
+            "    str x0, [sp, #40]\n" +
+            "    ldr x0, [sp, #40]\n" +
             "    ldr x19, [sp]\n" +
-            "    add sp, sp, #80\n" +
+            "    add sp, sp, #48\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "L3:\n" +
@@ -5207,7 +5337,7 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "_runtime.concatenate:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #48\n" +
+            "    sub sp, sp, #32\n" +
             "    str x0, [sp]\n" +
             "    str x1, [sp, #8]\n" +
             "    str x2, [sp, #16]\n" +
@@ -5216,9 +5346,9 @@ test "with a runtime, a failed check says what failed, and what is left to it is
             "    adrp x9, constant+0@PAGE\n" +
             "    add x9, x9, constant+0@PAGEOFF\n" +
             "    ldr x12, [x9]\n" +
-            "    str x12, [sp, #32]\n" +
-            "    ldr x0, [sp, #32]\n" +
-            "    add sp, sp, #48\n" +
+            "    str x12, [sp]\n" +
+            "    ldr x0, [sp]\n" +
+            "    add sp, sp, #32\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "\n" +
@@ -5302,7 +5432,7 @@ test "a value that is printed goes to the runtime in a box that says what it is"
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #32\n" +
+            "    sub sp, sp, #16\n" +
             "    str x19, [sp]\n" +
             "    orr x19, xzr, x0\n" +
             "    str x1, [sp, #8]\n" +
@@ -5326,10 +5456,10 @@ test "a value that is printed goes to the runtime in a box that says what it is"
             "    orr x9, xzr, x19\n" +
             "    str x9, [x0, #8]\n" +
             "    bl _runtime.text_of\n" +
-            "    str x0, [sp, #16]\n" +
-            "    ldr x0, [sp, #16]\n" +
+            "    str x0, [sp, #8]\n" +
+            "    ldr x0, [sp, #8]\n" +
             "    ldr x19, [sp]\n" +
-            "    add sp, sp, #32\n" +
+            "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret"
     )?
@@ -5379,7 +5509,7 @@ test "an array that grows is a pointer: its items and length are read through it
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #112\n" +
+            "    sub sp, sp, #80\n" +
             "    stp x19, x20, [sp]\n" +
             "    stp x21, x22, [sp, #16]\n" +
             "    str x23, [sp, #32]\n" +
@@ -5389,7 +5519,6 @@ test "an array that grows is a pointer: its items and length are read through it
             "    ldr x10, [sp, #40]\n" +
             "    ldr x9, [x10]\n" +
             "    str x9, [sp, #48]\n" +
-            "    ldr x9, [sp, #48]\n" +
             "    movz x10, #8\n" +
             "    sub x9, x9, x10\n" +
             "    ldr x9, [x9]\n" +
@@ -5408,54 +5537,51 @@ test "an array that grows is a pointer: its items and length are read through it
             "    ldr x9, [sp, #64]\n" +
             "    str x9, [sp, #56]\n" +
             "    ldr x10, [sp, #40]\n" +
-            "    ldr x9, [sp, #64]\n" +
             "    str x9, [x10]\n" +
             "L2:\n" +
             "    movz x9, #7\n" +
-            "    strh w9, [sp, #104]\n" +
+            "    strh w9, [sp, #48]\n" +
             "    ldr x0, [sp, #56]\n" +
-            "    add x1, sp, #104\n" +
+            "    add x1, sp, #48\n" +
             "    movz x2, #2\n" +
             "    movz x3, #0\n" +
             "    bl _runtime.push\n" +
             "    ldr x10, [sp, #40]\n" +
             "    ldr x9, [x10]\n" +
-            "    str x9, [sp, #72]\n" +
-            "    ldr x9, [sp, #72]\n" +
+            "    str x9, [sp, #48]\n" +
             "    movz x10, #8\n" +
             "    sub x9, x9, x10\n" +
             "    ldr x9, [x9]\n" +
             "    movz x10, #1\n" +
             "    and x9, x9, x10\n" +
             "    orr x20, xzr, x9\n" +
-            "    ldr x9, [sp, #72]\n" +
-            "    str x9, [sp, #80]\n" +
+            "    ldr x9, [sp, #48]\n" +
+            "    str x9, [sp, #56]\n" +
             "    cbz x20, L4\n" +
             "L3:\n" +
-            "    ldr x0, [sp, #72]\n" +
+            "    ldr x0, [sp, #48]\n" +
             "    movz x1, #2\n" +
             "    movz x2, #0\n" +
             "    bl _runtime.copy_array\n" +
-            "    str x0, [sp, #88]\n" +
-            "    ldr x9, [sp, #88]\n" +
-            "    str x9, [sp, #80]\n" +
+            "    str x0, [sp, #64]\n" +
+            "    ldr x9, [sp, #64]\n" +
+            "    str x9, [sp, #56]\n" +
             "    ldr x10, [sp, #40]\n" +
-            "    ldr x9, [sp, #88]\n" +
             "    str x9, [x10]\n" +
             "L4:\n" +
-            "    ldr x0, [sp, #80]\n" +
+            "    ldr x0, [sp, #56]\n" +
             "    movz x1, #2\n" +
             "    bl _runtime.pop\n" +
             "    cbz x0, L8\n" +
             "    movz x10, #1\n" +
-            "    strb w10, [sp, #96]\n" +
+            "    strb w10, [sp, #48]\n" +
             "    ldrh w12, [x0]\n" +
-            "    strh w12, [sp, #98]\n" +
+            "    strh w12, [sp, #50]\n" +
             "    b L9\n" +
             "L8:\n" +
-            "    strb wzr, [sp, #96]\n" +
+            "    strb wzr, [sp, #48]\n" +
             "L9:\n" +
-            "    ldrb w20, [sp, #96]\n" +
+            "    ldrb w20, [sp, #48]\n" +
             "    cmp x20, #1\n" +
             "    b.ne L5\n" +
             "    b L7\n" +
@@ -5484,11 +5610,11 @@ test "an array that grows is a pointer: its items and length are read through it
             "    ldp x19, x20, [sp]\n" +
             "    ldp x21, x22, [sp, #16]\n" +
             "    ldr x23, [sp, #32]\n" +
-            "    add sp, sp, #112\n" +
+            "    add sp, sp, #80\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "L7:\n" +
-            "    ldrsh x20, [sp, #98]\n" +
+            "    ldrsh x20, [sp, #50]\n" +
             "    b L6\n" +
             "L10:\n" +
             "    brk #1"
@@ -5620,7 +5746,7 @@ test "a function as a value is the address of its code, and is called through it
             "    add x9, x9, _double@PAGEOFF\n" +
             "    str x9, [sp, #8]\n" +
             "    str xzr, [sp, #16]\n" +
-            "    ldr x0, [sp, #8]\n" +
+            "    orr x0, xzr, x9\n" +
             "    ldr x1, [sp, #16]\n" +
             "    movz x2, #21\n" +
             "    bl _apply\n" +
@@ -5916,10 +6042,10 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    sub sp, sp, #80\n" +
             "    stp x19, x20, [sp]\n" +
             "    str x21, [sp, #16]\n" +
-            "    str x0, [sp, #24]\n" +
+            "    str x0, [sp, #56]\n" +
             "L0:\n" +
-            "    add x19, sp, #24\n" +
-            "    add x20, sp, #32\n" +
+            "    add x19, sp, #56\n" +
+            "    add x20, sp, #64\n" +
             "    orr x9, xzr, x20\n" +
             "    movz x10, #0\n" +
             "    movz x11, #8\n" +
@@ -5930,15 +6056,15 @@ test "what a closure captured is passed in x17, which the closure keeps first" {
             "    adrp x9, _function1@PAGE\n" +
             "    add x9, x9, _function1@PAGEOFF\n" +
             "    orr x10, xzr, x20\n" +
-            "    str x9, [sp, #40]\n" +
-            "    str x10, [sp, #48]\n" +
-            "    ldr x12, [sp, #40]\n" +
-            "    str x12, [sp, #56]\n" +
-            "    ldr x12, [sp, #48]\n" +
-            "    str x12, [sp, #64]\n" +
+            "    str x9, [sp, #24]\n" +
+            "    str x10, [sp, #32]\n" +
+            "    orr x12, xzr, x9\n" +
+            "    str x12, [sp, #40]\n" +
+            "    ldr x12, [sp, #32]\n" +
+            "    str x12, [sp, #48]\n" +
             "    movz x0, #1\n" +
-            "    ldr x16, [sp, #56]\n" +
-            "    ldr x17, [sp, #64]\n" +
+            "    ldr x16, [sp, #40]\n" +
+            "    ldr x17, [sp, #48]\n" +
             "    blr x16\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x0, xzr, x19\n" +
@@ -6153,7 +6279,7 @@ test "only the words of a value that may be pointers are kept" {
                                                "")?
 }
 
-test "a value whose address is taken is kept at every call once it is written" {
+test "a value whose address is taken is kept at the calls where it may still be read" {
     let source =
         |"
         | const make = (): string \{
@@ -6162,20 +6288,31 @@ test "a value whose address is taken is kept at every call once it is written" {
         |
         | const change = (var text: string) \{\}
         |
-        | const by_address = (): int \{
+        | const changed = (): int \{
         |     var text = make()
         |
         |     change(var text)
         |
         |     make().len()
         | \}
+        |
+        | const changed_and_read = (): int \{
+        |     var text = make()
+        |
+        |     change(var text)
+        |
+        |     make().len() + text.len()
+        | \}
         |"
 
     std.check.equal(
         kept_at_calls(source),
-        "_by_address calls _make: nothing\n" +
-            "_by_address calls _change: [sp, #16]\n" +
-            "_by_address calls _make: [sp, #16]\n" +
+        "_changed calls _make: nothing\n" +
+            "_changed calls _change: [sp, #16]\n" +
+            "_changed calls _make: nothing\n" +
+            "_changed_and_read calls _make: nothing\n" +
+            "_changed_and_read calls _change: [sp, #24]\n" +
+            "_changed_and_read calls _make: [sp, #24]\n" +
             ""
     )?
 }
@@ -6406,7 +6543,7 @@ test "the maps are in a table after the code, each found from the place its call
     let expected =
         "variables: 0\n" +
             "after a call:\n" +
-            "after a call: 9\n" +
+            "after a call: 2\n" +
             "after a call:\n" +
             "after a call:"
 

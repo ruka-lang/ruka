@@ -1,0 +1,703 @@
+/*!
+ * Slots: how long each value that is kept in a function's frame is needed there, and
+ * which of them share a slot, since they are never needed at the same time.
+ *
+ * A value is needed from the first place it may be read or written to the last, as
+ * `homes.ruka` finds it. One whose address is taken may also be reached through the
+ * address, so it is needed for as long as anything is that may lead to it: the
+ * address itself, the address of a part, a view, a function with what it captured, or
+ * another value that one of those was put in. What leads where is followed through the
+ * instructions, by `leads`, in no order, until nothing more is found.
+ *
+ * What a call is given may lead on to what it gives back, and to what it changes, if that
+ * is of a type that can: a callee may give back a view of a fixed array it was given, or an
+ * address it took with `raw`, on its own or in a view, a strand or a function. It can take
+ * none of a value it may only read, so such a value is led to only by a view of a fixed
+ * array in it. Where an address is put somewhere that is not followed or made a number, and
+ * where a program takes one itself with `raw`, the value keeps its slot to itself.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private linear = $import("../linear.ruka")
+private roots = $import("roots.ruka")
+
+const instruction = linear.instruction
+const operand = linear.operand
+const temporary = linear.temporary
+
+/** What is known of the types of a function's temporaries, one of each for each temporary. */
+const facts = record {
+    /** Whether an address of something in the frame may be in it, or in what it leads to. */
+    may_lead: []bool,
+    /** Whether something may be stored through it, by way of an address or a function in it. */
+    may_store: []bool,
+    /** Whether it holds a fixed array, which a view may be made of. */
+    holds_items: []bool
+}
+
+/** The places between which each temporary is needed, both counted. */
+const spans = record {
+    starts: []u32,
+    ends: []u32
+}
+
+/** Makes a temporary's range reach a place. */
+const reach (var self: spans) = (held: temporary, place: u32) {
+    if (place < self.starts[held]) {
+        self.starts[held] = place
+    }
+
+    if (place > self.ends[held]) {
+        self.ends[held] = place
+    }
+}
+
+/** Makes the range of each temporary in a set reach a place. */
+const reach_each (var self: spans) = (found: roots.set, place: u32) {
+    for (word in 0..found.words.len()) {
+        var rest = found.words[word]
+
+        while (rest != 0) {
+            self.reach($cast(word * 64 + roots.lowest_bit(rest)), place)
+            rest = rest & (rest - 1)
+        }
+    }
+}
+
+/** A row of bits for each temporary, one bit for each value whose address is taken. */
+private table = record {
+    words: []u64,
+    width: int
+}
+
+/** Adds the bits of one row to another, and gives whether that changed it. */
+private add_row (var self: table) = (target: int, source: int): bool {
+    var changed = false
+
+    for (word in 0..self.width) {
+        let place = target * self.width + word
+        let both = self.words[place] | self.words[source * self.width + word]
+
+        if (both != self.words[place]) {
+            self.words[place] = both
+            changed = true
+        }
+    }
+
+    changed
+}
+
+/** Adds a set to a row, and gives whether that changed it. */
+private add_set (var self: table) = (target: int, found: roots.set): bool {
+    var changed = false
+
+    for (word in 0..self.width) {
+        let place = target * self.width + word
+        let both = self.words[place] | found.words[word]
+
+        if (both != self.words[place]) {
+            self.words[place] = both
+            changed = true
+        }
+    }
+
+    changed
+}
+
+/** The values a row has a bit for, by their places among those whose address is taken. */
+private row (self: table) = (held: int): []int {
+    var found: []int = []
+
+    for (word in 0..self.width) {
+        var rest = self.words[held * self.width + word]
+
+        while (rest != 0) {
+            found.push(word * 64 + roots.lowest_bit(rest))
+            rest = rest & (rest - 1)
+        }
+    }
+
+    found
+}
+
+/** What leads to the values of a function whose address is taken, as it is found. */
+private leads = record {
+    known: facts,
+    /** The values whose address is taken, in order, and each temporary's place among them, or -1. */
+    taken: []temporary,
+    places: []int,
+    /** For each temporary, the values it may lead to. */
+    to: table,
+    /** Whether a temporary may be an address that is not of this frame. */
+    from_elsewhere: []bool,
+    /** Whether a temporary is the address of a value that is passed to be read. */
+    is_for_reading: []bool,
+    /** The values that keep their slots to themselves, by their places in `taken`. */
+    alone: roots.set
+}
+
+/** Whether a place is in none of the values' sets. */
+private is_empty = (found: roots.set): bool {
+    for (word in found.words) {
+        if (word != 0) return false
+    }
+
+    true
+}
+
+/** Adds a value, and everything it leads to, to a set. */
+private add_through (self: leads) = (var found: roots.set, place: int) {
+    if (found.has($cast(place))) return
+
+    found.add($cast(place))
+
+    for (next in self.to.row(self.taken[place])) self.add_through(var found, next)
+}
+
+/** What a temporary leads to, at once or by way of something else. */
+private all_from (self: leads) = (held: temporary): roots.set {
+    var found = roots.new_set(self.taken.len(), false)
+
+    for (place in self.to.row(held)) self.add_through(var found, place)
+
+    found
+}
+
+/**
+ * What a call may give back or keep a way into, of what one temporary leads to: for a value
+ * that is passed to be read, what is in it, and the value itself if it holds a fixed array.
+ */
+private given_by (self: leads) = (held: temporary): roots.set {
+    if (not self.is_for_reading[held]) return self.all_from(held)
+
+    var found = roots.new_set(self.taken.len(), false)
+
+    for (place in self.to.row(held)) {
+        let value = self.taken[place]
+
+        if (self.known.holds_items[value]) {
+            self.add_through(var found, place)
+
+            continue
+        }
+
+        for (next in self.to.row(value)) self.add_through(var found, next)
+    }
+
+    found
+}
+
+/** Follows a call, or what is left to the runtime: gives whether anything was found. */
+private follow_call (var self: leads) = (target: ?temporary, given: [&]temporary): bool {
+    var reached = roots.new_set(self.taken.len(), false)
+    var changed = false
+    var is_seen_elsewhere = false
+
+    for (held in given) {
+        let _ = reached.join(self.given_by(held))
+
+        if (self.from_elsewhere[held] and self.known.may_store[held]) {
+            is_seen_elsewhere = true
+        }
+    }
+
+    if (#some(made) = target) {
+        if (self.known.may_lead[made]) {
+            changed = self.note_elsewhere(made) or changed
+            changed = self.to.add_set(made, reached) or changed
+        }
+    }
+
+    for (place in reached.places()) {
+        let value = self.taken[place]
+
+        if (self.known.may_lead[value]) {
+            changed = self.to.add_set(value, reached) or changed
+        }
+    }
+
+    if (is_seen_elsewhere) {
+        changed = self.alone.join(reached) or changed
+    }
+
+    changed
+}
+
+/** Notes that a temporary may be an address that is not of this frame. */
+private note_elsewhere (var self: leads) = (held: temporary): bool {
+    if (self.from_elsewhere[held]) return false
+
+    self.from_elsewhere[held] = true
+
+    true
+}
+
+/** Follows an instruction that makes an address or a view of a fixed array that it reads. */
+private follow_taken (var self: leads) = (one: instruction): bool {
+    let target = roots.written(one) or return false
+    var found = roots.new_set(self.taken.len(), false)
+
+    for (held in taken_by(one, self.known)) self.add_through(var found, self.places[held])
+
+    self.to.add_set(target, found)
+}
+
+/** Follows one instruction, and gives whether anything was found. */
+private follow (var self: leads) = (one: instruction): bool {
+    var given: []temporary = []
+
+    roots.read_into(var given, one)
+
+    match (one) {
+        #address_of(parts) => {
+            let place = self.places[parts.source]
+            var found = roots.new_set(self.taken.len(), false)
+
+            found.add($cast(place))
+
+            var changed = self.to.add_set(parts.target, found)
+
+            match (parts.taken_for) {
+                linear.address_use.raw => {
+                    changed = self.alone.join(found) or changed
+                },
+                linear.address_use.reading => {
+                    self.is_for_reading[parts.target] = true
+                },
+                else => {}
+            }
+
+            return changed
+        },
+        #load(parts) => {
+            let source = held_by(parts.source) or return false
+
+            if (not self.known.may_lead[parts.target]) return false
+
+            // What is there may be another address, so what that leads to is found as well.
+            var changed = self.note_elsewhere(parts.target)
+
+            return self.to.add_set(parts.target, self.all_from(source)) or changed
+        },
+        #store(parts) => {
+            let address = held_by(parts.address) or return false
+            let value = held_by(parts.value) or return false
+            let kept = self.all_from(value)
+
+            if (is_empty(kept)) return false
+
+            var changed = false
+
+            for (place in self.to.row(address)) {
+                changed = self.to.add_set(self.taken[place], kept) or changed
+            }
+
+            if (self.from_elsewhere[address]) {
+                changed = self.alone.join(kept) or changed
+            }
+
+            return changed
+        },
+        #copy(parts) => {
+            let source = held_by(parts.source) or return false
+
+            // An address that is made a number is followed no further.
+            if (not self.known.may_lead[parts.target]) return self.alone.join(self.all_from(source))
+        },
+        #call(parts) => return self.follow_call(parts.target, given),
+        #call_value(parts) => return self.follow_call(parts.target, given),
+        #call_runtime(parts) => return self.follow_call(parts.target, given) or self.follow_taken(one),
+        #call_outside(parts) => return self.follow_call(parts.target, given),
+        else => {}
+    }
+
+    // Anything else makes a value of what it reads.
+    let target = roots.written(one) or return false
+
+    if (not self.known.may_lead[target]) return false
+
+    var changed = self.follow_taken(one)
+    var is_made_here = given.len() > 0
+
+    for (held in given) {
+        changed = self.to.add_row(target, held) or changed
+
+        if (self.from_elsewhere[held]) {
+            is_made_here = false
+        }
+    }
+
+    if (is_made_here) return changed
+
+    self.note_elsewhere(target) or changed
+}
+
+/**
+ * The temporaries whose address an instruction takes: the one `address_of` names, and a fixed
+ * array that a view or the address of an item is made of, as that is where the array is.
+ */
+private taken_by = (one: instruction, known: facts): []temporary {
+    var given: []temporary = []
+
+    match (one) {
+        #address_of(parts) => return [parts.source],
+        #item_address(parts) => roots.read_into(var given, one),
+        #call_runtime(parts) => {
+            let made = parts.target or return []
+
+            if (not known.may_lead[made]) return []
+
+            roots.read_into(var given, one)
+        },
+        else => return []
+    }
+
+    [held for (held in given) if (known.holds_items[held])]
+}
+
+/** Whether the address of each temporary of a function is taken. */
+const addressed = (routine: linear.function, known: facts): []bool {
+    var found: []bool = [false for (0..routine.temporaries.len())]
+
+    for (block in routine.blocks) {
+        for (one in block.instructions) {
+            for (held in taken_by(one, known)) {
+                found[held] = true
+            }
+        }
+    }
+
+    found
+}
+
+/** The temporary an operand reads, if it reads one. */
+private held_by = (value: operand): ?temporary {
+    match (value) {
+        #held(found) => #some(found),
+        else => #none
+    }
+}
+
+/**
+ * How long each temporary is needed in its slot: `reached` says between which places each is read
+ * and written by its own name, and where one is copied to as it is made in `joined`. Gives the
+ * same for those whose address is never taken, as `has_address` says.
+ */
+const needed = (
+    routine: linear.function,
+    known: facts,
+    has_address: [&]bool,
+    reached: spans,
+    joined: [&]temporary
+): spans {
+    let count = routine.temporaries.len()
+    var found = reached
+    var taken: []temporary = []
+    var places: []int = []
+    var last: u32 = 0
+
+    for (held in 0..count) {
+        places.push(if (has_address[held]) taken.len() else -1)
+
+        if (has_address[held]) taken.push($cast(held))
+    }
+
+    for (block in routine.blocks) {
+        last = last + $cast(u32, block.instructions.len())
+    }
+
+    if (taken.len() == 0) return found
+
+    let width = (taken.len() + 63) / 64
+    var words: []u64 = []
+    var from_elsewhere: []bool = []
+
+    for (0..count * width) words.push(0)
+    for (held in 0..count) from_elsewhere.push(held < routine.parameter_count)
+
+    var state = leads {
+        known,
+        taken,
+        places,
+        to = { words, width },
+        from_elsewhere,
+        is_for_reading = [false for (0..count)],
+        alone = roots.new_set(taken.len(), false)
+    }
+
+    var changed = true
+
+    while (changed) {
+        changed = false
+
+        for (block in routine.blocks) {
+            for (one in block.instructions) {
+                changed = state.follow(one) or changed
+            }
+        }
+    }
+
+    // A value is needed for as long as what leads to it is, which may itself be one of them.
+    changed = true
+
+    while (changed) {
+        changed = false
+
+        for (held in 0..count) {
+            let from = joined[held]
+
+            for (place in state.to.row(held)) {
+                let value = taken[place]
+
+                if (found.starts[from] < found.starts[value]) {
+                    found.starts[value] = found.starts[from]
+                    changed = true
+                }
+
+                if (found.ends[from] > found.ends[value]) {
+                    found.ends[value] = found.ends[from]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    for (place in state.alone.places()) {
+        found.starts[taken[place]] = 0
+        found.ends[taken[place]] = last + 1
+    }
+
+    found
+}
+
+/** What takes a slot: how many bytes, and between which places it is needed. */
+const wanting = record {
+    size: u64,
+    start: u32,
+    end: u32
+}
+
+/** Which slot each value is given, and how many bytes each slot is. */
+const shared = record {
+    slots: []int,
+    sizes: []u64
+}
+
+/**
+ * Gives each value a slot, the largest first, so that a slot is as large as the first it is
+ * given to. Two share one only when the first is not needed at any place the other is: an
+ * instruction may write part of what it makes before it has read all that it reads.
+ */
+const share = (wanted: [&]wanting): shared {
+    var found: shared = { slots = [], sizes = [] }
+    var held_at: [][]wanting = []
+
+    for (0..wanted.len()) found.slots.push(0)
+
+    for (index in by_size(wanted)) {
+        let one = wanted[index]
+        var slot = found.sizes.len()
+
+        for (place in 0..found.sizes.len()) {
+            if (is_free(held_at[place], one)) {
+                slot = place
+
+                break
+            }
+        }
+
+        if (slot == found.sizes.len()) {
+            found.sizes.push(one.size)
+            held_at.push([])
+        }
+
+        found.slots[index] = slot
+        held_at[slot].push(one)
+    }
+
+    found
+}
+
+/** Whether none of the values a slot is given to is needed while another is. */
+private is_free = (held: [&]wanting, one: wanting): bool {
+    for (other in held) {
+        if (one.start <= other.end and other.start <= one.end) return false
+    }
+
+    true
+}
+
+/** The places of values from the largest, and those of one size in the order they are given. */
+private by_size = (wanted: [&]wanting): []int {
+    var sizes: []u64 = []
+    var groups: std.map(u64, []int) = std.map(u64, []int).empty()
+
+    for (index in 0..wanted.len()) {
+        let size = wanted[index].size
+        var group = groups.get(size) or []
+
+        if (group.len() == 0) {
+            var place = sizes.len()
+
+            sizes.push(size)
+
+            while (place > 0 and sizes[place - 1] < size) {
+                sizes[place] = sizes[place - 1]
+                place = place - 1
+            }
+
+            sizes[place] = size
+        }
+
+        group.push(index)
+        groups.set(size, group)
+    }
+
+    var order: []int = []
+
+    for (size in sizes) {
+        for (index in groups.get(size) or []) order.push(index)
+    }
+
+    order
+}
+
+test "values that are not needed at the same place share a slot, the largest first" {
+    let given = share([
+        { size = 8, start = 0, end = 3 },
+        { size = 32, start = 4, end = 6 },
+        { size = 16, start = 7, end = 9 },
+        { size = 32, start = 6, end = 8 }
+    ])
+
+    std.check.equal(given.sizes, [32, 32])?
+    std.check.equal(given.slots, [0, 0, 0, 1])?
+}
+
+test "two values that one instruction reads and writes have a slot each" {
+    std.check.equal(share([{ size = 8, start = 0, end = 2 }, { size = 8, start = 2, end = 5 }]).slots, [0, 1])?
+    std.check.equal(share([{ size = 8, start = 0, end = 2 }, { size = 8, start = 3, end = 5 }]).slots, [0, 0])?
+}
+
+/** A function whose temporaries are all ints, as what is known of them is given to `needed`. */
+private function_of = (count: int, instructions: []instruction): linear.function {
+    {
+        name = "f",
+        is_test = false,
+        parameter_count = 0,
+        temporaries = [0 for (0..count)],
+        result = 0,
+        blocks = [{ instructions }]
+    }
+}
+
+/** Where each of the temporaries is last needed, when each may lead on or holds items as it is said. */
+private ends_of = (
+    instructions: []instruction,
+    ends: []u32,
+    may_lead: []bool,
+    holds_items: []bool
+): []u32 {
+    let count = ends.len()
+    let starts: []u32 = [0 for (0..count)]
+    let routine = function_of(count, instructions)
+    let known: facts = { may_lead, may_store = may_lead, holds_items }
+    var joined: []temporary = []
+
+    for (held in 0..count) joined.push($cast(held))
+
+    needed(
+        routine,
+        known,
+        addressed(routine, known),
+        { starts, ends },
+        joined
+    ).ends
+}
+
+test "a value is needed for as long as its address is" {
+    // The address of t0 is t1, and that of a part of it t2, which is read at place 9.
+    let instructions: []instruction = [
+        #address_of({ target = 1, source = 0, taken_for = #changing }),
+        #item_address({ target = 2, source = #held(1), index = #held(3) })
+    ]
+
+    std.check.equal(
+        ends_of(instructions, [1, 2, 9, 2], [false, true, true, false], [false, false, false, false]),
+        [9, 2, 9, 2]
+    )?
+
+    // One that a program takes itself is needed throughout.
+    std.check.equal(
+        ends_of(
+            [#address_of({ target = 1, source = 0, taken_for = #raw })],
+            [1, 1],
+            [false, true],
+            [false, false]
+        ),
+        [2, 1]
+    )?
+}
+
+test "a fixed array is needed for as long as a view of it is" {
+    let instructions: []instruction = [
+        #call_runtime({ target = #some(1), name = "view", arguments = [#held(0)] }),
+        #field({ target = 2, source = #held(1), owner = 0, place = 0 })
+    ]
+
+    std.check.equal(
+        ends_of(instructions, [1, 2, 9], [false, true, true], [true, false, false])[0],
+        9
+    )?
+}
+
+test "a value is needed for as long as what a call made of its address, if that may lead to it" {
+    let instructions: []instruction = [
+        #address_of({ target = 1, source = 0, taken_for = #changing }),
+        #call({ target = #some(2), callee = 0, arguments = [#held(1)] })
+    ]
+
+    let ends = (may_lead: bool): []u32 {
+        ends_of(instructions, [1, 2, 9], [false, true, may_lead], [false, false, false])
+    }
+
+    std.check.equal(ends(false), [2, 2, 9])?
+    std.check.equal(ends(true), [9, 2, 9])?
+}
+
+test "a value that is passed to be read is led to by what a call made only if it holds items" {
+    let instructions: []instruction = [
+        #address_of({ target = 1, source = 0, taken_for = #reading }),
+        #call({ target = #some(2), callee = 0, arguments = [#held(1)] })
+    ]
+
+    let ends = (holds_items: bool): []u32 {
+        ends_of(instructions, [1, 2, 9], [false, true, true], [holds_items, false, false])
+    }
+
+    std.check.equal(ends(false), [2, 2, 9])?
+    std.check.equal(ends(true), [9, 2, 9])?
+}
+
+test "what is put in another value is needed for as long as that is" {
+    // The address of t0 is stored in t2, through the address of that, and read from it at place 9.
+    let instructions: []instruction = [
+        #address_of({ target = 1, source = 0, taken_for = #changing }),
+        #address_of({ target = 3, source = 2, taken_for = #changing }),
+        #store({ address = #held(3), value = #held(1) }),
+        #load({ target = 4, source = #held(3) })
+    ]
+
+    std.check.equal(
+        ends_of(
+            instructions,
+            [1, 3, 2, 4, 9],
+            [false, true, true, true, true],
+            [false, false, false, false, false]
+        )[0],
+        9
+    )?
+}

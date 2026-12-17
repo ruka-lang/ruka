@@ -1,0 +1,315 @@
+/*!
+ * Reloads: leaves out reading a word of the frame again while a register still holds it.
+ *
+ * Emit writes each instruction on its own, so one often begins by loading what the one
+ * before it has just stored. Once a function's steps are all there, they are gone through in
+ * order with what each register is known to hold. A load of a word that one holds becomes a
+ * copy of that register, or nothing when it is the register that is loaded.
+ *
+ * What is known ends at a label, which may be jumped to from anywhere, at a call, and where
+ * something is stored through an address, since that may be an address in the frame. Only
+ * whole words are followed: a narrower load also makes its value up to 64 bits, by its sign
+ * or with zeroes, which a register that was stored from need not have been.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private steps = $import("steps.ruka")
+
+const line = steps.line
+const register = steps.register
+const step = steps.step
+
+/** How many bytes a word is. */
+private word: u64 = 8
+
+/** Where the registers a call keeps come among those that are followed. */
+private first_saved = 3
+
+/** A word of the frame, by its offset, that a register holds, by its place among those followed. */
+private held_word = record {
+    place: int,
+    offset: u64
+}
+
+/** What is known at one step of a function. */
+private known = record {
+    words: []held_word
+}
+
+/**
+ * The place of a register among those that are followed, if it is one. The others are not,
+ * since a processor may give two of their names one register, and work in some within a step.
+ */
+private place_of = (found: register): ?int {
+    match (found) {
+        register.first => #some(0),
+        register.second => #some(1),
+        register.third => #some(2),
+        #saved(place) => #some(first_saved + place),
+        else => #none
+    }
+}
+
+/** The register at a place among those that are followed. */
+private register_at = (place: int): register {
+    match (place) {
+        0 => register.first,
+        1 => register.second,
+        2 => register.third,
+        else => register.saved($cast(place - first_saved))
+    }
+}
+
+/** The register a step puts something in, if it is one step and one register. */
+private written_by = (made: step): ?register {
+    match (made) {
+        #number(parts) => #some(parts.target),
+        #copy(parts) => #some(parts.target),
+        #arithmetic(parts) => #some(parts.target),
+        #checked(parts) => #some(parts.target),
+        #adjust(parts) => #some(parts.target),
+        #negate(parts) => #some(parts.target),
+        #invert(parts) => #some(parts.target),
+        #shift_right_by(parts) => #some(parts.target),
+        #narrow(parts) => #some(parts.held),
+        #compare_set(parts) => #some(parts.target),
+        #load(parts) => #some(parts.target),
+        #address(parts) => #some(parts.target),
+        #function_address(parts) => #some(parts.target),
+        #text_address(parts) => #some(parts.target),
+        #variable_address(parts) => #some(parts.target),
+        #constant_address(parts) => #some(parts.target),
+        #from_float(parts) => #some(parts.target),
+        #float_compare_set(parts) => #some(parts.target),
+        #whole_from_float(parts) => #some(parts.target),
+        else => #none
+    }
+}
+
+/** Keeps of what is known only the words that `is_kept` says. */
+private keep (var self: known) = (is_kept: (held_word) -> bool) {
+    var count = 0
+
+    for (index in 0..self.words.len()) {
+        let one = self.words[index]
+
+        if (not is_kept(one)) continue
+
+        self.words[count] = one
+        count = count + 1
+    }
+
+    while (self.words.len() > count) {
+        let _ = self.words.pop()
+    }
+}
+
+/** Forgets what a register held, as something else is put in it. */
+private forget_register (var self: known) = (written: register) {
+    if (self.words.len() == 0) return
+
+    if (#some(place) = place_of(written)) {
+        self.keep((one: held_word): bool { one.place != place })
+
+        return
+    }
+
+    // It may be one of the registers a step works in, under another name.
+    self.keep((one: held_word): bool { one.place >= first_saved })
+}
+
+/** Forgets the words that some bytes of the frame are in, or every word for those of another address. */
+private forget_memory (var self: known) = (base: register, offset: u64, size: u64) {
+    if (self.words.len() == 0) return
+
+    match (base) {
+        register.stack => self.keep((one: held_word): bool {
+            one.offset + word <= offset or offset + size <= one.offset
+        }),
+        else => {
+            self.words = []
+        }
+    }
+}
+
+/** Notes that a register holds a word of the frame, if both are followed. */
+private note (var self: known) = (holder: register, base: register, offset: u64, size: u64) {
+    if (size != word) return
+
+    match (base) {
+        register.stack => {},
+        else => return
+    }
+
+    if (#some(place) = place_of(holder)) self.words.push({ place, offset })
+}
+
+/** The register that holds the word a load reads, if one does: the one it is loaded into, if that does. */
+private holder_of (self: known) = (target: register, base: register, offset: u64, size: u64): ?register {
+    if (size != word) return #none
+
+    match (base) {
+        register.stack => {},
+        else => return #none
+    }
+
+    let wanted = place_of(target) or -1
+    var found: ?register = #none
+
+    for (one in self.words) {
+        if (one.offset != offset) continue
+        if (one.place == wanted) return #some(target)
+
+        found = #some(register_at(one.place))
+    }
+
+    found
+}
+
+/** Follows a step that is kept as it is. */
+private follow (var self: known) = (made: step) {
+    match (made) {
+        #store(parts) => {
+            self.forget_memory(parts.base, parts.offset, parts.size)
+            self.note(parts.source, parts.base, parts.offset, parts.size)
+        },
+        #store_zero(parts) => self.forget_memory(parts.base, parts.offset, parts.size),
+        #load(parts) => {
+            self.forget_register(parts.target)
+            self.note(parts.target, parts.base, parts.offset, parts.size)
+        },
+        #call or #call_outside or step.call_value or #remainder or #enter or #leave => {
+            self.words = []
+        },
+        #save_registers or #restore_registers => {
+            self.words = []
+        },
+        else => {
+            if (#some(target) = written_by(made)) self.forget_register(target)
+        }
+    }
+}
+
+/** The lines of a function without the loads of what a register still holds. */
+const without = (lines: [&]line): []line {
+    var kept: []line = []
+    var state: known = { words = [] }
+
+    for (one in lines) {
+        let made = match (one) {
+            #step(found) => found,
+            else => {
+                state.words = []
+                kept.push(one)
+
+                continue
+            }
+        }
+
+        match (made) {
+            #load(parts) => {
+                if (#some(holder) = state.holder_of(parts.target, parts.base, parts.offset, parts.size)) {
+                    if (holder == parts.target) continue
+
+                    kept.push(line.step(#copy({ target = parts.target, source = holder })))
+                    state.forget_register(parts.target)
+                    state.note(parts.target, parts.base, parts.offset, parts.size)
+
+                    continue
+                }
+            },
+            else => {}
+        }
+
+        state.follow(made)
+        kept.push(one)
+    }
+
+    kept
+}
+
+/** The lines of some steps, with no label between them. */
+private lines_of = (made: []step): []line {
+    [line.step(one) for (one in made)]
+}
+
+private load_of = (target: register, offset: u64): step {
+    #load({ target, base = register.stack, offset, size = 8, is_signed = false })
+}
+
+private store_of = (source: register, offset: u64): step {
+    #store({ source, base = register.stack, offset, size = 8 })
+}
+
+private copy_of = (target: register, source: register): step {
+    #copy({ target, source })
+}
+
+test "a word that was just stored is not loaded again" {
+    let given = [store_of(register.first, 8), load_of(register.first, 8), load_of(register.second, 8)]
+    let wanted = [store_of(register.first, 8), copy_of(register.second, register.first)]
+
+    std.check.equal(without(lines_of(given)), lines_of(wanted))?
+}
+
+test "a word that was loaded is not loaded again, until its register is written" {
+    let given = [
+        load_of(register.first, 8),
+        load_of(register.argument(0), 8),
+        load_of(register.saved(1), 16),
+        load_of(register.first, 16),
+        load_of(register.second, 8)
+    ]
+
+    let wanted = [
+        load_of(register.first, 8),
+        copy_of(register.argument(0), register.first),
+        load_of(register.saved(1), 16),
+        copy_of(register.first, register.saved(1)),
+        load_of(register.second, 8)
+    ]
+
+    std.check.equal(without(lines_of(given)), lines_of(wanted))?
+}
+
+test "a word is loaded again after anything that may have changed it or its register" {
+    let between: []line = [
+        line.label(1),
+        line.step(#call("_f")),
+        line.step(#call_outside("_f")),
+        line.step(step.call_value),
+        line.step(#store({ source = register.second, base = register.third, offset = 0, size = 8 })),
+        line.step(#store_zero({ base = register.third, offset = 0, size = 8 })),
+        line.step(#store({ source = register.second, base = register.stack, offset = 12, size = 1 })),
+        line.step(#store_zero({ base = register.stack, offset = 8, size = 4 })),
+        line.step(#remainder({ is_signed = true })),
+        line.step(#number({ target = register.first, value = 1 })),
+        line.step(#narrow({ held = register.first, bits = 8, is_signed = false })),
+        line.step(#address({ target = register.result_address, base = register.stack, offset = 0 }))
+    ]
+
+    for (one in between) {
+        let given = [line.step(store_of(register.first, 8)), one, line.step(load_of(register.first, 8))]
+
+        std.check.equal(without(given), given)?
+    }
+}
+
+test "only whole words are followed" {
+    let given = lines_of([
+        #store({ source = register.first, base = register.stack, offset = 8, size = 4 }),
+        #load({ target = register.first, base = register.stack, offset = 8, size = 4, is_signed = true })
+    ])
+
+    std.check.equal(without(given), given)?
+}
+
+test "a store beside a word leaves what is known of it" {
+    let beside = store_of(register.second, 16)
+    let given = [store_of(register.first, 8), beside, load_of(register.first, 8)]
+
+    std.check.equal(without(lines_of(given)), lines_of([store_of(register.first, 8), beside]))?
+}

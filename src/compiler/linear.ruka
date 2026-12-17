@@ -92,6 +92,16 @@ const conversion = variant {
     to_integer
 }
 
+/** What the address of a value is taken for, which says where it may come to be kept. */
+const address_use = variant {
+    /** To pass a value to a function that only reads it, which cannot take its address itself. */
+    reading,
+    /** To reach a value, or to let a function or what captured it change it. */
+    changing,
+    /** For the program, which asked for it with `raw` and may keep it anywhere. */
+    raw
+}
+
 /**
  * One instruction. An instruction that makes a value writes it to `target`. The last
  * three leave their block, and each block ends in exactly one of them.
@@ -130,12 +140,16 @@ const instruction = variant {
         owner: type_id,
         place: u32
     },
-    /** Changes a field of the record that the temporary `target` holds. */
+    /**
+     * Changes a field of the record that the temporary `target` holds. With `is_first` it
+     * holds nothing before, as when a record is made from its fields one after another.
+     */
     set_field: record {
         target: temporary,
         owner: type_id,
         place: u32,
-        value: operand
+        value: operand,
+        is_first: bool
     },
     /** Text that was written, with its escapes already replaced. */
     text: record {
@@ -233,7 +247,8 @@ const instruction = variant {
     /** The address of what a temporary holds. */
     address_of: record {
         target: temporary,
-        source: temporary
+        source: temporary,
+        taken_for: address_use
     },
     /** The address of a variable of a file, by its number in the program. */
     variable_address: record {
