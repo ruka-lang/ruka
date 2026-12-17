@@ -31,7 +31,7 @@ set -eu
 # The release whose `ruka` is the seed, by its tag: `v` and a version, or `seed-`
 # and a number for a seed published between versions. It is raised once that
 # release is published, so the source may use what its compiler knows.
-seed_release="seed-5"
+seed_release="v0.6.0"
 
 # The version the seed's archives are named with. A seed between versions is
 # named with the version it was built toward.
@@ -135,14 +135,7 @@ build_stage() {
 
     mkdir -p "$work/$stage/build" "$work/$stage/toolchain/bin"
     ln -s "$repository/src" "$work/$stage/build/src"
-
-    # seed-5 reads `ruka = "0.6.0"` in a manifest, and not yet `#min("0.6.0")`, so it is
-    # given a copy in that form. The next seed reads the manifest as it is.
-    if [ "$compiler" = "$work/seed/bin/ruka" ]; then
-        sed 's/ruka = #min(\(".*"\))/ruka = \1/' "$repository/package.ruka" > "$work/$stage/build/package.ruka"
-    else
-        ln -s "$repository/package.ruka" "$work/$stage/build/package.ruka"
-    fi
+    ln -s "$repository/package.ruka" "$work/$stage/build/package.ruka"
 
     if ! (cd "$work/$stage/build" && "$compiler" build src/main.ruka); then
         echo "$stage did not build, so bin/ruka is left as it was" >&2
