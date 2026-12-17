@@ -9,6 +9,10 @@
  * `async` makes a task ready and no more, so a program that never waits never runs one, and
  * one whose tasks never wait has no more stacks than it has tasks waiting for each other.
  *
+ * A task that is cancelled goes on from where it waits as if every call it is in had come
+ * back, but at what each function put off until it is left, and not at what follows the call.
+ * So what it does then is done by the task itself, on its own stack, and may wait too.
+ *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-17
  */
@@ -33,7 +37,9 @@ const task_state = variant {
     /** It runs, or is ready to, or waits. */
     started,
     /** Its call has come back, and what it gave is in its block. */
-    done
+    done,
+    /** It was cancelled, and has done all it had put off, or never began. */
+    cancelled
 }
 
 /** What is known of a task. A value of the type `async T` in a program is the address of one. */
@@ -46,10 +52,28 @@ const task = record {
     /** Makes the call, with what the block holds. */
     run: () -> void,
     state: task_state,
-    /** The stack it runs on, once it has started. */
+    /** The stack it runs on, once it has started, and where the frame starts that makes its call. */
     stack: uint,
-    /** The next in whichever list it is in: of those ready, or of those that wait for the same task. */
+    frame: uint,
+    /** Whether it was cancelled, after which it does only what it had put off. */
+    is_cancelled: bool,
+    /** The task that started it, and the number it has among all that were started. */
+    starter: ?&task,
+    number: int,
+    /** The last task it started that has not ended, and those beside it in its starter's list. */
+    last_started: ?&task,
+    earlier: ?&task,
+    later: ?&task,
+    /**
+     * The next and the one before in whichever list it is in: of those ready, or of those that
+     * wait for the same task.
+     */
     next: ?&task,
+    before: ?&task,
+    /** The task it waits for, if it waits for one. */
+    waits_for: ?&task,
+    /** Its place among those that sleep, or -1. */
+    sleeps_at: int,
     /** The first and the last of the tasks that wait for this one. */
     first_waiting: ?&task,
     last_waiting: ?&task
@@ -61,6 +85,9 @@ private sleeper = record {
     number: int,
     sleeping: &task
 }
+
+/** How many tasks were started. */
+private var started_count = 0
 
 /** The task that runs, or nothing before the program's own has waited for the first time. */
 private var current: ?&task = #none
@@ -83,7 +110,17 @@ private new_task = (block: ?raw.ptr(u8), run: () -> void, state: task_state): &t
         run,
         state,
         stack = stack.program_stack,
+        frame = 0,
+        is_cancelled = false,
+        starter = #none,
+        number = 0,
+        last_started = #none,
+        earlier = #none,
+        later = #none,
         next = #none,
+        before = #none,
+        waits_for = #none,
+        sleeps_at = -1,
         first_waiting = #none,
         last_waiting = #none
     })
@@ -94,11 +131,160 @@ private no_call = () {}
 
 /** Starts a task: it runs once those that were ready before it have waited, or are done. */
 const start_task = (block: ?raw.ptr(u8), run: () -> void): &task {
-    let made = new_task(block, run, #new)
+    var made = new_task(block, run, #new)
+    var own = running_task()
 
+    made.starter = #some(own)
+    made.number = started_count
+    made.earlier = own.last_started
+    started_count = started_count + 1
+
+    if (#some(earlier) = own.last_started) {
+        var beside = earlier
+
+        beside.later = #some(made)
+    }
+
+    own.last_started = #some(made)
     make_ready(made)
 
     made
+}
+
+/** The number that the next task to be started will have. */
+const next_task = (): int {
+    started_count
+}
+
+/**
+ * Cancels each task that the running one started from the number `first` on and that has not
+ * ended, the latest first, and waits for it. The compiler calls this where a function that
+ * starts tasks is left.
+ */
+const end_tasks = (first: int) {
+    let own = running_task()
+
+    while (#some(last) = own.last_started) {
+        if (last.number < first) return
+
+        cancel(last)
+    }
+}
+
+/** Takes a task that has ended out of the list of those its starter started. */
+private leave_starter = (ended: &task) {
+    var found = ended
+
+    if (#some(earlier) = found.earlier) {
+        var beside = earlier
+
+        beside.later = found.later
+    }
+
+    if (#some(later) = found.later) {
+        var beside = later
+
+        beside.earlier = found.earlier
+    } else if (#some(starter) = found.starter) {
+        var own = starter
+
+        own.last_started = found.earlier
+    }
+
+    found.starter = #none
+    found.earlier = #none
+    found.later = #none
+}
+
+/** Whether a task has ended, either way. */
+private has_ended = (found: &task): bool {
+    match (found.state) {
+        task_state.done or task_state.cancelled => true,
+        else => false
+    }
+}
+
+/**
+ * Cancels a task, and waits until it has done what it had put off. One that has not begun
+ * never does, and one that has ended is left as it is. A task that cancels itself does not
+ * come back from this, as it is in a call like any other that waits.
+ */
+const cancel = (wanted: &task) {
+    if (has_ended(wanted)) return
+
+    var found = wanted
+    let is_own = stack.running == found.stack and found.state == #started
+
+    if (found.state == #new) {
+        // It is still among those that are ready, where it is passed over when its turn comes.
+        end_task(found, #cancelled)
+
+        return
+    }
+
+    if (is_own) {
+        // One that is at what it had put off already goes on with that.
+        if (not found.is_cancelled) {
+            found.is_cancelled = true
+            stack.cancel_calls(stack.frame_start(), found.frame)
+        }
+
+        return
+    }
+
+    if (not found.is_cancelled) stop_waiting(found)
+
+    wait_to_end(found)
+}
+
+/** Has a task that does not run go on with what it had put off, when its turn comes. */
+private stop_waiting = (stopped: &task) {
+    var found = stopped
+
+    found.is_cancelled = true
+    stack.cancel_calls(stack.stopped_at(found.stack), found.frame)
+
+    if (#some(other) = found.waits_for) {
+        leave_waiting(found, other)
+        make_ready(found)
+    } else if (found.sleeps_at >= 0) {
+        let _ = take_sleeper(found.sleeps_at)
+
+        make_ready(found)
+    }
+}
+
+/** Takes a task out of those that wait for another. */
+private leave_waiting = (waiting: &task, other: &task) {
+    var found = waiting
+    var waited_for = other
+
+    if (#some(before) = found.before) {
+        var beside = before
+
+        beside.next = found.next
+    } else {
+        waited_for.first_waiting = found.next
+    }
+
+    if (#some(next) = found.next) {
+        var beside = next
+
+        beside.before = found.before
+    } else {
+        waited_for.last_waiting = found.before
+    }
+
+    found.waits_for = #none
+}
+
+/** Ends a task, one way or the other, and makes what waits for it ready. */
+private end_task = (ended: &task, state: task_state) {
+    var found = ended
+
+    found.state = state
+    leave_starter(found)
+    wake_waiting(found)
 }
 
 /** A task whose call was made in place, and what it gave put in the block. */
@@ -106,12 +292,20 @@ const done_task = (block: ?raw.ptr(u8)): &task {
     new_task(block, no_call, #done)
 }
 
-/** Waits until a task is done. Others run meanwhile. */
+/** Waits until a task is done. Others run meanwhile. One that was cancelled has nothing to give. */
 const wait_for = (wanted: &task) {
-    if (wanted.state == #done) return
+    if (not has_ended(wanted)) wait_to_end(wanted)
+    if (wanted.state == #cancelled) $panic("a task was awaited that was cancelled, so it has no value to give")
+}
 
+/** Waits until a task has ended, either way. */
+private wait_to_end = (wanted: &task) {
     var found = wanted
-    let own = running_task()
+    var own = running_task()
+
+    own.next = #none
+    own.before = found.last_waiting
+    own.waits_for = #some(found)
 
     if (#some(waiting) = found.last_waiting) {
         var last = waiting
@@ -187,9 +381,9 @@ private run_tasks = (): never {
         let run = own.run
 
         own.state = #started
+        own.frame = stack.frame_start()
         run()
-        own.state = #done
-        wake_waiting(own)
+        end_task(own, if (own.is_cancelled) #cancelled else #done)
 
         var next = next_ready()
 
@@ -203,22 +397,37 @@ private run_tasks = (): never {
     stack.leave_for(stack.program_stack)
 }
 
-/** Makes every task that waits for one that is done ready, in the order they came to wait. */
-private wake_waiting = (done: &task) {
-    var found = done
+/** Makes every task that waits for one that has ended ready, in the order they came to wait. */
+private wake_waiting = (ended: &task) {
+    var found = ended
     var waiting = found.first_waiting
 
     found.first_waiting = #none
     found.last_waiting = #none
 
     while (#some(one) = waiting) {
+        var woken = one
+
         waiting = one.next
-        make_ready(one)
+        woken.waits_for = #none
+        make_ready(woken)
     }
 }
 
 /** Takes the task whose turn is next, and waits for one to wake when none is ready. */
 private next_ready = (): &task {
+    while (true) {
+        let found = take_ready()
+
+        // One that was cancelled before it began is still in its place here.
+        if (not has_ended(found)) return found
+    }
+
+    $panic("no task is ready")
+}
+
+/** Takes the first of those that are ready, and waits for one to wake when none is. */
+private take_ready = (): &task {
     wake_sleepers()
 
     while (first_ready == #none) {
@@ -246,7 +455,7 @@ private wake_sleepers = () {
 
     let time = now()
 
-    while (sleepers.len() > 0 and sleepers[0].wakes_at <= time) make_ready(take_sleeper())
+    while (sleepers.len() > 0 and sleepers[0].wakes_at <= time) make_ready(take_sleeper(0))
 }
 
 /** What the clock says, in nanoseconds. */
@@ -278,31 +487,45 @@ private wakes_before = (left: sleeper, right: sleeper): bool {
 /** Adds a task that sleeps where its time puts it. */
 private add_sleeper = (added: sleeper) {
     sleepers.push(added)
+    rise(added, sleepers.len() - 1)
+}
 
-    var place = sleepers.len() - 1
+/** Puts a sleeper at a place among the others, and tells its task where it is. */
+private place_sleeper = (found: sleeper, place: int) {
+    var sleeping = found.sleeping
+
+    sleepers[place] = found
+    sleeping.sleeps_at = place
+}
+
+/** Puts a sleeper at a place that is free, or above it, once those that wake later are moved below. */
+private rise = (moved: sleeper, free: int) {
+    var place = free
 
     while (place > 0) {
         let above = (place - 1) / 2
 
-        if (not wakes_before(added, sleepers[above])) break
+        if (not wakes_before(moved, sleepers[above])) break
 
-        sleepers[place] = sleepers[above]
+        place_sleeper(sleepers[above], place)
         place = above
     }
 
-    sleepers[place] = added
+    place_sleeper(moved, place)
 }
 
-/** Takes the task that wakes first away from those that sleep. */
-private take_sleeper = (): &task {
-    let first = sleepers[0]
+/** Takes the task at a place away from those that sleep. The one at 0 wakes first. */
+private take_sleeper = (taken: int): &task {
+    var found = sleepers[taken].sleeping
     let moved = sleepers.pop()!
     let count = sleepers.len()
 
-    if (count == 0) return first.sleeping
+    found.sleeps_at = -1
 
-    // The last fills the place of the first, below each that wakes before it.
-    var place = 0
+    if (taken == count) return found
+
+    // The last fills the place, below each that wakes before it.
+    var place = taken
 
     while (place * 2 + 1 < count) {
         var below = place * 2 + 1
@@ -313,13 +536,14 @@ private take_sleeper = (): &task {
 
         if (not wakes_before(sleepers[below], moved)) break
 
-        sleepers[place] = sleepers[below]
+        place_sleeper(sleepers[below], place)
         place = below
     }
 
-    sleepers[place] = moved
+    // It may wake before those above, when it was not below the one taken.
+    rise(moved, place)
 
-    first.sleeping
+    found
 }
 
 /** Checks a number a test found. */
@@ -346,10 +570,45 @@ test "those that sleep are taken in the order they wake, and those that wake tog
 
         last = first
 
-        let _ = take_sleeper()
+        let _ = take_sleeper(0)
     }
 
     expect(sleepers.len(), 0)?
+}
+
+test "a task is taken from anywhere among those that sleep, and the rest stay in order" {
+    var made: []&task = []
+    var time = 7
+
+    for (number in 0..300) {
+        time = (time * 31 + 17) % 51
+        made.push(new_task(#none, no_call, #started))
+        add_sleeper({ wakes_at = time, number, sleeping = made[number] })
+    }
+
+    for (number in 0..300) {
+        if (number % 3 == 0) continue
+
+        let taken = take_sleeper(made[number].sleeps_at)
+
+        expect(taken.sleeps_at, -1)?
+        expect(made[number].sleeps_at, -1)?
+    }
+
+    expect(sleepers.len(), 100)?
+
+    var last: sleeper = { wakes_at = -1, number = 0, sleeping = made[0] }
+
+    for (0..100) {
+        let first = sleepers[0]
+
+        if (not wakes_before(last, first)) return #err("{first.wakes_at} came after {last.wakes_at}")
+
+        expect(first.number % 3, 0)?
+        last = first
+
+        let _ = take_sleeper(0)
+    }
 }
 
 /** How many tasks of a test have run. */
@@ -385,4 +644,40 @@ test "a task has its stack only while it runs" {
     expect(ran, 200)?
 
     if (stack.stack_count > 21) return #err("{stack.stack_count} stacks were made for 20 tasks at a time")
+}
+
+/** Runs something in a copy of the program, and gives the status the copy ended with. */
+private status_of = (run: () -> void): i32 {
+    let copy = stack.copy_program()
+
+    if (copy == 0) {
+        // What it says is not part of the report.
+        let _ = stack.system_close(2)
+
+        run()
+        stack.system_leave(0)
+    }
+
+    var status: i32 = 0
+    let _ = stack.system_wait(copy, raw.address_of(var status), 0)
+
+    status
+}
+
+test "awaiting a task that was cancelled is a panic, whether before it is or after" {
+    let after = status_of(() {
+        let one = start_task(#none, no_call)
+
+        cancel(one)
+        wait_for(one)
+    })
+
+    let before = status_of(() {
+        let one = start_task(#none, () { sleep(60000) })
+
+        start_task(#none, () { cancel(one) })
+        wait_for(one)
+    })
+
+    if (after != 256 or before != 256) return #err("they ended with the statuses {after} and {before}")
 }

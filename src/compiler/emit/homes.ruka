@@ -133,21 +133,18 @@ const of = (routine: linear.function, known: facts): t {
         let last = first + $cast(u32, instructions.len()) - 1
 
         // What is live as the block starts or after it ends is live through those places.
-        var live_in = roots.new_set(count, false)
-
-        for (word in 0..live_in.words.len()) {
-            live_in.words[word] =
-                (flow.live_after[place].words[word] & not flow.writes[place].words[word]) |
-                    flow.read_first[place].words[word]
-        }
-
-        found_spans.reach_each(live_in, first)
+        found_spans.reach_each(flow.live_before[place], first)
         found_spans.reach_each(flow.live_after[place], last)
 
         for (index in 0..instructions.len()) {
             let one = instructions[index]
             let at = first + $cast(u32, index)
             let is_fused = fused[at - 1]
+
+            // What the block's cleanup reads is needed at each call that may go on there.
+            if (#some(cleanup) = flow.cleanup[place]) {
+                if (linear.may_be_cancelled(one)) found_spans.reach_each(flow.live_before[cleanup], at)
+            }
 
             // A fused branch reads what nothing stored.
             let is_fused_branch = match (one) {

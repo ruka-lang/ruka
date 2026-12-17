@@ -18,6 +18,7 @@
 private std = $import("std")
 private check = $import("check.ruka")
 private error = $import("error.ruka")
+private escape = $import("escape.ruka")
 private evaluate = $import("evaluate.ruka")
 private layout = $import("layout.ruka")
 private linear = $import("linear.ruka")
@@ -26,6 +27,7 @@ private parse = $import("parse.ruka")
 private token = $import("token.ruka")
 private tree = $import("tree.ruka")
 private types = $import("types.ruka")
+private waits = $import("waits.ruka")
 
 const binary_operation = linear.binary_operation
 const block_id = linear.block_id
@@ -85,13 +87,41 @@ const loop_target = record {
     start: u32
 }
 
-/** What a `defer` or an `errdefer` put off, which runs when its block is left. */
+/** What was put off until a block or the function is left. */
 const deferral = record {
-    /** The statement, at which the checker declared the name an `errdefer` binds. */
-    statement: node_id,
-    body: node_id,
-    /** Whether it is an `errdefer`, which runs only when the function gives an error. */
-    is_error: bool
+    what: put_off,
+    /**
+     * Where a call goes on when it is cancelled with this the latest put off, if there is
+     * anything to run then.
+     */
+    cleanup: ?block_id = #none
+}
+
+/** How a place is left, which says what of that put off runs. */
+private leaving = variant {
+    /** A block or a loop is left, and its function goes on. */
+    block,
+    /** The function gives back what is not an error. */
+    giving,
+    /** The function gives back an error. */
+    failing: operand
+}
+
+/** What a deferral runs. */
+const put_off = variant {
+    /** What a `defer` put off, which runs when its block is left. */
+    always: node_id,
+    /** What an `errdefer` put off, which runs only when the function gives back an error. */
+    on_error: record {
+        /** The statement, at which the checker declared the name it binds. */
+        statement: node_id,
+        body: node_id
+    },
+    /**
+     * Cancelling the tasks started since, which is done when the function is left. The
+     * temporary holds the number of the first of them.
+     */
+    tasks: temporary
 }
 
 /** What a `for` does with each item: runs its body, or adds a comprehension's value. */
@@ -215,6 +245,18 @@ const lowerer = record {
     is_for_runs: bool = false,
     /** The call that is started as a task, until it has been. */
     task_call: ?node_id = #none,
+    /**
+     * The functions and tests that start tasks of their own, by the nodes they are in each
+     * file, each with the last `async` in it.
+     */
+    starters: std.map(check.node_place, node_id) = std.map(check.node_place, node_id).empty(),
+    /** The last `async` in the function being lowered, if it has any. */
+    last_start: ?node_id = #none,
+    /**
+     * Whether the program starts tasks, so that what a function put off may have to run when
+     * it is cancelled.
+     */
+    has_tasks: bool = false,
     /** What the address being taken is for: the program's own, while it asks for one with `raw`. */
     taken_for: linear.address_use = #changing,
 
@@ -248,6 +290,7 @@ const program = (checked: [&]check.t): t {
 
     var state = new_lowerer(checked)
 
+    state.find_starters()
     state.place_from(0)
 
     for (place in 0..state.owner_of.len()) {
@@ -267,7 +310,7 @@ const program = (checked: [&]check.t): t {
 
         for (id in top) {
             match (state.unit.tree.nodes[id]) {
-                #test_block(parts) => state.lower_test_block(parts.description, parts.body),
+                #test_block(parts) => state.lower_test_block(id, parts.description, parts.body),
                 else => {}
             }
         }
@@ -279,7 +322,7 @@ const program = (checked: [&]check.t): t {
     {
         program = {
             types = state.store,
-            functions = state.functions,
+            functions = if (state.has_tasks) waits.marked(state.functions) else state.functions,
             variables = state.variables,
             data = state.data
         },
@@ -288,6 +331,31 @@ const program = (checked: [&]check.t): t {
         starts = state.starts,
         tests = state.tests,
         sets_variables = state.sets_variables
+    }
+}
+
+/** Finds which functions and tests start tasks themselves, and not in a function written inside them. */
+private find_starters (var self: lowerer) = () {
+    for (file in 0..self.files.len()) {
+        let found = self.files[file].unit.tree
+        var starts: []node_id = []
+
+        for (node in 0..found.nodes.len()) {
+            match (found.nodes[node]) {
+                #task(operand) => starts.push($cast(node)),
+                else => {}
+            }
+        }
+
+        if (starts.len() == 0) continue
+
+        let owners = escape.owners_in(found).owners
+
+        self.has_tasks = true
+
+        for (node in starts) {
+            if (#some(owner) = owners[node]) self.starters.set({ file = $cast(file), node = owner }, node)
+        }
     }
 }
 
@@ -985,8 +1053,107 @@ const start (var self: lowerer) = (id: block_id) {
 /** Adds an instruction to the current block, unless nothing can reach it. */
 const add (var self: lowerer) = (one: instruction) {
     if (not self.is_reachable) return
+    if (self.has_tasks and linear.may_be_cancelled(one)) self.set_cleanup()
 
     self.blocks[self.current].instructions.push(one)
+}
+
+/**
+ * Readies the current block for a call that goes on, when it is cancelled, at what was put
+ * off last. A block has one such place, so a call with another starts a block.
+ */
+private set_cleanup (var self: lowerer) = () {
+    let wanted = self.latest_cleanup()
+    let block = self.blocks[self.current]
+
+    if (block.cleanup == wanted) return
+
+    var has_calls = false
+
+    for (one in block.instructions) {
+        has_calls = has_calls or linear.may_be_cancelled(one)
+    }
+
+    if (has_calls) {
+        let next = self.new_block()
+
+        self.leave(instruction.jump(next))
+        self.start(next)
+    }
+
+    self.blocks[self.current].cleanup = wanted
+}
+
+/** Where a call goes on when it is cancelled here, if anything is to run then. */
+private latest_cleanup (self: lowerer) = (): ?block_id {
+    if (self.deferred.len() == 0) return #none
+
+    self.deferred[self.deferred.len() - 1].cleanup
+}
+
+/**
+ * Puts something off. In a program with tasks it is written out here for a call that is
+ * cancelled, in a block of its own that goes on to what was put off before it. Cancelling
+ * gives back no error, so what an `errdefer` put off is not among that.
+ */
+private put_off_until_left (var self: lowerer) = (what: put_off) {
+    var cleanup = self.latest_cleanup()
+
+    let runs_when_cancelled = match (what) {
+        #on_error => false,
+        else => true
+    }
+
+    if (self.has_tasks and not self.is_for_runs and runs_when_cancelled) {
+        let outer = self.current
+        let made = self.new_block()
+
+        self.start(made)
+        self.add(instruction.cleanup)
+
+        match (what) {
+            #always(body) => {
+                let _ = self.lower(body)
+            },
+            #tasks(first) => self.end_tasks(first),
+            else => {}
+        }
+
+        self.leave(if (#some(before) = cleanup) instruction.jump(before) else instruction.end_cleanup)
+        self.start(outer)
+        cleanup = #some(made)
+    }
+
+    self.deferred.push({ what, cleanup })
+}
+
+/**
+ * Notes that the tasks started from here on are cancelled before what is put off already
+ * runs, when any `async` is written after `id`. A function's nodes are numbered as they are read.
+ */
+private mark_tasks (var self: lowerer) = (id: node_id) {
+    let last = self.last_start or return
+
+    if (last < id) return
+
+    let first = self.new_temporary(types.int_type)
+
+    self.add(instruction.call_runtime({ target = #some(first), name = "next_task", arguments = [] }))
+    self.put_off_until_left(put_off.tasks(first))
+}
+
+/** Cancels the tasks that were started since one, the latest first, and waits for each to end. */
+private end_tasks (var self: lowerer) = (first: temporary) {
+    self.call_runtime("end_tasks", [operand.held(first)], types.void_type)
+}
+
+/** Starts the body of a function or a test, at the node it is, which may start tasks of its own. */
+private open_body (var self: lowerer) = (id: node_id) {
+    if (self.is_for_runs) return
+
+    self.last_start = self.starters.get({ file = self.file, node = id })
+
+    if (self.last_start != #none) self.mark_tasks(0)
 }
 
 /** Ends the current block with an instruction that leaves it. */
@@ -1716,6 +1883,7 @@ const begin (var self: lowerer) = (result: type_id) {
     self.blocks = []
     self.loops = []
     self.deferred = []
+    self.last_start = #none
     self.body = #none
     self.self_holder = #none
     self.self_is_address = false
@@ -1729,7 +1897,7 @@ const begin (var self: lowerer) = (result: type_id) {
  * Lowers a `test` block of the file being lowered. It is a function that takes
  * nothing and gives a result: `#ok` when the test passes.
  */
-const lower_test_block (var self: lowerer) = (description: node_id, body: node_id) {
+const lower_test_block (var self: lowerer) = (id: node_id, description: node_id, body: node_id) {
     var name = ""
 
     match (self.unit.tree.nodes[description]) {
@@ -1751,7 +1919,12 @@ const lower_test_block (var self: lowerer) = (description: node_id, body: node_i
     self.begin(result)
 
     if (self.is_simple(result)) {
-        self.leave(instruction.give(self.lower(body)))
+        self.body = #some(body)
+        self.open_body(id)
+
+        let value = self.lower(body)
+
+        if (self.last_start != #none) self.give_body(value, result) else self.leave(instruction.give(value))
     } else {
         self.not_handled(body)
         self.blocks = []
@@ -2225,6 +2398,7 @@ const lower_inner_function (var self: lowerer) = (
     var outer_blocks = self.blocks
     var outer_loops = self.loops
     var outer_deferred = self.deferred
+    let outer_last_start = self.last_start
     let outer_body = self.body
     let outer_self = self.self_holder
     let outer_self_is_address = self.self_is_address
@@ -2324,6 +2498,7 @@ const lower_inner_function (var self: lowerer) = (
     if (is_handled) {
         self.cell_parameters(parameters, id)
         self.body = #some(body)
+        self.open_body(id)
 
         let value = self.lower(body)
 
@@ -2346,6 +2521,7 @@ const lower_inner_function (var self: lowerer) = (
     self.blocks = outer_blocks
     self.loops = outer_loops
     self.deferred = outer_deferred
+    self.last_start = outer_last_start
     self.body = outer_body
     self.self_holder = outer_self
     self.self_is_address = outer_self_is_address
@@ -2438,6 +2614,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     if (is_handled) {
         self.cell_parameters(parts.parameters, written.value)
         self.body = #some(parts.body)
+        self.open_body(written.value)
 
         var value = self.lower(parts.body)
 
@@ -2538,12 +2715,14 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         #call_type(parts) => self.lower_call(id, parts.callee, parts.arguments, #none),
         #block(statements) => self.lower_block(id, statements),
         #defer_statement(body) => {
-            self.deferred.push({ statement = id, body, is_error = false })
+            self.put_off_until_left(put_off.always(body))
+            self.mark_tasks(id)
 
             operand.nothing
         },
         #errdefer_statement(parts) => {
-            self.deferred.push({ statement = id, body = parts.body, is_error = true })
+            self.put_off_until_left(put_off.on_error({ statement = id, body = parts.body }))
+            self.mark_tasks(id)
 
             operand.nothing
         },
@@ -2873,7 +3052,12 @@ const lower_prelude_method (var self: lowerer) = (
     }
 
     if (#task(gives) = self.store.kind_of(self.unit.node_types[target])) {
-        return self.report(id, "{name}() of a task is not built yet")
+        let cancelled = self.lower(target)
+
+        // A task of compile-time code is done already.
+        if (self.is_for_runs) return operand.nothing
+
+        return self.finish_call(id, called.runtime("cancel"), [cancelled])
     }
 
     let source = if (changes and is_growing) self.owned(target) else self.lower(target)
@@ -4662,12 +4846,12 @@ const lower_propagate (var self: lowerer) = (inner: node_id, passes_on: bool): o
 
         self.leave(instruction.panic(self.text_value("! was used on {what}")))
     } else if (is_option) {
-        self.run_deferred(0, false, operand.nothing)
+        self.run_deferred(0, leaving.giving)
         self.leave(instruction.give(self.make(self.result_type, 0, operand.nothing)))
     } else {
         let problem = self.take_payload(subject, owner, 1)
 
-        self.run_deferred(0, true, problem)
+        self.run_deferred(0, leaving.failing(problem))
         self.leave(instruction.give(self.make(self.result_type, 1, problem)))
     }
 
@@ -7098,9 +7282,11 @@ private task_function (var self: lowerer) = (
     let outer_result = self.result_type
     let outer_current = self.current
     let outer_is_reachable = self.is_reachable
+    let outer_deferred = self.deferred
 
     self.temporaries = []
     self.blocks = []
+    self.deferred = []
     self.result_type = types.void_type
     self.start(self.new_block())
 
@@ -7181,6 +7367,7 @@ private task_function (var self: lowerer) = (
     self.result_type = outer_result
     self.current = outer_current
     self.is_reachable = outer_is_reachable
+    self.deferred = outer_deferred
 
     made
 }
@@ -7701,7 +7888,7 @@ const lower_block (var self: lowerer) = (id: node_id, statements: node_range): o
         if (is_body) {
             self.run_leaving(depth, last)
         } else {
-            self.run_deferred(depth, false, operand.nothing)
+            self.run_deferred(depth, leaving.block)
         }
     }
 
@@ -7735,9 +7922,10 @@ const kept (var self: lowerer) = (value: operand, marks: bool): operand {
 /**
  * Runs what was put off since `depth`, latest first. There is no one place that
  * does: it is lowered again wherever its block is left. An `errdefer` is skipped
- * unless `runs_errors`, and then the name it binds holds `problem`.
+ * unless the function gives back an error, and then the name it binds holds that. Tasks
+ * run on until the function is left.
  */
-const run_deferred (var self: lowerer) = (depth: int, runs_errors: bool, problem: operand) {
+const run_deferred (var self: lowerer) = (depth: int, way: leaving) {
     var waiting = self.deferred
     var place = waiting.len()
 
@@ -7746,24 +7934,42 @@ const run_deferred (var self: lowerer) = (depth: int, runs_errors: bool, problem
 
         let found = waiting[place]
 
-        if (found.is_error and not runs_errors) continue
         if (not self.is_reachable) break
 
+        // Cancelling tasks waits for them, and is done again if the one that waits is cancelled.
+        let stays = match (found.what) {
+            #tasks => 1,
+            else => 0
+        }
+
         // Anything this leaves by runs only what was put off before it.
-        while (self.deferred.len() > place) {
+        while (self.deferred.len() > place + stays) {
             self.deferred.pop()
         }
 
-        if (#some(declared) = self.unit.references[found.statement]) {
-            match (problem) {
-                #held(holder) => {
-                    self.temporary_of[declared] = #some(holder)
-                },
-                else => {}
+        match (found.what) {
+            #always(body) => {
+                let _ = self.lower(body)
+            },
+            #on_error(parts) => {
+                let problem = match (way) {
+                    #failing(given) => given,
+                    else => continue
+                }
+
+                if (#some(declared) = self.unit.references[parts.statement]) {
+                    if (#held(holder) = problem) {
+                        self.temporary_of[declared] = #some(holder)
+                    }
+                }
+
+                let _ = self.lower(parts.body)
+            },
+            #tasks(first) => match (way) {
+                leaving.block => continue,
+                else => self.end_tasks(first)
             }
         }
-
-        self.lower(found.body)
     }
 
     self.deferred = waiting
@@ -7778,8 +7984,11 @@ const run_leaving (var self: lowerer) = (depth: int, value: operand) {
     var has_errdefer = false
 
     for (place in depth..self.deferred.len()) {
-        if (self.deferred[place].is_error) {
-            has_errdefer = true
+        match (self.deferred[place].what) {
+            #on_error => {
+                has_errdefer = true
+            },
+            else => {}
         }
     }
 
@@ -7794,7 +8003,7 @@ const run_leaving (var self: lowerer) = (depth: int, value: operand) {
     }
 
     if (not has_errdefer or not is_result or not is_held) {
-        self.run_deferred(depth, false, operand.nothing)
+        self.run_deferred(depth, leaving.giving)
 
         return
     }
@@ -7803,10 +8012,10 @@ const run_leaving (var self: lowerer) = (depth: int, value: operand) {
     let end = self.new_block()
 
     self.continue_if(self.has_tag(value, 0, true), failed)
-    self.run_deferred(depth, false, operand.nothing)
+    self.run_deferred(depth, leaving.giving)
     self.leave(instruction.jump(end))
     self.start(failed)
-    self.run_deferred(depth, true, self.take_payload(value, self.result_type, 1))
+    self.run_deferred(depth, leaving.failing(self.take_payload(value, self.result_type, 1)))
     self.leave(instruction.jump(end))
     self.start(end)
 }
@@ -8156,6 +8365,17 @@ const give_body (var self: lowerer) = (value: operand, result: type_id) {
     // A body that left already, with a `return` or a panic, needs no ending.
     if (not self.is_reachable) return
 
+    if (self.deferred.len() > 0) {
+        // What is left is the function's own tasks, which may change what the value was read from.
+        let given = self.kept(value, self.holds_array(result))
+
+        self.run_deferred(0, leaving.giving)
+        self.deferred = []
+        self.give_body(given, result)
+
+        return
+    }
+
     if (not self.gives_value(result)) {
         self.leave(instruction.give(operand.nothing))
 
@@ -8252,7 +8472,7 @@ const lower_jump (var self: lowerer) = (
 
     let target = self.loops[chosen]
 
-    self.run_deferred(target.deferred, false, operand.nothing)
+    self.run_deferred(target.deferred, leaving.block)
     self.leave(instruction.jump(if (is_break) target.break_to else target.continue_to))
 
     operand.nothing
@@ -11471,6 +11691,66 @@ test "a function with a const parameter that belongs to a built type is lowered 
     std.check.equal(names, "f\nfrom(record \{ a: int, b: int \})\n")?
 }
 
+test "what a function put off is written out for a call of it that is cancelled, in a program with tasks" {
+    let source =
+        |"
+        | const close = (number: int) \{\}
+        |
+        | const f = (nap: () -> void) \{
+        |     defer close(1)
+        |
+        |     let task = async nap()
+        |
+        |     defer close(2)
+        |     nap()
+        | \}
+        |"
+
+    let made = program([check.file(parse.file(source))])
+
+    std.check.equal(
+        made.program.print_function(1),
+        "function f(t0: () -> void): void\n" +
+            "block0: or block3 when cancelled\n" +
+            "    t1 = call runtime.next_task()\n" +
+            "    t2 = call runtime.next_task()\n" +
+            "    t3 = call runtime.allocate(24, 1038)\n" +
+            "    t4 = field_address t3, part1\n" +
+            "    store t4, t0\n" +
+            "    t5 = function task2, with t3\n" +
+            "    t6 = call runtime.start_task(t3, t5)\n" +
+            "    t7 = copy t6\n" +
+            "    jump block5\n" +
+            "block1:\n" +
+            "    cleanup\n" +
+            "    call runtime.end_tasks(t1)\n" +
+            "    end_cleanup\n" +
+            "block2: or block1 when cancelled\n" +
+            "    cleanup\n" +
+            "    call close(1)\n" +
+            "    jump block1\n" +
+            "block3: or block2 when cancelled\n" +
+            "    cleanup\n" +
+            "    call runtime.end_tasks(t2)\n" +
+            "    jump block2\n" +
+            "block4: or block3 when cancelled\n" +
+            "    cleanup\n" +
+            "    call close(2)\n" +
+            "    jump block3\n" +
+            "block5: or block4 when cancelled\n" +
+            "    call_value t0()\n" +
+            "    jump block6\n" +
+            "block6: or block3 when cancelled\n" +
+            "    call close(2)\n" +
+            "    call runtime.end_tasks(t2)\n" +
+            "    jump block7\n" +
+            "block7: or block1 when cancelled\n" +
+            "    call close(1)\n" +
+            "    call runtime.end_tasks(t1)\n" +
+            "    return"
+    )?
+}
+
 test "a call started as a task is made by a function of its own, with what it is given in a block" {
     let source =
         |"
@@ -11494,19 +11774,26 @@ test "a call started as a task is made by a function of its own, with what it is
             "    return t3\n" +
             "\n" +
             "function f(t0: string): int\n" +
-            "block0:\n" +
+            "block0: or block1 when cancelled\n" +
+            "    t1 = call runtime.next_task()\n" +
             "    call runtime.share(t0)\n" +
-            "    t1 = call runtime.allocate(16, 522)\n" +
-            "    t2 = field_address t1, part1\n" +
-            "    store t2, t0\n" +
-            "    t3 = function task2, with t1\n" +
-            "    t4 = call runtime.start_task(t1, t3)\n" +
-            "    t5 = copy t4\n" +
-            "    call runtime.wait_for(t5)\n" +
+            "    t2 = call runtime.allocate(16, 522)\n" +
+            "    t3 = field_address t2, part1\n" +
+            "    store t3, t0\n" +
+            "    t4 = function task2, with t2\n" +
+            "    t5 = call runtime.start_task(t2, t4)\n" +
             "    t6 = copy t5\n" +
-            "    t7 = load t6\n" +
+            "    call runtime.wait_for(t6)\n" +
+            "    t7 = copy t6\n" +
             "    t8 = load t7\n" +
-            "    return t8\n" +
+            "    t9 = load t8\n" +
+            "    t10 = copy t9\n" +
+            "    call runtime.end_tasks(t1)\n" +
+            "    return t10\n" +
+            "block1:\n" +
+            "    cleanup\n" +
+            "    call runtime.end_tasks(t1)\n" +
+            "    end_cleanup\n" +
             "\n" +
             "function task2(): void\n" +
             "block0:\n" +

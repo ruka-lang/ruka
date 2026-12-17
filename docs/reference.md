@@ -824,7 +824,7 @@ If the name after `break` is an enclosing loop's label, it is the label; otherwi
 
 ### Defer and errdefer
 
-`defer expr` runs `expr` when the enclosing block exits, whether by reaching its end, `return`, `break`, or `?`. Multiple defers run in reverse order. `errdefer expr` runs only when the function is returning an error; `errdefer (e) expr` binds the error. Either takes a block in place of the expression when there are several statements to run:
+`defer expr` runs `expr` when the enclosing block exits, whether by reaching its end, `return`, `break`, or `?`. Multiple defers run in reverse order. `errdefer expr` runs only when the function is returning an error, so it can be used only in a function that returns a result; `errdefer (e) expr` binds the error. Either takes a block in place of the expression when there are several statements to run:
 
 ```ruka
 defer {

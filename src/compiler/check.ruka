@@ -16818,9 +16818,8 @@ const leaves_deferred (var self: checker) = (id: node_id, word: string, help: st
 }
 
 /**
- * Checks `errdefer`, which runs when its function gives back an error. A function
- * that gives no result may have one, which a task that is cancelled still runs,
- * but has no error for it to name.
+ * Checks `errdefer`, which runs when its function gives back an error, and so has a place
+ * only in a function that may. Cancelling a task gives no error, and runs none of them.
  */
 const check_errdefer (var self: checker) = (
     id: node_id,
@@ -16828,21 +16827,19 @@ const check_errdefer (var self: checker) = (
     body: node_id
 ): type_id {
     let depth = self.visible.len()
+    let problem = self.fresh(binding.free, #none)
+    let value = self.fresh(binding.free, #none)
+    let given = self.store.add(type_kind.result({ value, error = problem }))
+
+    if (not self.is_in_function or not self.unify(self.return_type, given)) {
+        self.fail_with_help(
+            id,
+            "errdefer runs when its function gives back an error, and this function never does",
+            "use defer for what runs however the function ends"
+        )
+    }
 
     if (#some(name) = error_name) {
-        let problem = self.fresh(binding.free, #none)
-        let value = self.fresh(binding.free, #none)
-        let given = self.store.add(type_kind.result({ value, error = problem }))
-
-        if (not self.is_in_function or not self.unify(self.return_type, given)) {
-            self.fail_with_help(
-                id,
-                "errdefer names the error its function gives back, and this function " +
-                    "gives no result",
-                "leave the name out, or use defer for what runs however the function ends"
-            )
-        }
-
         self.visible.push(self.declare(id, id, name, problem, false, false))
     }
 
@@ -26090,7 +26087,13 @@ test "the mistakes of defer and errdefer" {
 
     std.check.equal(
         messages("const f = (): int \{\n    errdefer (e) f()\n    errdefer f()\n\n    1\n\}"),
-        "errdefer names the error its function gives back, and this function gives no result\n"
+        "errdefer runs when its function gives back an error, and this function never does\n" +
+            "errdefer runs when its function gives back an error, and this function never does\n"
+    )?
+
+    std.check.equal(
+        messages("const f = (): ?int \{\n    errdefer f()\n\n    #none\n\}"),
+        "errdefer runs when its function gives back an error, and this function never does\n"
     )?
 
     std.check.equal(

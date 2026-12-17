@@ -245,24 +245,6 @@ const written = (one: instruction): ?temporary {
     }
 }
 
-/** The blocks a block may go on to, from the instruction that ends it. */
-const next_blocks = (found: linear.block): []linear.block_id {
-    var targets: []linear.block_id = []
-
-    if (found.instructions.len() == 0) return targets
-
-    match (found.instructions[found.instructions.len() - 1]) {
-        #jump(target) => targets.push(target),
-        #branch(parts) => {
-            targets.push(parts.then)
-            targets.push(parts.otherwise)
-        },
-        else => {}
-    }
-
-    targets
-}
-
 /**
  * Whether the collector may run while an instruction is done, and whether what it
  * reads is kept then. A call of a function or a function value is done once it
@@ -271,6 +253,8 @@ const next_blocks = (found: linear.block): []linear.block_id {
 const calls = (one: instruction): bool {
     match (one) {
         #call or #call_value or #call_runtime or #panic => true,
+        // A call that is cancelled goes on here, and its map is the one that is found then.
+        linear.instruction.cleanup => true,
         else => false
     }
 }
@@ -283,26 +267,44 @@ const keeps_arguments = (one: instruction): bool {
 }
 
 /**
- * How values flow through a function's blocks, for the tracked temporaries: what
- * each block reads before it writes, what it writes, the blocks it goes on to, and
- * what is read later after it.
+ * How values flow through a function's blocks, for the tracked temporaries. A call may go
+ * on at its block's cleanup too, so the first call of a block may already leave it.
  */
 const flow = record {
-    read_first: []set,
+    /** What each block may need as it starts, and what may be needed after it. */
+    live_before: []set,
+    live_after: []set,
+    /** What each block writes, and what it writes before its first call. */
     writes: []set,
+    writes_before_calls: []set,
+    /** The blocks each goes on to from its end, and the one its calls go on at when cancelled. */
     next: [][]linear.block_id,
-    live_after: []set
+    cleanup: []?linear.block_id
+}
+
+/** Adds what an instruction of a block needs when it is cancelled, which is what the block's cleanup does. */
+const join_cleanup (self: flow) = (var found: set, block: int, one: instruction) {
+    let cleanup = self.cleanup[block] or return
+
+    if (linear.may_be_cancelled(one)) {
+        let _ = found.join(self.live_before[cleanup])
+    }
 }
 
 /** How values flow through blocks, for the `count` temporaries `numbers` tracks. */
 const flow_of = (blocks: [&]linear.block, numbers: [&]int, count: int): flow {
-    var read_first: []set = []
+    var live_before: []set = []
+    var live_after: []set = []
     var writes: []set = []
+    var writes_before_calls: []set = []
     var next: [][]linear.block_id = []
+    var cleanup: []?linear.block_id = []
+    let nothing = new_set(count, false)
 
     for (found in blocks) {
         var reading = new_set(count, false)
         var writing = new_set(count, false)
+        var writing_first = nothing
 
         for (index in 0..found.instructions.len()) {
             let one = found.instructions[found.instructions.len() - 1 - index]
@@ -310,27 +312,29 @@ const flow_of = (blocks: [&]linear.block, numbers: [&]int, count: int): flow {
             if (#some(target) = tracked_written(one, numbers)) {
                 reading.remove(target)
                 writing.add(target)
+
+                if (found.cleanup != #none) writing_first.add(target)
+            }
+
+            // What is written from here on is after a call, so it is not there when that is cancelled.
+            if (found.cleanup != #none and linear.may_be_cancelled(one)) {
+                writing_first = nothing
             }
 
             reads(var reading, one, numbers)
         }
 
-        read_first.push(reading)
-        writes.push(writing)
-        next.push(next_blocks(found))
-    }
-
-    let words = (count + 63) / 64
-
-    // What is read later after each block, worked out back from the blocks that end
-    // the function until nothing changes: what the next block reads before it writes,
-    // and what is read after it that it does not write.
-    var live_after: []set = []
-
-    for (0..blocks.len()) {
+        // A block starts out needing what it reads before it writes it, and is given the rest below.
+        live_before.push(reading)
         live_after.push(new_set(count, false))
+        writes.push(writing)
+        writes_before_calls.push(writing_first)
+        next.push(linear.next_blocks(found))
+        cleanup.push(found.cleanup)
     }
 
+    // What is needed is worked out back from the blocks that end the function until nothing changes.
+    let words = (count + 63) / 64
     var changed = true
 
     while (changed) {
@@ -340,23 +344,28 @@ const flow_of = (blocks: [&]linear.block, numbers: [&]int, count: int): flow {
             let place = blocks.len() - 1 - index
 
             for (target in next[place]) {
-                for (word in 0..words) {
-                    let coming =
-                        (live_after[target].words[word] & not writes[target].words[word]) |
-                            read_first[target].words[word]
+                changed = live_after[place].join(live_before[target]) or changed
+            }
 
-                    let joined = live_after[place].words[word] | coming
+            for (word in 0..words) {
+                var coming = live_after[place].words[word] & not writes[place].words[word]
 
-                    if (joined != live_after[place].words[word]) {
-                        live_after[place].words[word] = joined
-                        changed = true
-                    }
+                if (#some(target) = cleanup[place]) {
+                    coming = coming |
+                        (live_before[target].words[word] & not writes_before_calls[place].words[word])
+                }
+
+                let joined = live_before[place].words[word] | coming
+
+                if (joined != live_before[place].words[word]) {
+                    live_before[place].words[word] = joined
+                    changed = true
                 }
             }
         }
     }
 
-    { read_first, writes, next, live_after }
+    { live_before, live_after, writes, writes_before_calls, next, cleanup }
 }
 
 /**
@@ -469,6 +478,16 @@ const of = (
                     }
                 }
             }
+
+            // Its cleanup may be come to from its first call, before the rest is written.
+            if (#some(target) = found_flow.cleanup[place]) {
+                var leaving = new_set(count, false)
+
+                let _ = leaving.join(written_before[place])
+                let _ = leaving.join(found_flow.writes_before_calls[place])
+
+                changed = written_before[target].meet(leaving) or changed
+            }
         }
     }
 
@@ -493,6 +512,8 @@ const of = (
             let one = instructions[instructions.len() - 1 - index]
 
             if (calls(one)) {
+                found_flow.join_cleanup(var live, place, one)
+
                 var wanted = new_set(count, false)
 
                 for (word in 0..words) {

@@ -81,6 +81,8 @@ const t = record {
      * `allocate`. Only then do its calls have maps.
      */
     has_collector: bool = false,
+    /** Whether the program cancels tasks, and so has a table of where their calls go on. */
+    has_cleanups: bool = false,
     /**
      * The maps of the program's calls, each once, at the number a `returned` line
      * names: the words of a frame the collector scans while the call has not come
@@ -162,6 +164,15 @@ const emitter = record {
     constant_starts: []u64,
     /** Whether the program has a collector, and so whether its calls have maps. */
     has_collector: bool,
+    /** Whether the program cancels tasks, and so has a table of where their calls go on. */
+    has_cleanups: bool,
+    /**
+     * Where the calls of the block being emitted go on when they are cancelled, if the function
+     * has something to run then, and where it returns to its caller with nothing to run.
+     */
+    cleanup: ?steps.label,
+    leaves_at: ?steps.label,
+    has_left: bool,
     /** The maps of the calls emitted so far, each once, and the number each has by its words. */
     maps: [][]u32,
     /** The first map with each hash of its words, by the hash. */
@@ -280,6 +291,10 @@ const new_emitter = (lowered: linear.program, built_for: targets.t): emitter {
         constant_pointers = [],
         constant_starts = [],
         has_collector = false,
+        has_cleanups = false,
+        cleanup = #none,
+        leaves_at = #none,
+        has_left = false,
         maps = [],
         map_numbers = std.map(u64, u32).empty(),
         roots = { temporaries = [], starts = [] },
@@ -548,6 +563,7 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
         constant = state.constant,
         constant_pointers = state.constant_pointers,
         has_collector = state.has_collector,
+        has_cleanups = state.has_cleanups,
         maps = state.maps,
         variable_map = state.variable_map()
     }
@@ -604,6 +620,7 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
         constant = state.constant,
         constant_pointers = state.constant_pointers,
         has_collector = state.has_collector,
+        has_cleanups = state.has_cleanups,
         maps = state.maps,
         variable_map = state.variable_map()
     }
@@ -679,9 +696,43 @@ const add (var self: emitter) = (made: step) {
 
     // A call of the program's own may run the collector, which finds the frame's map where the call returns.
     match (made) {
-        #call or #call_value => self.lines.push(steps.line.returned(self.map_of_kept())),
+        #call or #call_value => {
+            let cleanup = if (self.cleanup != #none) self.cleanup else self.leaves_at
+
+            self.lines.push(steps.line.returned({ map = self.map_of_kept(), cleanup }))
+        },
         else => {}
     }
+}
+
+/** Whether the last line is where a call returns to, which a place with a map of its own may not be at too. */
+private ends_in_call (self: emitter) = (): bool {
+    if (self.lines.len() == 0) return false
+
+    match (self.lines[self.lines.len() - 1]) {
+        #returned(known) => true,
+        else => false
+    }
+}
+
+/**
+ * Ends the function. A call of it that is cancelled, with nothing of its own to run, goes on
+ * at the last steps of the function too, as it puts back what any return does: that is here,
+ * unless it is somewhere already.
+ */
+private leave_function (var self: emitter) = () {
+    if (#some(label) = self.leaves_at) {
+        if (not self.has_left and not self.ends_in_call()) {
+            let map = self.map_numbered([])
+
+            self.has_left = true
+            self.lines.push(steps.line.label(label))
+            self.lines.push(steps.line.returned({ map }))
+        }
+    }
+
+    self.add(step.restore_registers(self.kept_registers()))
+    self.add(step.leave(self.frame))
 }
 
 /** A label nothing else in the function has. */
@@ -1524,6 +1575,9 @@ const emit_function (var self: emitter) = (found: linear.function) {
     self.problem = #none
     self.stops = []
     self.next_label = $cast(found.blocks.len())
+    self.cleanup = #none
+    self.leaves_at = if (found.may_wait) #some(self.new_label()) else #none
+    self.has_left = false
 
     let gives_handled = match (self.program.types.kind_of(found.result)) {
         type_kind.no_return => true,
@@ -1578,6 +1632,16 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
         if (instructions.len() == 0) continue
 
+        self.cleanup = found.blocks[place].cleanup
+
+        // A block of cleanup starts with a map, which is not the one of a call just before it.
+        let is_cleanup = match (instructions[0]) {
+            linear.instruction.cleanup => true,
+            else => false
+        }
+
+        if (is_cleanup and self.ends_in_call()) self.add(step.stop)
+
         self.lines.push(steps.line.label($cast(place)))
 
         for (index in 0..instructions.len()) {
@@ -1606,7 +1670,15 @@ const emit_function (var self: emitter) = (found: linear.function) {
 
     // A failed check goes on to panic, so nothing the function holds is needed again.
     self.kept_at = #none
+    self.cleanup = #none
     self.emit_stops()
+
+    if (self.leaves_at != #none and not self.has_left) {
+        if (self.ends_in_call()) self.add(step.stop)
+
+        self.leave_function()
+    }
+
     self.drop_needless_jumps()
     self.lines = reloads.without(self.lines)
 }
@@ -1919,7 +1991,8 @@ private emit_switch (var self: emitter) = () {
  * `frame_start` where the frame of the function that called it starts,
  * `variables_start` where the program's variables are, or zero when it has none,
  * `stack_fault_place` where `stack_fault` is, which the system calls,
- * `first_place` where `run_first` is, which a new stack starts in, and
+ * `first_place` where `run_first` is, which a new stack starts in,
+ * `cleanup_places` where the table of where cancelled calls go on is, and
  * `switch_stack` goes from one stack to another.
  * Says whether the function is one of those.
  */
@@ -1942,6 +2015,10 @@ const emit_filled (var self: emitter) = (name: string): bool {
         step.function_address({ target = given, name = self.symbol_of(called) })
     } else if (name == "runtime.stack_maps") {
         step.function_address({ target = given, name = assembled.stack_maps_symbol })
+    } else if (name == "runtime.cleanup_places") {
+        self.has_cleanups = true
+
+        step.function_address({ target = given, name = assembled.cleanups_symbol })
     } else if (name == "runtime.frame_start") {
         // The frame pointer the function's own frame saved is its caller's.
         step.load({ target = given, base = register.frame, offset = 0, size = 8, is_signed = false })
@@ -3207,8 +3284,21 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
         #give(value) => {
             self.give_back(value)
 
-            self.add(step.restore_registers(self.kept_registers()))
-            self.add(step.leave(self.frame))
+            self.leave_function()
+        },
+        linear.instruction.cleanup => {
+            if (not self.has_collector) return
+
+            let map = self.map_of_kept()
+
+            self.lines.push(steps.line.returned({ map }))
+        },
+        linear.instruction.end_cleanup => {
+            if (self.has_left) {
+                if (#some(label) = self.leaves_at) self.add(step.jump(label))
+            } else {
+                self.leave_function()
+            }
         },
         else => self.fail("it has an instruction that emitting does not handle yet")
     }
@@ -3654,6 +3744,7 @@ const assemble (self: t) = (): assembled.t {
             constant = self.constant,
             constant_pointers = self.constant_pointers,
             has_collector = self.has_collector,
+            has_cleanups = self.has_cleanups,
             maps = self.maps,
             variable_map = self.variable_map
         })
@@ -3664,6 +3755,7 @@ const assemble (self: t) = (): assembled.t {
         constant = self.constant,
         constant_pointers = self.constant_pointers,
         has_collector = self.has_collector,
+        has_cleanups = self.has_cleanups,
         maps = self.maps,
         variable_map = self.variable_map
     })
@@ -6214,10 +6306,10 @@ private kept_at_calls_of = (built: t): string {
                     },
                     else => {}
                 },
-                #returned(map) => {
+                #returned(known) => {
                     var places = ""
 
-                    let words = built.maps[map]
+                    let words = built.maps[known.map]
 
                     for (index in 0..words.len()) {
                         let place = frame - $cast(u64, words[words.len() - 1 - index]) * 8

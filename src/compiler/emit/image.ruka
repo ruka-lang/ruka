@@ -30,6 +30,18 @@ const return_place = record {
  */
 const stack_maps_symbol = "_runtime:stack_maps"
 
+/** The symbol the table of where calls go on when they are cancelled is at, after the table of maps. */
+const cleanups_symbol = "_runtime:cleanups"
+
+/**
+ * That the calls returning to `place`, and those after it up to the next of these, go on at
+ * `target` when their task is cancelled, both in bytes from the start of the code.
+ */
+const cleanup_place = record {
+    place: u32,
+    target: u32
+}
+
 /** The symbol of the function that readies the stack a program runs on. */
 const start_stack_symbol = "_runtime.start_stack"
 
@@ -126,6 +138,54 @@ const stack_maps = (returns: []return_place, maps: [][]u32, variable_map: []u32,
     }
 
     table
+}
+
+/**
+ * Notes where the call that returns to `place` goes on when it is cancelled, unless the one
+ * before it goes on there too.
+ */
+const note_cleanup = (var cleanups: []cleanup_place, place: int, target: int) {
+    if (cleanups.len() > 0 and cleanups[cleanups.len() - 1].target == target) return
+
+    cleanups.push({ place = $cast(place), target = $cast(target) })
+}
+
+/**
+ * The table of where calls go on when they are cancelled, for the runtime, at `at` in the
+ * code: how many entries it has, and then each from the first in the code, as how many
+ * bytes before the table its place is and how many its target is, all in four bytes each.
+ */
+const cleanup_table = (cleanups: [&]cleanup_place, at: int): []u8 {
+    var table: []u8 = []
+
+    push_word(var table, $cast(cleanups.len()))
+
+    for (found in cleanups) {
+        push_word(var table, $cast(at - $cast(int, found.place)))
+        push_word(var table, $cast(at - $cast(int, found.target)))
+    }
+
+    table
+}
+
+/**
+ * Puts a table after the code there is so far, on a whole word, under the symbol the runtime
+ * finds it by, and ends it on a whole word, as the code Write puts after it has to start on one.
+ */
+const add_table = (var bytes: []u8, var symbols: []symbol, name: string, made: (int) -> []u8) {
+    while (bytes.len() % 8 != 0) {
+        bytes.push(0)
+    }
+
+    symbols.push({ name, start = $cast(bytes.len()) })
+
+    for (byte in made(bytes.len())) {
+        bytes.push(byte)
+    }
+
+    while (bytes.len() % 8 != 0) {
+        bytes.push(0)
+    }
 }
 
 /** Adds a number in as few bytes as it needs, seven bits to a byte, the lowest first. */
@@ -484,4 +544,18 @@ test "a table's places are found from the fixed entry of their group, each from 
     let first_entries: int = $cast(word_at(table, 20))
 
     std.check.equal(table[first_entries..first_entries + 4].to_array(), [0, 0, 8, 0])?
+}
+
+test "where cancelled calls go on is told once for calls in a row that go on at one place" {
+    var cleanups: []cleanup_place = []
+
+    note_cleanup(var cleanups, 8, 40)
+    note_cleanup(var cleanups, 16, 40)
+    note_cleanup(var cleanups, 24, 32)
+    note_cleanup(var cleanups, 52, 60)
+
+    let table = cleanup_table(cleanups, 64)
+    let words = [word_at(table, place * 4) for (place in 0..table.len() / 4)]
+
+    std.check.equal(words, [3, 56, 24, 40, 32, 12, 4])?
 }

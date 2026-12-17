@@ -1,0 +1,652 @@
+/*!
+ * Tasks that are cancelled: when, what they clean up as they end, and what waits for that.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+
+/** What the tasks of a test did, in order. The tests are each a program of their own. */
+private var trail: string = ""
+
+/** Adds a word to the trail. */
+private note = (word: string) {
+    trail = trail + word + " "
+}
+
+/** Sleeps for longer than any test, and notes how it starts and ends. */
+private long = (name: string) {
+    defer note("{name}-cleaned")
+
+    note(name)
+    std.time.sleep(60000)
+    note("{name}-woke")
+}
+
+/** Lets every task that is ready run until it waits. */
+private let_run = () {
+    std.time.sleep(0)
+}
+
+/** Starts a task, lets it run, and returns with it unfinished. */
+private leaves_one = (): int {
+    let _ = async long("a")
+
+    let_run()
+    note("returns")
+
+    7
+}
+
+test "a task that is unfinished when its function returns is cancelled, and runs its defers first" {
+    std.check.equal(leaves_one(), 7)?
+    note("after")
+    std.check.equal(trail, "a returns a-cleaned after ")?
+}
+
+test "cancel stops a task and waits for it to clean up" {
+    let task = async long("a")
+
+    let_run()
+    task.cancel()
+    note("cancelled")
+    task.cancel()
+
+    std.check.equal(trail, "a a-cleaned cancelled ")?
+}
+
+test "a task that has not started never runs, and one that is done is left alone" {
+    let never_runs = async long("a")
+
+    never_runs.cancel()
+
+    let done = async note("done")
+
+    done.await
+    done.cancel()
+    done.await
+
+    std.check.equal(trail, "done ")?
+}
+
+/** A few calls deep, each with something to clean up or nothing. */
+private outer = (count: int): int {
+    defer note("outer-{count}")
+
+    let inner = middle(count) + 1
+
+    note("not-reached")
+
+    inner
+}
+
+private middle = (count: int): int { inner(count, count * 2) + 1 }
+
+private inner = (count: int, twice: int): int {
+    var held = [count, twice]
+
+    defer note("first-{held.len()}-{held[0]}")
+
+    held.push(3)
+
+    if (count > 0) {
+        defer note("block")
+
+        for (turn in 0..5) {
+            defer note("turn-{turn}")
+
+            if (turn == 2) std.time.sleep(60000)
+        }
+    }
+
+    defer note("never-put-off")
+
+    held[0]
+}
+
+test "every function and block a cancelled task is in cleans up, the innermost first" {
+    let task = async outer(4)
+
+    let_run()
+    task.cancel()
+
+    std.check.equal(trail, "turn-0 turn-1 turn-2 block first-3-4 outer-4 ")?
+}
+
+/** A function that can fail, with something put off for each way it may end. */
+private may_fail = (milliseconds: int): int!string {
+    defer note("defer")
+    errdefer note("errdefer")
+
+    std.time.sleep(milliseconds)
+
+    #ok(1)
+}
+
+test "cancelling runs what defer put off, and no errdefer, as no error is given back" {
+    let finished = async may_fail(0)
+
+    std.check.equal(finished.await, #ok(1))?
+    std.check.equal(trail, "defer ")?
+
+    let stopped = async may_fail(60000)
+
+    let_run()
+    stopped.cancel()
+
+    std.check.equal(trail, "defer defer ")?
+}
+
+/** Waits as it cleans up. */
+private cleans_slowly = () {
+    defer {
+        note("cleaning")
+        std.time.sleep(2)
+        note("cleaned")
+    }
+
+    std.time.sleep(60000)
+}
+
+/** Returns with a task that takes a while to clean up. */
+private leaves_slow = () {
+    let _ = async cleans_slowly()
+
+    let_run()
+}
+
+test "a defer of a cancelled task may wait, and the function waits for it" {
+    leaves_slow()
+    note("after")
+
+    std.check.equal(trail, "cleaning cleaned after ")?
+}
+
+/** Starts a task of its own, and waits. */
+private starts_another = () {
+    defer note("parent")
+
+    let _ = async long("child")
+
+    std.time.sleep(60000)
+}
+
+test "cancelling a task cancels those it started, before its own earlier defers" {
+    let task = async starts_another()
+
+    let_run()
+    let_run()
+    task.cancel()
+
+    std.check.equal(trail, "child child-cleaned parent ")?
+}
+
+/** Starts two tasks, with something put off before each. */
+private in_order = () {
+    defer note("close-early")
+
+    let first = async long("first")
+
+    defer note("close-late")
+
+    let second = async long("second")
+
+    let_run()
+    note("end")
+}
+
+test "a task is cancelled where a defer written as it was started would run" {
+    in_order()
+
+    std.check.equal(trail, "first second end second-cleaned close-late first-cleaned close-early ")?
+}
+
+/** Leaves by an error with a task running. */
+private leaves_by_error = (): int!string {
+    let _ = async long("a")
+
+    let_run()
+
+    let found: int!string = #err("failed")
+
+    #ok(found? + 1)
+}
+
+/** Leaves from inside a loop with several tasks running. */
+private leaves_from_loop = (): int {
+    for (number in 0..10) {
+        let _ = async long("{number}")
+
+        let_run()
+
+        if (number == 2) return number
+    }
+
+    0
+}
+
+test "a function cancels its tasks however it returns" {
+    std.check.equal(leaves_by_error(), #err("failed"))?
+    std.check.equal(trail, "a a-cleaned ")?
+
+    trail = ""
+
+    std.check.equal(leaves_from_loop(), 2)?
+    std.check.equal(trail, "0 1 2 2-cleaned 1-cleaned 0-cleaned ")?
+}
+
+test "a task that waits for another is cancelled without that one" {
+    let shared = async long("shared")
+    let wait = (name: string) {
+        defer note(name)
+
+        shared.await
+    }
+
+    let waiting = [async wait("w{number}") for (number in 0..3)]
+
+    let_run()
+    waiting[1].cancel()
+    waiting[0].cancel()
+    waiting[2].cancel()
+
+    std.check.equal(trail, "shared w1 w0 w2 ")?
+}
+
+test "sleeping tasks are cancelled from anywhere among those that sleep" {
+    let nap = (number: int): int {
+        std.time.sleep(number)
+
+        number
+    }
+
+    let tasks = [async nap(5 + (number * 7) % 20) for (number in 0..20)]
+
+    let_run()
+
+    for (place in 0..20) {
+        if (place % 3 != 0) tasks[place].cancel()
+    }
+
+    var sum = 0
+
+    for (place in 0..20) {
+        if (place % 3 == 0) {
+            sum = sum + tasks[place].await
+        }
+    }
+
+    // 5 and 0, 1, 2, 3, 4, 5 and 6 times 21, less 20 for each whole one in it.
+    std.check.equal(sum, 35 + (0 + 1 + 2 + 3 + 4 + 5 + 6))?
+}
+
+test "a task may cancel itself, which ends it there" {
+    var own: []async void = []
+
+    let stops_itself = () {
+        defer note("cleaned")
+
+        note("stops")
+        own[0].cancel()
+        note("not-reached")
+    }
+
+    own.push(async stops_itself())
+    let_run()
+
+    std.check.equal(trail, "stops cleaned ")?
+}
+
+/** A value too large for registers. */
+private large = record { name: string, numbers: [20]int }
+
+/** Uses values of many sizes in its cleanup, more of them than there are registers. */
+private uses_many = (start: int, name: string): int {
+    let a = start + 1
+    let b = start + 2
+    let c = start + 3
+    let d = start + 4
+    let e = $cast(f64, start) * 1.5
+    let many = large { name = name + "!", numbers = $fill(a) }
+    var changed = 0
+    var list: []string = []
+
+    defer note("{a} {b} {c} {d} {e} {many.name} {many.numbers[19]} {changed} {list}")
+
+    for (turn in 0..100) {
+        changed = changed + turn * a - b + c * d
+        list.push("item {turn}")
+
+        if (turn == 3) {
+            std.memory.collect()
+            std.time.sleep(60000)
+        }
+    }
+
+    changed
+}
+
+test "a cleanup finds the function's values as they were at the wait" {
+    let task = async uses_many(10, "name")
+
+    let_run()
+
+    let garbage = [[number, number] for (number in 0..10000)]
+
+    std.memory.collect()
+    std.check.equal(garbage.len(), 10000)?
+    task.cancel()
+
+    std.check.equal(trail, "11 12 13 14 15.0 name! 11 746 [\"item 0\", \"item 1\", \"item 2\", \"item 3\"] ")?
+}
+
+/** Starts many tasks that end, and leaves none. */
+private serves = (count: int): int {
+    var served = 0
+    let serve = () { served = served + 1 }
+
+    for (turn in 0..count) {
+        let _ = async serve()
+
+        if (turn % 100 == 99) let_run()
+    }
+
+    let_run()
+
+    served
+}
+
+test "tasks that are done are not kept by the function that started them" {
+    let _ = serves(1000)
+
+    std.memory.collect()
+
+    let before = std.memory.in_use()
+
+    std.check.equal(serves(100000), 100000)?
+    std.memory.collect()
+    std.check.equal(std.memory.in_use() - before < 20000, true)?
+}
+
+/** Goes round without end, and so never returns. */
+private goes_on = (name: string) {
+    defer note("{name}-left")
+
+    while (true) std.time.sleep(0)
+}
+
+test "a function that never returns is left when its task is cancelled" {
+    let task = async goes_on("loop")
+
+    let_run()
+    let_run()
+    task.cancel()
+
+    std.check.equal(trail, "loop-left ")?
+}
+
+/** Returns while the task it leaves takes its time to clean up, with more put off before that. */
+private returns_slowly = () {
+    defer note("outer")
+
+    let _ = async long("other")
+    let _ = async cleans_slowly()
+
+    let_run()
+    note("returning")
+}
+
+test "a function cancelled as it waits for its own tasks to end still ends them all" {
+    let task = async returns_slowly()
+
+    let_run()
+    let_run()
+    let_run()
+    std.check.equal(trail, "other returning cleaning ")?
+
+    task.cancel()
+
+    std.check.equal(trail, "other returning cleaning cleaned other-cleaned outer ")?
+}
+
+test "a task may cancel the one that started it, and ends with it" {
+    var started: []async void = []
+
+    let stops_starter = () {
+        defer note("inner")
+
+        started[0].cancel()
+        note("not-reached")
+    }
+
+    let starts = () {
+        defer note("starter")
+
+        let _ = async stops_starter()
+
+        std.time.sleep(60000)
+        note("not-reached")
+    }
+
+    started.push(async starts())
+
+    for (0..6) let_run()
+
+    std.check.equal(trail, "inner starter ")?
+}
+
+/** What a task that is to be stopped holds, made anew so that nothing else has it. */
+private holds_text = (number: int) {
+    let name = "text {number}"
+    var items = ["{number}", name]
+
+    defer note("{name}:{items.len()}:{items[0]}")
+
+    items.push("last")
+    std.time.sleep(60000)
+}
+
+/** Fills the heap with what nothing keeps, and collects it. */
+private churns = () {
+    for (turn in 0..20) {
+        let garbage = ["item {turn} {number}" for (number in 0..200)]
+
+        if (garbage.len() != 200) note("wrong")
+
+        std.memory.collect()
+    }
+}
+
+test "what a cleanup reads is kept by a collection between the cancelling and the cleanup" {
+    let first = async holds_text(1)
+    let second = async holds_text(2)
+
+    let_run()
+
+    // Those that were ready before the cancelled one run before it, and collect.
+    let _ = async churns()
+    let third = async first.cancel()
+
+    second.cancel()
+    third.await
+
+    std.check.equal(trail, "text 2:3:2 text 1:3:1 ")?
+}
+
+test "a cleanup that waits keeps what it reads through collections" {
+    let holds = () {
+        let name = "name {trail.len()}"
+
+        defer {
+            let more = "{name} more"
+
+            std.time.sleep(1)
+            note(more)
+            std.time.sleep(1)
+            note(name)
+        }
+
+        std.time.sleep(60000)
+    }
+
+    let task = async holds()
+
+    let_run()
+
+    let stopping = async task.cancel()
+
+    for (0..5) {
+        churns()
+        std.time.sleep(1)
+    }
+
+    stopping.await
+
+    std.check.equal(trail, "name 0 more name 0 ")?
+}
+
+/** Takes more than registers hold, and waits with it. */
+private takes_many = (
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    e: int,
+    name: string,
+    big: large,
+    f: int,
+    g: int,
+    last: string
+): large {
+    defer note("{a}{b}{c}{d}{e}{f}{g}{name}{big.numbers[19]}{last}")
+
+    std.time.sleep(60000)
+
+    big
+}
+
+test "a value given back by address is not written when the call is cancelled" {
+    let holds = () {
+        var held = large { name = "before", numbers = $fill(7) }
+
+        defer note("{held.name}{held.numbers[0]}")
+
+        held = takes_many(1, 2, 3, 4, 5, "six", held, 8, 9, "ten")
+    }
+
+    let task = async holds()
+
+    let_run()
+    task.cancel()
+
+    std.check.equal(trail, "1234589six7ten before7 ")?
+}
+
+/** Something that is closed, and changes as it is used. */
+private handle = record { name: string, uses: int }
+
+private use (var self: handle) = () {
+    self.uses = self.uses + 1
+    std.time.sleep(0)
+}
+
+private close (self: handle) = () { note("{self.name}-{self.uses}") }
+
+test "a method and a function value are left as any call is" {
+    let uses = (wait: () -> void) {
+        var held = handle { name = "file", uses = 0 }
+
+        defer held.close()
+
+        while (true) {
+            held.use()
+
+            if (held.uses == 3) wait()
+        }
+    }
+
+    let task = async uses(() {
+        defer note("value")
+
+        std.time.sleep(60000)
+    })
+
+    for (0..6) let_run()
+
+    task.cancel()
+
+    std.check.equal(trail, "value file-3 ")?
+}
+
+test "many tasks are cancelled together, and their stacks used again" {
+    for (0..5) {
+        let tasks = [async long("") for (number in 0..500)]
+
+        let_run()
+        trail = ""
+
+        for (task in tasks) task.cancel()
+
+        std.check.equal(trail.len(), 500 * "-cleaned ".len())?
+    }
+}
+
+/** Serves without end, with values that only its cleanup reads. */
+private serves_on = (start: int) {
+    let name = "server {start}"
+    let first = start + 1
+    let second = start * 3
+    let many = large { name = "{name}!", numbers = $fill(second) }
+
+    defer note("{name} {first} {second} {many.name} {many.numbers[7]}")
+
+    while (true) {
+        let a = trail.len() + 1
+        let b = a * 2
+        let text = "turn {a} {b}"
+        let more = large { name = text, numbers = $fill(b) }
+
+        churns()
+        std.time.sleep(0)
+
+        if (more.numbers[a % 20] + a + b + text.len() < 0) note("never")
+    }
+
+    // No way out of the function runs what it put off, so nothing else reads that.
+    $panic("the loop ended")
+}
+
+test "what only the cleanup reads is kept for it, in a function that has no other way out" {
+    let task = async serves_on(5)
+
+    for (0..3) let_run()
+
+    churns()
+    task.cancel()
+
+    std.check.equal(trail, "server 5 6 15 server 5! 15 ")?
+}
+
+/** A value that nothing but what it is given to holds. */
+private holder = record { held: &handle }
+
+/** Puts off something that reads a part of what it is given, and waits with nothing called between. */
+private reads_part = (given: holder) {
+    let held = given.held
+
+    defer note("{held.name} {held.uses}")
+
+    std.time.sleep(60000)
+    $panic("the sleep ended")
+}
+
+test "what is read before a function's first call is kept for its cleanup" {
+    let task = async (() { reads_part({ held = $ref(handle { name = "part {trail.len()}", uses = 4 }) }) })()
+
+    let_run()
+    churns()
+    task.cancel()
+
+    std.check.equal(trail, "part 0 4 ")?
+}

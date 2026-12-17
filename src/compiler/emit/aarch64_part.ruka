@@ -35,12 +35,12 @@ const machine: steps.machine = {
 
 /**
  * One line of a function: a place a branch goes to, an instruction, or the place
- * the call before it returns to, with its map's number.
+ * the call before it returns to, with what is known of that.
  */
 const line = variant {
     label: arm.label,
     code: code,
-    returned: u32
+    returned: steps.returned
 }
 
 /** What a program holds besides its code and its texts, which is passed on to Write as it is. */
@@ -50,6 +50,8 @@ const data = record {
     constant_pointers: []u64,
     /** Whether the program has a collector, and so a table of maps after its code. */
     has_collector: bool = false,
+    /** Whether the program cancels tasks, and so has a table of where their calls go on. */
+    has_cleanups: bool = false,
     maps: [][]u32 = [],
     variable_map: []u32 = []
 }
@@ -166,7 +168,7 @@ const instructions_of = (found: steps.routine): []line {
         match (one) {
             #label(target) => made.lines.push(line.label(target)),
             #step(wanted) => made.write(wanted),
-            #returned(map) => made.lines.push(line.returned(map))
+            #returned(known) => made.lines.push(line.returned(known))
         }
     }
 
@@ -706,6 +708,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
     var data_fixups: []assembled.reach = []
     var constant_fixups: []assembled.reach = []
     var returns: []assembled.return_place = []
+    var cleanups: []assembled.cleanup_place = []
 
     for (found in texts) {
         text_starts.push($cast(text.len()))
@@ -737,7 +740,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 #code(made) => {
                     count = count + 1
                 },
-                #returned(map) => {}
+                #returned(known) => {}
             }
         }
 
@@ -747,8 +750,12 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
             let made = match (one) {
                 #code(written) => written,
                 #label(target) => continue,
-                #returned(map) => {
-                    returns.push({ place = $cast(start + place * 4), map })
+                #returned(known) => {
+                    returns.push({ place = $cast(start + place * 4), map = known.map })
+
+                    if (#some(target) = known.cleanup) {
+                        assembled.note_cleanup(var cleanups, start + place * 4, start + places[target] * 4)
+                    }
 
                     continue
                 }
@@ -868,7 +875,21 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
     }
 
     if (held.has_collector) {
-        add_stack_maps(var bytes, var symbols, returns, held)
+        assembled.add_table(
+            var bytes,
+            var symbols,
+            assembled.stack_maps_symbol,
+            (at) { assembled.stack_maps(returns, held.maps, held.variable_map, at) }
+        )
+    }
+
+    if (held.has_cleanups) {
+        assembled.add_table(
+            var bytes,
+            var symbols,
+            assembled.cleanups_symbol,
+            (at) { assembled.cleanup_table(cleanups, at) }
+        )
     }
 
     {
@@ -884,32 +905,6 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
         constant = held.constant,
         constant_pointers = held.constant_pointers,
         constant_fixups
-    }
-}
-
-/**
- * Puts the table of the program's maps after its code, on a whole word, under the
- * symbol the collector finds it by, and ends it on a whole word.
- */
-const add_stack_maps = (
-    var bytes: []u8,
-    var symbols: []assembled.symbol,
-    returns: []assembled.return_place,
-    held: data
-) {
-    while (bytes.len() % 8 != 0) {
-        bytes.push(0)
-    }
-
-    symbols.push({ name = assembled.stack_maps_symbol, start = $cast(bytes.len()) })
-
-    for (byte in assembled.stack_maps(returns, held.maps, held.variable_map, bytes.len())) {
-        bytes.push(byte)
-    }
-
-    // The code Write puts after the table starts on a whole word, as an instruction must.
-    while (bytes.len() % 8 != 0) {
-        bytes.push(0)
     }
 }
 
@@ -1034,7 +1029,7 @@ const print_routine = (found: steps.routine): string {
         printed = printed + match (one) {
             #label(target) => "\n" + arm.print_label(target) + ":",
             #code(made) => "\n    " + arm.print(made),
-            #returned(map) => ""
+            #returned(known) => ""
         }
     }
 

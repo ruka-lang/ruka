@@ -422,6 +422,67 @@ private move_to = (other: uint, kept_at: uint) {
     switch_stack(kept_at, if (other == program_stack) program_frame else known_of(other).value.frame)
 }
 
+/**
+ * Where the table of where cancelled calls go on is, which the compiler's `cleanup_table` in
+ * `image.ruka` lays out. The compiler gives this function's body, and the one written here is
+ * never run.
+ */
+private cleanup_places = (): uint {
+    0
+}
+
+/** A number of four bytes in the table. */
+private number_at = (address: uint): uint {
+    let place: raw.ptr(u32) = raw.from_address(address)
+
+    $cast(place.value)
+}
+
+/**
+ * Where a call that returns to `place` goes on when it is cancelled. The table has an entry
+ * where that changes from one call to the next, so it is the last that is not after the place.
+ */
+private cleanup_of = (place: uint): uint {
+    let table = cleanup_places()
+    let before = table - place
+    var low: uint = 0
+    var high = number_at(table) - 1
+
+    while (low < high) {
+        let middle = (low + high + 1) / 2
+
+        if (number_at(table + 4 + middle * 8) >= before) {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+
+    table - number_at(table + 8 + low * 8)
+}
+
+/**
+ * Has every call made below the frame that starts at `last`, down to the function whose frame
+ * starts at `first`, go on at its cleanup in place of where it returns to. Each function then
+ * returns as any does, and so puts back what its caller keeps in registers, until the one that
+ * the frame at `last` called has.
+ */
+const cancel_calls = (first: uint, last: uint) {
+    var frame = first
+
+    while (word_at(frame) != last) {
+        let returns_to: raw.ptr(uint) = raw.from_address(frame + 8)
+
+        returns_to.value = cleanup_of(returns_to.value)
+        frame = word_at(frame)
+    }
+}
+
+/** Where the frame starts that a task's stack stopped in. */
+const stopped_at = (found: uint): uint {
+    known_of(found).value.frame
+}
+
 /** The address of the word that says where a task's stack stopped, which is after the two of its function. */
 private frame_place = (found: uint): uint {
     found + 16
