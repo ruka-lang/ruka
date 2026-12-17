@@ -35,6 +35,25 @@ const macos_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetA
 const macos_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 = raw.extern("_NSGetExecutablePath")
 const macos_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const linux_read_link: (raw.ptr(u8), raw.ptr(u8), uint) -> int = raw.extern("readlink")
+const system_socket: (i32, i32, i32) -> i32 = raw.extern("socket")
+const system_bind: (i32, raw.ptr(u8), u32) -> i32 = raw.extern("bind")
+const system_listen: (i32, i32) -> i32 = raw.extern("listen")
+const system_connect: (i32, raw.ptr(u8), u32) -> i32 = raw.extern("connect")
+const system_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32)) -> i32 = raw.extern("accept")
+const linux_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32), i32) -> i32 = raw.extern("accept4")
+const system_send: (i32, raw.ptr(u8), uint, i32) -> int = raw.extern("send")
+const system_set_option: (i32, i32, i32, raw.ptr(i32), u32) -> i32 = raw.extern("setsockopt")
+const system_get_option: (i32, i32, i32, raw.ptr(i32), raw.ptr(u32)) -> i32 = raw.extern("getsockopt")
+const system_own_address: (i32, raw.ptr(u8), raw.ptr(u32)) -> i32 = raw.extern("getsockname")
+/** Looks up a name: the name, a service, which is not used, what is wanted, and where to put a list. */
+const system_look_up: (
+    raw.ptr(u8),
+    ?raw.ptr(u8),
+    raw.ptr(i32),
+    raw.ptr(?raw.ptr(u8))
+) -> i32 = raw.extern("getaddrinfo")
+const system_free_found: (raw.ptr(u8)) -> void = raw.extern("freeaddrinfo")
+const system_look_up_text: (i32) -> raw.ptr(u8) = raw.extern("gai_strerror")
 const system_open_folder: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("opendir")
 const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
 const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
@@ -502,6 +521,23 @@ const start_program = (path: string, arguments: [&]string, handles: ?raw.ptr(u8)
     #ok(started)
 }
 
+/**
+ * The sum of the numbers the next handles get, for a test that none is left open: they are the
+ * lowest that are free, so one that is kept changes it.
+ */
+const next_handles = (): int {
+    let pipes = [new_pipe()! for (0..6)]
+    var sum = 0
+
+    for (pipe in pipes) {
+        sum = sum + pipe.read + pipe.written
+        close(pipe.read)
+        close(pipe.written)
+    }
+
+    sum
+}
+
 /** A program that was started. Every copy of what `start` gives has this one. */
 const program = record {
     number: i32,
@@ -752,6 +788,23 @@ const start_piped = (path: string, arguments: [&]string, has_input: bool): piped
 /** How many bytes are read from a pipe at most at once. */
 const most_read: uint = 65536
 
+/**
+ * What is read is put here first, and copied from here once it is known how much there was. One
+ * block does for every task, as nothing waits between the two.
+ */
+private var read_room: ?raw.ptr(u8) = #none
+
+/** The block that what is read is put in, made the first time it is asked for. */
+private room_to_read = (): raw.ptr(u8) {
+    if (#some(made) = read_room) return made
+
+    let made = allocate(most_read)
+
+    read_room = #some(made)
+
+    made
+}
+
 /** What there is to read from a handle now. */
 const taken = variant {
     /** Some bytes, in the first of the room they were read into. */
@@ -759,12 +812,14 @@ const taken = variant {
     /** Nothing more will come. */
     end,
     /** Nothing has come yet. */
-    nothing_yet
+    nothing_yet,
+    /** It cannot be read, and the number of the failure. */
+    failed: i32
 }
 
 /** Takes what there is from a handle that does not block. */
 const take = (handle: int): taken {
-    let block = allocate(most_read)
+    let block = room_to_read()
 
     while (true) {
         let count = system_read_handle($cast(handle), block, most_read)
@@ -775,7 +830,7 @@ const take = (handle: int): taken {
         let code = failure_code()
 
         if (code == is_not_ready) return #nothing_yet
-        if (code != was_interrupted) return #end
+        if (code != was_interrupted) return #failed(code)
     }
 
     #end
@@ -800,12 +855,22 @@ const wait_to_read = (handle: int) {
     let _ = provided.wait_ready(handle, reading, no_limit)
 }
 
+/** Waits until a handle can be written to. Other tasks run meanwhile. */
+const wait_to_write = (handle: int) {
+    let _ = provided.wait_ready(handle, writing, no_limit)
+}
+
+/** Ends the waits for a handle, as it is about to be closed. */
+const end_waits = (handle: int) {
+    provided.end_waits(handle)
+}
+
 /**
  * Writes bytes to a handle that does not block, and waits whenever it takes no more. Other
  * tasks run meanwhile. It is an error when nothing reads the other end any more.
  */
-const write_all = (handle: int, text: string): void!string {
-    let bytes = raw.bytes(text)
+const write_all = (handle: int, text: [&]u8): void!string {
+    let bytes = raw.items(text)
     let count = text.len()
     var length = 0
 
@@ -824,11 +889,312 @@ const write_all = (handle: int, text: string): void!string {
         }
 
         if (code == is_not_ready) {
-            let _ = provided.wait_ready(handle, writing, no_limit)
+            wait_to_write(handle)
         } else if (code != was_interrupted) {
             return #err(reason_of(code))
         }
     }
+}
+
+/** The numbers macOS and Linux give the failures that `std.network` names. */
+const is_linux = $target().os == #linux
+const is_refused: i32 = const if (is_linux) 111 else 61
+const is_in_use: i32 = const if (is_linux) 98 else 48
+const has_timed_out: i32 = const if (is_linux) 110 else 60
+const is_reset: i32 = const if (is_linux) 104 else 54
+const is_aborted: i32 = const if (is_linux) 103 else 53
+const is_not_connected: i32 = const if (is_linux) 107 else 57
+const is_under_way: i32 = const if (is_linux) 115 else 36
+const is_broken_pipe: i32 = 32
+const has_no_room: i32 = const if (is_linux) 105 else 55
+
+/** The settings of a socket, and which of them are for a socket of any kind. */
+const any_socket: i32 = const if (is_linux) 1 else 0xFFFF
+const use_again: i32 = const if (is_linux) 2 else 4
+const socket_failure: i32 = const if (is_linux) 4 else 0x1007
+const macos_no_signal: i32 = 0x1022
+const for_tcp: i32 = 6
+const send_at_once: i32 = 1
+
+/** Why a call for the network failed: a name `std.network` knows, or what the system says. */
+const network_reason_of = (code: i32): string {
+    if (code == is_refused) return "refused"
+    if (code == is_in_use) return "in_use"
+    if (code == has_timed_out) return "timed_out"
+    if (code == is_broken_pipe or code == is_reset or code == is_not_connected) return "closed"
+    if (code == not_permitted or code == no_access) return "permission_denied"
+
+    text_from_c(system_error_text(code))
+}
+
+/** An address of the network with its port, as the system takes one. */
+const network_address = record {
+    family: i32,
+    bytes: raw.ptr(u8),
+    length: u32
+}
+
+/** Whether an address is one of the older kind, of four numbers. */
+const is_older_address = (address: network_address): bool {
+    // Both systems number the kind so.
+    address.family == 2
+}
+
+/**
+ * The addresses of a name, or the one that is written as numbers, each with a port. The
+ * system is asked, and holds up the program until it has the answer.
+ */
+const look_up = (name: string, port: int): []network_address!string {
+    if (port < 0 or port > 65535) return #err("a port is a number from 0 to 65535")
+
+    // What is wanted: a connection of bytes, over any kind of address.
+    var wanted: [12]i32 = $fill(0)
+
+    wanted[2] = 1
+
+    var first: ?raw.ptr(u8) = #none
+    let code = system_look_up(c_text(name), #none, raw.items(wanted), raw.address_of(var first))
+
+    if (code != 0) {
+        let is_unknown = const if (is_linux) code == -2 or code == -5 else code == 8 or code == 7
+
+        return #err(if (is_unknown) "not_found" else text_from_c(system_look_up_text(code)))
+    }
+
+    let start = first or return #err("not_found")
+
+    defer system_free_found(start)
+
+    var all: []network_address = []
+    var next = first
+
+    // Each is a record of C's: its kind at 4, its length at 16, and the next one at 40. The
+    // address is at 24 on Linux, and at 32 on macOS, which has the name before it.
+    while (#some(one) = next) {
+        let at: int = const if (is_linux) 24 else 32
+        let length = one.offset(16).cast(raw.ptr(u32)).value
+        let bytes = allocate($cast(length))
+        let _ = system_copy(bytes, one.offset(at).cast(raw.ptr(raw.ptr(u8))).value, $cast(length))
+
+        // Both kinds of address have the port at 2, its higher byte first.
+        bytes.offset(2).value = $cast(port / 256)
+        bytes.offset(3).value = $cast(port % 256)
+
+        all.push({ family = one.offset(4).cast(raw.ptr(i32)).value, bytes, length })
+        next = one.offset(40).cast(raw.ptr(?raw.ptr(u8))).value
+    }
+
+    #ok(all)
+}
+
+/** Turns a setting of a socket on. */
+const set_option = (handle: int, level: i32, option: i32) {
+    var on: i32 = 1
+    let _ = system_set_option($cast(handle), level, option, raw.address_of(var on), 4)
+}
+
+/** Sets a socket up as each connection is: kept from other programs, and never holding up this one. */
+const set_up_connection = (handle: int) {
+    let _ = system_set_handle($cast(handle), 2, 1)
+
+    do_not_block(handle)
+    send_small_parts(handle)
+}
+
+/**
+ * Has the system send each write when it is made, and not wait for more to send with it: a
+ * write is a whole message more often than not. macOS is also told to give a failure, and not a
+ * signal that ends the program, where nothing reads. Linux is told so with each write.
+ */
+const send_small_parts = (handle: int) {
+    set_option(handle, for_tcp, send_at_once)
+
+    const if (not is_linux) set_option(handle, any_socket, macos_no_signal)
+}
+
+/** Makes a socket for an address. */
+const new_socket = (address: network_address): int!string {
+    let made = system_socket(address.family, 1, 0)
+
+    if (made < 0) return #err(network_reason_of(failure_code()))
+
+    let handle: int = $cast(made)
+
+    set_up_connection(handle)
+
+    #ok(handle)
+}
+
+/** How many connections the system keeps that were not accepted yet. It may keep fewer. */
+const most_waiting: i32 = 1024
+
+/** Listens at a port of an address, and gives the handle to accept connections from. */
+const listen = (name: string, port: int): int!string {
+    let found = look_up(name, port)?
+    var chosen = found[0]
+
+    // A name as `localhost` may have addresses of both kinds, and most programs that connect
+    // try the older kind whatever else they try.
+    for (address in found) {
+        if (is_older_address(address)) {
+            chosen = address
+
+            break
+        }
+    }
+
+    let handle = new_socket(chosen)?
+
+    // Or the port would be held for a while after a program that listened to it has ended.
+    set_option(handle, any_socket, use_again)
+
+    let is_bound = system_bind($cast(handle), chosen.bytes, chosen.length) == 0
+
+    if (not is_bound or system_listen($cast(handle), most_waiting) != 0) {
+        let code = failure_code()
+
+        close(handle)
+
+        return #err(network_reason_of(code))
+    }
+
+    #ok(handle)
+}
+
+/** The port a socket has. */
+const port_of = (handle: int): int {
+    var length: u32 = 128
+    let block = allocate(128)
+
+    if (system_own_address($cast(handle), block, raw.address_of(var length)) != 0) return 0
+
+    let high: int = block.offset(2).value
+    let low: int = block.offset(3).value
+
+    high * 256 + low
+}
+
+/** Connects to a port of the first of a name's addresses that answers. */
+const connect = (name: string, port: int): int!string {
+    var why = "not_found"
+
+    for (address in look_up(name, port)?) {
+        match (connect_to(address)) {
+            #ok(handle) => return #ok(handle),
+            #err(reason) => {
+                why = reason
+            }
+        }
+    }
+
+    #err(why)
+}
+
+/** Connects to an address, and lets other tasks run until it has answered. */
+const connect_to = (address: network_address): int!string {
+    let handle = new_socket(address)?
+    var is_connected = false
+
+    defer {
+        if (not is_connected) close(handle)
+    }
+
+    if (system_connect($cast(handle), address.bytes, address.length) != 0) {
+        let code = failure_code()
+
+        // One that was interrupted goes on all the same.
+        if (code != is_under_way and code != was_interrupted) return #err(network_reason_of(code))
+
+        wait_to_write(handle)
+
+        var outcome: i32 = 0
+        var size: u32 = 4
+
+        let _ = system_get_option(
+            $cast(handle),
+            any_socket,
+            socket_failure,
+            raw.address_of(var outcome),
+            raw.address_of(var size)
+        )
+
+        if (outcome != 0) return #err(network_reason_of(outcome))
+    }
+
+    is_connected = true
+
+    #ok(handle)
+}
+
+/** What there is to accept from a socket that listens. */
+const accepted = variant {
+    handle: int,
+    nothing_yet,
+    failed: string
+}
+
+/** Accepts a connection, if one waits for it. */
+const accept = (handle: int): accepted {
+    while (true) {
+        // Linux sets up the new socket in the same call.
+        let made = const if (is_linux) {
+            linux_accept($cast(handle), #none, #none, 0x80800)
+        } else {
+            system_accept($cast(handle), #none, #none)
+        }
+
+        if (made >= 0) {
+            let found: int = $cast(made)
+
+            const if (is_linux) send_small_parts(found) else set_up_connection(found)
+
+            return #handle(found)
+        }
+
+        let code = failure_code()
+
+        if (code == is_not_ready) return #nothing_yet
+
+        // One that has left again before it was accepted is passed over.
+        if (code != was_interrupted and code != is_aborted) return #failed(network_reason_of(code))
+    }
+
+    #nothing_yet
+}
+
+/** What became of bytes that were to be sent. */
+const sent = variant {
+    /** So many of them were. */
+    sent: int,
+    /** There is no room for any yet. */
+    nothing_yet,
+    failed: string
+}
+
+/** Sends as many of some bytes as there is room for now. */
+const send = (handle: int, bytes: [&]u8): sent {
+    let flags: i32 = const if (is_linux) 0x4000 else 0
+
+    while (true) {
+        let count = system_send($cast(handle), raw.items(bytes), $cast(bytes.len()), flags)
+
+        if (count >= 0) return #sent(count)
+
+        let code = failure_code()
+
+        if (code == is_not_ready) return #nothing_yet
+
+        // The system is short of room itself, for a moment, and does not say when it has some.
+        if (code == has_no_room) {
+            provided.sleep(1)
+
+            return #nothing_yet
+        }
+
+        if (code != was_interrupted) return #failed(network_reason_of(code))
+    }
+
+    #nothing_yet
 }
 
 /** How a program ended, and what it printed to standard output. */
@@ -858,7 +1224,7 @@ const program_output = (path: string, arguments: [&]string): program_end!string 
                 printed.append(text)
             },
             #nothing_yet => wait_to_read(started.output),
-            #end => break
+            #end or #failed => break
         }
     }
 
@@ -871,9 +1237,11 @@ const program_output = (path: string, arguments: [&]string): program_end!string 
 
 /** Waits until there is something to read where a read would wait, when others could run meanwhile. */
 const wait_for_input = (handle: int) {
-    if (provided.is_alone()) return
+    // It is looked at first, as macOS says nothing of some handles that never wait, as that of
+    // `/dev/null`.
+    if (provided.is_alone() or provided.wait_ready(handle, reading, 0)) return
 
-    let _ = provided.wait_ready(handle, reading, no_limit)
+    wait_to_read(handle)
 }
 
 /** Some bytes as a text, which they must be in UTF-8. */

@@ -382,6 +382,15 @@ A part of a string is a `strand`: a read-only view of a string's bytes, which co
 
 `s.trim()` gives the string without the blank runes at its two ends, where a blank rune is one Unicode gives the `White_Space` property: the ASCII space, tab and line ends, and others such as the no-break space (U+00A0) and the ideographic space (U+3000). The byte-order mark (U+FEFF) and the zero-width space (U+200B) are not blank.
 
+`s.bytes()` gives the bytes of a string or a strand as a `[&]u8`, and copies nothing. The other way, `bytes.to_text()` on an array or a view of `u8` gives a `?string`: a copy of the bytes, or `#none` when they are not UTF-8.
+
+```ruka
+let sent = "héllo".bytes()
+
+// #some("héllo")
+let text = sent.to_text()
+```
+
 ### Option and result
 
 `?T` is either `#some(value)` or `#none`. `!T` is either `#ok(value)` or `#err(error)`, where the error type is inferred from the function body; `T!E` names the error type explicitly. Parentheses group when needed: `?(record { a: int })`. See [Errors](#errors).

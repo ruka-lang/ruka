@@ -562,9 +562,12 @@ const sleep = (milliseconds: int) {
  * Waits until a handle can be read, or written, as `ways` says, or until so many milliseconds
  * have gone by, with no end for a negative number, and says whether it can. Others run
  * meanwhile. A handle the system cannot be asked of never waits, so it can at once.
+ * For no milliseconds it only looks, and no other runs.
  */
 const wait_ready = (handle: int, ways: int, milliseconds: int): bool {
-    if (events.is_ready(handle, ways)) return true
+    // Otherwise it is not looked at first: one that is waited for has most often just been found
+    // not ready, and the look takes as long as the rest of the wait.
+    if (milliseconds == 0) return events.is_ready(handle, ways)
 
     var own = running_task()
 
@@ -583,6 +586,18 @@ const wait_ready = (handle: int, ways: int, milliseconds: int): bool {
     if (milliseconds < 0) run_others() else sleep(milliseconds)
 
     own.is_found
+}
+
+/**
+ * Ends the waits of every task that waits for a handle, which then finds that it is not ready.
+ * It is for one that is about to be closed, as the system says nothing of it after that.
+ */
+const end_waits = (handle: int) {
+    if (handle >= handle_waits.len()) return
+
+    let waiting = handle_waits[handle].waiting
+
+    for (one in waiting) wake(one)
 }
 
 /** Whether no other task could run while the running one waits. */

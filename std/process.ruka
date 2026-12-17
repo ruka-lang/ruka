@@ -9,6 +9,7 @@
 
 private host = $import("host.ruka")
 private files = $import("files.ruka")
+private open_handle = $import("open_handle.ruka")
 private check = $import("check.ruka")
 
 /** Why a program could not be run: what `std.files` gives when a file cannot be reached. */
@@ -61,57 +62,19 @@ const output = (path: string, arguments: [&]string): ending!error {
     #ok({ code = found.code, text = found.text })
 }
 
-/**
- * One end of a pipe to another program, which every copy of a reader or a writer has. It is
- * closed only once no task uses it, as one that waits for it would not be told.
- */
+/** The end of a pipe that what a program prints is read from. */
 private pipe_end = record {
-    handle: int,
-    /** How many tasks read or write it now. */
-    users: int,
-    /** Whether it is done with, and closed when its last user leaves. */
-    is_over: bool,
+    handle: &open_handle.open_handle,
     /** What was read and not given yet: the items of `kept` from `start` on. */
     kept: []u8,
     start: int
-}
-
-private new_end = (handle: int): &pipe_end {
-    $ref(pipe_end { handle, users = 0, is_over = false, kept = [], start = 0 })
-}
-
-/** Notes that a task uses a pipe's end. */
-private enter = (used: &pipe_end) {
-    var found = used
-
-    found.users = found.users + 1
-}
-
-/** Notes that a task uses a pipe's end no more. */
-private leave = (used: &pipe_end) {
-    var found = used
-
-    found.users = found.users - 1
-
-    if (found.is_over and found.users == 0) host.close(found.handle)
-}
-
-/** Is done with a pipe's end, which closes it unless a task still uses it. */
-private finish = (used: &pipe_end) {
-    var found = used
-
-    if (found.is_over) return
-
-    found.is_over = true
-
-    if (found.users == 0) host.close(found.handle)
 }
 
 /** Keeps what there is to read now. Gives whether there was anything, or it was the end. */
 private keep_more = (used: &pipe_end): bool {
     var found = used
 
-    match (host.take(found.handle)) {
+    match (host.take(found.handle.number)) {
         #bytes(more) => {
             if (found.start == found.kept.len()) {
                 found.kept = more
@@ -122,8 +85,8 @@ private keep_more = (used: &pipe_end): bool {
 
             true
         },
-        #end => {
-            finish(found)
+        #end or #failed => {
+            open_handle.finish(found.handle)
 
             true
         },
@@ -133,19 +96,19 @@ private keep_more = (used: &pipe_end): bool {
 
 /** Reads from a pipe what there is next, and waits for it. Gives `false` at the end. */
 private read_more = (used: &pipe_end): bool {
-    if (used.is_over) return false
+    if (used.handle.is_over) return false
 
-    enter(used)
-    defer leave(used)
+    open_handle.enter(used.handle)
+    defer open_handle.leave(used.handle)
 
-    if (not keep_more(used)) host.wait_to_read(used.handle)
+    if (not keep_more(used)) host.wait_to_read(used.handle.number)
 
     true
 }
 
 /** What a program reads, as this one writes it. */
 const writer = record {
-    private end: &pipe_end
+    private handle: &open_handle.open_handle
 }
 
 /**
@@ -153,17 +116,17 @@ const writer = record {
  * is an error when the program has ended, or the input was closed.
  */
 const write (self: writer) = (text: string): void!error {
-    if (self.end.is_over) return #err(files.failure("the input was closed"))
+    if (self.handle.is_over) return #err(files.failure("the input was closed"))
 
-    enter(self.end)
-    defer leave(self.end)
+    open_handle.enter(self.handle)
+    defer open_handle.leave(self.handle)
 
-    files.converted(host.write_all(self.end.handle, text))
+    files.converted(host.write_all(self.handle.number, text.bytes()))
 }
 
 /** Closes the program's input, so that the program finds its end. */
 const close (self: writer) = () {
-    finish(self.end)
+    open_handle.finish(self.handle)
 }
 
 /** What a program prints, as this one reads it. */
@@ -249,8 +212,8 @@ const start = (path: string, arguments: [&]string): running!error {
     let found = files.converted(host.start_piped(path, arguments, true))?
 
     #ok(running {
-        input = { end = new_end(found.input!) },
-        output = { end = new_end(found.output) },
+        input = { handle = open_handle.new(found.input!) },
+        output = { end = $ref(pipe_end { handle = open_handle.new(found.output), kept = [], start = 0 }) },
         program = found.running
     })
 }
@@ -265,9 +228,9 @@ const exit_code (self: running) = (): int!error {
 
     // Nothing reads its input any more, and what it printed is kept, so that neither pipe
     // stays open for a program that is gone. A task that reads keeps what it finds itself.
-    finish(self.input.end)
+    open_handle.finish(self.input.handle)
 
-    while (not end.is_over and end.users == 0 and keep_more(end)) {}
+    while (not end.handle.is_over and end.handle.users == 0 and keep_more(end)) {}
 
     #ok(code)
 }
@@ -292,23 +255,9 @@ test "a program that does not end when it is asked to is made to" {
 }
 
 test "no handle is left open by a program that was run, started, stopped or not there" {
-    // New handles have the lowest numbers that are free, so one that is kept moves the sum of some.
-    let next_handles = (): int {
-        let pipes = [host.new_pipe()! for (0..6)]
-        var sum = 0
-
-        for (pipe in pipes) {
-            sum = sum + pipe.read + pipe.written
-            host.close(pipe.read)
-            host.close(pipe.written)
-        }
-
-        sum
-    }
-
     // The first wait makes the queue the system puts what it finds in, which is kept.
     let _ = output("/bin/sh", ["-c", "sleep 0.01"])!
-    let before = next_handles()
+    let before = host.next_handles()
 
     let _ = run("/usr/bin/true", [])!
     let _ = output("/bin/echo", ["one"])!
@@ -333,5 +282,5 @@ test "no handle is left open by a program that was run, started, stopped or not 
 
     let _ = read.exit_code()!
 
-    check.equal(next_handles(), before)?
+    check.equal(host.next_handles(), before)?
 }

@@ -19079,7 +19079,8 @@ const place_root (self: checker) = (target: node_id): ?node_id {
 
 /**
  * The method the prelude gives a string or a strand, `own`, by this name, if it gives
- * one. `trim` gives a part of what it is called on, so a strand. `append` adds the
+ * one. `trim` gives a part of what it is called on, so a strand, and `bytes` a view of
+ * the bytes of all of it. `append` adds the
  * bytes of a strand, and `push` those of a rune.
  */
 const text_member (var self: checker) = (own: type_id, text: strand): ?prelude_found {
@@ -19089,6 +19090,12 @@ const text_member (var self: checker) = (own: type_id, text: strand): ?prelude_f
 
     if (text == "is_empty") return #some(reads(self.store.function([], types.bool_type)))
     if (text == "trim") return #some(reads(self.store.function([], types.strand_type)))
+
+    if (text == "bytes") {
+        let seen = self.store.add(type_kind.view(self.store.integer(8, false)))
+
+        return #some(reads(self.store.function([], seen)))
+    }
 
     if (text == "to_string" and own == types.strand_type) {
         return #some(reads(self.store.function([], types.string_type)))
@@ -19450,6 +19457,13 @@ const prelude_member (var self: checker) = (target_type: type_id, text: strand):
         let copied = self.store.add(type_kind.dynamic_array(element))
 
         return #some(reads(self.store.function([], copied)))
+    }
+
+    // Bytes may be a text, and are when they are in UTF-8.
+    if (text == "to_text" and element == self.store.integer(8, false)) {
+        let written = self.store.add(type_kind.option(types.string_type))
+
+        return #some(reads(self.store.function([], written)))
     }
 
     let maybe = self.store.add(type_kind.option(element))
@@ -20594,7 +20608,7 @@ const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id
  * What the runtime provides to `std.host`: `write`, which takes a value of any type
  * and shows it from a description of the type, `allocate`, which gives a block of
  * bytes of the heap, `collect` and `in_use`, which reach the heap's collector, and `sleep`,
- * `wait_ready` and `is_alone`, which reach the scheduler.
+ * `wait_ready`, `end_waits` and `is_alone`, which reach the scheduler.
  * Every other function of the layer under std is written in `std/host.ruka`.
  */
 const host_member (var self: checker) = (id: node_id, text: strand): type_id {
@@ -20614,6 +20628,7 @@ const host_member (var self: checker) = (id: node_id, text: strand): type_id {
     if (text == "in_use") return self.store.function([], types.int_type)
     if (text == "sleep") return self.store.function([types.int_type], types.void_type)
     if (text == "is_alone") return self.store.function([], types.bool_type)
+    if (text == "end_waits") return self.store.function([types.int_type], types.void_type)
 
     if (text == "wait_ready") {
         return self.store.function([types.int_type, types.int_type, types.int_type], types.bool_type)
@@ -20622,7 +20637,7 @@ const host_member (var self: checker) = (id: node_id, text: strand): type_id {
     self.fail_with_help(
         id,
         "the runtime provides nothing named {text}",
-        "it provides write, allocate, collect, in_use, sleep, wait_ready and is_alone; " +
+        "it provides write, allocate, collect, in_use, sleep, wait_ready, end_waits and is_alone; " +
             "the rest of the layer is in std/host.ruka"
     )
 

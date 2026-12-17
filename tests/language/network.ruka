@@ -1,0 +1,345 @@
+/*!
+ * Connections over TCP, with both ends in one program: one task is the server, and
+ * another the client. Only the machine itself is asked for, and the system picks the ports.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private network = std.network
+
+/** Everything a connection gives until its other end is closed. */
+private read_all = (connection: network.connection): []u8 {
+    var all: []u8 = []
+
+    while (#some(bytes) = connection.read()!) {
+        for (byte in bytes) all.push(byte)
+    }
+
+    all
+}
+
+/** Reads until there are so many bytes, as they may come in parts. */
+private read_text = (connection: network.connection, count: int): !string {
+    var all: []u8 = []
+
+    while (all.len() < count) {
+        let bytes = connection.read()! or return #err("it ended after {all.len()} bytes")
+
+        for (byte in bytes) all.push(byte)
+    }
+
+    #ok(all.to_text() or return #err("it is not text"))
+}
+
+/** Gives back what it is sent on each connection, until the listener is closed. */
+private echo = (listener: network.listener) {
+    let answer = (connection: network.connection) {
+        defer connection.close()
+
+        while (#some(bytes) = connection.read() catch return) {
+            connection.write(bytes) catch return
+        }
+    }
+
+    var answers: []async void = []
+
+    while (#ok(connection) = listener.accept()) answers.push(async answer(connection))
+
+    for (one in answers) one.await
+}
+
+test "what is written at one end of a connection is read at the other" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let serving = async echo(listener)
+    let connection = network.connect("127.0.0.1", listener.port())!
+
+    connection.write("hello".bytes())!
+    std.check.equal(read_text(connection, 5), #ok("hello"))?
+    connection.write("again".bytes())!
+    std.check.equal(read_text(connection, 5), #ok("again"))?
+    connection.close()
+    listener.close()
+    serving.await
+}
+
+test "a server answers several at once, and a slow one holds up no other" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let serving = async echo(listener)
+    let slow = network.connect("127.0.0.1", listener.port())!
+
+    let ask = (port: int, text: string): !string {
+        let connection = network.connect("127.0.0.1", port)!
+
+        defer connection.close()
+        connection.write(text.bytes())!
+
+        read_text(connection, text.len())
+    }
+
+    let answers = $all([async ask(listener.port(), "number {n}") for (n in 0..50)])
+
+    for (n in 0..50) std.check.equal(answers[n], #ok("number {n}"))?
+
+    slow.write("late".bytes())!
+    std.check.equal(read_text(slow, 4), #ok("late"))?
+    slow.close()
+    listener.close()
+    serving.await
+}
+
+test "much is sent both ways at once, more than the system holds" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let serving = async echo(listener)
+    let connection = network.connect("127.0.0.1", listener.port())!
+    let sent = []u8 [$cast(n % 251) for (n in 0..3000000)]
+
+    let send = () { connection.write(sent)! }
+    let sending = async send()
+    var length = 0
+    var is_same = true
+
+    while (length < sent.len()) {
+        let bytes = connection.read()! or break
+
+        for (byte in bytes) {
+            if (byte != sent[length]) {
+                is_same = false
+            }
+
+            length = length + 1
+        }
+    }
+
+    sending.await
+    std.check.equal(length, sent.len())?
+    std.check.equal(is_same, true)?
+    connection.close()
+    listener.close()
+    serving.await
+}
+
+test "reading gives none once the other end is closed, and what was sent before is read first" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let sender = network.connect("127.0.0.1", listener.port())!
+    let receiver = listener.accept()!
+
+    sender.write("the last".bytes())!
+    sender.close()
+    std.check.equal(read_all(receiver).to_text(), #some("the last"))?
+    std.check.equal(receiver.read(), #ok(#none))?
+    receiver.close()
+    listener.close()
+}
+
+test "closing a listener or a connection ends what waits for it, with closed" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let connection = network.connect("127.0.0.1", listener.port())!
+    let other = listener.accept()!
+
+    let is_closed_to_accept = (): bool {
+        match (listener.accept()) {
+            #err(#closed) => true,
+            else => false
+        }
+    }
+
+    let much: []u8 = [0 for (n in 0..20000000)]
+    let accepting = async is_closed_to_accept()
+    let reading = async connection.read()
+    let writing = async connection.write(much)
+
+    std.time.sleep(5)
+    listener.close()
+    connection.close()
+    std.check.equal($timeout(accepting, 2000), #some(true))?
+    std.check.equal($timeout(reading, 2000), #some(#err(#closed)))?
+    std.check.equal($timeout(writing, 2000), #some(#err(#closed)))?
+
+    // Closing twice does nothing, and neither can be used again.
+    listener.close()
+    connection.close()
+    std.check.equal(connection.read(), #err(#closed))?
+    std.check.equal(connection.write([1]), #err(#closed))!
+    other.close()
+}
+
+test "writing to an end that is gone is an error, and does not end the program" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let connection = network.connect("127.0.0.1", listener.port())!
+
+    listener.accept()!.close()
+    listener.close()
+
+    // The first writes may go before the system has heard that nobody reads.
+    for (turn in 0..200) {
+        if (connection.write("anyone?".bytes()) == #err(#closed)) {
+            connection.close()
+
+            return
+        }
+
+        std.time.sleep(1)
+    }
+
+    return #err("it was still written to")
+}
+
+test "a connection that nobody listens for is refused, and a port is listened to once" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let port = listener.port()
+
+    match (network.listen("127.0.0.1", port)) {
+        #ok(second) => return #err("it was listened to twice"),
+        #err(problem) => std.check.equal(problem, #in_use)?
+    }
+
+    listener.close()
+
+    match (network.connect("127.0.0.1", port)) {
+        #ok(connection) => return #err("it was connected to"),
+        #err(problem) => std.check.equal(problem, #refused)?
+    }
+
+    // The port is free again at once.
+    network.listen("127.0.0.1", port)!.close()
+}
+
+test "a name is looked up, and one that is no name or a port that is none is an error" {
+    let listener = network.listen("localhost", 0)!
+    let connection = network.connect("localhost", listener.port())!
+
+    connection.close()
+    listener.close()
+
+    match (network.connect("not..a..name", 80)) {
+        #ok(found) => return #err("it was found"),
+        #err(problem) => std.check.equal(problem, #not_found)?
+    }
+
+    for (port in [-1, 65536]) {
+        match (network.connect("127.0.0.1", port)) {
+            #ok(found) => return #err("there is no such port"),
+            #err(problem) => std.check.equal(problem, #other("a port is a number from 0 to 65535"))?
+        }
+    }
+}
+
+test "cancelling what waits for a connection leaves the listener and the connection as they are" {
+    let listener = network.listen("127.0.0.1", 0)!
+
+    let wait = () {
+        listener.accept()!.close()
+    }
+
+    let first = async wait()
+
+    std.time.sleep(1)
+    first.cancel()
+
+    let connection = network.connect("127.0.0.1", listener.port())!
+    let other = listener.accept()!
+
+    let reading = async connection.read()
+
+    std.check.equal($timeout(reading, 5), #none)?
+    reading.cancel()
+    other.write("still".bytes())!
+    std.check.equal(read_text(connection, 5), #ok("still"))?
+    connection.close()
+    other.close()
+    listener.close()
+}
+
+test "a connection made while a closed one is still being left is another one" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let closed = network.connect("127.0.0.1", listener.port())!
+    let reading = async closed.read()
+
+    std.time.sleep(1)
+    closed.close()
+
+    // The task that read has not run since, and what is made now must not be closed by it.
+    let connection = network.connect("127.0.0.1", listener.port())!
+
+    std.check.equal(reading.await, #err(#closed))?
+
+    let first = listener.accept()!
+    let second = listener.accept()!
+
+    connection.write("here".bytes())!
+    std.check.equal(read_text(second, 4), #ok("here"))?
+
+    for (one in [connection, first, second]) one.close()
+
+    listener.close()
+}
+
+test "a program that is started does not hold a connection open" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let port = listener.port()
+    let client = network.connect("127.0.0.1", port)!
+    let server = listener.accept()!
+    let running = std.process.start("/bin/cat", [])!
+
+    // Each end is closed here, and would stay open if the program held it too.
+    server.close()
+    std.check.equal($timeout(async client.read(), 2000), #some(#ok(#none)))?
+    client.close()
+    listener.close()
+
+    match (network.connect("127.0.0.1", port)) {
+        #ok(connection) => return #err("it was still listened to"),
+        #err(problem) => {}
+    }
+
+    running.stop()
+}
+
+test "a port is listened to again right after a server closed its connections" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let port = listener.port()
+    let client = network.connect("127.0.0.1", port)!
+    let server = listener.accept()!
+
+    // The end that is closed first is the one the system remembers for a while.
+    server.close()
+    std.check.equal(client.read(), #ok(#none))?
+    client.close()
+    listener.close()
+    network.listen("127.0.0.1", port)!.close()
+}
+
+test "no handle is left open by what was closed, refused, cancelled or not there" {
+    let listening = network.listen("127.0.0.1", 0)!
+    let waiting = async listening.accept()
+
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    std.time.sleep(1)
+    waiting.cancel()
+    listening.close()
+
+    let before = std.host.next_handles()
+    let listener = network.listen("127.0.0.1", 0)!
+    let port = listener.port()
+    let client = network.connect("127.0.0.1", port)!
+    let server = listener.accept()!
+    let _ = network.listen("127.0.0.1", port)
+    let reading = async client.read()
+
+    std.time.sleep(1)
+    client.close()
+
+    let _ = reading.await
+
+    server.close()
+    listener.close()
+
+    let _ = network.connect("127.0.0.1", port)
+    let cancelled = async network.connect("127.0.0.1", port)
+
+    std.time.sleep(0)
+    cancelled.cancel()
+    std.check.equal(std.host.next_handles(), before)?
+}

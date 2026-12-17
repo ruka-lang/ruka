@@ -229,6 +229,73 @@ test "a view is copied into an array that grows with to_array" {
     std.check.equal(numbers, [1, 2, 3])?
 }
 
+test "bytes gives the bytes of a text, and copies nothing" {
+    var text = "héy"
+    let seen = text.bytes()
+
+    std.check.equal(seen.to_array(), [104, 195, 169, 121])?
+    std.check.equal(text[1..3].bytes().len(), 2)?
+    std.check.equal("ab".bytes()[1], 'b')?
+    std.check.equal("".bytes().is_empty(), true)?
+
+    // What was seen stays as it was when the string changes.
+    text.clear()
+    text.append("other")
+    std.check.equal(seen.to_array(), [104, 195, 169, 121])?
+}
+
+test "to_text gives the text that bytes are in UTF-8" {
+    let grown: []u8 = [104, 195, 169]
+    let fixed: [2]u8 = [111, 107]
+
+    std.check.equal(grown.to_text(), #some("hé"))?
+    std.check.equal(grown[0..1].to_text(), #some("h"))?
+    std.check.equal(fixed.to_text(), #some("ok"))?
+    std.check.equal("a€😀\u{10FFFF}".bytes().to_text(), #some("a€😀\u{10FFFF}"))?
+    std.check.equal("".bytes().to_text(), #some(""))?
+}
+
+test "to_text gives a text of its own, which a change to the bytes does not reach" {
+    var bytes: []u8 = [97, 98]
+    let text = bytes.to_text() or "none"
+
+    bytes[0] = 122
+    std.check.equal(text, "ab")?
+}
+
+test "to_text gives none for bytes that are not UTF-8" {
+    let wrong: [][]u8 = [
+        // A later byte with no first one, and a first byte with nothing, or too little, after it.
+        [0x80],
+        [0xC3],
+        [0xE2, 0x82],
+        [0xF0, 0x9F, 0x98],
+        [0xC3, 0x41],
+        [0xE2, 0x82, 0x41],
+        // Runes written with more bytes than they take.
+        [0xC0, 0x80],
+        [0xC1, 0xBF],
+        [0xE0, 0x9F, 0xBF],
+        [0xF0, 0x8F, 0xBF, 0xBF],
+        // Half of a surrogate pair, what is past the last rune, and bytes that are never used.
+        [0xED, 0xA0, 0x80],
+        [0xF4, 0x90, 0x80, 0x80],
+        [0xF5, 0x80, 0x80, 0x80],
+        [0xFF],
+        [97, 98, 0xC3]
+    ]
+
+    for (bytes in wrong) std.check.equal(bytes.to_text(), #none)?
+}
+
+const bytes_when_built = "hé".bytes().to_array()
+const text_when_built = "hé".bytes().to_text() or "none"
+
+test "a text becomes bytes and back in compile-time code" {
+    std.check.equal(bytes_when_built, [104, 195, 169])?
+    std.check.equal(text_when_built, "hé")?
+}
+
 test "a byte compares with a character literal" {
     let text = "Ruka"
     let first = text[0]

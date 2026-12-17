@@ -1154,6 +1154,11 @@ const host_wait_ready = (handle: int, ways: int, milliseconds: int): bool {
     tasks.wait_ready(handle, ways, milliseconds)
 }
 
+/** Ends the waits for a handle that is about to be closed: `host.end_waits`. */
+const host_end_waits = (handle: int) {
+    tasks.end_waits(handle)
+}
+
 /** Whether no other task could run meanwhile: `host.is_alone`. */
 const host_is_alone = (): bool {
     tasks.is_alone()
@@ -1407,6 +1412,45 @@ const rune_code = (text: strand, place: int, count: int): u32 {
     }
 
     code
+}
+
+/**
+ * A copy of some bytes as a string, or `none` when they are not UTF-8. The compiler gives
+ * a view of the bytes, which is laid out as a strand is.
+ */
+const text_in = (bytes: strand): ?string {
+    var place = 0
+
+    while (place < bytes.len()) {
+        let lead = bytes[place]
+
+        if (lead < 0x80) {
+            place = place + 1
+
+            continue
+        }
+
+        // No rune starts with a byte that carries one on, or with one that is never used.
+        if (lead < 0xC2 or lead > 0xF4) return #none
+
+        let count = rune_size(lead)
+
+        if (place + count > bytes.len()) return #none
+
+        for (step in 1..count) {
+            if (bytes[place + step] & 0xC0 != 0x80) return #none
+        }
+
+        let code = rune_code(bytes, place, count)
+
+        // Each rune is written with as few bytes as it takes, and no half of a pair is one.
+        if (count == 3 and (code < 0x800 or (code >= 0xD800 and code < 0xE000))) return #none
+        if (count == 4 and (code < 0x10000 or code > 0x10FFFF)) return #none
+
+        place = place + count
+    }
+
+    #some(string_of(bytes))
 }
 
 /** The runes of a string, in an array that grows. */
