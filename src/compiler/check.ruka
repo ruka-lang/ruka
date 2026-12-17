@@ -722,7 +722,9 @@ const asked_use = variant {
     /** It is a tag, or a value or a pattern where one may be, of a value of this type. */
     tag_of: record { owner: type_id, used: tag_use },
     /** It is a field of a record literal. */
-    field_of: record { owner: type_id, literal: node_id }
+    field_of: record { owner: type_id, literal: node_id },
+    /** It is taken out of a file or a record by name, in a pattern. */
+    part_of: record { owner: type_id, pattern: node_id }
 }
 
 /**
@@ -5710,6 +5712,17 @@ const take_part (var self: checker) = (id: declaration_id, whole: declaration_id
     let name = self.program.declarations[id].part
     let text = self.store.tables.names.text(name)
     let whole_type = self.resolve(self.type_of_declaration(name_node, whole))
+
+    if (self.is_asking and self.is_asked(text)) {
+        let pattern = self.program.declarations[whole].name_node
+
+        self.note_asked(whole_type, #part_of({ owner = whole_type, pattern }))
+        self.unit.references[name_node] = #some(id)
+        self.program.declarations[id].declared_type = types.unknown_type
+        self.program.declarations[id].state = progress.done
+
+        return
+    }
 
     let found = match (self.store.kind_of(whole_type)) {
         #module(place) => {
@@ -18067,6 +18080,12 @@ const check_record_pattern (var self: checker) = (
 
         let text = self.text_of(literal)
         let name = self.store.tables.names.intern(text)
+
+        if (self.is_asking and self.is_asked(text)) {
+            self.note_asked(target, #part_of({ owner = target, pattern = id }))
+
+            continue
+        }
 
         // The names are declared whatever the value is, so that their uses are not errors too.
         if (self.is_undecided(target)) self.note_open_use(target, id, use_of_open.member(name))

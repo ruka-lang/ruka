@@ -1,7 +1,8 @@
 /*!
  * What an editor offers to write at a place: the fields and methods after a dot, or what a
- * file or a type declares; the tags after a `#`; and the fields a record literal does not
- * give yet. Names in scope are not offered.
+ * file or a type declares; the tags after a `#`; the fields a record literal does not give
+ * yet; and the names a pattern may take out of a file or a record. Names in scope are not
+ * offered.
  *
  * The file is checked with a stand-in for the name that is being written, which makes what
  * is half written whole: `point.` reads as a field of `point`. The checker notes what it
@@ -15,8 +16,8 @@ private std = $import("std")
 private answer = $import("answer.ruka")
 private check = $import("../compiler/check.ruka")
 private package = $import("../package/find.ruka")
+private parse = $import("../compiler/parse.ruka")
 private prelude = $import("prelude.ruka")
-private scan = $import("../compiler/scan.ruka")
 private tree = $import("../compiler/tree.ruka")
 private types = $import("../compiler/types.ruka")
 
@@ -104,13 +105,50 @@ const word_at = (source: string, byte: int): ?word {
 }
 
 /** The text of a file with the stand-in for a word. */
-private with_stand_in = (source: string, at: word): string {
+const with_stand_in = (source: string, at: word): string {
     source[0..at.start] + stand_in + source[at.end..source.len()]
 }
 
+/**
+ * The text of a file with the line the word is in put in a function, when that is no
+ * declaration. Nothing at the top of a file but declarations is checked, so this is how the
+ * checker comes to the word in such a line, as `point.` written there before the rest of it
+ * is. Any other file is `#none`, and is checked as it is.
+ */
+private with_line_in_function = (parsed: tree.t, at: word): ?string {
+    let source = parsed.source
+
+    let items = match (parsed.nodes[parsed.root]) {
+        #file(found) => parsed.children(found),
+        else => return #none
+    }
+
+    for (place in 0..items.len()) {
+        let start: int = parsed.spans[items[place]].start
+
+        let end: int =
+            if (place + 1 < items.len()) parsed.spans[items[place + 1]].start
+            else source.len()
+
+        if (at.start < start or at.start >= end) continue
+
+        match (parsed.nodes[items[place]]) {
+            tree.node.invalid => {},
+            else => return #none
+        }
+
+        return #some(
+            source[0..start] + "const {stand_in}_line = () \{\n" + source[start..end] + "\n\}\n" +
+                source[end..source.len()]
+        )
+    }
+
+    #none
+}
+
 /** Whether the stand-in is read as a name, which it is not in a comment or a string. */
-private is_name_there = (source: string, at: word): bool {
-    for (found in scan.scan(source).tokens) {
+const is_name_there = (parsed: tree.t, at: word): bool {
+    for (found in parsed.tokens) {
         let start: int = found.start
 
         if (start == at.start) return true
@@ -134,9 +172,16 @@ const offered = (
     at: word
 ): ?[]entry {
     let source = read(path)?
-    let changed = with_stand_in(source, at)
+    let written = with_stand_in(source, at)
+    let parsed = parse.file(written)
 
-    if (not is_name_there(changed, at)) return #some([])
+    if (not is_name_there(parsed, at)) return #some([])
+
+    let in_function = with_line_in_function(parsed, at)
+    let changed = in_function or written
+
+    // What was parsed here is kept, so that it is not parsed again to be checked.
+    if (in_function == #none) held.trees.set(path, { source = written, tree = parsed })
 
     let read_changed = (asked: string): ?string {
         if (asked == path) #some(changed) else read(asked)
@@ -154,7 +199,8 @@ const offered = (
             #type_in(owner) => listing.add_types(owner),
             // Any name may be written where a tag is wanted, so one is offered only after its `#`.
             #tag_of(parts) => if (at.has_hash) listing.add_tags(parts.owner, parts.used),
-            #field_of(parts) => listing.add_missing_fields(parts.owner, parts.literal)
+            #field_of(parts) => listing.add_missing_fields(parts.owner, parts.literal),
+            #part_of(parts) => listing.add_parts(parts.owner, parts.pattern)
         }
     }
 
@@ -176,6 +222,7 @@ private lister = record {
     state: &check.checker,
     file: check.file_id,
     at: word,
+    /** Whether a function is offered by its name alone, and not as a call. */
     wants_function: bool,
     found: []entry = []
 }
@@ -729,6 +776,56 @@ private add_missing_fields (var self: lister) = (owner: type_id, literal: tree.n
     }
 }
 
+/** Adds what a pattern may take out of a file or a record by name, and does not take yet. */
+private add_parts (var self: lister) = (owner: type_id, pattern: tree.node_id) {
+    let state = self.state
+    let parsed = state.units[self.file].tree
+
+    self.wants_function = true
+
+    match (state.store.kind_of(owner)) {
+        #module(home) => self.add_declared(home, false),
+        else => {
+            for (one in state.store.fields_of(owner)) {
+                if (self.is_hidden(owner, one.is_private)) continue
+
+                self.add_typed(state.store.tables.names.text(one.name), one.field_type, #field, "")
+            }
+        }
+    }
+
+    let items = match (parsed.nodes[pattern]) {
+        #collection_pattern(parts) => parts.items,
+        else => return
+    }
+
+    var taken = std.set(string).empty()
+
+    for (item in parsed.children(items)) {
+        // `part as name` takes the part, under another name.
+        let named = match (parsed.nodes[item]) {
+            #as_pattern(parts) => parts.left,
+            else => item
+        }
+
+        match (parsed.nodes[named]) {
+            #bind_pattern(parts) => taken.add(parsed.token_text(parts.name).to_string()),
+            else => {}
+        }
+    }
+
+    // A variable of a file is read through the file, and cannot be taken out of it.
+    self.found = [one for (one in self.found) if (not taken.has(one.label) and not one.is_variable())]
+}
+
+/** Whether an entry is a variable of a file. */
+private is_variable (self: entry) = (): bool {
+    match (self.kind) {
+        #variable => true,
+        else => false
+    }
+}
+
 /** A file beside the one that is asked about. */
 private other_file = record {
     path: string,
@@ -986,4 +1083,52 @@ test "a name in scope is not offered, nor anything in a comment, a string or a n
     std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    $println(\"p.|\")\n\}"), "")?
     std.check.equal(offered_at("const a = 12|"), "nothing can be written here")?
     std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    $println(\"\{p.|\}\")\n\}").len() > 0, true)?
+}
+
+test "a line at the top of a file that is no declaration is offered what it would be in a function" {
+    let others = [_]other_file [{ path = "shapes.ruka", source = shapes_source }]
+    let import = "private shapes = $import(\"shapes.ruka\")\nconst origin = shapes.point.new(1)\n"
+    let declared = "point\nshape\nlast($\{1:items\})\nempty_of($\{1:t\}, $\{2:size\})\nlargest\n"
+
+    // It is so whatever comes after it, and whether lines before it are whole or not.
+    for (rest in ["", "\n", "\nconst b = 1\n", "\n\n/** One. */\nvar b = 1\n", "\nshapes.\n\nconst b = () \{\}\n"]) {
+        std.check.equal(offered_in(others, import + "shapes.|" + rest), declared)?
+        std.check.equal(offered_in(others, import + "origin\nshapes.la|" + rest), declared)?
+        std.check.equal(
+            offered_in(others, import + "origin.|" + rest),
+            "x\nshift($\{1:by\}, var $\{2:count\})\nsum()\n"
+        )?
+    }
+
+    std.check.equal(offered_in(others, import + "if (origin.|\nconst b = 1\n"), "x\nshift($\{1:by\}, var $\{2:count\})\nsum()\n")?
+    std.check.equal(offered_at(shapes_source + "let a: shape = #|\nconst b = 1\n"), "#circle($\{1:value\})\n#box($\{1:value\})\n#empty\n")?
+    std.check.equal(offered_at(shapes_source + "poi|\nconst b = 1\n"), "")?
+}
+
+test "a pattern that takes names out of a file or a record is offered those it does not take yet" {
+    let others = [_]other_file [{ path = "shapes.ruka", source = shapes_source }]
+    let import = " = $import(\"shapes.ruka\")\n"
+
+    // They are names and not calls, though some are of functions.
+    std.check.equal(offered_in(others, "const \{ | \}" + import), "point\nshape\nlast\nempty_of\nlargest\n")?
+    std.check.equal(offered_in(others, "private \{ shape, la|, point \}" + import), "last\nempty_of\nlargest\n")?
+    std.check.equal(offered_in(others, "const \{ shape as form, la| as end \}" + import), "point\nlast\nempty_of\nlargest\n")?
+    std.check.equal(offered_in(others, "const \{ shape as f| \}" + import), "")?
+
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    let \{ | \} = p\n\}"), "x\ny\n")?
+    std.check.equal(offered_at(shapes_source + "const f = (p: point) \{\n    let \{ y, | \} = p\n\}"), "x\n")?
+    std.check.equal(
+        offered_at(shapes_source + "const f = (p: point) \{\n    match (p) \{\n        \{ x as 1, | \} => 1\n    \}\n\}"),
+        "y\n"
+    )?
+    std.check.equal(
+        offered_in(others, "const shapes = $import(\"shapes.ruka\")\nconst f = (p: shapes.point) \{\n    let \{ | \} = p\n\}"),
+        "x\n"
+    )?
+
+    // A variable of a file is read through the file, and is not taken out of it.
+    std.check.equal(
+        offered_in([_]other_file [{ path = "counts.ruka", source = "var count = 0\nconst most = 9\n" }], "const \{ | \} = $import(\"counts.ruka\")"),
+        "most\n"
+    )?
 }

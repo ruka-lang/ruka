@@ -494,11 +494,17 @@ const skip_to_closing (var self: parser) = (closing: kind) {
     }
 }
 
-/** Skips to the next line that starts a declaration or a test of a file. */
+/**
+ * Skips to the next line that starts a declaration or a test of a file. A `var` that is
+ * indented is a local one, of a function whose first line was not read.
+ */
 const skip_to_file_declaration (var self: parser) = () {
     while (not self.at(kind.end)) {
         let found = self.current()
+        let start: int = found.start
+
         if (found.starts_line and starts_file_declaration(found.kind)) return
+        if (found.kind == kind.keyword_var and (start == 0 or self.source[start - 1] == '\n')) return
 
         self.index = self.index + 1
     }
@@ -3757,6 +3763,14 @@ test "the top of a file holds declarations" {
 
     std.check.equal(file("let a = 1\nconst b = 2").errors, expected)?
     std.check.equal(printed_file("let a = 1\nconst b = 2"), "<error>\n(const b 2)")?
+}
+
+test "a variable after a line that is no declaration is read" {
+    std.check.equal(printed_file("foo\nvar a = 1\nconst b = 2"), "<error>\n(var a 1)\n(const b 2)")?
+    std.check.equal(file("foo\nvar a = 1").errors.len(), 1)?
+
+    // One that is indented is taken to be of the function whose lines these are.
+    std.check.equal(printed_file("foo\n    var a = 1\nconst b = 2"), "<error>\n(const b 2)")?
 }
 
 test "a variable of a file is var or private var, and one name" {

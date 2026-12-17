@@ -26,6 +26,7 @@ private raw = $import("raw")
 private answer = $import("answer.ruka")
 private check = $import("../compiler/check.ruka")
 private complete = $import("complete.ruka")
+private complete_manifest = $import("complete_manifest.ruka")
 private error = $import("../compiler/error.ruka")
 private protocol = $import("protocol.ruka")
 private load = $import("../compiler/load.ruka")
@@ -870,6 +871,12 @@ private answer_completion (var self: t) = (parameters: json.value, disk: disk): 
     let read = self.reading(disk)
     let source = read(asked.path) or return json.value.null
     let word = complete.word_at(source, asked.byte) or return json.value.null
+
+    // A manifest is no part of a program, so it is not checked as one.
+    if (manifest.is_manifest(asked.path)) {
+        return self.completion_values(complete_manifest.offered(source, word), word, source)
+    }
+
     let found = self.whole_unit(asked.path, read, disk) catch return json.value.null
     var offered: ?[]complete.entry = #none
 
@@ -882,12 +889,19 @@ private answer_completion (var self: t) = (parameters: json.value, disk: disk): 
         offered = complete.offered([asked.path], found.set, read, var self.kept, asked.path, word)
     }
 
+    self.completion_values(offered or return json.value.null, word, source)
+}
+
+/** What is offered for a word of a file, as the protocol lists it. */
+private completion_values (self: t) = (
+    offered: [&]complete.entry,
+    word: complete.word,
+    source: string
+): json.value {
     let lines = position.of(source)
     var items: []json.value = []
 
-    for (one in offered or return json.value.null) {
-        items.push(self.completion_value(one, word, lines, items.len()))
-    }
+    for (one in offered) items.push(self.completion_value(one, word, lines, items.len()))
 
     json.value.list(items)
 }
@@ -1698,6 +1712,21 @@ test "what may be written after a dot is offered, as a call with stops where the
     std.check.equal(
         server.sent_for(request(1, "textDocument/completion", at(address, 8, 25))),
         "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null\}\n"
+    )?
+}
+
+test "a manifest is offered its fields, though it is not a file of its package's program" {
+    var server = new("/tools/")
+    let address = "file:///packages/pair/package.ruka"
+    let source = "const package = \{ name = \"pair\", version = \"0.1.0\", ru \}\n"
+    let _ = server.sent_for(told("textDocument/didOpen", opening(address, source)))
+
+    std.check.equal(
+        server.sent_for(request(1, "textDocument/completion", at(address, 0, 54))),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\{\"label\":\"ruka\",\"kind\":5,\"sortText\":\"10000\"," +
+            "\"detail\":\"ruka: #min(string) or #exact(string)\",\"documentation\":\{\"kind\":\"markdown\",\"value\":" +
+            "\"The versions of Ruka that build the package: one and any newer, or one alone.\"\}," +
+            "\"textEdit\":\{\"range\":{stretch(0, 52, 54)},\"newText\":\"ruka = \"\}\}]\}\n"
     )?
 }
 
