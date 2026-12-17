@@ -5,7 +5,7 @@ This page is the language specification. It describes the surface syntax, the se
 Ruka is a statically typed, garbage-collected language. It aims to be simple to write by default, with more control available when you opt in:
 
 - **Garbage collected by default.** Values live wherever the compiler decides. Stack storage (`local`) is an opt-in, compiler-checked guarantee.
-- **Inference first.** Types come from how values are used and from the *result location*, the type the surrounding code expects. Annotations are only needed to resolve ambiguity.
+- **Inference first.** Types come from how values are used, from the *result location*, which is the type the surrounding code expects, and from the types the file names. Annotations are only needed to resolve ambiguity.
 - **Types are compile-time values.** Generics are functions with compile-time (`const`) parameters, and a function that returns a type can be used wherever a type is expected.
 - **Everything is a record or a variant.** Prelude and user types alike have methods, associated functions, and interface implementations. Type definitions list only data; behaviour is attached separately.
 - **Opt-in power.** Mutability (`var`), stack storage (`local`), ownership transfer (`move`), and compile-time evaluation (`const`) are each one keyword, used only where needed.
@@ -225,7 +225,7 @@ let report =
 
 ### Booleans and void
 
-`true` and `false` are the `bool` values. `void` is both the empty type and its only value.
+`true` and `false` are the `bool` values. `void` is both the empty type and its only value. It is the value wherever a `void` is wanted, or an option or a result of one, so `return void` gives `#ok(void)` in a function that returns `!void`.
 
 ### Data literals
 
@@ -240,9 +240,12 @@ let p: point = { x = 1.0, y = 2.0 }
 
 // record, typed by its prefix
 let q = point { x = 3.0, y = 4.0 }
+
+// record, typed by its fields, when no other record the file names has them
+let r = { x = 5.0, y = 6.0 }
 ```
 
-A type prefix in front of the `{` or the `[` gives the literal's type when the result location cannot. Spaces may separate the prefix from the literal, but both must be on the same line. After a name or any other value, a `[` on the same line is an index, so only a type that is written out is a prefix of an array: with `const rgb = [3]u8`, write `let colour: rgb = [255, 128, 0]`. See [Arrays](#arrays) and [Records](#records) for the forms each accepts.
+A type prefix in front of the `{` or the `[` gives the literal's type when neither the result location nor [its use and its fields](#type-inference) can. Spaces may separate the prefix from the literal, but both must be on the same line. After a name or any other value, a `[` on the same line is an index, so only a type that is written out is a prefix of an array: with `const rgb = [3]u8`, write `let colour: rgb = [255, 128, 0]`. See [Arrays](#arrays) and [Records](#records) for the forms each accepts.
 
 Braces also delimit [blocks](#blocks), and brackets the types of arrays: `[3]` is the length of a type when a type follows on the same line, as in `[3]u8`, and an array of one item otherwise. Which one a `{` starts is decided by where it appears; the rules are given there.
 
@@ -375,7 +378,7 @@ line.append("12")
 line.push('!')
 ```
 
-A part of a string is a `strand`: a read-only view of a string's bytes, which copies nothing, as a `[&]T` is a view of an array's items. `s[a..b]` gives a strand, and panics if it would split a character, and `s.trim()` gives one too. A string passes where a strand is wanted, without a copy, so a function that only reads text takes a `strand`. A strand does not become a string by itself: `part.to_string()` copies it into a string of its own. A strand has a string's reading methods, `len`, `is_empty`, `rune_count`, `runes` and `trim`. A strand that is kept sees the bytes as they were when it was taken, as a view does. `+` takes strings and strands, and gives a new string.
+A part of a string is a `strand`: a read-only view of a string's bytes, which copies nothing, as a `[&]T` is a view of an array's items. `s[a..b]` gives a strand, and panics if it would split a character, and `s.trim()` gives one too. A string passes where a strand is wanted, without a copy, so a function that only reads text takes a `strand`. A strand does not become a string by itself: `part.to_string()` copies it into a string of its own. A strand has a string's reading methods, `len`, `is_empty`, `rune_count`, `runes` and `trim`. A strand that is kept sees the bytes as they were when it was taken, as a view does. `+` takes strings and strands, and gives a new string. Both are compared with `==`, `<` and the rest, in the order of their bytes.
 
 `s.trim()` gives the string without the blank runes at its two ends, where a blank rune is one Unicode gives the `White_Space` property: the ASCII space, tab and line ends, and others such as the no-break space (U+00A0) and the ideographic space (U+3000). The byte-order mark (U+FEFF) and the zero-width space (U+200B) are not blank.
 
@@ -404,10 +407,11 @@ const half = (number: int): int!string {
 }
 ```
 
-Three rules keep this unambiguous:
+Four rules keep this unambiguous:
 
 - **One layer.** Only one `#some`, `#ok` or `#err` is added. For `??int`, `#some(12)` becomes `#some(#some(12))`, and a plain `12` is an error.
 - **A value that already fits is left alone.** `#none` where `??int` is wanted is the outer `#none`; the inner one is written `#some(#none)`.
+- **A function that does not write its result** gives a result or an option when it uses `?`, and what it gives is wrapped in `#ok`, or in `#some` where the `?` is on an option. A plain value there is never an error, whatever its type.
 - **A result's side must be certain.** A value that fits both the value and the error of a result, such as a string for `string!string` or a number literal for `int!u8`, is not wrapped, and leaving `#ok` or `#err` out is an error. For `!T`, whose error type is inferred, a plain value is only ever the `ok` side; errors are written `#err(…)`.
 
 ### Ranges
@@ -467,7 +471,7 @@ b.x = 9.0
 var xs = [1, 2]
 var ys = xs
 
-// xs is still { 1, 2 }
+// xs is still [1, 2]
 ys.push(3)
 ```
 
@@ -1081,11 +1085,14 @@ const config = record {
 
 ### Building records
 
-A record literal names its fields in any order, separated by commas. With a type prefix it is `config { … }`; without one, its type comes from the result location, or from its own fields when it is passed to an inferred type parameter (see [Record literals in generic arguments](#record-literals-in-generic-arguments)). Fields with defaults may be omitted.
+A record literal names its fields in any order, separated by commas. With a type prefix it is `config { … }`; without one, its type comes from the result location, from how it is used, or from its fields, as the one record the file names that has exactly those (see [Record literals](#record-literals)). One passed to an inferred type parameter is a record of its own fields (see [Record literals in generic arguments](#record-literals-in-generic-arguments)). Fields with defaults may be omitted, but not where the fields are what finds the type.
 
 ```ruka
 let c = config { title = "app" }
 let p: point = { y = 2.0, x = 1.0 }
+
+// a point, by its fields
+let q = { x = 3.0, y = 4.0 }
 ```
 
 Shorthand `{ x, y }` uses local variables whose names match the fields, and may be mixed with `name = value`:
@@ -1127,7 +1134,7 @@ const shape = variant {
 }
 ```
 
-A tag is written after its type, `shape.circle(2.0)`, or without it, with a `#` in front: `#circle(2.0)`. A tag with no payload has no parentheses: `#empty`. A record payload is an ordinary record literal: `#rect({ w = 2.0, h = 3.0 })`. There is no space after the `#`. A tag without its type resolves against the result location. The tags of options and results are written the same way: `#some(x)`, `#none`, `#ok(x)` and `#err(x)`.
+A tag is written after its type, `shape.circle(2.0)`, or without it, with a `#` in front: `#circle(2.0)`. A tag with no payload has no parentheses: `#empty`. A record payload is an ordinary record literal: `#rect({ w = 2.0, h = 3.0 })`. There is no space after the `#`. A tag without its type takes it from the result location or from how the value is used, and otherwise is of the one variant the file names that has the tag and takes what it is given (see [Type inference](#type-inference)). The tags of options and results are written the same way: `#some(x)`, `#none`, `#ok(x)` and `#err(x)`.
 
 Beside `==` or `!=`, a tag without its type takes the type of the other side, so a value is compared with a tag without naming the type:
 
@@ -1196,7 +1203,7 @@ const scale (var self) = (factor: f64) {
 }
 ```
 
-Methods and associated functions must be declared in the same scope as their type: its file, or the body of the function that builds it. The type of `self` is inferred from how it is used, among the types in that scope; when more than one type (or none) fits, write it: `(self: point)`.
+Methods and associated functions must be declared in the same scope as their type: its file, or the body of the function that builds it. A bare `self` is of the one type declared in that scope. Where there are several, the type is written, as `(self: point)`, so that which type a method is of is read from its head. Copies of types are not counted: a method of one writes its type, `(self: meters)`.
 
 The terms used in this document: **fields** are a record's runtime data, **methods** take `self`, and **associated functions** and **associated constants** belong to a type without `self`.
 
@@ -1385,7 +1392,7 @@ Each operator method belongs to its own interface, named as an adjective: `addab
 
 When a type's file does not define `eq` or `format`, the compiler derives them from the type's data:
 
-- Derived `eq` compares field by field; arrays compare element-wise and `ref` fields compare by identity. A type with function fields gets no derived `eq`, and using `==` on it is an error asking you to write one.
+- Derived `eq` compares field by field; arrays compare element-wise and shared references compare by identity. A type with function fields gets no derived `eq`, and using `==` on it is an error asking you to write one.
 - Derived `format` prints the runtime data, such as `point { x = 1.0, y = 2.0 }`, `#circle(2.0)`, or `[1, 2, 3]`. Function fields print as `<fn>`, and private fields print as `..` outside the type's file.
 
 `compare` is never derived. Type copies keep their original's derived methods.
@@ -1396,7 +1403,7 @@ When a type's file does not define `eq` or `format`, the compiler derives them f
 
 ## Errors
 
-Ruka has no exceptions. A function that can fail returns `!T`, which holds either `#ok(value)` or `#err(error)`. The error type can be any type; for `!T` it is inferred from the body, and every error the body produces must have the same type. `T!E` states it explicitly.
+Ruka has no exceptions. A function that can fail returns `!T`, which holds either `#ok(value)` or `#err(error)`. The error type can be any type; for `!T` it is inferred from the body, and every error the body produces must have the same type. A body that produces none cannot fail, and its error type is `never`. `T!E` states it explicitly.
 
 ```ruka
 const parse_port = (text: string): !u16 {
@@ -1414,10 +1421,17 @@ A function returning `!void` that reaches its end returns `#ok(void)`; it does n
 
 ### Propagation
 
-Postfix `?` unwraps a value or returns early: from a `!T` it returns the `#err`, and from a `?T` it returns `#none` (in a function returning an option). When the caller's error type differs, `?` converts the error through its `cast` method; if there is no conversion it is a compile error suggesting `catch`.
+Postfix `?` unwraps a value or returns early: from a `!T` it returns the `#err`, and from a `?T` it returns `#none` (in a function returning an option). When the caller's error type differs, `?` converts the error through its `cast` method; if there is no conversion it is a compile error suggesting `catch`. A function that writes no result and uses `?` returns a result or an option of what it gives:
 
 ```ruka
 let text = std.files.open(path)?.read_all()?
+
+// gives a !int, with #ok around the length
+const size_of = (path: string) {
+    let text = std.files.read(path)?
+
+    text.len()
+}
 ```
 
 ### Unused results
@@ -1473,7 +1487,7 @@ Postfix `!` unwraps an option or result and panics on `#none` or `#err`: `opt!`,
 
 ### Panics
 
-A panic (overflow, out-of-bounds index, failed `!`, division by zero, `$panic("…")`) prints its message and a stack trace and exits the program with a non-zero code. Panics cannot be caught and do not run `defer`s. Expected failures should be results; panics are for bugs.
+A panic (overflow, out-of-bounds index, failed `!`, division by zero, running out of stack, `$panic("…")`) prints its message and a stack trace and exits the program with code 1. Panics cannot be caught and do not run `defer`s. Expected failures should be results; panics are for bugs.
 
 ## Asynchronous code
 
@@ -1523,7 +1537,7 @@ Three prelude functions wait on more than one task. Each waits and returns its r
 | `$first(tasks)` | a record of tasks | a variant with one tag per field, carrying that task's result |
 | `$timeout(task, milliseconds)` | a `async T` | `?T`: `#some(result)` if the task finished in time, `#none` otherwise |
 
-The record forms take tasks of different types. The record is written with `name = task` fields; `{ a, b }` on its own is an array.
+The record forms take tasks of different types. The record may use the shorthand for fields: `$all({ user, posts })` gives a record with the fields `user` and `posts`.
 
 ```ruka
 const fetch_all = (urls: [&]string) {
@@ -1581,12 +1595,14 @@ These functions do not cancel the tasks they are given. A task that was not firs
 
 ## Type inference
 
-Inference works from two directions: from how a value is used, and from its **result location**, the type expected where the value ends up (a declaration's annotation, a parameter's type, a field, a return type).
+A type is looked for in this order, and the first that decides it is the type:
 
-- A literal, record literal, or variant tag takes its type from the result location.
-- A local's type may be determined by any later use in the same function: `var xs = []` followed by `xs.push(1)` makes `xs` a `[]int`.
-- A parameter's type comes from the function's body, never from its call sites (see [Parameter inference](#parameter-inference)).
-- A record literal is never typed by searching scope for "some type with these fields". If nothing determines a literal's type, it is an error asking for an annotation, and the error says what to write.
+1. **The result location:** the type expected where the value ends up, which an annotation, a parameter's type, a field's, or a written return type gives.
+2. **Use,** anywhere in the same function: passing it where a type is known, an operation with a value whose type is known, or returning it as a written return type. The use may come after the value.
+3. **Scope:** the one type the file names that fits everything done with it.
+4. **The default,** for a number written out: `int`, or `float` with a fraction.
+
+When more than one type fits, it is an error that names those that do and asks for an annotation. When none fits, it is an error that says what is missing. Callers never decide the type of a parameter.
 
 ```ruka
 const make = (): point {
@@ -1594,38 +1610,103 @@ const make = (): point {
     { x = 0.0, y = 0.0 }
 }
 
+const collect = () {
+    // a []int, by the push after it
+    var found = []
+
+    found.push(1)
+    found
+}
+
 // typed by the annotation
 let ys: []i32 = []
 ```
 
-### Parameter inference
+**The types a file names** are the records and variants it declares, those declared in the function around the code, those it takes out of an import by name, as `const { point } = $import("geometry.ruka")`, and those it gives a name to, as `const point = geometry.point`. A type reached only as `geometry.point` is not looked at, so an edit of another file does not make this one ambiguous. The prelude's types are in scope everywhere, for the methods used on a parameter.
 
-A parameter without an annotation is typed from the function's body alone, so a function's types never depend on who calls it. In order:
+### Record literals
 
-1. **Typed uses.** A use that requires one type gives the parameter that type: passing it to a parameter of known type, an operation with a value of known type, or returning it through an annotated return type.
-2. **Methods and fields.** When exactly one type in scope has every method and field the body uses on the parameter, the parameter has that type. This is the rule that types `self`.
-3. **Numeric defaults.** A use that is only numeric defaults as a literal would: `n + 1` makes `n` an `int`, and `x * 1.5` makes `x` a `float`.
-
-A parameter that none of these determine has the type `unknown`, which is an error asking for an annotation. Generics are never inferred: a function is generic only through explicit `const` parameters.
+A record literal whose type neither the result location nor its use gives is of the one record whose fields are exactly those it names, where each value fits its field's type.
 
 ```ruka
+const point = record { x: f64, y: f64 }
+
+// a point
+let here = { x = 2, y = 3 }
+
+// error: no record this file names fits the fields x and z
+let there = { x = 2, z = 3 }
+```
+
+- **The values count.** `2` fits an `int`, a `u8` and an `f64`; `2.5` fits no `int`.
+- **Every field is written.** A record with a default that is left out does not fit. A default may still be left out where the type is known.
+- **A record with a private field is never found,** in its own file either. It is made by its associated functions.
+- **A copy counts as any record does,** so a literal that fits a record and a copy of it is ambiguous.
+- **Of several that fit,** the one that has the fields and methods the value is used for is taken. When that leaves more than one, it is an error.
+- **No inline record is made** when none fits. Only a literal given to an inferred `const` parameter is one, as [below](#record-literals-in-generic-arguments).
+
+Literals in an array are found as one alone is, so `[{ x = 1, y = 2 }, { x = 3, y = 4 }]` is a `[]point`. A literal inside another is found after it, since the record the outer one is says what its parts are.
+
+### Tags
+
+A tag without its type is of the one variant that has a tag of that name and takes what it is given.
+
+```ruka
+const shape = variant { circle: f64, empty }
+
+// a shape
+let drawn = #circle(2.0)
+```
+
+When one variant alone has the tag, what it is given is checked against that one, so `#circle("wide")` is an error that says an `f64` is expected.
+
+### Parameter inference
+
+A parameter without an annotation is typed from the function's body alone, so a function's types never depend on who calls it. Beside the order above, how it is used says what it is:
+
+- **Fields and methods:** the one type that has every field and method used on it. Unlike a literal's, the type may have others. In a type's own file its private fields count, and elsewhere only its public ones.
+- **Tags:** the one variant that has every tag a `match` or a comparison names. One matched with `#some` and `#none` is an option; one matched with `#ok` or `#err` needs another use to say which result.
+- **Looping and indexing:** an array. It is a view, `[&]T`, when the function only reads it, so every kind of array can be given to it with no copy, and a `[]T` when it is a `var` or a `move` parameter. How its items are used says what `T` is.
+- **Numbers:** a number written out beside it gives it that number's default, so `x + 2` makes `x` an `int` and `x * 1.5` a `float`, unless another use says which.
+- **Indexes:** one used as an index, or as an end of a slice or a range, is an `int`, unless another use says which.
+- **Text:** one compared with text, or added to it, is a `strand`, or a `string` when it is `var` or `move`, or when another use wants a `string`.
+- **Several functions it is given to:** the narrowest type among theirs, as a `string` for one that takes a `strand` and one that takes a `string`.
+
+```ruka
+const point = record { x: f64, y: f64 }
+
+// p: point, the one type here with an x
+const across = (p) {
+    p.x
+}
+
+// n: int
 const double = (n) {
-    // n: int
     n * 2
 }
 
-const shout = (text) {
-    // text: string, the one type in scope with to_upper
-    text.to_upper() + "!"
+// numbers: [&]int
+const sum = (numbers) {
+    var total = 0
+
+    for (number in numbers) {
+        total = total + number
+    }
+
+    total
 }
 
+// error: the type of w cannot be told from how it is used
 const area = (w, h) {
-    // error: w and h are unknown; annotate them
     w * h
 }
 ```
 
-`unknown` does not stop analysis. Everything that does not depend on the unknown type is still checked, and tooling shows `unknown` where a type could not be determined.
+What leaves the type open is an error that asks for an annotation: `a + b` with neither known, `xs.len()` alone, which strings and arrays both have, or a value that is only printed. Two functions that call each other decide one another's parameters, whichever is written first.
+
+Generics are never inferred: a function is generic only through explicit `const` parameters. The type of a `const` parameter is always written, and so is that of a parameter whose type comes from one, as in `(const t: type, x: t)`. A function over `const t: type`, or over a `const` parameter that is a value, writes the type of every parameter; one over an interface, whose body is checked once, only of those that use `t`.
+
+An error does not stop the analysis. Everything that does not depend on the type that is missing is still checked.
 
 ### Inferred compile-time arguments
 
@@ -1637,7 +1718,7 @@ const max = (const t: comparable, a: t, b: t): t {
 }
 
 const empty = (const t: type): []t {
-    {}
+    []
 }
 
 // t = int
@@ -1652,7 +1733,7 @@ let xs: []i32 = empty()
 
 ### Record literals in generic arguments
 
-A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, there is no type to take, so the literal gets an inline record type built from its own fields: `{ dave = 35, george = 27 }` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
+A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, the literal gets an inline record type built from its own fields, whatever records the file names: `{ dave = 35, george = 27 }` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
 
 This is how a function accepts records of any shape. It inspects the inferred type with `$type_info` and reads the fields with `$field`, and anything it cannot handle is a compile error:
 
@@ -1660,7 +1741,7 @@ This is how a function accepts records of any shape. It inspects the inferred ty
 const from (map) = (const t: type, values: t): map {
     var result = map.empty()
 
-    const if (record_info(info) = $type_info(t)) {
+    const if (#record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             result.set(field.name, $field(values, field.name))
         }
@@ -1677,7 +1758,7 @@ let scores = std.map(string, int).from({ dave = 35, george = 27 })
 
 An array of record literals given there is an array of the inline record the first one makes, and every other item must have the same fields: `[{ key = "a", value = 1 }]` becomes `[]record { key: string, value: int }`.
 
-Everywhere else a record literal with no result location is an error: `let p = { x = 1 }` asks for an annotation or a type prefix.
+Only the literal that is given is an inline record. One inside it is found as any other is, as `at` in `keep({ at = { x = 1, y = 2 } })`.
 
 ### Analysis
 
@@ -1709,7 +1790,7 @@ const build_squares = () {
 const squares = build_squares()
 ```
 
-Compile-time code may run any Ruka code, and may read files and list directories within the package (`$read_file`, `$list_dir`, `$embed`). A path is relative to the file that reads it, and a path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. The limit is fixed; a package's manifest will be able to raise it.
+Compile-time code may run any Ruka code, and may read files and list directories within the package (`$read_file`, `$list_dir`, `$embed`). A path is relative to the file that reads it, and a path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. A package sets a limit of its own with `step_limit` in its [manifest](#packages).
 
 ### Generics
 
@@ -1723,7 +1804,7 @@ const swap = (const t: type, var a: t, var b: t) {
 }
 ```
 
-The annotation of a `const` parameter may be omitted when its use determines it; in `(const t, x: t)`, `t` is a `type`.
+The type of a `const` parameter is always written: `const t: type`, or an interface, or any other type, as in `const size: uint`.
 
 ### Building types
 
@@ -1765,7 +1846,7 @@ Inside runtime code, `const if` evaluates its condition at compile time and comp
 const to_text = (const t: type, value: t): string {
     var out = ""
 
-    const if (record_info(info) = $type_info(t)) {
+    const if (#record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
             out = out + "{field.name} = {$field(value, field.name)} "
         }
@@ -1817,7 +1898,7 @@ A prelude type's parameters and properties are associated values that the prelud
 
 | Type | Is a | What can be seen of it |
 | --- | --- | --- |
-| `?T` | variant | the tags `some: T` and `#none` |
+| `?T` | variant | the tags `some: T` and `none` |
 | `T!E` | variant | the tags `ok: T` and `err: E` |
 | `bool` | variant | the tags `false` and `true`, backed by `u1` |
 | `never` | variant | no tags |
@@ -1883,24 +1964,29 @@ Files may import each other in cycles; only a definition that depends on itself 
 
 ### Packages
 
-A package is a directory with a manifest, `package.ruka`, at its top. The manifest is a Ruka file of `const` declarations, each a literal: it holds no calls, no imports and no arithmetic, so it is read without being run.
+A package is a directory with a manifest, `package.ruka`, at its top, and its code in a `src` folder beside it. The manifest is a Ruka file of `const` declarations, each a literal: it holds no calls, no imports and no arithmetic, so it is read without being run.
 
 ```ruka
-const name = "shapes"
-const version = "0.1.0"
+const package = {
+    name = "shapes",
+    version = "0.1.0",
+    ruka = #min("0.6.0")
+}
 
-const program = "src/main.ruka"
-const library = "src/shapes.ruka"
+const build = {
+    program = "src/main.ruka",
+    library = "src/shapes.ruka"
+}
 
 const dependencies = [
-    { name = "geometry", git = "https://example.com/geometry", version = "1.2.0" },
-    { name = "units", path = "../units" }
+    #git({ name = "geometry", url = "https://example.com/geometry", version = "1.2.0" }),
+    #path({ name = "units", folder = "../units" })
 ]
 ```
 
-`program` is the file a program starts in, which declares `main`, and `library` is the file other packages see; a package has either or both, and no file name is special. Another package writes `$import("shapes")`, which returns the public declarations of the library file. Files within a package import each other by relative path.
+`package` says what the package is. Its `ruka` is the versions of Ruka that build it: `#min` for that one and any newer, or `#exact` for that one alone. `build` says how it is built: `program` is the file a program starts in, which declares `main`, and `library` is the file other packages see. A package has either or both, and no file name is special. Another package writes `$import("shapes")`, which returns the public declarations of the library file. Files within a package import each other by relative path.
 
-A dependency is a git repository at an exact version, or a folder by its path. The full rules for manifests, versions and the lock file are in the [toolchain document](toolchain.md#packages).
+A dependency is a git repository at an exact version, or a folder by its path. Its `name` is the one the package gives itself, and a package imports only what its own manifest lists. The full rules for manifests, versions and the lock file are in the [toolchain document](toolchain.md#packages).
 
 `main` returns `void` or `!void`. An error returned from `main` is printed and the program exits with code 1.
 
@@ -1908,7 +1994,7 @@ Packages are worked on with the `ruka` tool: `ruka new`, `ruka add`, `ruka remov
 
 ## Tests
 
-A test is a description and a block. Tests are compiled only in debug and test builds. A test sits in the file whose code it checks, and can use that file's private declarations.
+A test is a description and a block. Tests are built only by `ruka test`. A test sits in the file whose code it checks, and can use that file's private declarations.
 
 A test's block is the body of a function that returns `!void`, with `#ok` supplied at its end: the test passes when it returns `#ok` and fails when it returns an `#err`. The functions of `std.check` return results, so each check is followed by `?` and a test stops at its first failed check.
 
@@ -2100,9 +2186,8 @@ const name_of = (text: string): ?string {
 Extensions add language features for a domain. They are part of the compiler, not libraries: an extension can add syntax and prelude items, and nothing of it lives in `std`. A package enables extensions in its manifest, and every file in the package can then use them:
 
 ```ruka
-{
-    name = "todo-app",
-    version = "0.1.0",
+const build = {
+    program = "src/main.ruka",
     extensions = ["bloom"]
 }
 ```

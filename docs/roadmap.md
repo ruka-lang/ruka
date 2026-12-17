@@ -139,10 +139,11 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 
 What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release.
 
-- **The language:** a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, and comparing records and variants in every place.
+- **The language:** the pipe `|>`, a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, comparing records and variants in every place, and a function called straight out of an array literal, as `[f, g][1](5)`.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic, with functions and source lines in debug builds and releases alike.
 - **A file of symbols beside a stripped program,** in the system's own format and matched by an ID of the build, with which `ruka` reads the addresses of its panics back.
+- **A faster language server.** At 0.6.0, in the tool's own source, an edit is checked in 0.12 to 0.32 seconds, the longest in its largest file, and about one in fifty takes a second. That is likely the whole program being checked again, once what earlier edits left behind has grown as large as the program. An edit should take less, and none should stop for a whole check.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 - **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
 - **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.

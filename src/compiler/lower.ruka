@@ -6628,7 +6628,23 @@ const shown_path = (path: string): string {
     path
 }
 
-/** Lowers a call of a function that is declared at the top of a file. */
+/** Whether the value of a declaration is a function that is written there. */
+private is_written_function (self: lowerer) = (id: declaration_id): bool {
+    let declared = self.program.declarations[id]
+    let home = self.files[declared.file].unit
+
+    let value = match (home.tree.nodes[declared.node]) {
+        #declaration(found) => found.value,
+        else => return false
+    }
+
+    match (home.tree.nodes[value]) {
+        #function_literal => true,
+        else => false
+    }
+}
+
+/** Lowers a call of a function, or of a value that holds one. */
 const lower_call (var self: lowerer) = (
     id: node_id,
     callee: node_id,
@@ -6766,7 +6782,8 @@ const lower_call (var self: lowerer) = (
         },
         // A function named where a type goes, as in a call that gives one.
         #named_type(path) => {},
-        else => return self.not_handled(callee)
+        // Anything else that gives a function is a value that holds one.
+        else => return self.lower_value_call(id, callee, arguments)
     }
 
     let declared = match (self.unit.references[callee]) {
@@ -6796,6 +6813,9 @@ const lower_call (var self: lowerer) = (
 
         return operand.held(kept)
     }
+
+    // A constant of a file that holds a function, as one taken out of an array does.
+    if (not self.is_written_function(declared)) return self.lower_value_call(id, callee, arguments)
 
     if (not self.is_for_runs and self.program.declarations[declared].runs_when_built) {
         return self.report(id, "{self.name_of(declared)} runs only while the program is built, as it may reach $error")

@@ -188,3 +188,92 @@ test "a closure's parameter is of the type where it goes says, for a function of
     std.check.equal(asked((word) { same_value(word) }), "word")?
     std.check.equal(twice(4), 8)?
 }
+
+const more = (count: int): int {
+    count + 1
+}
+
+const tenfold = (count: int): int {
+    count * 10
+}
+
+/** Functions in an array, and one that is taken out of it. */
+const both = [more, tenfold]
+const second = both[1]
+
+const either = (is_first: bool): (int) -> int {
+    if (is_first) more else tenfold
+}
+
+const adder = (amount: int) {
+    (count: int) { count + amount }
+}
+
+const called_by = (functions: [&](int) -> int, count: int): int {
+    functions[0](count) + functions[1](count)
+}
+
+const changers = [tools.bump]
+
+test "whatever gives a function is called, however it is written" {
+    let near = [more, tenfold]
+    let maybe: ?(int) -> int = #some(tenfold)
+
+    std.check.equal(both[0](1), 2)?
+    std.check.equal(near[1](2), 20)?
+    std.check.equal(called_by(both, 3), 34)?
+    std.check.equal(second(3), 30)?
+    std.check.equal(either(false)(4), 40)?
+    std.check.equal(adder(5)(adder(6)(1)), 12)?
+    std.check.equal((if (both.len() == 2) more else tenfold)(1), 2)?
+    std.check.equal(((count: int) { count - 1 })(1), 0)?
+    std.check.equal(maybe!(3), 30)?
+    std.check.equal((maybe or more)(3), 30)?
+}
+
+test "a function out of an array changes what it is given, and keeps what it captured" {
+    var count = 1
+    var seen: []string = []
+
+    let notes = [(word: string) { seen.push(word + "!") }]
+
+    changers[0](var count)
+    notes[0]("a")
+    notes[0]("b")
+
+    std.check.equal(count, 2)?
+    std.check.equal(seen, ["a!", "b!"])?
+}
+
+const worked_out_through = both[1](both[0](1))
+
+test "a function out of an array is called while the program is built" {
+    std.check.equal(worked_out_through, 20)?
+}
+
+/** A table that is read by what it holds, written before and after what it holds. */
+const early = entry { run = count_down, name = "early" }
+
+const entry = record {
+    run: (int) -> string,
+    name: string
+}
+
+const count_down = (count: int): string {
+    if (count == 0) early.name + late[1](0) else early.run(count - 1)
+}
+
+const first_of_late = (count: int): string {
+    if (count == 0) "a" else late[1](count - 1)
+}
+
+const second_of_late = (count: int): string {
+    if (count == 0) "b" else late[0](count - 1)
+}
+
+const late = [first_of_late, second_of_late]
+
+test "a table holds functions that read it, whichever is written first" {
+    std.check.equal(early.run(3), "earlyb")?
+    std.check.equal(late[0](3), "b")?
+}

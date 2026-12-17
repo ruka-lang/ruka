@@ -280,7 +280,7 @@ Its other parts, each a file of `src/lsp/`:
 
 The server is tested by giving `handle` whole messages as text, and calling `settle`. No test starts a process.
 
-**Built so far:** all of the basic server: errors, go to definition and hover, over `ruka lsp`, inlay hints, find references, rename and completion. On the tool's own source, an edit of one declaration is checked again in about 90 ms, where a check of the whole takes about 0.8 seconds; references are found in about 30 ms, and a rename takes from 0.2 seconds to one or two, for a name that most files use; completion takes about 0.1 seconds, and 0.3 in the checker, which is the longest file. The server holds from 180 MB to 320 MB. The editor plugins start it: `ruka.nvim` through Neovim's own client when `ruka` is on the `PATH`, and `zed-ruka` through a small Rust crate that Zed compiles to WebAssembly, which gives Zed the command `ruka lsp`.
+**Built so far:** all of the basic server: errors, go to definition and hover, over `ruka lsp`, inlay hints, find references, rename and completion. On the tool's own source, an edit of one declaration is checked again in 0.12 to 0.32 seconds, the longest in the checker, which is the longest file, where a check of the whole takes about 0.9 seconds; about one edit in fifty takes as long as that; references are found in about 30 ms, and a rename takes from 0.2 seconds to one or two, for a name that most files use; completion takes about 0.1 seconds, and 0.3 in the checker. The server holds from 180 MB to 320 MB. The editor plugins start it: `ruka.nvim` through Neovim's own client when `ruka` is on the `PATH`, and `zed-ruka` through a small Rust crate that Zed compiles to WebAssembly, which gives Zed the command `ruka lsp`.
 
 ## Repository layout
 
@@ -455,6 +455,7 @@ A build compiles the whole program, every package included, in one run and write
 | Check | `check.ruka` | syntax trees of all files | names resolved, a type for every node |
 | Escape | `escape.ruka` | checked trees | what outlives the frame it is made in, and the errors of `local` |
 | Moves | `moves.ruka` | checked trees | the errors of using a value after it is moved, and of moving what may not be |
+| Circles | `circles.ruka` | checked trees | the errors of constants whose value calls what reads them |
 | Lower | `lower.ruka` | checked trees | linear form, one function at a time |
 | Evaluate | `evaluate.ruka` | linear form | the values of compile-time code, for Check and Lower |
 | Emit | `emit/emit.ruka` | linear form | steps, which the processor's part turns into machine code and a list of fixups |

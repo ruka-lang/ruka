@@ -205,3 +205,63 @@ test "a method with a const parameter is called on a value, with its const argum
 
     std.check.equal(made.prefix, "n=1true")?
 }
+
+/** Builds a type with members, without writing that it gives one. */
+const stack = (const t: type) {
+    const stack = record {
+        items: []t
+    }
+
+    const empty (stack) = () {
+        stack { items = [] }
+    }
+
+    const push (var self) = (item: t) {
+        self.items.push(item)
+    }
+
+    stack
+}
+
+/** Gives what another function that builds a type does. */
+const stack_of_stacks = (const t: type) {
+    stack(stack(t))
+}
+
+/** A type of its own for some types, and another for the rest. */
+const kept_as = (const t: type) {
+    if (t == string) strand else t
+}
+
+const widest = () {
+    i64
+}
+
+const stacked_numbers = stack(int)
+
+/** The parameter is the one type here with a method named push. */
+const push_one = (var numbers) {
+    numbers.push(1)
+    numbers.items.len()
+}
+
+test "a function that builds a type need not write that it gives one" {
+    var numbers = stack(int).empty()
+    let same: stacked_numbers = { items = [] }
+    var nested = stack_of_stacks(int).empty()
+
+    numbers.push(3)
+    nested.push(numbers)
+
+    std.check.equal("{numbers} {same}", "stack(int) \{ items = [3] \} stack(int) \{ items = [] \}")?
+    std.check.equal(nested.items[0].items[0], 3)?
+    std.check.equal(push_one(var numbers), 2)?
+}
+
+test "a type chosen by an if need not be written as one" {
+    let text: kept_as(string) = "abc"[0..2]
+    let number: kept_as(u8) = 200
+    let wide: widest() = 5_000_000_000
+
+    std.check.equal("{text} {number} {wide}", "ab 200 5000000000")?
+}

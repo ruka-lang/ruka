@@ -432,8 +432,12 @@ private add_declared (var self: lister) = (home: check.file_id, only_types: bool
             else => {
                 let original = state.program.declarations[state.stood_for(id)]
 
+                let gives_type =
+                    if (original.is_generic) original.gives_type or false
+                    else state.gives_a_type(state.stood_for(id))
+
                 // A function that gives a type is called where a type is written.
-                if (not only_types or builds_type(state.units[original.file].tree, original.node)) {
+                if (not only_types or gives_type) {
                     self.add_declaration(id, #constant)
                 }
             }
@@ -441,11 +445,6 @@ private add_declared (var self: lister) = (home: check.file_id, only_types: bool
     }
 
     for (id in imports) self.add_declaration(id, #module)
-}
-
-/** Whether a declaration is a function that gives a type. */
-private builds_type = (parsed: tree.t, declared: tree.node_id): bool {
-    check.gives_type(parsed, function_in(parsed, declared) or return false)
 }
 
 /** Adds a declaration, as what it is found to be. */
@@ -855,6 +854,17 @@ test "after a type are its tags and what is declared on it, and after a file wha
     std.check.equal(
         offered_in(both, "const outer = $import(\"outer.ruka\")\nconst f = (a: outer.|) \{\}"),
         "list($\{1:t\})\nmany($\{1:t\})\nshapes\n"
+    )?
+
+    // So may one that does not write its result, whether anything calls it or not.
+    let unwritten = "const list = (const t: type) \{ []t \}\nconst first = (const t: type, items: [&]t) \{ items[0] \}\n"
+
+    std.check.equal(
+        offered_in(
+            [_]other_file [{ path = "outer.ruka", source = unwritten }],
+            "const outer = $import(\"outer.ruka\")\nconst f = (a: outer.|) \{\}"
+        ),
+        "list($\{1:t\})\n"
     )?
 
     // The same where nothing is written yet after the name.

@@ -1,0 +1,256 @@
+/*!
+ * Finds the constants that depend on themselves through what they call, once a program is
+ * checked: the value of one calls a function that reads the constant, itself or through what
+ * it calls and reads in turn. Working such a value out would never end.
+ *
+ * The checker reports a constant that it meets again while it checks it. It meets one or not
+ * by the order things are checked in, so this looks at every one that was not worked out. A
+ * constant that holds a function which reads it, as a table of them does, does not depend on
+ * itself, since holding the function does not run it.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-16
+ */
+
+const std = $import("std")
+const check = $import("check.ruka")
+const error = $import("error.ruka")
+const parse = $import("parse.ruka")
+const tree = $import("tree.ruka")
+const types = $import("types.ruka")
+
+const declaration_id = check.declaration_id
+const file_id = check.file_id
+const node_id = tree.node_id
+
+/** What looks for the constant it is asked about. */
+private searcher = record {
+    units: [&]&check.unit,
+    program: &check.program_tables,
+    /** The constant that is looked for. */
+    sought: declaration_id,
+    /** The constants that were reported. One that reads one of them is not another mistake. */
+    reported: std.set(declaration_id),
+    /** The constants and functions gone through already. */
+    seen: std.set(declaration_id)
+}
+
+/** Where a name is read. */
+private reading = record {
+    file: file_id,
+    node: node_id
+}
+
+/** Adds the error of each constant that depends on itself to those of the file that reads it. */
+const of = (units: [&]&check.unit, program: &check.program_tables, store: types.t) {
+    var reported = std.set(declaration_id).empty()
+
+    for (id in 0..program.declarations.len()) {
+        // The checker met this one again itself, or it is made from one that has a mistake.
+        if (store.holds_unknown(program.declarations[id].declared_type)) reported.add($cast(id))
+    }
+
+    for (id in 0..program.declarations.len()) {
+        if (program.is_removed($cast(id)) or reported.has($cast(id))) continue
+        if (not is_worked_out_where_used(units, program, $cast(id))) continue
+
+        var state = searcher { units, program, sought = $cast(id), reported, seen = std.set(declaration_id).empty() }
+
+        if (#some(found) = state.read_in_value($cast(id))) {
+            state.report(found)
+            reported.add($cast(id))
+        }
+    }
+}
+
+/** Whether a declaration is a constant at the top of a file whose value has calls and is not known. */
+private is_worked_out_where_used = (
+    units: [&]&check.unit,
+    program: &check.program_tables,
+    id: declaration_id
+): bool {
+    let declared = program.declarations[id]
+
+    if (not declared.is_file_level or declared.is_mutable or declared.value != #none) return false
+    if (declared.whole != #none or declared.stands_for != #none) return false
+
+    let home = units[declared.file].tree
+
+    let parts = match (home.nodes[declared.node]) {
+        #declaration(found) => found,
+        else => return false
+    }
+
+    match (home.nodes[parts.value]) {
+        #function_literal => false,
+        else => true
+    }
+}
+
+/** Where the constant that is looked for is read as the value of a declaration is worked out. */
+private read_in_value (var self: searcher) = (id: declaration_id): ?reading {
+    if (self.seen.has(id)) return #none
+
+    self.seen.add(id)
+
+    let declared = self.program.declarations[id]
+
+    let parts = match (self.units[declared.file].tree.nodes[declared.node]) {
+        #declaration(found) => found,
+        else => return #none
+    }
+
+    match (self.units[declared.file].tree.nodes[parts.value]) {
+        #function_literal => #none,
+        // The nodes of a value come after those of its name.
+        else => self.read_between(declared.file, parts.pattern + 1, parts.value)
+    }
+}
+
+/** Where the constant that is looked for is read as a function runs. */
+private read_in_call (var self: searcher) = (id: declaration_id): ?reading {
+    if (self.seen.has(id)) return #none
+
+    self.seen.add(id)
+
+    let declared = self.program.declarations[id]
+
+    let parts = match (self.units[declared.file].tree.nodes[declared.node]) {
+        #declaration(found) => found,
+        else => return #none
+    }
+
+    match (self.units[declared.file].tree.nodes[parts.value]) {
+        #function_literal(written) => self.read_between(declared.file, parts.pattern + 1, written.body),
+        else => #none
+    }
+}
+
+/**
+ * Where the constant that is looked for is read by the nodes from `first` to `last`, or by
+ * what they call and read. A function that is written there and not called is not run.
+ */
+private read_between (var self: searcher) = (file: file_id, first: node_id, last: node_id): ?reading {
+    let unit = self.units[file]
+    var node = last
+
+    // Each node comes after those it holds, so going back meets a function before its body.
+    while (node + 1 > first) {
+        match (unit.tree.nodes[node]) {
+            #function_literal => {
+                node = first_inside(unit.tree, first, node)
+            },
+            #call(parts) => {
+                if (#some(called) = unit.references[parts.callee]) {
+                    if (#some(found) = self.read_in_call(called)) return #some(found)
+                }
+            },
+            #name or #field => {
+                if (#some(named) = unit.references[node]) {
+                    if (named == self.sought) return #some({ file, node })
+
+                    let is_read = not self.reported.has(named) and is_worked_out_where_used(self.units, self.program, named)
+
+                    if (is_read) {
+                        if (#some(found) = self.read_in_value(named)) return #some(found)
+                    }
+                }
+            },
+            else => {}
+        }
+
+        if (node == 0) break
+
+        node = node - 1
+    }
+
+    #none
+}
+
+/** The first of the nodes from `first` that a node holds, or the node itself when it holds none. */
+private first_inside = (found: tree.t, first: node_id, holder: node_id): node_id {
+    var node = holder
+
+    while (node > first and found.spans[node - 1].start >= found.spans[holder].start) {
+        node = node - 1
+    }
+
+    node
+}
+
+/** Adds the error, unless the checker met the constant there itself. */
+private report (self: searcher) = (found: reading) {
+    var unit = self.units[found.file]
+
+    let span = unit.tree.spans[found.node]
+    let home = self.units[self.program.declarations[self.sought].file].tree
+    let written = home.spans[self.program.declarations[self.sought].name_node]
+    let message = "{home.source[written.start..written.end]} depends on itself"
+
+    for (one in unit.errors) {
+        if (one.message == message) return
+    }
+
+    unit.errors.push(error.t.new(message, $cast(span.start), $cast(span.end)))
+}
+
+/** The errors of a file, one to a line. */
+private messages = (source: string): string {
+    var found = ""
+
+    for (made in check.file(parse.file(source)).unit.errors) {
+        found = found + made.message + "\n"
+    }
+
+    found
+}
+
+test "a constant whose value calls what reads it depends on itself, whichever is written first" {
+    let reads = "const f = (n: int): int \{ n + size \}\n"
+    let passes = "const g = (n: int): int \{ f(n) \}\n"
+
+    for (value in ["const size = f(1)\n", "const size: int = f(1)\n", "const size = 2 * g(1)\n"]) {
+        for (source in [reads + passes + value, value + reads + passes, passes + value + reads, reads + value + passes]) {
+            std.check.equal(messages(source), "size depends on itself\n")?
+        }
+    }
+}
+
+test "a constant depends on itself through another that is read" {
+    let source = "const f = (): int \{ other \}\nconst other = g()\nconst g = (): int \{ size \}\nconst size = f()\n"
+
+    std.check.equal(messages(source), "other depends on itself\n")?
+}
+
+test "a constant that holds what reads it does not depend on itself" {
+    let entry = "const entry = record \{ run: (int) -> int \}\n"
+    let first = "const f = (n: int): int \{ if (n == 0) 7 else (table.run)(n - 1) \}\n"
+    let held = "const table = entry \{ run = f \}\n"
+
+    for (source in [entry + first + held, held + entry + first, first + held + entry]) {
+        std.check.equal(messages(source), "")?
+    }
+
+    // Each function of a table may read it, itself or through another, with no type written.
+    let one = "const one = (n: int): int \{ if (n == 0) 1 else every[1](n - 1) \}\n"
+    let two = "const two = (n) \{ if (n == 0) 2 else three(n - 1) \}\n"
+    let three = "const three = (n: int): int \{ every[0](n) \}\n"
+    let every = "const every = [one, two, three]\n"
+
+    for (source in [every + one + two + three, one + every + three + two, three + two + one + every, two + every + one + three]) {
+        std.check.equal(messages(source), "")?
+    }
+
+    let made =
+        |"
+        | const entry = record \{ run: () -> int, size: int \}
+        |
+        | const later = (): entry \{
+        |     \{ run = () \{ table.size \}, size = 3 \}
+        | \}
+        |
+        | const table = later()
+        |"
+
+    std.check.equal(messages(made), "")?
+}
