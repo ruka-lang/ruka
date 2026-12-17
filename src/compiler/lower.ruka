@@ -213,6 +213,8 @@ const lowerer = record {
      * type or a value that holds one, which the program itself never does.
      */
     is_for_runs: bool = false,
+    /** The call that is started as a task, until it has been. */
+    task_call: ?node_id = #none,
     /** What the address being taken is for: the program's own, while it asks for one with `raw`. */
     taken_for: linear.address_use = #changing,
 
@@ -1062,6 +1064,7 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
         else => return
     }
 
+    let is_task = self.task_call == #some(id)
     let skipped = self.compile_time_places(callee, arguments)
     let written = self.unit.tree.children(arguments)
 
@@ -1086,14 +1089,18 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
                 }
 
                 if (is_changed) {
-                    given.push(self.changed_argument(written.value))
+                    let place = self.changed_argument(written.value)
+
+                    given.push(if (is_task) self.place_for_task(written.value, place) else place)
+                } else if (is_task) {
+                    given.push(self.task_argument(written.value))
                 } else if (is_moved) {
                     given.push(self.moved_value(written.value))
                 } else {
                     given.push(self.argument_value(written.value))
                 }
             },
-            else => given.push(self.argument_value(one))
+            else => given.push(if (is_task) self.task_argument(one) else self.argument_value(one))
         }
     }
 
@@ -1455,6 +1462,7 @@ const is_scalar (self: lowerer) = (found: type_id): bool {
         type_kind.character => true,
         #pointer(held) => true,
         #reference(held) => true,
+        #task(gives) => true,
         // A type is held only by a run, as its number in the table of types.
         type_kind.type_value => true,
         else => false
@@ -2520,7 +2528,8 @@ const lower_node (var self: lowerer) = (id: node_id): operand {
         #match_expression(parts) => self.lower_match(id, parts.subject, parts.arms),
         #propagate(inner) => self.lower_propagate(inner, true),
         #unwrap(inner) => self.lower_propagate(inner, false),
-        #task or #await_expression => self.report(id, "async is not built yet"),
+        #task(operand) => self.lower_task(operand),
+        #await_expression(operand) => self.lower_await(operand),
         #catch_expression(parts) => self.lower_catch(id, parts.operand, parts.body),
         #unary(parts) => self.lower_unary(id, parts.operator, parts.operand),
         #binary(parts) => self.lower_binary(id, parts.operator, parts.left, parts.right),
@@ -2861,6 +2870,10 @@ const lower_prelude_method (var self: lowerer) = (
     let is_growing = match (growing) {
         #some(element) => true,
         #none => false
+    }
+
+    if (#task(gives) = self.store.kind_of(self.unit.node_types[target])) {
+        return self.report(id, "{name}() of a task is not built yet")
     }
 
     let source = if (changes and is_growing) self.owned(target) else self.lower(target)
@@ -4898,6 +4911,8 @@ const holds_array (self: lowerer) = (found: type_id): bool {
             type_kind.text => #matches,
             #view(inside) or #reference(inside) or #pointer(inside) => #pass_over,
             #function(parts) => #pass_over,
+            // What a task gives is marked as it is read.
+            #task(gives) => #pass_over,
             else => #look_inside
         }
     })
@@ -5189,6 +5204,8 @@ const is_fresh (self: lowerer) = (id: node_id): bool {
         #string_literal(parts) => true,
         #data_literal(parts) => true,
         #comprehension(parts) => true,
+        // What a task gave is marked where it is read.
+        #task or #await_expression => true,
         #unary(parts) => true,
         #binary(parts) => true,
         #range_expression(parts) => true,
@@ -6752,7 +6769,7 @@ const lower_call (var self: lowerer) = (
                     given.push(self.typed(self.lower(value), self.unit.node_types[value]))
                 }
 
-                return self.call_runtime(text[1..text.len()].to_string(), given, types.void_type)
+                return self.finish_call(id, called.runtime(text[1..text.len()].to_string()), given)
             }
 
             return self.not_handled(id)
@@ -6781,17 +6798,25 @@ const lower_call (var self: lowerer) = (
 
                         self.lower_arguments(id, var given)
 
-                        return self.call_runtime("host." + text, given, self.unit.found_types[id])
+                        return self.finish_call(id, called.runtime("host." + text), given)
                     },
-                    // A field that holds a function.
+                    // A field that holds a function, of a record or of what a shared reference leads to.
                     #record_of(place) => return self.lower_value_call(id, callee, arguments),
+                    #reference(held) => if (self.is_record(held)) {
+                        return self.lower_value_call(id, callee, arguments)
+                    },
                     #pointer(held) => {
                         return self.lower_pointer_method(id, parts.target, text, held, arguments)
                     },
                     else => {}
                 }
 
-                if (self.element_of(self.unit.node_types[parts.target]) != #none) {
+                let is_of_task = match (self.store.kind_of(self.unit.node_types[parts.target])) {
+                    #task(gives) => true,
+                    else => false
+                }
+
+                if (is_of_task or self.element_of(self.unit.node_types[parts.target]) != #none) {
                     return self.lower_prelude_method(id, parts.target, text, arguments)
                 }
 
@@ -6824,18 +6849,7 @@ const lower_call (var self: lowerer) = (
         let name = outside.name
         let fixed = outside.fixed
 
-        if (not self.gives_value(given_back)) {
-            self.add(instruction.call_outside({ target = #none, name, arguments = passed, fixed }))
-            self.end_at_never(given_back)
-
-            return operand.nothing
-        }
-
-        let kept = self.new_temporary(given_back)
-
-        self.add(instruction.call_outside({ target = #some(kept), name, arguments = passed, fixed }))
-
-        return operand.held(kept)
+        return self.finish_call(id, called.outside({ name, fixed }), passed)
     }
 
     // A constant of a file that holds a function, as one taken out of an array does.
@@ -6869,8 +6883,11 @@ const lower_call (var self: lowerer) = (
 
                 if (not is_through_type) {
                     let is_moved = own.takes_by_move and not self.is_reference(target)
+                    let is_task = self.task_call == #some(id)
 
-                    if (is_moved) {
+                    if (is_task and not own.changes_self and not self.is_reference(target)) {
+                        given.push(self.task_argument(target))
+                    } else if (is_moved) {
                         given.push(self.moved_value(target))
                     } else {
                         given.push(self.receiver_value(target, own.changes_self))
@@ -6881,27 +6898,368 @@ const lower_call (var self: lowerer) = (
     }
 
     self.lower_arguments(id, var given)
-    self.mark_kept_views(id, #some(declared))
+    self.mark_kept_views(id, if (self.task_call == #some(id)) #none else #some(declared))
 
     // A function whose body uses `$caller()` is told where this call is.
     if (self.declaration_uses_caller(declared)) given.push(self.place_value(id))
 
-    given = self.passed(given)
+    self.finish_call(id, called.function(target_function), given)
+}
 
+/** What a call calls, once its arguments are worked out. */
+private called = variant {
+    /** A function of the program. */
+    function: function_id,
+    /** The function a value holds. */
+    value: operand,
+    /** Something the runtime does. */
+    runtime: string,
+    /** A function from outside the program, as `call_outside` has it. */
+    outside: record { name: string, fixed: ?u32 }
+}
+
+/** Makes the call at `id` with the arguments given, or starts it as a task when `async` is in front of it. */
+private finish_call (var self: lowerer) = (id: node_id, callee: called, given: []operand): operand {
     let own = self.unit.found_types[id]
 
-    if (not self.gives_value(own)) {
-        self.add(instruction.call({ target = #none, callee = target_function, arguments = given }))
-        self.end_at_never(own)
+    if (self.task_call == #some(id)) {
+        self.task_call = #none
 
-        return operand.nothing
+        return self.start_task(callee, given, own)
     }
 
-    let target = self.new_temporary(own)
+    let arguments = match (callee) {
+        #function or #value => self.passed(given),
+        else => given
+    }
 
-    self.add(instruction.call({ target = #some(target), callee = target_function, arguments = given }))
+    self.add_call(callee, arguments, own)
+}
+
+/** Adds a call, whose arguments are as what it calls takes them, and gives what it gives. */
+private add_call (var self: lowerer) = (callee: called, arguments: []operand, own: type_id): operand {
+    let target = if (self.gives_value(own)) #some(self.new_temporary(own)) else #none
+
+    self.add(match (callee) {
+        #function(found) => instruction.call({ target, callee = found, arguments }),
+        #value(holder) => instruction.call_value({ target, callee = holder, arguments }),
+        #runtime(name) => instruction.call_runtime({ target, name, arguments }),
+        #outside(parts) => instruction.call_outside({
+            target,
+            name = parts.name,
+            arguments,
+            fixed = parts.fixed
+        })
+    })
+
+    self.end_at_never(own)
+
+    match (target) {
+        #some(found) => operand.held(found),
+        #none => operand.nothing
+    }
+}
+
+/**
+ * Lowers `async` in front of a call. What the call is given is worked out here, and the call
+ * itself is made when the task runs. One the compiler writes in place, as `numbers.len()`,
+ * never waits, so it is done at once and its task only gives the value.
+ */
+private lower_task (var self: lowerer) = (operand_id: node_id): operand {
+    let outer = self.task_call
+
+    self.task_call = #some(operand_id)
+
+    let found = self.lower_node(operand_id)
+    let is_started = self.task_call == #none
+
+    self.task_call = outer
+
+    if (is_started) return found
+
+    let own = self.unit.found_types[operand_id]
+
+    if (not self.is_reachable) return operand.nothing
+
+    let block_type = self.task_block([own])
+    let block = self.allocate_for(block_type, self.store.add(type_kind.pointer(block_type)))
+
+    if (self.gives_value(own)) self.store_in_block(block, block_type, 0, self.typed(found, own))
+
+    self.task_from("done_task", [block], own)
+}
+
+/**
+ * The type of the block a task has: what it gives first, where whatever waits for it reads
+ * it, and then what its call is given.
+ */
+private task_block (var self: lowerer) = (parts: [&]type_id): type_id {
+    var fields: []types.field = []
+
+    for (place in 0..parts.len()) {
+        // A task that gives nothing still has a word there, so that every block has an address.
+        let field_type = if (self.gives_value(parts[place])) parts[place] else types.uint_type
+        let name = self.store.tables.names.intern("part{place}")
+
+        fields.push({ name, field_type, is_private = false, initial = #none, home = 0 })
+    }
+
+    self.store.inline_record(fields)
+}
+
+/** Writes one part of a task's block. */
+private store_in_block (var self: lowerer) = (block: operand, owner: type_id, place: u32, value: operand) {
+    self.add(instruction.store({ address = self.part_of_block(block, owner, place), value }))
+}
+
+/** The address of one part of a task's block. */
+private part_of_block (var self: lowerer) = (block: operand, owner: type_id, place: u32): operand {
+    let held_as = self.store.fields_of(owner)[place].field_type
+    let target = self.new_temporary(self.store.add(type_kind.pointer(held_as)))
+
+    self.add(instruction.field_address({ target, source = block, owner, place }))
 
     operand.held(target)
+}
+
+/** A task that the runtime makes, whose call gives `own`. */
+private task_from (var self: lowerer) = (name: string, given: []operand, own: type_id): operand {
+    self.call_runtime(name, given, self.store.add(type_kind.task(own)))
+}
+
+/**
+ * Starts a call as a task. The task has a block of its own, with what the call is given and
+ * room for what it gives, so that nothing the task uses is in this function's frame, which
+ * may go on to its next turn of a loop. The runtime is given the block and a function that
+ * makes the call, written here straight in the linear form.
+ *
+ * Compile-time code never waits, so a task started by a run has done its call at once.
+ */
+private start_task (var self: lowerer) = (callee: called, given: []operand, own: type_id): operand {
+    var kept = given
+
+    if (#value(holder) = callee) kept.push(holder)
+
+    var parts: []type_id = [own]
+
+    for (one in kept) {
+        if (#held(found) = one) parts.push(self.temporaries[found])
+    }
+
+    let block_type = self.task_block(parts)
+    let block_pointer = self.store.add(type_kind.pointer(block_type))
+    let block = self.allocate_for(block_type, block_pointer)
+
+    if (self.is_for_runs) {
+        let arguments = match (callee) {
+            #function or #value => self.passed(given),
+            else => given
+        }
+
+        let found = self.add_call(callee, arguments, own)
+
+        if (not self.is_reachable) return operand.nothing
+        if (self.gives_value(own)) self.store_in_block(block, block_type, 0, found)
+
+        return self.copied(block, self.store.add(type_kind.task(own)))
+    }
+
+    var place: u32 = 1
+
+    for (one in kept) {
+        if (#held(found) = one) {
+            self.store_in_block(block, block_type, place, one)
+
+            place = place + 1
+        }
+    }
+
+    let made = self.task_function(callee, kept, own, block_type)
+    let run_type = self.store.function([], types.void_type)
+    let run = self.new_temporary(run_type)
+
+    self.add(instruction.function_value({ target = run, callee = made, captured = block }))
+    self.task_from("start_task", [block, operand.held(run)], own)
+}
+
+/**
+ * The function a task runs: it makes the call with what the task's block holds, and puts
+ * what that gives first in the block. `kept` is what the call is given, and then the value
+ * that holds the function, when it is called through one.
+ */
+private task_function (var self: lowerer) = (
+    callee: called,
+    kept: []operand,
+    own: type_id,
+    block_type: type_id
+): function_id {
+    var outer_temporaries = self.temporaries
+    var outer_blocks = self.blocks
+    let outer_result = self.result_type
+    let outer_current = self.current
+    let outer_is_reachable = self.is_reachable
+
+    self.temporaries = []
+    self.blocks = []
+    self.result_type = types.void_type
+    self.start(self.new_block())
+
+    let holder = self.new_temporary(self.store.add(type_kind.pointer(block_type)))
+
+    self.add(instruction.environment(holder))
+
+    let takes_large = match (callee) {
+        #function or #value => true,
+        else => false
+    }
+
+    var given: []operand = []
+    var place: u32 = 1
+
+    for (one in kept) {
+        let is_held = match (one) {
+            #held(found) => true,
+            else => false
+        }
+
+        if (not is_held) {
+            given.push(one)
+
+            continue
+        }
+
+        let held_as = self.store.fields_of(block_type)[place].field_type
+        let address = self.part_of_block(operand.held(holder), block_type, place)
+
+        place = place + 1
+
+        // What is too large for registers is passed where it is, as the task's alone.
+        if (takes_large and self.is_passed_by_address(held_as)) {
+            given.push(address)
+
+            continue
+        }
+
+        let read = self.new_temporary(held_as)
+
+        self.add(instruction.load({ target = read, source = address }))
+        given.push(operand.held(read))
+    }
+
+    var made_by = callee
+
+    if (#value(holder) = callee) {
+        made_by = called.value(given.pop()!)
+    }
+
+    let found = self.add_call(made_by, given, own)
+
+    if (self.is_reachable) {
+        if (self.gives_value(own)) {
+            self.store_in_block(operand.held(holder), block_type, 0, found)
+        }
+
+        self.leave(instruction.give(operand.nothing))
+    }
+
+    let made: function_id = $cast(self.functions.len())
+
+    self.homes.push(self.file)
+    self.starts.push(0)
+
+    self.functions.push({
+        name = "task{made}",
+        is_test = false,
+        parameter_count = 0,
+        temporaries = self.temporaries,
+        result = types.void_type,
+        blocks = self.blocks
+    })
+
+    self.temporaries = outer_temporaries
+    self.blocks = outer_blocks
+    self.result_type = outer_result
+    self.current = outer_current
+    self.is_reachable = outer_is_reachable
+
+    made
+}
+
+/**
+ * An argument of a call that is started as a task: the value as it is now. The arrays in it
+ * are marked shared, so that a change its caller makes before the task reads it copies.
+ */
+private task_argument (var self: lowerer) = (value: node_id): operand {
+    self.lower_kept(value)
+}
+
+/**
+ * The address a task is given of what it may change. It is of a variable that has a cell,
+ * as Escape found, or of something that is not in a frame. A part of an array is a view,
+ * which has a cell of its own.
+ */
+private place_for_task (var self: lowerer) = (value: node_id, place: operand): operand {
+    let is_part = match (self.unit.tree.nodes[value]) {
+        #index(parts) => match (self.unit.tree.nodes[parts.index]) {
+            #range_expression(found) => true,
+            else => false
+        },
+        else => false
+    }
+
+    if (not is_part) return place
+
+    let view_type = self.unit.node_types[value]
+
+    self.cell_of(self.read_at(place, view_type), view_type)
+}
+
+/** The value at an address. */
+private read_at (var self: lowerer) = (address: operand, held_as: type_id): operand {
+    let target = self.new_temporary(held_as)
+
+    self.add(instruction.load({ target, source = address }))
+
+    operand.held(target)
+}
+
+/**
+ * Lowers `task.await`: waits until the task is done, and reads what it gave from its block.
+ * The task's first word is where that is. Another may read it again, so the arrays in it are
+ * marked shared.
+ */
+private lower_await (var self: lowerer) = (task: node_id): operand {
+    let gives = match (self.store.kind_of(self.unit.node_types[task])) {
+        #task(found) => found,
+        else => return self.not_handled(task)
+    }
+
+    let held = self.lower(task)
+    let gives_pointer = self.store.add(type_kind.pointer(gives))
+
+    if (self.is_for_runs) {
+        if (not self.gives_value(gives)) return operand.nothing
+
+        return self.value_of_task(self.copied(held, gives_pointer), gives)
+    }
+
+    self.call_runtime("wait_for", [held], types.void_type)
+    self.end_at_never(gives)
+
+    if (not self.gives_value(gives)) return operand.nothing
+
+    let first = self.copied(held, self.store.add(type_kind.pointer(gives_pointer)))
+
+    self.value_of_task(self.read_at(first, gives_pointer), gives)
+}
+
+/** What a task gave, read from its block. */
+private value_of_task (var self: lowerer) = (address: operand, gives: type_id): operand {
+    let value = self.read_at(address, gives)
+
+    if (self.holds_array(gives)) self.share_value(value, gives)
+
+    value
 }
 
 /**
@@ -7242,22 +7600,7 @@ const lower_value_call (var self: lowerer) = (
     self.lower_arguments(id, var given)
     self.mark_kept_views(id, #none)
 
-    given = self.passed(given)
-
-    let own = self.unit.found_types[id]
-
-    if (not self.gives_value(own)) {
-        self.add(instruction.call_value({ target = #none, callee = held, arguments = given }))
-        self.end_at_never(own)
-
-        return operand.nothing
-    }
-
-    let target = self.new_temporary(own)
-
-    self.add(instruction.call_value({ target = #some(target), callee = held, arguments = given }))
-
-    operand.held(target)
+    self.finish_call(id, called.value(held), given)
 }
 
 /**
@@ -11126,4 +11469,53 @@ test "a function with a const parameter that belongs to a built type is lowered 
     }
 
     std.check.equal(names, "f\nfrom(record \{ a: int, b: int \})\n")?
+}
+
+test "a call started as a task is made by a function of its own, with what it is given in a block" {
+    let source =
+        |"
+        | const size_of = (name: string, times: int): int \{
+        |     name.len() * times
+        | \}
+        |
+        | const f = (name: string): int \{
+        |     let task = async size_of(name, 2)
+        |
+        |     task.await
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function size_of(t0: string, t1: int): int\n" +
+            "block0:\n" +
+            "    t2 = length t0\n" +
+            "    t3 = multiply checked t2, t1\n" +
+            "    return t3\n" +
+            "\n" +
+            "function f(t0: string): int\n" +
+            "block0:\n" +
+            "    call runtime.share(t0)\n" +
+            "    t1 = call runtime.allocate(16, 522)\n" +
+            "    t2 = field_address t1, part1\n" +
+            "    store t2, t0\n" +
+            "    t3 = function task2, with t1\n" +
+            "    t4 = call runtime.start_task(t1, t3)\n" +
+            "    t5 = copy t4\n" +
+            "    call runtime.wait_for(t5)\n" +
+            "    t6 = copy t5\n" +
+            "    t7 = load t6\n" +
+            "    t8 = load t7\n" +
+            "    return t8\n" +
+            "\n" +
+            "function task2(): void\n" +
+            "block0:\n" +
+            "    t0 = environment\n" +
+            "    t1 = field_address t0, part1\n" +
+            "    t2 = load t1\n" +
+            "    t3 = call size_of(t2, 2)\n" +
+            "    t4 = field_address t0, part0\n" +
+            "    store t4, t3\n" +
+            "    return"
+    )?
 }

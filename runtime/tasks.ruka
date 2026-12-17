@@ -1,0 +1,388 @@
+/*!
+ * The tasks of a program, and which of them runs.
+ *
+ * One task runs at a time, and goes on until it waits: for another task, or for a time. The
+ * next is then the one that has been ready the longest. The program's `main` runs as the
+ * first task, on the program's own stack, and each other one on a stack of its own, which it
+ * has from when it first runs until it is done.
+ *
+ * `async` makes a task ready and no more, so a program that never waits never runs one, and
+ * one whose tasks never wait has no more stacks than it has tasks waiting for each other.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private raw = $import("raw")
+private stack = $import("stack.ruka")
+
+const system_clock: (i32, raw.ptr(i64)) -> i32 = raw.extern("clock_gettime")
+const system_sleep: (raw.ptr(i64), ?raw.ptr(i64)) -> i32 = raw.extern("nanosleep")
+
+/** The number of the clock that only goes forward. */
+const steady_clock: i32 = const if ($target().os == #linux) 1 else 6
+
+/** How many nanoseconds a millisecond and a second have. */
+const millisecond = 1000000
+const second = 1000000000
+
+/** Where a task is in its life. */
+const task_state = variant {
+    /** Its call has not begun. */
+    new,
+    /** It runs, or is ready to, or waits. */
+    started,
+    /** Its call has come back, and what it gave is in its block. */
+    done
+}
+
+/** What is known of a task. A value of the type `async T` in a program is the address of one. */
+const task = record {
+    /**
+     * The task's block, which begins with what its call gives. The compiler reads it, so it
+     * is first. The program's own task has none.
+     */
+    block: ?raw.ptr(u8),
+    /** Makes the call, with what the block holds. */
+    run: () -> void,
+    state: task_state,
+    /** The stack it runs on, once it has started. */
+    stack: uint,
+    /** The next in whichever list it is in: of those ready, or of those that wait for the same task. */
+    next: ?&task,
+    /** The first and the last of the tasks that wait for this one. */
+    first_waiting: ?&task,
+    last_waiting: ?&task
+}
+
+/** A task that sleeps, when it is to wake, and how many had slept before it did. */
+private sleeper = record {
+    wakes_at: int,
+    number: int,
+    sleeping: &task
+}
+
+/** The task that runs, or nothing before the program's own has waited for the first time. */
+private var current: ?&task = #none
+
+/** The first and the last of the tasks that are ready to run. */
+private var first_ready: ?&task = #none
+private var last_ready: ?&task = #none
+
+/**
+ * The tasks that sleep, as a heap: each wakes no later than the two at twice its place and
+ * one or two more, so the first wakes first.
+ */
+private var sleepers: []sleeper = []
+private var sleep_count = 0
+
+/** A task with a block and the function that makes its call, if it has one still to make. */
+private new_task = (block: ?raw.ptr(u8), run: () -> void, state: task_state): &task {
+    $ref(task {
+        block,
+        run,
+        state,
+        stack = stack.program_stack,
+        next = #none,
+        first_waiting = #none,
+        last_waiting = #none
+    })
+}
+
+/** Does nothing, for a task with no call to make. */
+private no_call = () {}
+
+/** Starts a task: it runs once those that were ready before it have waited, or are done. */
+const start_task = (block: ?raw.ptr(u8), run: () -> void): &task {
+    let made = new_task(block, run, #new)
+
+    make_ready(made)
+
+    made
+}
+
+/** A task whose call was made in place, and what it gave put in the block. */
+const done_task = (block: ?raw.ptr(u8)): &task {
+    new_task(block, no_call, #done)
+}
+
+/** Waits until a task is done. Others run meanwhile. */
+const wait_for = (wanted: &task) {
+    if (wanted.state == #done) return
+
+    var found = wanted
+    let own = running_task()
+
+    if (#some(waiting) = found.last_waiting) {
+        var last = waiting
+
+        last.next = #some(own)
+    } else {
+        found.first_waiting = #some(own)
+    }
+
+    found.last_waiting = #some(own)
+    run_others()
+}
+
+/** Lets others run until so many milliseconds have gone by, or only those that are ready, for none. */
+const sleep = (milliseconds: int) {
+    let length = if (milliseconds > 0) milliseconds.saturating_mul(millisecond) else 0
+
+    add_sleeper({ wakes_at = now().saturating_add(length), number = sleep_count, sleeping = running_task() })
+    sleep_count = sleep_count + 1
+    run_others()
+}
+
+/** The task that runs. The program's own is made the first time it is asked for. */
+private running_task = (): &task {
+    if (#some(found) = current) return found
+
+    let made = new_task(#none, no_call, #started)
+
+    current = #some(made)
+
+    made
+}
+
+/** Puts a task last of those that are ready to run. */
+private make_ready = (added: &task) {
+    var found = added
+
+    found.next = #none
+
+    if (#some(ready) = last_ready) {
+        var last = ready
+
+        last.next = #some(found)
+    } else {
+        first_ready = #some(found)
+    }
+
+    last_ready = #some(found)
+}
+
+/** Runs other tasks until something has made the one that calls this ready, and its turn comes. */
+private run_others = () {
+    var next = next_ready()
+
+    current = #some(next)
+
+    if (next.state == #new) {
+        next.stack = stack.new_stack(run_tasks)
+    }
+
+    stack.go_to(next.stack)
+}
+
+/**
+ * What a stack of a task runs: the call of the task that it was made for, and then of each
+ * task whose turn comes next for as long as those have not started, as one that has is on
+ * a stack of its own.
+ */
+private run_tasks = (): never {
+    while (true) {
+        var own = running_task()
+
+        let run = own.run
+
+        own.state = #started
+        run()
+        own.state = #done
+        wake_waiting(own)
+
+        var next = next_ready()
+
+        current = #some(next)
+
+        if (next.state != #new) stack.leave_for(next.stack)
+
+        next.stack = own.stack
+    }
+
+    stack.leave_for(stack.program_stack)
+}
+
+/** Makes every task that waits for one that is done ready, in the order they came to wait. */
+private wake_waiting = (done: &task) {
+    var found = done
+    var waiting = found.first_waiting
+
+    found.first_waiting = #none
+    found.last_waiting = #none
+
+    while (#some(one) = waiting) {
+        waiting = one.next
+        make_ready(one)
+    }
+}
+
+/** Takes the task whose turn is next, and waits for one to wake when none is ready. */
+private next_ready = (): &task {
+    wake_sleepers()
+
+    while (first_ready == #none) {
+        if (sleepers.len() == 0) $panic("every task waits for another, so none can go on")
+
+        wait_until(sleepers[0].wakes_at)
+        wake_sleepers()
+    }
+
+    var found = first_ready!
+
+    first_ready = found.next
+    found.next = #none
+
+    if (first_ready == #none) {
+        last_ready = #none
+    }
+
+    found
+}
+
+/** Makes ready each task whose time to wake has come. */
+private wake_sleepers = () {
+    if (sleepers.len() == 0) return
+
+    let time = now()
+
+    while (sleepers.len() > 0 and sleepers[0].wakes_at <= time) make_ready(take_sleeper())
+}
+
+/** What the clock says, in nanoseconds. */
+private now = (): int {
+    var time: [2]i64 = $fill(0)
+    let _ = system_clock(steady_clock, raw.items(time))
+
+    let seconds: int = $cast(time[0])
+    let rest: int = $cast(time[1])
+
+    seconds * second + rest
+}
+
+/** Stops the whole program until a time, or until a signal comes, as no task can run. */
+private wait_until = (time: int) {
+    let rest = time - now()
+
+    if (rest <= 0) return
+
+    var length: [2]i64 = [$cast(rest / second), $cast(rest % second)]
+    let _ = system_sleep(raw.items(length), #none)
+}
+
+/** Whether one wakes before another: at an earlier time, or at the same one having slept first. */
+private wakes_before = (left: sleeper, right: sleeper): bool {
+    left.wakes_at < right.wakes_at or left.wakes_at == right.wakes_at and left.number < right.number
+}
+
+/** Adds a task that sleeps where its time puts it. */
+private add_sleeper = (added: sleeper) {
+    sleepers.push(added)
+
+    var place = sleepers.len() - 1
+
+    while (place > 0) {
+        let above = (place - 1) / 2
+
+        if (not wakes_before(added, sleepers[above])) break
+
+        sleepers[place] = sleepers[above]
+        place = above
+    }
+
+    sleepers[place] = added
+}
+
+/** Takes the task that wakes first away from those that sleep. */
+private take_sleeper = (): &task {
+    let first = sleepers[0]
+    let moved = sleepers.pop()!
+    let count = sleepers.len()
+
+    if (count == 0) return first.sleeping
+
+    // The last fills the place of the first, below each that wakes before it.
+    var place = 0
+
+    while (place * 2 + 1 < count) {
+        var below = place * 2 + 1
+
+        if (below + 1 < count and wakes_before(sleepers[below + 1], sleepers[below])) {
+            below = below + 1
+        }
+
+        if (not wakes_before(sleepers[below], moved)) break
+
+        sleepers[place] = sleepers[below]
+        place = below
+    }
+
+    sleepers[place] = moved
+
+    first.sleeping
+}
+
+/** Checks a number a test found. */
+private expect = (found: int, wanted: int): !void {
+    if (found != wanted) return #err("expected {wanted}, found {found}")
+}
+
+test "those that sleep are taken in the order they wake, and those that wake together as they slept" {
+    let one = running_task()
+    var time = 7
+
+    for (number in 0..500) {
+        // Each of 0 to 50 comes about ten times, in no order.
+        time = (time * 31 + 17) % 51
+        add_sleeper({ wakes_at = time, number, sleeping = one })
+    }
+
+    var last: sleeper = { wakes_at = -1, number = 0, sleeping = one }
+
+    for (0..500) {
+        let first = sleepers[0]
+
+        if (not wakes_before(last, first)) return #err("{first.wakes_at} came after {last.wakes_at}")
+
+        last = first
+
+        let _ = take_sleeper()
+    }
+
+    expect(sleepers.len(), 0)?
+}
+
+/** How many tasks of a test have run. */
+private var ran = 0
+
+test "tasks that never wait run one after another on one stack" {
+    var made: []&task = []
+
+    for (0..100) {
+        made.push(start_task(#none, () { ran = ran + 1 }))
+    }
+
+    for (one in made) wait_for(one)
+
+    expect(ran, 100)?
+    expect(stack.stack_count, 1)?
+}
+
+test "a task has its stack only while it runs" {
+    for (0..10) {
+        var made: []&task = []
+
+        for (0..20) {
+            made.push(start_task(#none, () {
+                sleep(0)
+                ran = ran + 1
+            }))
+        }
+
+        for (one in made) wait_for(one)
+    }
+
+    expect(ran, 200)?
+
+    if (stack.stack_count > 21) return #err("{stack.stack_count} stacks were made for 20 tasks at a time")
+}

@@ -299,6 +299,7 @@ const again = (
 
     state.check_local_types()
     state.find_cells(var in_cell, var self_in_cell)
+    state.find_changed_by_tasks(var in_cell)
     state.check_captures()
     state.check_tasks()
 
@@ -986,6 +987,11 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
                 if (is_carried) return mark_stored(var looked, node)
             }
         },
+        // A task goes on with what its call was given after the code that started it has gone
+        // on, so none of that may be in the frame, whose next turn of a loop writes over it.
+        #task(operand) => {
+            if (not looked.follows_tasks and self.task_is_given(looked, operand)) mark_stored(var looked, node)
+        },
         #assignment(parts) => {
             if (not self.derives(looked, parts.value)) return
             if (self.plain_root(looked, parts.target) == #none) mark_stored(var looked, node)
@@ -1012,6 +1018,29 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
             else self.call_keeps(var looked, node)
         },
         else => {}
+    }
+}
+
+/** Whether a call that runs as a task is given what is followed, or calls a function that holds it. */
+private task_is_given (var self: analyser) = (looked: search, call: node_id): bool {
+    for (one in self.arguments_of(looked.file, call)) {
+        if (self.passes(looked, one)) return true
+    }
+
+    // A function written in this one and called by its name is a value too, with what it captured.
+    let holds_callee = match (self.units[looked.file].tree.nodes[call]) {
+        #call(parts) => self.derives(looked, parts.callee),
+        else => false
+    }
+
+    if (holds_callee) return true
+
+    match (self.callee_of(looked.file, call)) {
+        #known(parts) => match (parts.receiver) {
+            #some(receiver) => self.passes(looked, receiver),
+            #none => false
+        },
+        else => false
     }
 }
 
@@ -1685,10 +1714,15 @@ const find_cells (var self: analyser) = (var in_cell: []bool, var self_in_cell: 
         if (self.is_local(declared)) {
             let name = self.name_of(declared)
 
+            let message = match (self.units[found.file].tree.nodes[kept_at]) {
+                #task(call) => "{name} is local, so a task cannot be given a view of it",
+                else => "{name} is local, so a view of it cannot outlive this function"
+            }
+
             self.report(
                 found.file,
                 kept_at,
-                "{name} is local, so a view of it cannot outlive this function",
+                message,
                 "without local, it is kept on the heap for as long as the view needs it"
             )
         } else {
@@ -1712,6 +1746,136 @@ const find_cells (var self: analyser) = (var in_cell: []bool, var self_in_cell: 
         if (looked.stored_at != #none or looked.given_back_at != #none) {
             self_in_cell.add(check.node_place { file, node = pair.value })
         }
+    }
+}
+
+/**
+ * Finds the variables that tasks are given to change, which Lower keeps in a cell, as the
+ * task may go on when the frame has gone on to its next turn of a loop. What has no place of
+ * its own to be changed at for that long is reported.
+ */
+private find_changed_by_tasks (var self: analyser) = (var in_cell: []bool) {
+    if (not self.has_tasks) return
+
+    for (file in 0..self.units.len()) {
+        let unit = self.units[file]
+
+        for (node in 0..unit.tree.nodes.len()) {
+            let call = match (unit.tree.nodes[node]) {
+                #task(operand) => operand,
+                else => continue
+            }
+
+            for (place in self.changed_by($cast(file), call)) {
+                match (self.held_at($cast(file), place)) {
+                    changed_place.elsewhere => {},
+                    #variable(declared) => self.keep_for_task($cast(file), place, declared, var in_cell),
+                    changed_place.growing_item => self.report(
+                        $cast(file),
+                        place,
+                        "an item of an array that grows may move while a task runs, so a task cannot be given it to change",
+                        "give the task the whole array, or a copy of the item"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Keeps a variable that a task changes in a cell, and reports one that may move or leave its frame. */
+private keep_for_task (var self: analyser) = (
+    file: file_id,
+    place: node_id,
+    declared: declaration_id,
+    var in_cell: []bool
+) {
+    let found = self.program.declarations[declared]
+
+    if (found.is_file_level or self.is_var_parameter(declared)) return
+
+    let name = self.name_of(declared)
+
+    if (self.is_bound_item(declared)) {
+        self.report(
+            file,
+            place,
+            "{name} is the item itself, which may move while a task runs, so a task cannot be given it to change",
+            "give the task a copy of it: var kept = {name}"
+        )
+    } else if (self.is_local(declared)) {
+        self.report(
+            file,
+            place,
+            "{name} is local, so a task cannot be given it to change",
+            "without local, it is kept on the heap for as long as the task needs it"
+        )
+    } else {
+        in_cell[declared] = true
+    }
+}
+
+/** What holds a place that a task is given to change. */
+private changed_place = variant {
+    /** A variable or a parameter of a function, or a variable of a file. */
+    variable: declaration_id,
+    /** An item of an array that grows. */
+    growing_item,
+    /** Something that is in no frame and does not move, as what a shared reference leads to. */
+    elsewhere
+}
+
+/** The places a call changes: each `var` argument, and the value that a method which changes it is called on. */
+private changed_by (self: analyser) = (file: file_id, call: node_id): []node_id {
+    let unit = self.units[file]
+    var places: []node_id = []
+
+    for (one in self.arguments_of(file, call)) {
+        match (unit.tree.nodes[one]) {
+            #argument(parts) => {
+                let word = parts.mode or continue
+
+                if (unit.tree.token_text(word) == "var") places.push(parts.value)
+            },
+            else => {}
+        }
+    }
+
+    match (self.callee_of(file, call)) {
+        #known(parts) => {
+            let receiver = parts.receiver or return places
+            let member = self.member_of[parts.callee] or return places
+
+            if (self.program.members[member].changes_self) places.push(receiver)
+        },
+        else => {}
+    }
+
+    places
+}
+
+/** What holds the place at a node, found from the fields and the items it is reached through. */
+private held_at (self: analyser) = (file: file_id, place: node_id): changed_place {
+    let unit = self.units[file]
+
+    // A shared reference leads to a block that stays where it is, and so does a pointer.
+    match (self.store.kind_of(unit.found_types[place])) {
+        #reference(held) or #pointer(held) => return changed_place.elsewhere,
+        else => {}
+    }
+
+    match (unit.tree.nodes[place]) {
+        #name(literal) => {
+            let found = unit.references[place] or return changed_place.elsewhere
+
+            changed_place.variable(found)
+        },
+        #field(parts) => self.held_at(file, parts.target),
+        #index(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
+            #dynamic_array(element) => changed_place.growing_item,
+            #fixed_array(shape) => self.held_at(file, parts.target),
+            else => changed_place.elsewhere
+        },
+        else => changed_place.elsewhere
     }
 }
 
@@ -2291,4 +2455,64 @@ test "a task is followed through a record's methods and the functions that captu
     std.check.equal(of("work.add(one)\n    work"), given_back)?
     std.check.equal(of("work.add(one)\n    work.first()"), given_back)?
     std.check.equal(of("later.push(() \{ one.await \})\n    later"), given_back)?
+}
+
+test "what a task is given, or may change, is kept out of the frame of the function that started it" {
+    let source =
+        |"
+        | const total = (part: [&]int): int \{ part.len() \}
+        | const add = (var sum: int, amount: int) \{ sum = sum + amount \}
+        |
+        | const given = () \{
+        |     let seen: [4]int = $fill(1)
+        |     let called: [4]int = $fill(1)
+        |     let task = async total(seen[0..2])
+        |     let count = total(called[0..2])
+        |
+        |     task.await
+        | \}
+        |
+        | const changed = (var theirs: int) \{
+        |     var sum = 0
+        |     var other = 0
+        |     var held = 0
+        |     let first = async add(var sum, 1)
+        |     let second = async add(var theirs, 1)
+        |     let adds = () \{ held = held + 1 \}
+        |     let third = async adds()
+        |
+        |     add(var other, 1)
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "seen: in a cell\nsum: in a cell\nline 19: escapes\n")?
+}
+
+test "a task is not given what may move, or what may not leave the frame, to change" {
+    let of = (body: string): string {
+        let source =
+            |"
+            | const add = (var sum: int, amount: int) \{ sum = sum + amount \}
+            | const total = (part: [&]int): int \{ part.len() \}
+            |"
+
+        messages(source + "\nconst f = (var numbers: []int) \{\n    {body}\n\}")
+    }
+
+    std.check.equal(
+        of("let task = async add(var numbers[0], 1)"),
+        "an item of an array that grows may move while a task runs, so a task cannot be given it to change\n"
+    )?
+    std.check.equal(
+        of("for (var one in numbers) \{\n        let task = async add(var one, 1)\n    \}"),
+        "one is the item itself, which may move while a task runs, so a task cannot be given it to change\n"
+    )?
+    std.check.equal(
+        of("var local sum = 0\n    let task = async add(var sum, 1)"),
+        "sum is local, so a task cannot be given it to change\n"
+    )?
+    std.check.equal(
+        of("let local cells: [2]int = [1, 2]\n    let task = async total(cells[0..2])"),
+        "cells is local, so a task cannot be given a view of it\n"
+    )?
 }

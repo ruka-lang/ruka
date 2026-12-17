@@ -327,12 +327,9 @@ Each program is run from a toolchain folder of its own, so a tool that turns out
 
 The compiler's source, and the parts of `std` and the runtime it needs, are written in the part of Ruka the compiler handles so far, which is listed under each stage below. Nothing else can be: the tool is built by the tool.
 
-**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `v0.6.0` as the seed, nothing is.
+**Not used until a release that has it is the seed.** The seed builds the first stage, so the source uses only what the seed compiles rightly. When something is held back for this reason it is listed here, and `scripts/build.sh --from-seed` finds a use of it, which a build that starts from a newer `bin/ruka` does not. With `v0.6.0` as the seed, `async` and tasks are.
 
-**Not used until the compiler has them:**
-
-- `async` and tasks
-- the Bloom and Root extensions
+**Not used until the compiler has them:** the Bloom and Root extensions.
 
 The types the prelude provides with a parameter, such as `[]t`, `?t`, `t!e` and `&t`, are known to the compiler directly. The tables the compiler searches by a key are a `std.map` or a `std.set`.
 
@@ -435,6 +432,7 @@ The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordina
 | `host.exit(code)` | ends the program |
 | `host.allocate(size)` | a block of `size` bytes of the heap, which holds no pointers and which the collector frees once nothing holds it. A text given to C, the room a file or a line is read into, and `std.json`'s room for a number or a string are taken from it, not from `malloc`. |
 | `host.collect()` | frees every block the program can no longer reach, through the runtime's collector. `std.memory.collect` is over it. |
+| `host.sleep(milliseconds)` | lets other tasks run until that long has gone by, through the runtime's scheduler. `std.time.sleep` is over it. |
 | `host.in_use()` | how many bytes the program's blocks take, their headers and what their size classes round them up to counted. `std.memory.in_use` is over it. |
 | `host.clock_now()` | the reading of the clock that only goes forward, in nanoseconds, from `clock_gettime` with the monotonic clock, which macOS numbers 6 and Linux 1. `std.time.now` is over it. |
 
@@ -562,6 +560,7 @@ Finds what outlives the frame of the function it is made in, once every file is 
 - **A value whose view outlives its frame is kept in a heap cell** from the start, a parameter's copied to one as the function starts. A `var` parameter's storage is its caller's, which the caller's own search finds.
 - **A function written inside another that does not outlive its frame** reaches what it captured at its frame address, from a block of addresses in the frame; one that does has cells, and so does what it captures that changes. One that outlives its frame may not capture a `local`, a `var` parameter, or a name bound with `var` to an item.
 - **A task is followed as a view is, and one that would outlive the function that started it is an error.** It is followed from its `async` into names, records, tags and arrays, those that grow among them, and through what captures it, and may be kept in any variable of the function. Giving it back, or putting it in a variable of a file, through a `&T` or in a `var` parameter, is reported where that is done. A function whose body is looked through says which of its parameters it gives back or puts somewhere; any other is taken to put a task only in what it was given to change.
+- **What a task is given counts as outliving the frame,** as the task may go on after its turn of a loop, whose next turn uses the frame's slots again. So an array a view of which it is given, a variable it is given with `var`, or by a method that changes it, and what a function it calls captured, are each kept in a cell. An item of an array that grows, or a name bound to an item, cannot be given to a task to change, since the array may move it.
 - **`local` is checked here:** a local of a type that holds its items elsewhere, a local whose view outlives its frame, and a local a function that outlives its frame captures are errors. `local` keeps the value's own bytes in the frame; what a handle in it points to is on the heap as anywhere.
 
 Lower run for compile-time code before Escape has run keeps everything a function written inside another captures in a cell, as every such function may outlive its frame.
@@ -884,14 +883,24 @@ That needs raw memory access and declarations of functions that live outside the
 
 Running out of either stack is a panic. `start_stack` gives the system `stack_fault` to call, on 64 KB of its own, when the program reads or writes where it may not. An address from a little below the stack pointer up to the top of the stack can only be refused when the stack has run out, so `stack_fault` says that and ends the program with the exit code of a panic, with `_exit`, since the program may have stopped inside the C library. Any other address ends the program by its signal, as it would have. No frame steps over a guard: one over 512 KB is touched every 512 KB on the way down. macOS does not give a copy made by `fork` the stack that signals are handled on, so `copy_program` and `std.host`'s `in_copy` give it to the copy.
 
-**Each task is to have a stack of its own,** as a call that runs as a task may have to stop partway. `new_stack` gives one that is to run a function, `go_to` goes to a stack and comes back when something goes to the one it was called on, and `leave_for` goes to another for good, so that the stack may be used again. The program's own stack stands as 0. The scheduler that calls these is not built yet.
+**Each task has a stack of its own,** as a call that runs as a task may have to stop partway. `new_stack` gives one that is to run a function, `go_to` goes to a stack and comes back when something goes to the one it was called on, and `leave_for` goes to another for good, so that the stack may be used again. The program's own stack stands as 0.
 
 - A task's stack is as large as the program's: what the manifest's `stack_megabytes` says, or else what `getrlimit` says the system gives, or 8 MB when that is no limit or over 1 GB. It has a guard below it, and takes memory only as it grows, a page at first. What the runtime knows of it, a `task_stack`, is at its top, outside the heap.
 - `switch_stack` saves the registers a call keeps on the stack it leaves, and then keeps one word: where its own frame starts. The collector walks a stack that does not run from that word, as it walks the one that does from its frame pointer. No register a call keeps holds a pointer, so the frames' maps name every one. A stack that has not started holds only the function it is to run, and one that is done with holds nothing.
 - A stack no task has used for two collections is given back to the system.
 - Running out of one is a panic, `a task ran out of stack`, found as for the program's own.
 
-On an M-series Mac a switch takes 16 ns, and making a stack and going to it 2.3 µs.
+**The scheduler** is in `runtime/tasks.ruka`. One task runs until it waits, and the one that has been ready the longest is next. `main` is the first task, on the program's own stack.
+
+- `async f(x)` is lowered to a block with room for what the call gives, and then what it is given, and a function of its own, `task2` in the linear form, that makes the call with what the block holds and puts what it gives there. `start_task` takes both and makes the task ready; it runs when the task that started it next waits. The value of an `async T` is the address of the runtime's `task`, whose first word is the block.
+- `task.await` is a call of `wait_for`, and then reads what the block begins with. The arrays in it are marked shared each time, since another may read it again.
+- A call that Emit or Lower writes in place, as `numbers.len()`, never waits, so it is done at once and `done_task` makes its task.
+- A stack that is done with a task goes on with the next that is ready, when that one has not started, so tasks that never wait all run on one stack.
+- Those that sleep are kept as a heap by when they wake. When none is ready, the whole program sleeps until the first does. When none sleeps either, every task waits for another, and that is a panic.
+- A call that compile-time code starts is made at once, as nothing it may do waits.
+- A task whose function returns is not cancelled yet, and runs on until the program ends.
+
+On an M-series Mac a switch takes 16 ns, and making a stack and going to it 2.3 µs. Starting a task that does nothing and waiting for it takes 0.2 µs.
 
 Six functions of the runtime are given their bodies by Emit, since Ruka cannot say what they do: `stack_maps` gives where the table of maps is, `frame_start` where the frame of the function that called it starts, `variables_start` where the program's variables are, or zero when it has none, `stack_fault_place` where `stack_fault` is, `first_place` where `run_first` is, which a new stack starts in, and `switch_stack` goes from one stack to another. Each is declared with a body that gives zero or does nothing, since a function has one, and that body is never run. A program built by a compiler that does not give them finds no table, and never collects.
 
