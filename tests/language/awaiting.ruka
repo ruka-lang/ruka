@@ -1,0 +1,367 @@
+/*!
+ * Waiting for several tasks: for all of them, for the first to finish, and for a time.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+
+/** What the tasks of a test did, in order. The tests are each a program of their own. */
+private var trail: string = ""
+
+/** Adds a word to the trail. */
+private note = (word: string) {
+    trail = trail + word + " "
+}
+
+/**
+ * Lets the others run so many times, and gives a number. Turns are counted and not time, so
+ * that those that take fewer end first however busy the machine is.
+ */
+private after = (turns: int, number: int): int {
+    defer note("{number}")
+
+    for (turn in 0..turns) std.time.sleep(0)
+
+    number
+}
+
+/** Sleeps, and gives a number. */
+private later = (milliseconds: int, number: int): int {
+    std.time.sleep(milliseconds)
+
+    number
+}
+
+/** Sleeps, and gives a text, or an error when there is none. */
+private text_after = (milliseconds: int, text: string): string!string {
+    std.time.sleep(milliseconds)
+
+    if (text.is_empty()) #err("no text") else #ok(text)
+}
+
+/** Sleeps for longer than any test, and notes when it is cancelled. */
+private long = (name: string): int {
+    defer note("{name}-ended")
+
+    std.time.sleep(60000)
+
+    0
+}
+
+/** The numbers from 1 to one given. */
+private numbers_of = (last: int): []int { [number for (number in 1..=last)] }
+
+/** Waits and gives nothing. */
+private pause = (milliseconds: int) { std.time.sleep(milliseconds) }
+
+test "all waits for every task of an array, and gives what they do in its order" {
+    let tasks = [async after(3, 1), async after(1, 2), async after(2, 3)]
+
+    std.check.equal($all(tasks), [1, 2, 3])?
+    std.check.equal(trail, "2 3 1 ")?
+
+    // They are done, so it may be asked again.
+    std.check.equal($all(tasks), [1, 2, 3])?
+}
+
+test "all takes a view, a fixed array, one that is filled later, and an empty one" {
+    let tasks = [async after(0, number) for (number in 0..5)]
+    let fixed = [_]async int [async after(1, 7), async after(0, 8)]
+    var filled = []
+
+    for (number in 0..3) filled.push(async text_after(0, "t{number}"))
+
+    let nothing: []async int = []
+
+    std.check.equal($all(tasks[1..3]), [1, 2])?
+    std.check.equal($all(fixed), [7, 8])?
+    std.check.equal($all(filled), [#ok("t0"), #ok("t1"), #ok("t2")])?
+    std.check.equal($all(nothing), [])?
+}
+
+test "all takes a record of tasks of any types, and gives a record of what they do" {
+    let number = async after(2, 5)
+    let text = async text_after(1, "")
+    let found = $all({ number, text, list = async numbers_of(2), nothing = async pause(1) })
+
+    std.check.equal(found.number, 5)?
+    std.check.equal(found.text, #err("no text"))?
+    std.check.equal(found.list, [1, 2])?
+}
+
+test "all of tasks that give nothing only waits" {
+    let tasks = [async pause(number) for (number in 0..3)]
+
+    $all(tasks)
+
+    std.check.equal($all(tasks).len(), 3)?
+}
+
+/** Gives the first of two to finish, and leaves the other, which ends with the function. */
+private fastest = (): int {
+    let slow = async long("slow")
+    let fast = async after(1, 4)
+
+    $first([slow, fast])
+}
+
+test "first gives what the first task to finish does, and the others run on until their function ends" {
+    let other = async after(9, 9)
+
+    std.check.equal($first([async after(1, 8), other]), 8)?
+    std.check.equal(trail, "8 ")?
+    std.check.equal(other.await, 9)?
+
+    trail = ""
+
+    std.check.equal(fastest(), 4)?
+    std.check.equal(trail, "4 slow-ended ")?
+}
+
+test "first gives the one that finished first when several have" {
+    let tasks = [async after(3, 1), async after(1, 2), async after(2, 3)]
+
+    $all(tasks)
+
+    std.check.equal($first(tasks), 2)?
+    std.check.equal($first([tasks[0], tasks[2]]), 3)?
+}
+
+test "first takes a record, and gives a variant that says which finished" {
+    let name_of = (number_wait: int, text_wait: int): string {
+        let number = async later(number_wait, 3)
+
+        match ($first({ number, text = async text_after(text_wait, "word"), done = async pause(5000) })) {
+            #number(found) => "number {found}",
+            #text(found) => "text {found!}",
+            #done => "done"
+        }
+    }
+
+    std.check.equal(name_of(1, 5000), "number 3")?
+    std.check.equal(name_of(5000, 1), "text word")?
+
+    let finished = match ($first({ slow = async long("slow"), done = async pause(0) })) {
+        #slow(number) => "slow",
+        #done => "done"
+    }
+
+    std.check.equal(finished, "done")?
+}
+
+test "first passes over a task that was cancelled" {
+    let stopped = async after(1, 1)
+    let other = async after(3, 2)
+    let found = async $first([stopped, other])
+
+    std.time.sleep(0)
+    stopped.cancel()
+
+    std.check.equal(found.await, 2)?
+    std.check.equal($first([stopped, other]), 2)?
+}
+
+test "timeout gives what a task does when it is in time, and none when it is not" {
+    let quick = async later(1, 6)
+    let slow = async later(20, 7)
+
+    std.check.equal($timeout(quick, 5000), #some(6))?
+    std.check.equal($timeout(quick, 0), #some(6))?
+    std.check.equal($timeout(slow, 1), #none)?
+
+    // It was not cancelled.
+    std.check.equal(slow.await, 7)?
+    std.check.equal($timeout(slow, 0), #some(7))?
+}
+
+test "timeout takes a task that gives a result, or nothing" {
+    let text = async text_after(1, "word")
+    let failing = async text_after(1, "")
+    let found = $timeout(text, 5000) or #err("timed out")
+
+    std.check.equal(found, #ok("word"))?
+    std.check.equal($timeout(failing, 5000) or #err("timed out"), #err("no text"))?
+    std.check.equal($timeout(async text_after(5000, "late"), 1) or #err("timed out"), #err("timed out"))?
+    std.check.equal($timeout(async pause(1), 5000) == #none, false)?
+    std.check.equal($timeout(async pause(5000), 1) == #none, true)?
+}
+
+test "each of them may be a task itself" {
+    let numbers = async $all([async after(1, 1), async after(2, 2)])
+    let both = async $all({ a = async after(1, 3), b = async text_after(1, "b"), c = async after(0, 5) })
+    let first = async $first([async long("long"), async after(1, 4)])
+    let timed = async $timeout(async later(5000, 5), 2)
+
+    std.check.equal(numbers.await, [1, 2])?
+    std.check.equal(both.await.b, #ok("b"))?
+    std.check.equal(both.await.c, 5)?
+    std.check.equal(first.await, 4)?
+    std.check.equal(timed.await, #none)?
+}
+
+test "a task that waits for several is cancelled without them" {
+    let one = async after(9, 1)
+    let two = async after(12, 2)
+
+    let waits = () {
+        defer note("stopped")
+
+        let _ = $first([one, two])
+    }
+
+    let waits_for_time = () {
+        defer note("stopped")
+
+        let _ = $timeout(one, 5000)
+    }
+
+    let stopped = [async waits(), async waits_for_time(), async waits()]
+
+    std.time.sleep(0)
+
+    for (task in stopped) task.cancel()
+
+    std.check.equal($all([one, two]), [1, 2])?
+    std.check.equal(trail, "stopped stopped stopped 1 2 ")?
+}
+
+test "many tasks wait for the same ones" {
+    let shared = [async after(number, number) for (number in 1..4)]
+    let firsts = [async $first(shared) for (turn in 0..50)]
+    let alls = [async $all(shared) for (turn in 0..50)]
+
+    for (found in $all(firsts)) std.check.equal(found, 1)?
+    for (found in $all(alls)) std.check.equal(found, [1, 2, 3])?
+}
+
+test "a change to the array of tasks while it is waited for changes nothing" {
+    var tasks = [async after(1, 1), async after(2, 2)]
+    let found = async $all(tasks)
+
+    tasks.push(async long("late"))
+    tasks[0] = async long("other")
+
+    std.check.equal(found.await, [1, 2])?
+}
+
+test "what is given back is kept through collections while the rest is waited for" {
+    let named = (number: int): string {
+        std.time.sleep(number)
+
+        "text {number}"
+    }
+
+    let churns = () {
+        for (turn in 0..10) {
+            let garbage = ["text {number}" for (number in 0..500)]
+
+            std.memory.collect()
+            std.time.sleep(if (garbage.len() == 500) 0 else 100)
+        }
+    }
+
+    let churning = async churns()
+    let parts = async $all({ a = async named(1), b = async named(4), c = async named(2) })
+    let found = $all([async named(number) for (number in 0..6)])
+
+    churning.await
+
+    std.check.equal(parts.await, { a = "text 1", b = "text 4", c = "text 2" })?
+
+    std.check.equal(found, ["text {number}" for (number in 0..6)])?
+}
+
+/** What tasks give while the program is built, where each is done at once. */
+private worked_out = (): []int {
+    let give = (number: int): int { number * 2 }
+    let found = $all([async give(1), async give(2)])
+    let both = $all({ a = async give(3), b = async found.len() })
+
+    [found[0], found[1], both.a, both.b, $first([async give(5)]), $timeout(async give(6), 10) or 0, (async give(7)).outcome() or 0]
+}
+
+private built = worked_out()
+
+test "they work in code that runs while the program is built" {
+    std.check.equal(built, [2, 4, 6, 2, 10, 12, 14])?
+}
+
+/** Starts a task that waits as `wait` does for one that is started after it, and is left. */
+private left_waiting = (wait: ([]async int) -> void) {
+    var tasks: []async int = []
+
+    let waits = () {
+        defer note("waiter-ended")
+
+        wait(tasks)
+        note("went-on")
+    }
+
+    let _ = async waits()
+
+    tasks.push(async long("slow"))
+    std.time.sleep(0)
+}
+
+test "a task that waits for one its function cancels as it is left is stopped there, and is cancelled in turn" {
+    left_waiting((tasks: []async int) { let _ = tasks[0].await })
+    left_waiting((tasks: []async int) { let _ = $all(tasks) })
+    left_waiting((tasks: []async int) { let _ = $first(tasks) })
+
+    std.check.equal(trail, "slow-ended waiter-ended slow-ended waiter-ended slow-ended waiter-ended ")?
+}
+
+/** Is left with a task that waits for one that waits for one that is cancelled first. */
+private leaves_a_row = () {
+    var tasks: []async int = []
+
+    let waits = (name: string, place: int): int {
+        defer note(name)
+
+        tasks[place].await
+    }
+
+    let first = async waits("first", 0)
+    let second = async waits("second", 1)
+
+    tasks.push(second)
+    tasks.push(async long("slow"))
+    std.time.sleep(0)
+}
+
+test "tasks that wait in a row for one that is cancelled are each stopped until their turn" {
+    leaves_a_row()
+
+    std.check.equal(trail, "slow-ended second first ")?
+}
+
+test "outcome waits for a task, and gives what it does, or none when it was cancelled" {
+    let done = async after(2, 1)
+    let failing = async text_after(1, "")
+    let nothing = async pause(1)
+    let stopped = async long("stopped")
+    let asked = async stopped.outcome()
+
+    std.check.equal(done.outcome(), #some(1))?
+    std.check.equal(done.outcome(), #some(1))?
+    std.check.equal(failing.outcome(), #some(#err("no text")))?
+    std.check.equal(nothing.outcome() == #none, false)?
+
+    stopped.cancel()
+
+    std.check.equal(stopped.outcome(), #none)?
+    std.check.equal(asked.await, #none)?
+}
+
+test "timeout gives none for a task that was cancelled, as it is not done in time" {
+    let stopped = async long("stopped")
+    let timed = async $timeout(stopped, 60000)
+
+    std.time.sleep(0)
+    stopped.cancel()
+
+    std.check.equal(timed.await, #none)?
+    std.check.equal($timeout(stopped, 60000), #none)?
+}

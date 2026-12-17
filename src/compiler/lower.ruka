@@ -142,6 +142,16 @@ const gathering = record {
     position: ?temporary
 }
 
+/** What is put by of the function being lowered while another is written inside it. */
+private put_by = record {
+    temporaries: []type_id,
+    blocks: []linear.block,
+    result_type: type_id,
+    current: block_id,
+    is_reachable: bool,
+    deferred: []deferral
+}
+
 /** Everything lowering changes as it goes. */
 const lowerer = record {
     files: [&]check.t,
@@ -250,6 +260,11 @@ const lowerer = record {
      * file, each with the last `async` in it.
      */
     starters: std.map(check.node_place, node_id) = std.map(check.node_place, node_id).empty(),
+    /**
+     * The functions written so far that wait for several tasks, by what each does and the types
+     * it takes and gives, so that there is one of each in the program.
+     */
+    waiting_functions: std.map(string, function_id) = std.map(string, function_id).empty(),
     /** The last `async` in the function being lowered, if it has any. */
     last_start: ?node_id = #none,
     /**
@@ -341,8 +356,12 @@ private find_starters (var self: lowerer) = () {
         var starts: []node_id = []
 
         for (node in 0..found.nodes.len()) {
+            // In front of anything but a call it is written in a task's type, and starts none.
             match (found.nodes[node]) {
-                #task(operand) => starts.push($cast(node)),
+                #task(operand) => match (found.nodes[operand]) {
+                    #call(parts) => starts.push($cast(node)),
+                    else => {}
+                },
                 else => {}
             }
         }
@@ -3052,12 +3071,19 @@ const lower_prelude_method (var self: lowerer) = (
     }
 
     if (#task(gives) = self.store.kind_of(self.unit.node_types[target])) {
-        let cancelled = self.lower(target)
+        let task = self.lower(target)
+
+        if (name == "outcome") {
+            let own = self.unit.found_types[id]
+            let waits = self.waiting_function("$outcome", [self.unit.node_types[target]], own)
+
+            return self.finish_call(id, called.function(waits), [task])
+        }
 
         // A task of compile-time code is done already.
         if (self.is_for_runs) return operand.nothing
 
-        return self.finish_call(id, called.runtime("cancel"), [cancelled])
+        return self.finish_call(id, called.runtime("cancel"), [task])
     }
 
     let source = if (changes and is_growing) self.owned(target) else self.lower(target)
@@ -6906,6 +6932,11 @@ const lower_call (var self: lowerer) = (
             if (text == "$ref") return self.lower_reference(id, arguments)
             if (text == "$field") return self.lower_named_field(id, arguments)
             if (text == "$fill") return self.lower_fill(id, arguments)
+
+            if (text == "$all" or text == "$first" or text == "$timeout") {
+                return self.lower_wait(id, text, arguments)
+            }
+
             if (text == "$panic") return self.lower_panic(id, arguments)
             if (text == "$error") return self.lower_error(id, arguments)
 
@@ -7277,19 +7308,7 @@ private task_function (var self: lowerer) = (
     own: type_id,
     block_type: type_id
 ): function_id {
-    var outer_temporaries = self.temporaries
-    var outer_blocks = self.blocks
-    let outer_result = self.result_type
-    let outer_current = self.current
-    let outer_is_reachable = self.is_reachable
-    let outer_deferred = self.deferred
-
-    self.temporaries = []
-    self.blocks = []
-    self.deferred = []
-    self.result_type = types.void_type
-    self.start(self.new_block())
-
+    let outer = self.begin_inside(types.void_type)
     let holder = self.new_temporary(self.store.add(type_kind.pointer(block_type)))
 
     self.add(instruction.environment(holder))
@@ -7348,26 +7367,51 @@ private task_function (var self: lowerer) = (
         self.leave(instruction.give(operand.nothing))
     }
 
+    self.end_inside(outer, "task", 0)
+}
+
+/** Starts a function written straight in the linear form, and gives what is put by for it. */
+private begin_inside (var self: lowerer) = (result: type_id): put_by {
+    let outer: put_by = {
+        temporaries = self.temporaries,
+        blocks = self.blocks,
+        result_type = self.result_type,
+        current = self.current,
+        is_reachable = self.is_reachable,
+        deferred = self.deferred
+    }
+
+    self.temporaries = []
+    self.blocks = []
+    self.deferred = []
+    self.result_type = result
+    self.start(self.new_block())
+
+    outer
+}
+
+/** Adds the function that `begin_inside` started, and goes on with the one around it. */
+private end_inside (var self: lowerer) = (outer: put_by, name: strand, parameter_count: u32): function_id {
     let made: function_id = $cast(self.functions.len())
 
     self.homes.push(self.file)
     self.starts.push(0)
 
     self.functions.push({
-        name = "task{made}",
+        name = "{name}{made}",
         is_test = false,
-        parameter_count = 0,
+        parameter_count,
         temporaries = self.temporaries,
-        result = types.void_type,
+        result = self.result_type,
         blocks = self.blocks
     })
 
-    self.temporaries = outer_temporaries
-    self.blocks = outer_blocks
-    self.result_type = outer_result
-    self.current = outer_current
-    self.is_reachable = outer_is_reachable
-    self.deferred = outer_deferred
+    self.temporaries = outer.temporaries
+    self.blocks = outer.blocks
+    self.result_type = outer.result_type
+    self.current = outer.current
+    self.is_reachable = outer.is_reachable
+    self.deferred = outer.deferred
 
     made
 }
@@ -7421,19 +7465,27 @@ private lower_await (var self: lowerer) = (task: node_id): operand {
         else => return self.not_handled(task)
     }
 
-    let held = self.lower(task)
-    let gives_pointer = self.store.add(type_kind.pointer(gives))
+    self.awaited(self.lower(task), gives)
+}
 
-    if (self.is_for_runs) {
-        if (not self.gives_value(gives)) return operand.nothing
-
-        return self.value_of_task(self.copied(held, gives_pointer), gives)
+/** Waits until a task is done, and reads what it gave. */
+private awaited (var self: lowerer) = (held: operand, gives: type_id): operand {
+    if (not self.is_for_runs) {
+        self.call_runtime("wait_for", [held], types.void_type)
+        self.end_at_never(gives)
     }
 
-    self.call_runtime("wait_for", [held], types.void_type)
-    self.end_at_never(gives)
+    self.given_by(held, gives)
+}
 
+/** What a task that is done gave. The first word of the task is where that is. */
+private given_by (var self: lowerer) = (held: operand, gives: type_id): operand {
     if (not self.gives_value(gives)) return operand.nothing
+
+    let gives_pointer = self.store.add(type_kind.pointer(gives))
+
+    // In a run a task is the block itself.
+    if (self.is_for_runs) return self.value_of_task(self.copied(held, gives_pointer), gives)
 
     let first = self.copied(held, self.store.add(type_kind.pointer(gives_pointer)))
 
@@ -7447,6 +7499,305 @@ private value_of_task (var self: lowerer) = (address: operand, gives: type_id): 
     if (self.holds_array(gives)) self.share_value(value, gives)
 
     value
+}
+
+/**
+ * Lowers `$all`, `$first` or `$timeout` as a call of a function written for the types it is
+ * used with, so that `async` in front of it starts a call as any other does.
+ */
+private lower_wait (var self: lowerer) = (id: node_id, name: strand, arguments: node_range): operand {
+    let own = self.unit.found_types[id]
+    var given: []operand = []
+    var taken: []type_id = []
+
+    for (one in self.unit.tree.children(arguments)) {
+        let value = match (self.unit.tree.nodes[one]) {
+            #argument(parts) => parts.value,
+            else => one
+        }
+
+        let is_time = taken.len() == 1
+        let held_as = if (is_time) types.int_type else self.unit.node_types[value]
+        let kept = self.lower_kept(value)
+
+        given.push(self.typed(self.fit(value, kept, self.unit.node_types[value], held_as), held_as))
+        taken.push(held_as)
+    }
+
+    self.finish_call(id, called.function(self.waiting_function(name, taken, own)), given)
+}
+
+/** The function that waits as `name` says, given what is of the types `taken`. */
+private waiting_function (var self: lowerer) = (name: strand, taken: []type_id, own: type_id): function_id {
+    let key = "{name} {taken[0]} {own}"
+
+    if (#some(found) = self.waiting_functions.get(key)) return found
+
+    let outer = self.begin_inside(own)
+    var passed_types: []type_id = []
+
+    for (one in taken) passed_types.push(self.passed_as(one))
+    for (one in passed_types) {
+        let _ = self.new_temporary(one)
+    }
+
+    var given: []operand = []
+
+    for (place in 0..taken.len()) {
+        let parameter = operand.held($cast(place))
+        let is_address = passed_types[place] != taken[place]
+
+        given.push(if (is_address) self.read_at(parameter, taken[place]) else parameter)
+    }
+
+    let is_record = match (self.store.kind_of(taken[0])) {
+        #record_of(place) => true,
+        else => false
+    }
+
+    let found = if (name == "$timeout") self.value_if_done(
+            "wait_until_time",
+            given,
+            taken[0],
+            own
+        )
+        else if (name == "$outcome") self.value_if_done("wait_until_ended", given, taken[0], own)
+        else if (name == "$all" and is_record) self.wait_for_fields(given[0], taken[0], own)
+        else if (name == "$all") self.wait_for_items(given[0], taken[0], own)
+        else if (is_record) self.first_of_fields(given[0], taken[0], own)
+        else self.first_of_items(given[0], taken[0], own)
+
+    self.leave(instruction.give(found))
+
+    let made = self.end_inside(outer, name[1..name.len()], $cast(taken.len()))
+
+    self.waiting_functions.set(key, made)
+
+    made
+}
+
+/** Waits for each task of an array in turn, and gives an array of what they gave. */
+private wait_for_items (var self: lowerer) = (tasks: operand, held_as: type_id, own: type_id): operand {
+    let task_type = self.element_of(held_as) or types.unknown_type
+    let gives = self.element_of(own) or types.unknown_type
+    let made = self.call_runtime("new_array", [], own)
+    let count = self.length_of(tasks)
+    let counter = self.new_temporary(types.int_type)
+
+    self.assign(counter, operand.whole({ magnitude = 0, is_negative = false }))
+
+    let head_block = self.new_block()
+    let body_block = self.new_block()
+    let end = self.new_block()
+
+    self.leave(instruction.jump(head_block))
+    self.start(head_block)
+
+    let goes_on = self.new_temporary(types.bool_type)
+
+    self.add(instruction.binary({
+        target = goes_on,
+        operation = binary_operation.less,
+        mode = overflow.checked,
+        left = operand.held(counter),
+        right = count
+    }))
+    self.leave(instruction.branch({ condition = operand.held(goes_on), then = body_block, otherwise = end }))
+
+    self.start(body_block)
+
+    let task = self.read_at(self.item_address(tasks, operand.held(counter), task_type), task_type)
+    let item = self.typed(self.awaited(task, gives), gives)
+
+    self.call_runtime("push", [made, item], types.void_type)
+    self.add(instruction.binary({
+        target = counter,
+        operation = binary_operation.add,
+        mode = overflow.checked,
+        left = operand.held(counter),
+        right = operand.whole({ magnitude = 1, is_negative = false })
+    }))
+    self.leave(instruction.jump(head_block))
+
+    self.start(end)
+
+    made
+}
+
+/** Waits for the task in each field of a record, and gives a record of what they gave. */
+private wait_for_fields (var self: lowerer) = (tasks: operand, held_as: type_id, own: type_id): operand {
+    let fields = self.store.fields_of(own)
+    var values: []operand = []
+
+    for (place in 0..fields.len()) {
+        let gives = fields[place].field_type
+        let value = self.awaited(self.field_value(tasks, held_as, $cast(place)), gives)
+
+        values.push(self.typed(value, gives))
+    }
+
+    // The collector may run while a task is waited for, so the record is made after the last.
+    let made = self.new_temporary(own)
+
+    for (place in 0..fields.len()) {
+        self.add(instruction.set_field({
+            target = made,
+            owner = own,
+            place = $cast(place),
+            value = values[place],
+            is_first = place == 0
+        }))
+    }
+
+    operand.held(made)
+}
+
+/** One field of a record, in a temporary of its own. */
+private field_value (var self: lowerer) = (source: operand, owner: type_id, place: u32): operand {
+    let target = self.new_temporary(self.store.fields_of(owner)[place].field_type)
+
+    self.read_field(target, source, owner, place)
+
+    operand.held(target)
+}
+
+/** Waits until one task of an array is done, and gives what it gave. */
+private first_of_items (var self: lowerer) = (tasks: operand, held_as: type_id, own: type_id): operand {
+    let task_type = self.element_of(held_as) or types.unknown_type
+    let start = self.item_address(tasks, operand.whole({ magnitude = 0, is_negative = false }), task_type)
+    let count = self.length_of(tasks)
+
+    if (not self.is_for_runs) {
+        let found = self.call_runtime("first_of", [start, count], task_type)
+
+        self.end_at_never(own)
+
+        return self.given_by(found, own)
+    }
+
+    // Every task of a run is done as soon as it is started, so any of them is the first.
+    let some_block = self.new_block()
+    let none_block = self.new_block()
+    let has_some = self.new_temporary(types.bool_type)
+
+    self.add(instruction.binary({
+        target = has_some,
+        operation = binary_operation.greater,
+        mode = overflow.checked,
+        left = count,
+        right = operand.whole({ magnitude = 0, is_negative = false })
+    }))
+    self.leave(instruction.branch({
+        condition = operand.held(has_some),
+        then = some_block,
+        otherwise = none_block
+    }))
+
+    self.start(none_block)
+    self.leave(instruction.panic(self.text_value("$first was given no tasks, so none can be the first")))
+
+    self.start(some_block)
+
+    self.given_by(self.read_at(start, task_type), own)
+}
+
+/** Waits until the task in one field of a record is done, and gives the tag of that field. */
+private first_of_fields (var self: lowerer) = (tasks: operand, held_as: type_id, own: type_id): operand {
+    let fields = self.store.fields_of(held_as)
+    let tags = self.store.tags_of(own)
+
+    if (self.is_for_runs) {
+        let value = self.given_by(self.field_value(tasks, held_as, 0), tags[0].payload)
+
+        return self.make(own, 0, value)
+    }
+
+    // The runtime takes the tasks one after another, whatever each of them gives.
+    let any_task = self.store.add(type_kind.task(types.void_type))
+    let row = operand.held(self.new_items(self.store.add(type_kind.fixed_array({
+        element = any_task,
+        length = $cast(fields.len())
+    }))))
+
+    var held: []operand = []
+
+    for (place in 0..fields.len()) {
+        let task = self.copied(self.field_value(tasks, held_as, $cast(place)), any_task)
+        let index = operand.whole({ magnitude = $cast(place), is_negative = false })
+
+        self.add(instruction.store({ address = self.item_address(row, index, any_task), value = task }))
+        held.push(task)
+    }
+
+    let start = self.item_address(row, operand.whole({ magnitude = 0, is_negative = false }), any_task)
+    let count = operand.whole({ magnitude = $cast(fields.len()), is_negative = false })
+    let found = self.call_runtime("first_of", [start, self.typed(count, types.int_type)], any_task)
+
+    // It is one of them, so when it is none of the others it is the last.
+    for (place in 0..fields.len() - 1) {
+        let is_it = self.new_temporary(types.bool_type)
+        let it_block = self.new_block()
+        let other_block = self.new_block()
+
+        self.add(instruction.binary({
+            target = is_it,
+            operation = binary_operation.equal,
+            mode = overflow.checked,
+            left = found,
+            right = held[place]
+        }))
+        self.leave(instruction.branch({
+            condition = operand.held(is_it),
+            then = it_block,
+            otherwise = other_block
+        }))
+
+        self.start(it_block)
+        self.leave(instruction.give(self.tag_given(found, own, $cast(place))))
+        self.start(other_block)
+    }
+
+    self.tag_given(found, own, $cast(fields.len() - 1))
+}
+
+/** The tag at a place of a variant, with what a task that is done gave. */
+private tag_given (var self: lowerer) = (task: operand, own: type_id, place: u32): operand {
+    let gives = self.store.tags_of(own)[place].payload
+
+    self.end_at_never(gives)
+    self.make(own, place, self.given_by(task, gives))
+}
+
+/**
+ * Waits for a task, the first of what is given, with the function of the runtime `waits`,
+ * which says whether it is done, and gives what it gave as an option.
+ */
+private value_if_done (var self: lowerer) = (
+    waits: string,
+    given: []operand,
+    held_as: type_id,
+    own: type_id
+): operand {
+    let gives = match (self.store.kind_of(held_as)) {
+        #task(found) => found,
+        else => types.unknown_type
+    }
+
+    if (self.is_for_runs) return self.make(own, 1, self.given_by(given[0], gives))
+
+    let is_done = self.call_runtime(waits, given, types.bool_type)
+    let done_block = self.new_block()
+    let late_block = self.new_block()
+
+    self.leave(instruction.branch({ condition = is_done, then = done_block, otherwise = late_block }))
+
+    self.start(done_block)
+    self.end_at_never(gives)
+    self.leave(instruction.give(self.make(own, 1, self.given_by(given[0], gives))))
+
+    self.start(late_block)
+
+    self.make(own, 0, operand.nothing)
 }
 
 /**
@@ -11804,5 +12155,42 @@ test "a call started as a task is made by a function of its own, with what it is
             "    t4 = field_address t0, part0\n" +
             "    store t4, t3\n" +
             "    return"
+    )?
+}
+
+test "waiting for a record of tasks is a call of a function written once for its type" {
+    let source =
+        |"
+        | const both = (tasks: record \{ a: async int, b: async int \}): int \{
+        |     $all(tasks).a + $all(tasks).b
+        | \}
+        |"
+
+    std.check.equal(
+        lowered(source),
+        "function both(t0: record \{ a: async int, b: async int \}): int\n" +
+            "block0:\n" +
+            "    t2 = call all1(t0)\n" +
+            "    t1 = field t2, a\n" +
+            "    t4 = call all1(t0)\n" +
+            "    t3 = field t4, b\n" +
+            "    t5 = add checked t1, t3\n" +
+            "    return t5\n" +
+            "\n" +
+            "function all1(t0: record \{ a: async int, b: async int \}): record \{ a: int, b: int \}\n" +
+            "block0:\n" +
+            "    t1 = field t0, a\n" +
+            "    call runtime.wait_for(t1)\n" +
+            "    t2 = copy t1\n" +
+            "    t3 = load t2\n" +
+            "    t4 = load t3\n" +
+            "    t5 = field t0, b\n" +
+            "    call runtime.wait_for(t5)\n" +
+            "    t6 = copy t5\n" +
+            "    t7 = load t6\n" +
+            "    t8 = load t7\n" +
+            "    set_field t9, a, t4\n" +
+            "    set_field t9, b, t8\n" +
+            "    return t9"
     )?
 }
