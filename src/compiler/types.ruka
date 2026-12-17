@@ -162,6 +162,11 @@ const kind = variant {
      * shares. It is stored as the address of the value, and is never empty.
      */
     reference: type_id,
+    /**
+     * An `async T`: a task, which gives a value of this type once it is done. Every copy
+     * of it is the same task.
+     */
+    task: type_id,
     /** The layer of raw memory, as `$import("raw")` gives it. */
     raw_module,
     /** Something the layer of raw memory provides, which is only ever called. */
@@ -381,6 +386,7 @@ const key_of (self: t) = (made: kind): string {
         #module(place) => "module {place}",
         #pointer(target) => "pointer {target}",
         #reference(target) => "reference {target}",
+        #task(gives) => "task {gives}",
         kind.raw_module => "raw",
         #raw_member(found) => "raw.{raw_name(found)}",
         #pointer_cast(from) => "cast of {from}",
@@ -733,6 +739,7 @@ const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): 
         #view(element) => self.add(kind.view(self.replaced(element, from, to))),
         #range_of(element) => self.add(kind.range_of(self.replaced(element, from, to))),
         #reference(held) => self.add(kind.reference(self.replaced(held, from, to))),
+        #task(gives) => self.add(kind.task(self.replaced(gives, from, to))),
         #meta(inner) => self.add(kind.meta(self.replaced(inner, from, to))),
         #var_parameter(inner) => self.add(kind.var_parameter(self.replaced(inner, from, to))),
         #move_parameter(inner) => self.add(kind.move_parameter(self.replaced(inner, from, to))),
@@ -763,6 +770,7 @@ const holds_unknown (self: t) = (id: type_id): bool {
         #view(element) => self.holds_unknown(element),
         #range_of(element) => self.holds_unknown(element),
         #reference(held) => self.holds_unknown(held),
+        #task(gives) => self.holds_unknown(gives),
         #pointer(held) => self.holds_unknown(held),
         #meta(inner) => self.holds_unknown(inner),
         #var_parameter(inner) => self.holds_unknown(inner),
@@ -802,6 +810,7 @@ const holds_variable (self: t) = (id: type_id): bool {
         #view(element) => self.holds_variable(element),
         #range_of(element) => self.holds_variable(element),
         #reference(held) => self.holds_variable(held),
+        #task(gives) => self.holds_variable(gives),
         #pointer(held) => self.holds_variable(held),
         #meta(inner) => self.holds_variable(inner),
         #var_parameter(inner) => self.holds_variable(inner),
@@ -828,6 +837,7 @@ const holds_constrained (self: t) = (id: type_id): bool {
         #view(element) => self.holds_constrained(element),
         #range_of(element) => self.holds_constrained(element),
         #reference(held) => self.holds_constrained(held),
+        #task(gives) => self.holds_constrained(gives),
         #meta(inner) => self.holds_constrained(inner),
         #var_parameter(inner) => self.holds_constrained(inner),
         #move_parameter(inner) => self.holds_constrained(inner),
@@ -857,6 +867,7 @@ const interface_inside (self: t) = (id: type_id): ?type_id {
         #view(element) => self.interface_inside(element),
         #range_of(element) => self.interface_inside(element),
         #reference(held) => self.interface_inside(held),
+        #task(gives) => self.interface_inside(gives),
         #var_parameter(inner) => self.interface_inside(inner),
         #move_parameter(inner) => self.interface_inside(inner),
         else => #none
@@ -1010,6 +1021,7 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
             #dynamic_array(element) or #view(element) => waiting.push(element),
             #fixed_array(parts) => waiting.push(parts.element),
             #range_of(element) => waiting.push(element),
+            #task(gives) => waiting.push(gives),
             #var_parameter(inner) or #move_parameter(inner) => waiting.push(inner),
             #function(parts) => {
                 for (parameter in self.parameters_of(parts.parameters)) waiting.push(parameter)
@@ -1206,6 +1218,7 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         #module(place) => "file",
         #pointer(target) => "raw.ptr(" + self.print_with(target, is_brief) + ")",
         #reference(target) => "&" + self.print_part(target, is_brief),
+        #task(gives) => "async " + self.print_part(gives, is_brief),
         kind.raw_module => "raw",
         #raw_member(found) => "raw.{raw_name(found)}",
         #pointer_cast(from) => "(type) -> pointer",
@@ -1324,6 +1337,7 @@ const holds_interface_self (self: t) = (id: type_id): bool {
         #view(element) => self.holds_interface_self(element),
         #range_of(element) => self.holds_interface_self(element),
         #reference(held) => self.holds_interface_self(held),
+        #task(gives) => self.holds_interface_self(gives),
         #var_parameter(inner) => self.holds_interface_self(inner),
         #move_parameter(inner) => self.holds_interface_self(inner),
         #function(parts) => {
@@ -1395,6 +1409,7 @@ const describe (self: t) = (id: type_id): string {
         #truncation(from) => "the truncate of an integer, which is only called",
         #pointer(target) => "a pointer, " + printed,
         #reference(target) => "a " + printed,
+        #task(gives) => "an " + printed,
         kind.anything => "any value",
         #function(parts) => (if (parts.is_method) "a method " else "a function ") + printed,
         #record_of(place) =>

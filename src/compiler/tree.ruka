@@ -249,8 +249,10 @@ const node = variant {
     reference_type: node_id,
     /** `[..]T`, the type of a range of values of `T`. */
     range_type: node_id,
-    /** `async T`, a task. */
-    task_type: node_id,
+    /** `async` in front of a type, which makes a task's type, or of a call, which it starts as a task. */
+    task: node_id,
+    /** `task.await`, what a task gives once it is done. */
+    await_expression: node_id,
     /** `!T` leaves the error type to be worked out; `T!E` writes it. */
     result_type: record {
         value: node_id,
@@ -537,7 +539,8 @@ const copy (var self: t) = (id: node_id): node_id {
         #option_type(inner) => node.option_type(self.copy(inner)),
         #reference_type(inner) => node.reference_type(self.copy(inner)),
         #range_type(inner) => node.range_type(self.copy(inner)),
-        #task_type(inner) => node.task_type(self.copy(inner)),
+        #task(inner) => node.task(self.copy(inner)),
+        #await_expression(inner) => node.await_expression(self.copy(inner)),
         #result_type(parts) => {
             let value = self.copy(parts.value)
             let failure = self.copy_optional(parts.error)
@@ -1157,7 +1160,8 @@ const print_node (self: t) = (id: node_id): string {
         #option_type(inner) => "?" + self.print_node(inner),
         #reference_type(inner) => "&" + self.print_node(inner),
         #range_type(inner) => "[..]" + self.print_node(inner),
-        #task_type(inner) => "async " + self.print_node(inner),
+        #task(inner) => "async " + self.print_node(inner),
+        #await_expression(inner) => "(await {self.print_node(inner)})",
         #result_type(parts) => match (parts.error) {
             #some(found) => self.print_node(parts.value) + "!" + self.print_node(found),
             #none => "!" + self.print_node(parts.value)

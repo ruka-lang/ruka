@@ -305,7 +305,7 @@ docs/           the language spec and these documents
 
 ## Building the tool
 
-The tool is written in Ruka and is built by itself. `scripts/build.sh` does it, in about two seconds:
+The tool is written in Ruka and is built by itself. `scripts/build.sh` does it, in about 12 seconds, as it builds the tool three times:
 
 1. The `ruka` in `bin/` builds `src/main.ruka`. This first program is the new compiler as the old one compiles it.
 2. The first program builds the same source, and the second program builds it once more. These two are the new compiler as the new compiler compiles it.
@@ -561,6 +561,7 @@ Finds what outlives the frame of the function it is made in, once every file is 
 - **What a function keeps of what it is given is worked out from its body,** one bit for each parameter that is a view or a function, or a `var` parameter or `var self` that holds a fixed array: whether it gives it back, so that its caller holds it then and follows it further, and whether it keeps it beyond the call. A function's bits and whether each function written inside another escapes depend on each other, so both are found again from nothing kept until nothing more is, and a function that passes what it is given on to itself does not keep it for that. A function whose body is checked once for each use, one with a `const` parameter or a member of a type a function builds, and a function from outside, are taken to keep everything, as is a call through a value.
 - **A value whose view outlives its frame is kept in a heap cell** from the start, a parameter's copied to one as the function starts. A `var` parameter's storage is its caller's, which the caller's own search finds.
 - **A function written inside another that does not outlive its frame** reaches what it captured at its frame address, from a block of addresses in the frame; one that does has cells, and so does what it captures that changes. One that outlives its frame may not capture a `local`, a `var` parameter, or a name bound with `var` to an item.
+- **A task is followed as a view is, and one that would outlive the function that started it is an error.** It is followed from its `async` into names, records, tags and arrays, those that grow among them, and through what captures it, and may be kept in any variable of the function. Giving it back, or putting it in a variable of a file, through a `&T` or in a `var` parameter, is reported where that is done. A function whose body is looked through says which of its parameters it gives back or puts somewhere; any other is taken to put a task only in what it was given to change.
 - **`local` is checked here:** a local of a type that holds its items elsewhere, a local whose view outlives its frame, and a local a function that outlives its frame captures are errors. `local` keeps the value's own bytes in the frame; what a handle in it points to is on the heap as anywhere.
 
 Lower run for compile-time code before Escape has run keeps everything a function written inside another captures in a cell, as every such function may outlive its frame.

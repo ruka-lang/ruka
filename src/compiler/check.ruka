@@ -4645,6 +4645,11 @@ const settled_parts (var self: checker) = (top: type_id, keeps_open: bool): type
 
             if (settled_held == held) top else self.store.add(type_kind.reference(settled_held))
         },
+        #task(gives) => {
+            let settled_gives = self.settled_as(gives, keeps_open)
+
+            if (settled_gives == gives) top else self.store.add(type_kind.task(settled_gives))
+        },
         #meta(inner) => {
             let settled_inner = self.settled_as(inner, keeps_open)
 
@@ -4820,6 +4825,10 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         },
         #reference(target) => match (right_kind) {
             #reference(other) => self.unify(target, other),
+            else => false
+        },
+        #task(gives) => match (right_kind) {
+            #task(other) => self.unify(gives, other),
             else => false
         },
         #pointer(held) => match (right_kind) {
@@ -10180,11 +10189,13 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         #comprehension(parts) => self.check_comprehension(id, parts, wanted),
         #propagate(operand) => self.check_propagate(id, operand),
         #unwrap(operand) => self.check_unwrap(id, operand),
+        #task(operand) => self.check_task(id, operand, wanted),
+        #await_expression(operand) => self.check_await(operand),
         #catch_expression(parts) => self.check_catch(id, parts.operand, parts.binding, parts.body),
         #defer_statement(body) => self.check_defer(body),
         #errdefer_statement(parts) => self.check_errdefer(id, parts.binding, parts.body),
         #match_expression(parts) => self.check_match(parts.subject, parts.arms, wanted),
-        #record_type or #variant_type or #named_type or #option_type or #reference_type or #range_type or #task_type or
+        #record_type or #variant_type or #named_type or #option_type or #reference_type or #range_type or
             #result_type or #array_type or #function_type or #method_type or #interface_type or
             #joined_type or #self_type =>
             self.store.add(type_kind.meta(self.type_from(id))),
@@ -12371,11 +12382,13 @@ const type_of_value (var self: checker) = (id: node_id): type_id {
  * ending without a result: anything but a result, which is dropped as it is at the
  * end of a function that gives `void`.
  */
-const ends_without_result (self: checker) = (found: type_id): bool {
+const ends_without_result (var self: checker) = (found: type_id): bool {
     if (not self.tail_may_end) return false
 
     match (self.store.kind_of(self.resolve(found))) {
         #result(parts) => false,
+        // A task that can fail is not dropped either.
+        #task(gives) => not self.is_result(gives),
         #variable(number) => false,
         type_kind.unknown => false,
         else => true
@@ -12430,7 +12443,24 @@ const refuse_unused_result (var self: checker) = (id: node_id, found: type_id) {
             "this result is not used",
             "handle it with catch, pass it on with ?, or discard it with let _ = …"
         ),
+        #task(gives) => {
+            if (not self.is_result(gives)) return
+
+            self.fail_with_help(
+                id,
+                "this task can fail, and is not used",
+                "wait for it and handle its result with .await, or discard it with let _ = …"
+            )
+        },
         else => {}
+    }
+}
+
+/** Whether a type is that of a result. */
+private is_result (var self: checker) = (held_as: type_id): bool {
+    match (self.store.kind_of(self.resolve(held_as))) {
+        #result(parts) => true,
+        else => false
     }
 }
 
@@ -13602,6 +13632,10 @@ const solve (var self: checker) = (
         },
         #reference_type(inner) => match (self.store.kind_of(top)) {
             #reference(target) => self.solve(home, parameters, inner, target, is_defaulting, var solved),
+            else => {}
+        },
+        #task(inner) => match (self.store.kind_of(top)) {
+            #task(gives) => self.solve(home, parameters, inner, gives, is_defaulting, var solved),
             else => {}
         },
         #range_type(inner) => match (self.store.kind_of(top)) {
@@ -15767,7 +15801,6 @@ const is_type_node (self: checker) = (id: node_id): bool {
         #option_type(inner) => true,
         #reference_type(inner) => true,
         #range_type(inner) => true,
-        #task_type(inner) => true,
         #result_type(parts) => true,
         #array_type(parts) => true,
         #function_type(parts) => true,
@@ -15788,19 +15821,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
         #option_type(inner) => self.store.add(type_kind.option(self.type_from(inner))),
         #reference_type(inner) => self.store.add(type_kind.reference(self.type_from(inner))),
         #range_type(inner) => self.store.add(type_kind.range_of(self.type_from(inner))),
-        #task_type(inner) => {
-            // `async` in front of a type makes a task's type, and in front of a call
-            // that gives a value starts a task. Neither is built yet.
-            let found = self.resolve(self.check(inner, expectation.anything))
-
-            match (self.store.kind_of(found)) {
-                #meta(held) => self.fail(id, "a task is not handled yet"),
-                type_kind.unknown => {},
-                else => self.fail(id, "async is not built yet")
-            }
-
-            types.unknown_type
-        },
+        #task(inner) => self.store.add(type_kind.task(self.type_of_value(inner))),
         #result_type(parts) => {
             let value = self.result_value(parts.value)
 
@@ -16600,6 +16621,96 @@ const check_propagate (var self: checker) = (id: node_id, operand: node_id): typ
             types.unknown_type
         }
     }
+}
+
+/**
+ * Checks `async`: in front of a type it makes a task's type, and in front of a call it starts
+ * the call as a task. Which of the two it is depends on what the operand gives.
+ */
+private check_task (var self: checker) = (id: node_id, operand: node_id, wanted: expectation): type_id {
+    let starts_call = match (self.unit.tree.nodes[operand]) {
+        #call(parts) => not self.is_bare_tag(parts.callee),
+        // Each of these takes what the call gives, which a task does not have yet.
+        #propagate or #unwrap or #await_expression => {
+            self.refuse_task(operand)
+
+            return types.unknown_type
+        },
+        else => false
+    }
+
+    let expected = self.wanted_type(wanted) or types.unknown_type
+
+    let call_wanted = match (self.store.kind_of(self.resolve(expected))) {
+        #task(gives) => expectation.exactly(gives),
+        else => expectation.anything
+    }
+
+    let given = self.resolve(self.check(operand, call_wanted))
+
+    match (self.store.kind_of(given)) {
+        #meta(held) => return self.store.add(type_kind.meta(self.store.add(type_kind.task(held)))),
+        type_kind.unknown => return types.unknown_type,
+        else => {}
+    }
+
+    if (not starts_call) {
+        self.refuse_task(operand)
+
+        return types.unknown_type
+    }
+
+    if (not self.is_in_function) {
+        self.fail_with_help(
+            id,
+            "a task can only be started inside a function",
+            "it ends with the function that started it"
+        )
+
+        return types.unknown_type
+    }
+
+    self.store.add(type_kind.task(given))
+}
+
+/** Whether a node is a tag without its type, as `#ok` is. */
+private is_bare_tag (self: checker) = (id: node_id): bool {
+    match (self.unit.tree.nodes[id]) {
+        #bare_tag(literal) => true,
+        else => false
+    }
+}
+
+/** Reports an `async` in front of something that is not a call. */
+private refuse_task (var self: checker) = (operand: node_id) {
+    self.fail_with_help(
+        operand,
+        "async starts a call, and this is not one",
+        "start the call on its own, as let task = async f(x), and use what it gives with task.await"
+    )
+}
+
+/** Checks `task.await`, which gives what the task does. What is awaited is always a task. */
+private check_await (var self: checker) = (operand: node_id): type_id {
+    let operand_type = self.resolve(self.check(operand, expectation.anything))
+
+    match (self.store.kind_of(operand_type)) {
+        #task(gives) => return gives,
+        type_kind.unknown => return types.unknown_type,
+        else => {}
+    }
+
+    let gives = self.fresh(binding.free, #none)
+
+    if (self.unify(operand_type, self.store.add(type_kind.task(gives)))) return gives
+
+    self.fail_with_help(
+        operand,
+        "await cannot be used on {self.describe(operand_type)}",
+        "it waits for a task, which async in front of a call starts"
+    )
+
+    types.unknown_type
 }
 
 /** Checks `value!`, which gives what an option or a result holds, or panics. */
@@ -19090,7 +19201,7 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
 }
 
 /**
- * The methods the prelude gives arrays, strings and integers, called on `target`. A
+ * The methods the prelude gives arrays, strings, integers and tasks, called on `target`. A
  * method that changes what it is called on needs something that can be changed.
  */
 const prelude_method (var self: checker) = (
@@ -19133,6 +19244,12 @@ const prelude_member (var self: checker) = (target_type: type_id, text: strand):
             let signature = self.integer_method(target_type, text) or return #none
 
             return #some(reads(signature))
+        },
+        // Every copy of a task is the same one, so any of them cancels it.
+        #task(gives) => {
+            if (text != "cancel") return #none
+
+            return #some(reads(self.store.function([], types.void_type)))
         },
         else => return #none
     }
@@ -20216,7 +20333,7 @@ const note_type_uses (var self: checker) = (found: type_id) {
         #option(inner) or #dynamic_array(inner) or #view(inner) or #pointer(inner) or #reference(inner) => {
             self.note_type_uses(inner)
         },
-        #meta(inner) or #var_parameter(inner) or #move_parameter(inner) or #range_of(inner) => {
+        #meta(inner) or #var_parameter(inner) or #move_parameter(inner) or #range_of(inner) or #task(inner) => {
             self.note_type_uses(inner)
         },
         #result(parts) => {
@@ -28021,15 +28138,136 @@ test "[&]t is a view" {
     std.check.equal(messages(source), "expected [&]u8, found [&]int\n")?
 }
 
-test "async t is the type of a task, which is not built yet" {
+/** Functions that tasks are started of, for the tests of tasks. */
+private task_source =
+    |"
+    | const size_of = (name: string): int \{ name.len() \}
+    |
+    | const load = (name: string): string!string \{
+    |     if (name.is_empty()) return #err("no name")
+    |
+    |     #ok(name)
+    | \}
+    |
+    | const log = (line: string) \{\}
+    |
+    |"
+
+test "async starts a call as a task, and await gives what the call does" {
+    let source =
+        task_source +
+            |"
+            | const point = record \{ x: int \}
+            |
+            | const scaled (self: point) = (by: int): point \{ \{ x = self.x * by \} \}
+            |
+            | const waited = (given: async int): int \{ given.await \}
+            |
+            | const f = (): int!string \{
+            |     let size = async size_of("a")
+            |     let text = async load("b")
+            |     let logged = async log("c")
+            |     let moved = async point \{ x = 1 \}.scaled(2)
+            |     let counted = async ((by: int): int \{ by + 1 \})(2)
+            |     let again: async ?int = async maybe()
+            |
+            |     logged.await
+            |
+            |     let seen: string = text.await?
+            |     let found: ?int = again.await
+            |
+            |     #ok(size.await + size.await + seen.len() + moved.await.x + counted.await + waited(size))
+            | \}
+            |
+            | const maybe = (): ?int \{ #none \}
+            |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "async t is a type, written anywhere one is" {
     let source =
         |"
-        | const f = (given: async int): int \{
-        |     0
+        | const working = async int
+        | const held = record \{ task: async ?int, others: []async int \}
+        |
+        | const first_of = (const t: type, tasks: []async t): t \{ tasks[0].await \}
+        |
+        | const f = (tasks: []working, one: held): int \{
+        |     first_of(tasks) + first_of(one.others) + (one.task.await or 0)
         | \}
         |"
 
-    std.check.equal(messages(source), "a task is not handled yet\n")?
+    std.check.equal(messages(source), "")?
+
+    std.check.equal(
+        messages("const f = (given: async int): string \{ given \}"),
+        "expected a string, found an async int\n"
+    )?
+}
+
+test "a task is not what its call gives" {
+    let body = (text: string): string {
+        messages(task_source + "const f = (): int!string \{\n    {text}\n\n    #ok(1)\n\}")
+    }
+
+    std.check.equal(body("let a = async load(\"a\")?"), "async starts a call, and this is not one\n")?
+    std.check.equal(body("let a = async size_of"), "async starts a call, and this is not one\n")?
+    std.check.equal(body("let a = async size_of(\"a\").await"), "async starts a call, and this is not one\n")?
+    std.check.equal(body("let a = async #ok(1)"), "async starts a call, and this is not one\n")?
+
+    std.check.equal(
+        body("let a = async load(\"a\")\n    let b = a?"),
+        "? cannot be used on an async (string!string)\n"
+    )?
+    std.check.equal(
+        body("let a = async load(\"a\")\n    let b = a!"),
+        "! cannot be used on an async (string!string)\n"
+    )?
+    std.check.equal(body("let a = size_of(\"a\").await"), "await cannot be used on an int\n")?
+    std.check.equal(body("let a = async size_of(\"a\")\n    let b = a.finish()"), "an async int has no method named finish\n")?
+}
+
+test "a task can be cancelled" {
+    let source = task_source + "const f = () \{\n    let a = async log(\"a\")\n\n    a.cancel()\n\}"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a task that can fail and is not used is an error, as a result that is not used is" {
+    let body = (text: string): string {
+        messages(task_source + "const f = () \{\n    {text}\n\n    log(\"after\")\n\}")
+    }
+
+    std.check.equal(body("async load(\"a\")"), "this task can fail, and is not used\n")?
+    std.check.equal(body("let _ = async load(\"a\")"), "")?
+    std.check.equal(body("async log(\"a\")"), "")?
+    std.check.equal(body("async size_of(\"a\")"), "")?
+
+    // At the end of a function that gives nothing, or `#ok(void)`, a task is dropped too.
+    let ending = (given: string, text: string): string {
+        messages(task_source + "const f = (): {given} \{\n    {text}\n\}")
+    }
+
+    std.check.equal(ending("void!string", "async log(\"a\")"), "")?
+    std.check.equal(
+        ending("void!string", "async load(\"a\")"),
+        "expected void!string, found an async (string!string)\n"
+    )?
+}
+
+test "a task is started in a function" {
+    std.check.equal(
+        messages(task_source + "const a = async size_of(\"a\")"),
+        "a task can only be started inside a function\n"
+    )?
+}
+
+test "a parameter that is awaited is a task" {
+    let source = task_source + "const twice = (task) \{ task.await + 1 \}\n" +
+        "const f = (): int \{ twice(async size_of(\"a\")) \}"
+
+    std.check.equal(messages(source), "")?
 }
 
 test "[_] in front of a literal gives a fixed array as long as the literal" {
@@ -28066,7 +28304,7 @@ test "[]t is a dynamic array, as []t still is until 0.3.0" {
     std.check.equal(messages(source), "expected [1]u8, found []u8\n")?
 }
 
-test "a type is a value wherever it is written, and async on a type is a task's type" {
+test "a type is a value wherever it is written" {
     let source =
         |"
         | const point = record \{x: int\}
@@ -28097,10 +28335,8 @@ test "a type is a value wherever it is written, and async on a type is a task's 
     std.check.equal(messages(source), "")?
 
     std.check.equal(
-        messages(source + "\nconst wrong = 1!string\nconst task = async int\nconst started = async pick(int)"),
-        "expected a type, found a number\n" +
-            "a task is not handled yet\n" +
-            "async is not built yet\n"
+        messages(source + "\nconst wrong = 1!string\nconst task = async int"),
+        "expected a type, found a number\n"
     )?
 }
 
@@ -29017,6 +29253,34 @@ test "an edit of what a generic of another file calls checks again the instances
 
         std.check.equal(found.differences, "")?
     }
+}
+
+test "an edit that starts the first task of a program, or takes away its last, finds where tasks go" {
+    let main =
+        "const jobs = record \{ list: []() -> int \}\n\n" +
+        "const first (self: jobs) = (): () -> int \{ self.list[0] \}\n\n" +
+        "const size_of = (name: string): int \{ name.len() \}\n\n" +
+        "const made = (): () -> int \{\n    let size = 1\n    let work = jobs \{ list = [() \{ size \}] \}\n\n" +
+        "    work.first()\n\}\n"
+
+    let started = "let one = async size_of(\"a\")\n    let work = jobs \{ list = [() \{ one.await \}] \}"
+    let ordinary = "let work = jobs \{ list = [() \{ size \}] \}"
+
+    let shapes = "const unused = 1\n"
+    var texts: []string = [main, shapes]
+    var files: []load.source_file = []
+
+    files.push({ path = "main.ruka", tree = parse.file(main) })
+    files.push({ path = "shapes.ruka", tree = parse.file(shapes) })
+
+    var kept = kept_program(files)
+
+    std.check.equal(edit_kept(var kept, var texts, 0, ordinary, started).differences, "")?
+    std.check.equal(
+        messages(texts[0]),
+        "a task ends with the function that started it, so it cannot be given back\n"
+    )?
+    std.check.equal(edit_kept(var kept, var texts, 0, started, ordinary).differences, "")?
 }
 
 test "an edit of what a field's default runs checks again the record and its methods" {

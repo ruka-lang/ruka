@@ -7,7 +7,8 @@
  * function written inside another that never outlives the frame it is made in the
  * frame addresses of what it captured, where one that outlives it has cells. A
  * value declared `local` that would outlive its frame is an error, as is a function
- * that outlives its frame and captures a `var` parameter.
+ * that outlives its frame and captures a `var` parameter, and a task that would
+ * outlive the function that started it.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-12
@@ -80,7 +81,7 @@ const callee_kind = variant {
 /**
  * One search through a function, for where a value it holds or makes is kept. A
  * value is followed as a place, whose views lead to it, as the storage of a local
- * is, or as a value, as a view or a function is.
+ * is, or as a value, as a view, a function or a task is.
  */
 const search = record {
     file: file_id,
@@ -92,6 +93,15 @@ const search = record {
     self_is_place: bool,
     /** The function written inside another that is followed. */
     literal: ?node_id,
+    /** The task that is followed, by the `async` that starts it. */
+    task: ?node_id,
+    /**
+     * Whether tasks are followed, and not views or functions. A task is followed into an array
+     * that grows, as a function may keep those it started in one.
+     */
+    follows_tasks: bool,
+    /** Whether `self` carries what is followed. */
+    is_in_self: bool,
     /** The names whose value carries what is followed. */
     carriers: std.set(declaration_id),
     /** The names bound to a part of the storage that is followed. */
@@ -113,6 +123,8 @@ const analyser = record {
     firsts: [][]node_id,
     /** The function literal each declaration whose value is one has. */
     literal_of: std.map(declaration_id, node_id),
+    /** Whether `async` is written anywhere in the program. */
+    has_tasks: bool,
     /** The member each declaration with a receiver declares, as a place in `members`. */
     member_of: []?u32,
     /** The declarations each function written inside another captures. */
@@ -153,7 +165,9 @@ const kept = record {
     summaries: std.map(declaration_id, summary),
     escaping: std.set(check.node_place),
     readers: std.map(work, []work),
-    noted_reads: std.set(read)
+    noted_reads: std.set(read),
+    /** Whether tasks were followed, which they are only in a program that has any. */
+    has_tasks: bool
 }
 
 /** Nothing found yet. */
@@ -162,7 +176,8 @@ const nothing_found = (): kept {
         summaries = std.map(declaration_id, summary).empty(),
         escaping = std.set(check.node_place).empty(),
         readers = std.map(work, []work).empty(),
-        noted_reads = std.set(read).empty()
+        noted_reads = std.set(read).empty(),
+        has_tasks = false
     }
 }
 
@@ -179,6 +194,7 @@ const moved (self: kept) = (key_of: (check.node_place) -> ?check.node_place): ke
     var found = nothing_found()
 
     found.summaries = self.summaries
+    found.has_tasks = self.has_tasks
 
     for (place in self.escaping.items()) {
         if (#some(now) = key_of(place)) found.escaping.add(now)
@@ -238,7 +254,8 @@ const again = (
     // more is kept.
     var queue: []work = []
 
-    if (resets_all) {
+    // What a function keeps of a task is not found in a program that has none.
+    if (resets_all or state.has_tasks != found.has_tasks) {
         for (key in state.literal_of.keys()) {
             if (state.is_analysed(key)) queue.push({ is_summary = true, declaration = key })
         }
@@ -259,6 +276,7 @@ const again = (
     found.escaping = state.escaping
     found.readers = state.readers
     found.noted_reads = state.noted_reads
+    found.has_tasks = state.has_tasks
 
     var in_cell: []bool = []
 
@@ -282,6 +300,7 @@ const again = (
     state.check_local_types()
     state.find_cells(var in_cell, var self_in_cell)
     state.check_captures()
+    state.check_tasks()
 
     { in_cell, captured_away, self_in_cell, escaping = state.escaping }
 }
@@ -466,10 +485,12 @@ const note_read (var self: analyser) = (result: work) {
 const new_analyser = (units: [&]&check.unit, program: &check.program_tables, store: types.t): analyser {
     var owners: [][]?node_id = []
     var firsts: [][]node_id = []
+    var has_tasks = false
 
     for (unit in units) {
         let found = owners_in(unit.tree)
 
+        has_tasks = has_tasks or found.has_tasks
         owners.push(found.owners)
         firsts.push(found.firsts)
     }
@@ -526,6 +547,7 @@ const new_analyser = (units: [&]&check.unit, program: &check.program_tables, sto
         owners,
         firsts,
         literal_of,
+        has_tasks,
         member_of,
         captured_by,
         file_level,
@@ -537,7 +559,9 @@ const new_analyser = (units: [&]&check.unit, program: &check.program_tables, sto
 /** The function each node of a file is written in, and the first node of each function. */
 const owners_and_firsts = record {
     owners: []?node_id,
-    firsts: []node_id
+    firsts: []node_id,
+    /** Whether `async` is written in the file. */
+    has_tasks: bool
 }
 
 /**
@@ -557,6 +581,7 @@ const owners_in = (found: tree.t): owners_and_firsts {
 
     var open: []node_id = []
     var back = found.nodes.len()
+    var has_tasks = false
 
     while (back > 0) {
         back = back - 1
@@ -583,13 +608,18 @@ const owners_in = (found: tree.t): owners_and_firsts {
         let is_function = match (found.nodes[node]) {
             #function_literal(parts) => true,
             #test_block(parts) => true,
+            #task => {
+                has_tasks = true
+
+                false
+            },
             else => false
         }
 
         if (is_function) open.push(node)
     }
 
-    { owners, firsts }
+    { owners, firsts, has_tasks }
 }
 
 /**
@@ -636,12 +666,24 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
 
             looked.place_root = #some(parameter)
         } else {
-            if (not self.may_carry(held)) continue
+            if (not self.may_carry(held) and not (self.has_tasks and self.may_hold_task(held))) continue
 
             looked.carriers.add(parameter)
         }
 
         self.follow(var looked)
+
+        // What it keeps of the tasks in what it is given, beside the views and functions.
+        if (self.has_tasks and self.may_hold_task(held) and not self.is_var_parameter(parameter)) {
+            var followed = self.new_search(file, literal)
+
+            followed.follows_tasks = true
+            followed.carriers.add(parameter)
+            self.follow(var followed)
+
+            if (#some(kept_at) = followed.stored_at) mark_stored(var looked, kept_at)
+            if (#some(given_at) = followed.given_back_at) mark_given_back(var looked, given_at)
+        }
 
         if (place >= 64) {
             if (looked.stored_at != #none or looked.given_back_at != #none) {
@@ -675,6 +717,17 @@ const summary_from (var self: analyser) = (callee: declaration_id, literal: node
             found.self_stored = looked.stored_at != #none
             found.self_given_back = looked.given_back_at != #none
         }
+
+        if (self.has_tasks and member.takes_self and self.may_hold_task(member.owner)) {
+            var looked = self.new_search(file, literal)
+
+            looked.follows_tasks = true
+            looked.is_in_self = true
+            self.follow(var looked)
+
+            found.self_stored = found.self_stored or looked.stored_at != #none
+            found.self_given_back = found.self_given_back or looked.given_back_at != #none
+        }
     }
 
     found
@@ -700,6 +753,9 @@ const new_search (self: analyser) = (file: file_id, function: node_id): search {
         place_root = #none,
         self_is_place = false,
         literal = #none,
+        task = #none,
+        follows_tasks = false,
+        is_in_self = false,
         carriers = std.set(declaration_id).empty(),
         places = std.set(declaration_id).empty(),
         stored_at = #none,
@@ -733,7 +789,11 @@ const follow (var self: analyser) = (var looked: search) {
 
     match (unit.tree.nodes[looked.function]) {
         #function_literal(parts) => {
-            if (self.derives(looked, parts.body)) mark_given_back(var looked, looked.function)
+            if (not self.derives(looked, parts.body)) return
+            if (not looked.follows_tasks) return mark_given_back(var looked, looked.function)
+
+            // A task at the end of a function that gives nothing is dropped there.
+            if (self.gives_tasks(looked)) mark_given_back(var looked, self.end_of(looked.file, parts.body))
         },
         else => {}
     }
@@ -766,12 +826,21 @@ const binds (var self: analyser) = (var looked: search, node: node_id): bool {
 
             let root = self.plain_root(looked, parts.target) or return false
 
-            if (not self.may_carry(self.program.declarations[root].declared_type)) return false
-            if (looked.carriers.has(root)) return false
+            return self.carry(var looked, root)
+        },
+        #call(parts) => {
+            if (not looked.follows_tasks) return false
 
-            looked.carriers.add(root)
+            let put = self.puts_task(looked, node) or return false
+            var grown = false
 
-            return true
+            for (place in put) {
+                let root = self.plain_root(looked, place) or continue
+
+                grown = self.carry(var looked, root) or grown
+            }
+
+            return grown
         },
         #condition(parts) => {
             if (#some(pattern) = parts.pattern) return self.bind_matched(var looked, parts.value, pattern)
@@ -827,16 +896,22 @@ const bind_matched (var self: analyser) = (var looked: search, value: node_id, p
     grown
 }
 
-/** Makes every name a pattern binds that may hold a view or a function carry what is followed. */
+/** Makes a name carry what is followed, if its type may, and gives whether it is new. */
+private carry (self: analyser) = (var looked: search, name: declaration_id): bool {
+    if (not self.carries(looked, self.program.declarations[name].declared_type)) return false
+    if (looked.carriers.has(name)) return false
+
+    looked.carriers.add(name)
+
+    true
+}
+
+/** Makes every name a pattern binds that may hold what is followed carry it. */
 const carry_pattern (var self: analyser) = (var looked: search, pattern: node_id): bool {
     var grown = false
 
     for (bound in self.bound_by(looked.file, pattern)) {
-        if (not self.may_carry(self.program.declarations[bound].declared_type)) continue
-        if (looked.carriers.has(bound)) continue
-
-        looked.carriers.add(bound)
-        grown = true
+        grown = self.carry(var looked, bound) or grown
     }
 
     grown
@@ -879,6 +954,9 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
 
             if (not self.derives(looked, given)) return
 
+            // What a function written here gives back is in what calling it gives.
+            if (looked.follows_tasks and self.owners[looked.file][node] != #some(looked.function)) return
+
             if (self.owners[looked.file][node] == #some(looked.function)) {
                 mark_given_back(var looked, node)
             } else {
@@ -886,10 +964,12 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
             }
         },
         #propagate(operand) => {
+            if (looked.follows_tasks and not self.fails_with_task(unit.node_types[operand])) return
             if (self.derives(looked, operand)) mark_given_back(var looked, node)
         },
         #function_literal(parts) => {
-            if (node == looked.function) return
+            // A function that captured a task is followed as the task is.
+            if (node == looked.function or looked.follows_tasks) return
 
             // What a function written here gives back is held by whatever calls it.
             if (self.derives(looked, parts.body)) return mark_stored(var looked, node)
@@ -916,18 +996,21 @@ const keeps_at (var self: analyser) = (var looked: search, node: node_id) {
             }
         },
         #data_literal(parts) => {
-            if (not self.is_heap(unit.node_types[node])) return
+            if (looked.follows_tasks or not self.is_heap(unit.node_types[node])) return
 
             for (item in unit.tree.children(parts.items)) {
                 if (self.derives(looked, item)) return mark_stored(var looked, node)
             }
         },
         #comprehension(parts) => {
-            if (not self.is_heap(unit.node_types[node])) return
+            if (looked.follows_tasks or not self.is_heap(unit.node_types[node])) return
 
             if (self.derives(looked, parts.value)) mark_stored(var looked, node)
         },
-        #call(parts) => self.call_keeps(var looked, node),
+        #call(parts) => {
+            if (looked.follows_tasks) self.call_keeps_task(var looked, node)
+            else self.call_keeps(var looked, node)
+        },
         else => {}
     }
 }
@@ -964,6 +1047,97 @@ const call_keeps (var self: analyser) = (var looked: search, call: node_id) {
             }
         },
         else => {}
+    }
+}
+
+/**
+ * Where a call may put the task that is followed, if it puts it anywhere: the value a method
+ * that changes it is called on, and each `var` argument. What a function whose body is not
+ * looked through does is not known, so it may put it in any of them.
+ */
+private puts_task (var self: analyser) = (looked: search, call: node_id): ?[]node_id {
+    let unit = self.units[looked.file]
+    let given = self.arguments_of(looked.file, call)
+    var is_put = false
+    var places: []node_id = []
+
+    match (self.callee_of(looked.file, call)) {
+        #known(parts) => {
+            let kept = self.summary_of(parts.callee)
+
+            for (place in 0..given.len()) {
+                let is_stored = place >= 64 or (kept.stored >> $cast(u64, place)) & 1 != 0
+
+                if (is_stored and self.derives(looked, given[place])) {
+                    is_put = true
+                }
+            }
+
+            if (#some(receiver) = parts.receiver) {
+                if (kept.self_stored and self.derives(looked, receiver)) {
+                    is_put = true
+                }
+
+                if (#some(place) = self.member_of[parts.callee]) {
+                    if (self.program.members[place].changes_self) places.push(receiver)
+                }
+            }
+        },
+        callee_kind.through_value => {
+            for (one in given) {
+                if (self.derives(looked, one)) {
+                    is_put = true
+                }
+            }
+        },
+        callee_kind.keeping => {
+            for (one in given) {
+                if (self.derives(looked, one)) {
+                    is_put = true
+                }
+            }
+
+            match (unit.tree.nodes[call]) {
+                #call(parts) => match (unit.tree.nodes[parts.callee]) {
+                    #field(found) => places.push(found.target),
+                    else => {}
+                },
+                else => {}
+            }
+        },
+        else => {}
+    }
+
+    if (not is_put) return #none
+
+    for (one in given) {
+        match (unit.tree.nodes[one]) {
+            #argument(parts) => {
+                if (parts.mode != #none) places.push(parts.value)
+            },
+            else => {}
+        }
+    }
+
+    #some([place for (place in places) if (self.may_hold_task(unit.node_types[place]))])
+}
+
+/**
+ * Notes a call that puts the task that is followed in something that is not a variable of the
+ * function. One known to keep it, and given nothing to put it in, keeps it somewhere else.
+ */
+private call_keeps_task (var self: analyser) = (var looked: search, call: node_id) {
+    let put = self.puts_task(looked, call) or return
+
+    if (put.len() == 0) {
+        match (self.callee_of(looked.file, call)) {
+            #known(parts) => if (self.is_analysed(parts.callee)) mark_stored(var looked, call),
+            else => {}
+        }
+    }
+
+    for (place in put) {
+        if (self.plain_root(looked, place) == #none) mark_stored(var looked, call)
     }
 }
 
@@ -1090,14 +1264,23 @@ const aliased (self: analyser) = (id: declaration_id): declaration_id {
 
 /**
  * Whether a value carries what is followed: a view cut from its storage or of a name
- * bound to a part of it, a name that carries it, the function followed or one that
- * captures a name that carries it, or something made of one of those.
+ * bound to a part of it, a name that carries it, the function or the task followed, a
+ * function that captures a name that carries it, or something made of one of those.
  */
 const derives (var self: analyser) = (looked: search, value: node_id): bool {
     let unit = self.units[looked.file]
+
+    // An argument and an item are what is written in them, and may have no type noted of their own.
+    match (unit.tree.nodes[value]) {
+        #argument(parts) => return self.derives(looked, parts.value),
+        #item(parts) => return self.derives(looked, parts.value),
+        else => {}
+    }
+
     let wanted = unit.node_types[value]
 
-    if (not self.may_carry(wanted)) return false
+    if (not self.carries(looked, wanted)) return false
+    if (looked.task == #some(value)) return true
 
     let is_made_view = self.is_view(wanted) and not self.is_view(unit.found_types[value])
 
@@ -1109,7 +1292,7 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
 
             is_made_view and self.holds(looked, value)
         },
-        tree.node.self_value => is_made_view and self.holds(looked, value),
+        tree.node.self_value => looked.is_in_self or is_made_view and self.holds(looked, value),
         #field(parts) => (is_made_view and self.holds(looked, value)) or self.derives(looked, parts.target),
         #index(parts) => match (unit.tree.nodes[parts.index]) {
             #range_expression(found) => self.holds(looked, parts.target) or self.derives(looked, parts.target),
@@ -1126,8 +1309,6 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
 
             false
         },
-        #argument(parts) => self.derives(looked, parts.value),
-        #item(parts) => self.derives(looked, parts.value),
         #block(run) => {
             let all = unit.tree.children(run)
 
@@ -1152,9 +1333,11 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
         #catch_expression(parts) => self.derives(looked, parts.operand) or self.derives(looked, parts.body),
         #propagate(operand) => self.derives(looked, operand),
         #unwrap(operand) => self.derives(looked, operand),
+        // What a task gives is what its call gives.
+        #task(operand) or #await_expression(operand) => self.derives(looked, operand),
         #binary(parts) => self.derives(looked, parts.left) or self.derives(looked, parts.right),
         #data_literal(parts) => {
-            if (self.is_heap(wanted)) return false
+            if (not looked.follows_tasks and self.is_heap(wanted)) return false
 
             for (item in unit.tree.children(parts.items)) {
                 if (self.derives(looked, item)) return true
@@ -1163,7 +1346,7 @@ const derives (var self: analyser) = (looked: search, value: node_id): bool {
             false
         },
         #comprehension(parts) => {
-            if (self.is_heap(wanted)) return false
+            if (not looked.follows_tasks and self.is_heap(wanted)) return false
 
             self.derives(looked, parts.value)
         },
@@ -1180,14 +1363,17 @@ const call_gives (var self: analyser) = (looked: search, call: node_id): bool {
         #known(parts) => {
             let kept = self.summary_of(parts.callee)
 
+            // A function whose body is not looked through may give back any task it is given.
+            let gives_any = looked.follows_tasks and not self.is_analysed(parts.callee)
+
             for (place in 0..given.len()) {
                 if (not self.passes(looked, given[place])) continue
 
-                if (place >= 64 or (kept.given_back >> $cast(u64, place)) & 1 != 0) return true
+                if (gives_any or place >= 64 or (kept.given_back >> $cast(u64, place)) & 1 != 0) return true
             }
 
             match (parts.receiver) {
-                #some(receiver) => kept.self_given_back and self.passes(looked, receiver),
+                #some(receiver) => (gives_any or kept.self_given_back) and self.passes(looked, receiver),
                 #none => false
             }
         },
@@ -1242,7 +1428,8 @@ const holds (self: analyser) = (looked: search, value: node_id): bool {
 
 /**
  * The local of the searched function that an assignment changes, when it is one of
- * its own values or a field or an item of one: what is assigned stays in its frame.
+ * its own values or a field or an item of one: what is assigned stays in its frame. A
+ * task stays with the function in an array that grows as well.
  */
 const plain_root (self: analyser) = (looked: search, target: node_id): ?declaration_id {
     let unit = self.units[looked.file]
@@ -1268,9 +1455,60 @@ const plain_root (self: analyser) = (looked: search, target: node_id): ?declarat
         },
         #index(parts) => match (self.store.kind_of(unit.node_types[parts.target])) {
             #fixed_array(shape) => self.plain_root(looked, parts.target),
+            #dynamic_array(element) => {
+                if (looked.follows_tasks) self.plain_root(looked, parts.target) else #none
+            },
             else => #none
         },
         else => #none
+    }
+}
+
+/** Whether a value of a type may carry what a search follows. */
+private carries (self: analyser) = (looked: search, held: type_id): bool {
+    if (looked.follows_tasks) self.may_hold_task(held) else self.may_carry(held)
+}
+
+/** Whether a value of a type may hold a task, or a function, which may have captured one. */
+private may_hold_task (self: analyser) = (held: type_id): bool {
+    self.store.has_part(held, (found: types.kind): types.search_step {
+        match (found) {
+            #task(gives) => types.search_step.matches,
+            #function(parts) => types.search_step.matches,
+            #variable(place) => types.search_step.matches,
+            type_kind.anything => types.search_step.pass_over,
+            else => types.search_step.look_inside
+        }
+    })
+}
+
+/** Whether what `?` passes on, of a value of a type, may hold a task. */
+private fails_with_task (self: analyser) = (held: type_id): bool {
+    match (self.store.kind_of(held)) {
+        #result(parts) => self.may_hold_task(parts.error),
+        else => false
+    }
+}
+
+/** Whether the function that is searched may give back a task. */
+private gives_tasks (self: analyser) = (looked: search): bool {
+    match (self.store.kind_of(self.units[looked.file].node_types[looked.function])) {
+        #function(parts) => self.may_hold_task(parts.result),
+        else => true
+    }
+}
+
+/** The last expression of a function's body, which is what it gives. */
+private end_of (self: analyser) = (file: file_id, body: node_id): node_id {
+    let unit = self.units[file]
+
+    match (unit.tree.nodes[body]) {
+        #block(run) => {
+            let all = unit.tree.children(run)
+
+            if (all.len() == 0) body else self.end_of(file, all[all.len() - 1])
+        },
+        else => body
     }
 }
 
@@ -1513,6 +1751,61 @@ const check_captures (var self: analyser) = () {
     }
 }
 
+/**
+ * Reports each task that would outlive the function that started it, which cancels it as it
+ * returns: one that is given back, or kept where the function's own variables do not hold it.
+ */
+private check_tasks (var self: analyser) = () {
+    if (not self.has_tasks) return
+
+    for (file in 0..self.units.len()) {
+        let unit = self.units[file]
+        var reported = std.set(u32).empty()
+
+        for (node in 0..unit.tree.nodes.len()) {
+            let starts_task = match (unit.tree.nodes[node]) {
+                #task(operand) => match (self.store.kind_of(unit.node_types[node])) {
+                    #task(gives) => true,
+                    else => false
+                },
+                else => false
+            }
+
+            if (not starts_task) continue
+
+            let function = self.owners[file][node] or continue
+            var looked = self.new_search($cast(file), function)
+
+            looked.task = #some($cast(node))
+            looked.follows_tasks = true
+            self.follow(var looked)
+
+            // Each instance of a function has the same `async` in it, which is reported once.
+            let start = $cast(u32, unit.tree.spans[node].start)
+
+            if (reported.has(start)) continue
+
+            if (#some(kept_at) = looked.stored_at) {
+                reported.add(start)
+                self.report(
+                    $cast(file),
+                    kept_at,
+                    "a task ends with the function that started it, so it cannot be kept here",
+                    "keep it in a variable of the function, or wait for it with .await and keep what it gives"
+                )
+            } else if (#some(given_at) = looked.given_back_at) {
+                reported.add(start)
+                self.report(
+                    $cast(file),
+                    given_at,
+                    "a task ends with the function that started it, so it cannot be given back",
+                    "give back what it gives, with .await, or start it where it is waited for"
+                )
+            }
+        }
+    }
+}
+
 /** Whether a function written inside another is written `move`. */
 const is_move_literal (self: analyser) = (file: file_id, literal: node_id): bool {
     match (self.units[file].tree.nodes[literal]) {
@@ -1642,6 +1935,33 @@ test "a view of a fixed array that is given back or kept puts the array in a cel
         |"
 
     std.check.equal(found_in(source), "given: in a cell\nheld: in a cell\n")?
+}
+
+test "a view put in a tag goes where the tag does" {
+    let source =
+        |"
+        | const given_back = (): ?[&]int \{
+        |     let given: [4]int = $fill(1)
+        |
+        |     #some(given[0..2])
+        | \}
+        |
+        | const passed_on = (): ![&]int \{
+        |     let named: [4]int = $fill(1)
+        |     let part = named[0..2]
+        |
+        |     #ok(part)
+        | \}
+        |
+        | const read = (): int \{
+        |     let looked: [4]int = $fill(1)
+        |     let part: ?[&]int = #some(looked[0..2])
+        |
+        |     (part or [])[0]
+        | \}
+        |"
+
+    std.check.equal(found_in(source), "given: in a cell\nnamed: in a cell\n")?
 }
 
 test "a view that a function gives back is kept, or not, by its caller" {
@@ -1867,4 +2187,108 @@ test "a function that outlives the one it is written in cannot capture a local o
         "count is local, so a function that outlives this one cannot capture it\n" +
             "total is a var parameter, so a function that outlives this one cannot capture it\n"
     )?
+}
+
+/** Functions that tasks are started of and passed to, for the tests of where a task may be kept. */
+private task_source =
+    |"
+    | const load = (name: string): int \{ name.len() \}
+    | const wait_for = (task: async int): int \{ task.await \}
+    | const same = (task: async int): async int \{ task \}
+    | const put = (var into: []async int, task: async int) \{ into.push(task) \}
+    | const pair = record \{ first: async int, second: async int \}
+    | const call = (made: () -> int): int \{ made() \}
+    |
+    |"
+
+test "a task may be kept in the variables of the function that started it, and passed to others" {
+    let source =
+        task_source +
+            |"
+            | const first_of = (const t: type, tasks: [&]async t): t \{ tasks[0].await \}
+            |
+            | const f = (names: [&]string): int \{
+            |     var tasks = []
+            |     var latest = async load("latest")
+            |     var all: []async int = [latest, async load("b")]
+            |
+            |     for (name in names) \{
+            |         tasks.push(async load(name))
+            |         latest = async load(name)
+            |     \}
+            |
+            |     put(var all, async load("c"))
+            |     all[0] = same(latest)
+            |
+            |     let both = pair \{ first = latest, second = all[1] \}
+            |     let many = [async load(name) for (name in names)]
+            |     let read = (): int \{ both.first.await + many[0].await \}
+            |
+            |     wait_for(tasks[0]) + call(read) + first_of(all) + same(latest).await
+            | \}
+            |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a task cannot be given back by the function that started it" {
+    let of = (body: string): string { messages(task_source + "\nconst f = () \{\n    {body}\n\}") }
+    let given_back = "a task ends with the function that started it, so it cannot be given back\n"
+
+    std.check.equal(of("async load(\"a\")"), given_back)?
+    std.check.equal(of("let a = async load(\"a\")\n\n    a"), given_back)?
+    std.check.equal(of("let a = async load(\"a\")\n\n    return same(a)"), given_back)?
+    std.check.equal(of("[async load(\"a\")]"), given_back)?
+    std.check.equal(of("var all = []\n\n    all.push(async load(\"a\"))\n    all"), given_back)?
+    std.check.equal(of("pair \{ first = async load(\"a\"), second = async load(\"b\") \}"), given_back + given_back)?
+    std.check.equal(of("let a = async load(\"a\")\n\n    (): int \{ a.await \}"), given_back)?
+    std.check.equal(of("let a = async load(\"a\")\n\n    a.await"), "")?
+}
+
+test "a task cannot be kept where it outlives the function that started it" {
+    let source =
+        task_source +
+            |"
+            | var kept: []async int = []
+            | var latest: ?async int = #none
+            |
+            | const in_file = () \{ latest = #some(async load("a")) \}
+            | const pushed = () \{ kept.push(async load("a")) \}
+            | const in_caller = (var into: []async int) \{ into.push(async load("a")) \}
+            | const by_other = (var into: []async int) \{ put(var into, async load("a")) \}
+            | const of_caller = (var into: []async int, task: async int) \{ into[0] = task \}
+            |"
+
+    let expected = "a task ends with the function that started it, so it cannot be kept here\n"
+
+    std.check.equal(messages(source), expected + expected + expected + expected)?
+}
+
+test "a task is followed through a record's methods and the functions that captured it" {
+    let jobs =
+        task_source +
+            |"
+            | const jobs = record \{ list: []async int, latest: ?async int = #none \}
+            |
+            | const add (var self: jobs) = (task: async int) \{
+            |     self.list.push(task)
+            |     self.latest = #some(task)
+            | \}
+            |
+            | const first (self: jobs) = (): async int \{ self.list[0] \}
+            |"
+
+    let of = (body: string): string {
+        let start = "var work = jobs \{ list = [] \}\n    var later: []() -> int = []\n    let one = async load(\"a\")\n"
+
+        messages(jobs + "\nconst f = () \{\n    {start}\n    {body}\n\}")
+    }
+
+    let given_back = "a task ends with the function that started it, so it cannot be given back\n"
+
+    std.check.equal(of("work.add(one)\n    work.first().await"), "")?
+    std.check.equal(of("later.push(() \{ one.await \})\n    later[0]()"), "")?
+    std.check.equal(of("work.add(one)\n    work"), given_back)?
+    std.check.equal(of("work.add(one)\n    work.first()"), given_back)?
+    std.check.equal(of("later.push(() \{ one.await \})\n    later"), given_back)?
 }

@@ -30,7 +30,8 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | 0.6.0 | Packages, type inference, and the rest of the language server |
 | 0.7.0 | Asynchronous code |
 | 0.8.0 | The remaining gaps |
-| 0.9.0 | A release to check that everything is there |
+| 0.9.0 | Optimisations: of the tool, its language server and the programs it builds |
+| 0.10.0 | A release to check that everything is there |
 | 1.0.0 | Every feature of the reference, on both targets |
 
 ### 0.1.0: the first release
@@ -144,20 +145,26 @@ What is left between the reference and the compiler once the large parts are in.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic, with functions and source lines in debug builds and releases alike.
 - **A file of symbols beside a stripped program,** in the system's own format and matched by an ID of the build, with which `ruka` reads the addresses of its panics back.
-- **A faster language server.** At 0.6.0, in the tool's own source, an edit is checked in 0.12 to 0.32 seconds, the longest in its largest file, and about one in fifty takes a second. That is likely the whole program being checked again, once what earlier edits left behind has grown as large as the program. An edit should take less, and none should stop for a whole check.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 - **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
+
+### 0.9.0: optimisations
+
+The tool made faster, and the programs it builds, once every part that has to be fast is there. What is done is chosen by measuring what it gains, when the milestone is planned.
+
+- **The tool's build of itself.** It took 1.6 s at 0.2.1 and takes 3.8 s at 0.7.0's step 3, for twice the source: 98,000 lines from 49,000. About 30 percent of it is the collector, and about as much is working out how types are laid out, which is done again for types already worked out.
+- **A faster language server.** At 0.6.0, in the tool's own source, an edit is checked in 0.12 to 0.32 seconds, the longest in its largest file, and about one in fifty takes a second. That is likely the whole program being checked again, once what earlier edits left behind has grown as large as the program. An edit should take less, and none should stop for a whole check.
+- **Simpler optimisations for releases,** such as putting a small function's code where it is called, and leaving out work whose result nothing uses. Only a release runs those that make building slower or code harder to debug.
 - **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.
+- **Whether a pointer may stay in a register through a call,** with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
 
-### 0.9.0: checking that everything is there
+### 0.10.0: checking that everything is there
 
-No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.9 patch releases.
-
-One choice is made here: whether a pointer may stay in a register through a call, with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
+No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.10 patch releases.
 
 ### 1.0.0
 
-The release after 0.9.0 has nothing left to fix. From then on the language follows semantic versioning: a change that breaks a program waits for 2.0.0.
+The release after 0.10.0 has nothing left to fix. From then on the language follows semantic versioning: a change that breaks a program waits for 2.0.0.
 
 ## Backlog
 
@@ -169,8 +176,6 @@ Work set aside, to be thought about and given a milestone once settled. What the
 - **Operators other than indexing and comparing through interfaces,** `+` and the rest, which the reference has but are not wanted for now.
 - **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
 - **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
-
-- **Simpler optimisations for releases,** such as putting a small function's code where it is called, and leaving out work whose result nothing uses. They may land in 0.7.0 or 0.8.0, each chosen by measuring what it gains and given its place when that milestone is planned. Only a release runs those that make building slower or code harder to debug.
 
 ## After 1.0.0
 
