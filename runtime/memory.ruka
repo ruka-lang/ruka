@@ -20,7 +20,7 @@
  * says it, and the mark that says it is shared.
  *
  * The collector, which never moves a block, marks the blocks the program can still
- * reach: from the words of each frame that the map of its call names, which the
+ * reach: from the words of each frame, of every stack, that the map of its call names, which the
  * compiler writes in a table after the code, and from the variables of the
  * program's files, then through each block by its shape. Each region has a bitmap
  * of the blocks marked beside the one of those in use, and a sweep makes the marks
@@ -40,6 +40,7 @@
  */
 
 private raw = $import("raw")
+private stack = $import("stack.ruka")
 
 const system_map: (?raw.ptr(u8), uint, i32, i32, i32, int) -> uint = raw.extern("mmap")
 const system_unmap: (uint, uint) -> i32 = raw.extern("munmap")
@@ -729,15 +730,6 @@ private stack_maps = (): uint {
 }
 
 /**
- * Where the frame of the function that called this one starts: the frame pointer
- * it holds. The compiler gives this function's body, and the one written here is
- * never run.
- */
-const frame_start = (): uint {
-    0
-}
-
-/**
  * Where the program's variables are, or zero when it has none. The compiler gives
  * this function's body, and the one written here is never run.
  */
@@ -874,17 +866,47 @@ private mark_map = (map: uint, frame: uint) {
 }
 
 /**
- * Marks what the frames of the program's functions hold, from the caller of this
- * one up: each frame's start holds the start of its caller's, and the place its
- * call returns to is just above it. The walk stops at the first call with no map,
- * which is the C library's call of the program's start.
+ * Marks what the frames of the stack that runs hold, from the caller of this function
+ * up, then those of each stack that does not, from where it stopped. A stack that has not
+ * started has no frames yet, and holds only what it is to run.
  */
-private mark_stack = () {
+private mark_stacks = () {
+    mark_frames(stack.frame_start())
+
+    if (stack.running != stack.program_stack) mark_frames(stack.program_frame)
+
+    var found = stack.all_stacks
+
+    while (found != 0) {
+        let known: raw.ptr(stack.task_stack) = raw.from_address(found)
+
+        if (known.value.state == #waiting and found != stack.running) mark_frames(known.value.frame)
+
+        if (known.value.state == #new) {
+            // A function is where its code is and what it captured, a word each.
+            mark(word_at(found))
+            mark(word_at(found + 8))
+        }
+
+        found = known.value.next
+    }
+}
+
+/**
+ * Marks what a frame's caller holds, and each caller above it: each frame's start holds
+ * the start of its caller's, and the place its call returns to is just above it. The walk
+ * stops at a frame with no caller, which is the first of a task's stack, and at the first
+ * call with no map, which is the C library's call of the program's start.
+ */
+private mark_frames = (start: uint) {
     let table = stack_maps()
-    var frame = frame_start()
+    var frame = start
 
     while (frame != 0) {
         let caller = word_at(frame)
+
+        if (caller == 0) return
+
         let map = map_of(table, word_at(frame + 8)) or return
 
         mark_map(map, caller)
@@ -1019,9 +1041,9 @@ private look_through = (header: uint) {
     }
 }
 
-/** Marks every block the program can reach, from its frames and its variables. */
+/** Marks every block the program can reach, from its stacks and its variables. */
 private mark_all = () {
-    mark_stack()
+    mark_stacks()
     mark_variables()
 
     while (gray_count > 0) {
@@ -1053,6 +1075,7 @@ const collect = () {
 
     taken_since = 0
     give_back()
+    stack.give_back_stacks()
 }
 
 /**
@@ -1403,7 +1426,7 @@ private marked_two_calls_down = (): bool {
 
 /** Whether a block that only a frame above holds is marked from the stack. */
 private marked_one_call_down = (address: uint): bool {
-    mark_stack()
+    mark_stacks()
 
     is_marked(address)
 }
@@ -1412,11 +1435,89 @@ test "a block held through a call is marked from the stack, and one kept only as
     let kept = allocate(24, 0)
     let dropped = made_at(24)
 
-    mark_stack()
+    mark_stacks()
 
     expect_that(is_marked(kept.address()), "the block held through the call")?
     expect_that(not is_marked(dropped), "the block kept only as a number")?
     expect_that(marked_two_calls_down(), "a block held by a frame further up")?
+}
+
+/** Holds a new block through a stop of the stack it runs on, with its address kept in `held_below` as a number. */
+private hold_through_stop = () {
+    let held = allocate(24, 0)
+
+    held_below = held.address()
+    stack.go_to(stack.program_stack)
+    held.value = 1
+}
+
+/** The address of the block `hold_through_stop` holds. */
+private var held_below: uint = 0
+
+test "a block held by a stack that does not run is marked, until that stack is done with" {
+    let holder = stack.new_stack(() {
+        hold_through_stop()
+        stack.leave_for(stack.program_stack)
+    })
+
+    stack.go_to(holder)
+    collect()
+    expect_that(block_of(held_below) != #none, "the block the stopped stack holds")?
+
+    stack.go_to(holder)
+    collect()
+    expect_that(block_of(held_below) == #none, "the block nothing holds any more")?
+}
+
+test "what a stack that has not started is to run holds is marked" {
+    let holder = new_holder()
+
+    collect()
+    expect_that(block_of(held_below) != #none, "the block the function captured")?
+
+    stack.go_to(holder)
+    collect()
+    expect_that(block_of(held_below) == #none, "the block once the function is done")?
+}
+
+/** A new stack whose function captured a block that nothing else holds. */
+private new_holder = (): uint {
+    let held = allocate(24, 0)
+
+    held_below = held.address()
+
+    stack.new_stack(() {
+        held.value = 1
+        stack.leave_for(stack.program_stack)
+    })
+}
+
+test "the program's own stack is marked while another runs" {
+    let held = allocate(24, 0)
+    let address = held.address()
+    var is_kept = false
+
+    let collecting = stack.new_stack(() {
+        collect()
+        is_kept = block_of(address) != #none
+        stack.leave_for(stack.program_stack)
+    })
+
+    stack.go_to(collecting)
+    expect_that(is_kept, "the block the program's stack holds")?
+    held.value = 1
+}
+
+test "a stack that no task used between two collections is given back" {
+    stack.go_to(stack.new_stack(() { stack.leave_for(stack.program_stack) }))
+
+    let before = stack.stack_count
+
+    collect()
+    expect_that(stack.stack_count == before, "the stack after one collection")?
+
+    collect()
+    expect_that(stack.stack_count == before - 1, "the stack gone after two")?
 }
 
 test "a block is marked through the words its shape says may be pointers, and no others" {

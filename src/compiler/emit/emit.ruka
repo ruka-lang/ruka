@@ -1880,19 +1880,61 @@ const opposite = (found: condition): condition {
 }
 
 /**
+ * Writes `switch_stack`, which is given where to keep the place this stack stops at, and
+ * the place another stopped at. That place is where the function's own frame starts, so a
+ * stack that does not run can be walked from it as one that does is. Every register a call
+ * keeps is saved below it, and what the other stack saved is read back. The function then
+ * returns on the other stack, to what called it there.
+ */
+private emit_switch (var self: emitter) = () {
+    let count = self.machine.saved_registers
+    let room = ($cast(u64, count) * 8 + 15) / 16 * 16
+    let saved: steps.kept_registers = { count, offset = 0 }
+
+    self.frame = room
+    self.add(step.enter(room))
+    self.add(step.save_registers(saved))
+    self.add(step.store({ source = register.frame, base = register.argument(0), offset = 0, size = 8 }))
+
+    self.add(step.number({ target = register.first, value = room }))
+    self.add(step.arithmetic({
+        operation = operation.subtract,
+        target = register.first,
+        left = register.argument(1),
+        right = register.first
+    }))
+    self.add(step.address({ target = register.stack, base = register.first, offset = 0 }))
+
+    self.add(step.restore_registers(saved))
+    self.add(step.leave(room))
+}
+
+/**
  * Gives the body of a function of the runtime that the collector needs and Ruka
  * cannot say, in place of the body the runtime writes for it, which is never run:
  * `stack_maps` gives where the table of the program's stack maps is,
  * `frame_start` where the frame of the function that called it starts,
- * `variables_start` where the program's variables are, or zero when it has none, and
- * `stack_fault_place` where `stack_fault` is, which the system calls.
+ * `variables_start` where the program's variables are, or zero when it has none,
+ * `stack_fault_place` where `stack_fault` is, which the system calls,
+ * `first_place` where `run_first` is, which a new stack starts in, and
+ * `switch_stack` goes from one stack to another.
  * Says whether the function is one of those.
  */
 const emit_filled (var self: emitter) = (name: string): bool {
     let given = register.given(0)
 
+    if (name == "runtime.switch_stack") {
+        self.emit_switch()
+
+        return true
+    }
+
     let made = if (name == "runtime.stack_fault_place") {
         let called = self.known.get("runtime.stack_fault") or return false
+
+        step.function_address({ target = given, name = self.symbol_of(called) })
+    } else if (name == "runtime.first_place") {
+        let called = self.known.get("runtime.run_first") or return false
 
         step.function_address({ target = given, name = self.symbol_of(called) })
     } else if (name == "runtime.stack_maps") {
@@ -6409,6 +6451,56 @@ test "the runtime's stack_maps, frame_start and variables_start are given by Emi
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n"
     )?
+}
+
+test "the runtime's switch_stack saves what a call keeps and where its frame starts, and goes on from another" {
+    let runtime =
+        |"
+        | const raw = $import("raw")
+        |
+        | const allocate = (size: uint, shape: uint): raw.ptr(u8) \{
+        |     switch_stack(size, first_place())
+        |     raw.from_address(size)
+        | \}
+        |
+        | const switch_stack = (kept_at: uint, frame: uint) \{\}
+        |
+        | const first_place = (): uint \{
+        |     0
+        | \}
+        |
+        | const run_first = () \{\}
+        |"
+
+    let built = built_with_runtime("const main = () \{ let made = [_]int [1]\n let grown: []int = [1] \}\n", runtime)
+
+    std.check.equal(
+        printed_routine(built, "_runtime.switch_stack"),
+        "_runtime.switch_stack:\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #80\n" +
+            "    stp x19, x20, [sp]\n" +
+            "    stp x21, x22, [sp, #16]\n" +
+            "    stp x23, x24, [sp, #32]\n" +
+            "    stp x25, x26, [sp, #48]\n" +
+            "    stp x27, x28, [sp, #64]\n" +
+            "    str x29, [x0]\n" +
+            "    movz x9, #80\n" +
+            "    sub x9, x1, x9\n" +
+            "    add sp, x9, #0\n" +
+            "    ldp x19, x20, [sp]\n" +
+            "    ldp x21, x22, [sp, #16]\n" +
+            "    ldp x23, x24, [sp, #32]\n" +
+            "    ldp x25, x26, [sp, #48]\n" +
+            "    ldp x27, x28, [sp, #64]\n" +
+            "    add sp, sp, #80\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret"
+    )?
+
+    // What a new stack runs first is in the program since its place is asked for.
+    std.check.equal(printed_routine(built, "_runtime.run_first") == "no function _runtime.run_first", false)?
 }
 
 /** The four bytes at a place of an image's code, as a number, lowest byte first. */
