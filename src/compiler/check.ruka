@@ -10074,8 +10074,17 @@ const check (var self: checker) = (id: node_id, wanted: expectation): type_id {
 
     let checked = match (wanted) {
         #exactly(expected) =>
-            if (outer_tail and self.ends_without_result(found)) expected
-            else self.accept(id, found, expected),
+            if (outer_tail and self.ends_without_result(found)) {
+                self.refuse_unused_result(id, found)
+
+                expected
+            } else self.accept(id, found, expected),
+        expectation.discarded => {
+            // What ends where its parts do is dropped as each of them is.
+            if (not carries_tail) self.refuse_unused_result(id, found)
+
+            found
+        },
         else => found
     }
 
@@ -12564,8 +12573,6 @@ const ends_without_result (var self: checker) = (found: type_id): bool {
 
     match (self.store.kind_of(self.resolve(found))) {
         #result(parts) => false,
-        // A task that can fail is not dropped either.
-        #task(gives) => not self.is_result(gives),
         #variable(number) => false,
         type_kind.unknown => false,
         else => true
@@ -12600,10 +12607,6 @@ const check_block (var self: checker) = (statements: node_range, wanted: expecta
 
         found = self.check(items[place], statement_wanted)
         self.is_tail = outer_tail
-
-        if (statement_wanted == expectation.discarded) {
-            self.refuse_unused_result(items[place], found)
-        }
     }
 
     // The names the block declared go out of scope with it.
@@ -12612,25 +12615,38 @@ const check_block (var self: checker) = (statements: node_range, wanted: expecta
     found
 }
 
-/** Reports a result whose value is dropped, since that would drop a failure. */
-const refuse_unused_result (var self: checker) = (id: node_id, found: type_id) {
-    match (self.store.kind_of(self.resolve(found))) {
-        #result(parts) => self.fail_with_help(
+/**
+ * Reports a value that is dropped and is a result, or holds one at any depth, since that would
+ * drop a failure. What a view or a reference leads to is held by something else.
+ */
+private refuse_unused_result (var self: checker) = (id: node_id, found: type_id) {
+    let dropped = self.settled_open(found)
+
+    if (self.is_result(dropped)) {
+        return self.fail_with_help(
             id,
             "this result is not used",
             "handle it with catch, pass it on with ?, or discard it with let _ = …"
-        ),
-        #task(gives) => {
-            if (not self.is_result(gives)) return
-
-            self.fail_with_help(
-                id,
-                "this task can fail, and is not used",
-                "wait for it and handle its result with .await, or discard it with let _ = …"
-            )
-        },
-        else => {}
+        )
     }
+
+    let holds_result = self.store.has_part(dropped, (part: type_kind): types.search_step {
+        match (part) {
+            #result(parts) => types.search_step.matches,
+            #view(element) => types.search_step.pass_over,
+            #function(parts) => types.search_step.pass_over,
+            else => types.search_step.look_inside
+        }
+    })
+
+    if (not holds_result) return
+
+    let help = match (self.store.kind_of(dropped)) {
+        #task(gives) => "wait for it and handle its result with .await, or discard it with let _ = …",
+        else => "handle each result in it, or discard it with let _ = …"
+    }
+
+    self.fail_with_help(id, "{self.describe(dropped)} is not used, and holds a result", help)
 }
 
 /** Whether a type is that of a result. */
@@ -16960,7 +16976,7 @@ const check_defer (var self: checker) = (body: node_id): type_id {
     self.loop_depth = 0
     self.is_deferred = true
 
-    self.check(body, expectation.anything)
+    self.check(body, expectation.discarded)
 
     self.is_tail = is_tail
     self.loop_depth = outer_loop_depth
@@ -20577,7 +20593,8 @@ const check_catch_body (var self: checker) = (id: node_id, error_name: ?token_id
 /**
  * What the runtime provides to `std.host`: `write`, which takes a value of any type
  * and shows it from a description of the type, `allocate`, which gives a block of
- * bytes of the heap, and `collect` and `in_use`, which reach the heap's collector.
+ * bytes of the heap, `collect` and `in_use`, which reach the heap's collector, and `sleep`,
+ * `wait_ready` and `is_alone`, which reach the scheduler.
  * Every other function of the layer under std is written in `std/host.ruka`.
  */
 const host_member (var self: checker) = (id: node_id, text: strand): type_id {
@@ -20596,11 +20613,17 @@ const host_member (var self: checker) = (id: node_id, text: strand): type_id {
     if (text == "collect") return self.store.function([], types.void_type)
     if (text == "in_use") return self.store.function([], types.int_type)
     if (text == "sleep") return self.store.function([types.int_type], types.void_type)
+    if (text == "is_alone") return self.store.function([], types.bool_type)
+
+    if (text == "wait_ready") {
+        return self.store.function([types.int_type, types.int_type, types.int_type], types.bool_type)
+    }
 
     self.fail_with_help(
         id,
         "the runtime provides nothing named {text}",
-        "it provides write, allocate, collect, in_use and sleep; the rest of the layer is in std/host.ruka"
+        "it provides write, allocate, collect, in_use, sleep, wait_ready and is_alone; " +
+            "the rest of the layer is in std/host.ruka"
     )
 
     types.unknown_type
@@ -28471,7 +28494,7 @@ test "a task that can fail and is not used is an error, as a result that is not 
         messages(task_source + "const f = () \{\n    {text}\n\n    log(\"after\")\n\}")
     }
 
-    std.check.equal(body("async load(\"a\")"), "this task can fail, and is not used\n")?
+    std.check.equal(body("async load(\"a\")"), "an async (string!string) is not used, and holds a result\n")?
     std.check.equal(body("let _ = async load(\"a\")"), "")?
     std.check.equal(body("async log(\"a\")"), "")?
     std.check.equal(body("async size_of(\"a\")"), "")?
@@ -28484,8 +28507,77 @@ test "a task that can fail and is not used is an error, as a result that is not 
     std.check.equal(ending("void!string", "async log(\"a\")"), "")?
     std.check.equal(
         ending("void!string", "async load(\"a\")"),
-        "expected void!string, found an async (string!string)\n"
+        "an async (string!string) is not used, and holds a result\n"
     )?
+}
+
+test "a value that holds a result is an error wherever it is dropped, as a result is" {
+    let start =
+        task_source +
+            "const many = (): [](string!string) \{ [load(\"a\")] \}\n" +
+            "const maybe = (): ?(string!string) \{ #some(load(\"a\")) \}\n" +
+            "const held = (): record \{ a: int, b: [](string!string) \} \{ \{ a = 1, b = many() \} \}\n"
+
+    let body = (text: string): string {
+        messages(start + "const f = () \{\n    {text}\n\n    log(\"after\")\n\}")
+    }
+
+    let ends_in = (text: string, ending: string): bool {
+        text.len() > ending.len() and text[text.len() - ending.len()..text.len()] == ending
+    }
+
+    let dropped = [
+        "many()",
+        "maybe()",
+        "held()",
+        "[load(\"a\")]",
+        "$all([async load(\"a\")])",
+        "$all(\{ a = async log(\"a\"), b = async load(\"b\") \})",
+        "async $all([async load(\"a\")])",
+        "$timeout(async load(\"a\"), 5)",
+        "(async load(\"a\")).outcome()",
+        "if (true) load(\"a\")",
+        "if (true) log(\"a\") else many()",
+        "if (true) \{ load(\"a\") \}",
+        "for (turn in 0..2) load(\"a\")",
+        "for (turn in 0..2) \{ many() \}",
+        "while (false) load(\"a\")",
+        "defer load(\"a\")",
+        "defer \{ many() \}",
+        "match (1) \{\n        1 => load(\"a\"),\n        else => log(\"b\")\n    \}"
+    ]
+
+    for (text in dropped) {
+        let found = body(text)
+        let is_refused = found == "this result is not used\n" or ends_in(found, " is not used, and holds a result\n")
+
+        if (not is_refused) return #err("{text} gave {found}")
+    }
+
+    let kept = [
+        "let _ = many()",
+        "$all([async log(\"a\")])",
+        "$timeout(async size_of(\"a\"), 5)",
+        "many().len()",
+        "let views = many()\n    views[0..1]",
+        "let shared = $ref(many())\n    shared"
+    ]
+
+    for (text in kept) {
+        if (body(text) != "") return #err("{text} gave {body(text)}")
+    }
+
+    std.check.equal(
+        body("many()"),
+        "[](string!string) is not used, and holds a result\n"
+    )?
+
+    let ending = (given: string, text: string): string {
+        messages(start + "const f = (): {given} \{\n    {text}\n\}")
+    }
+
+    std.check.equal(ending("void!string", "many()"), "[](string!string) is not used, and holds a result\n")?
+    std.check.equal(ending("void", "many()"), "[](string!string) is not used, and holds a result\n")?
 }
 
 test "a task is started in a function" {

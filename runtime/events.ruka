@@ -1,0 +1,214 @@
+/*!
+ * Asking the system which handles can be read or written, so that a task that waits for one
+ * leaves the others to run. macOS is asked with `kqueue`, and Linux with `epoll`.
+ *
+ * Which tasks wait for which handle is kept in `tasks.ruka`. What is here knows only
+ * handles, and for each whether reading, writing or both are waited for.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private raw = $import("raw")
+
+const system_poll: (raw.ptr(i32), uint, i32) -> i32 = raw.extern("poll")
+const system_pipe: (raw.ptr(i32)) -> i32 = raw.extern("pipe")
+const system_read: (i32, raw.ptr(u8), uint) -> int = raw.extern("read")
+const system_write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
+const system_close: (i32) -> i32 = raw.extern("close")
+const macos_queue: () -> i32 = raw.extern("kqueue")
+const macos_events: (
+    i32,
+    ?raw.ptr(i64),
+    i32,
+    ?raw.ptr(i64),
+    i32,
+    ?raw.ptr(i64)
+) -> i32 = raw.extern("kevent")
+const linux_queue: (i32) -> i32 = raw.extern("epoll_create1")
+const linux_watch: (i32, i32, i32, raw.ptr(u32)) -> i32 = raw.extern("epoll_ctl")
+const linux_events: (i32, raw.ptr(u32), i32, i32) -> i32 = raw.extern("epoll_wait")
+
+/** What is waited for of a handle, as bits of a number. */
+const reading = 1
+const writing = 2
+
+/** Whether the program is built for Linux. */
+private is_linux = $target().os == #linux
+
+/**
+ * How many words of 64 bits macOS's event takes: the handle, what is asked of it, and two that
+ * are not used. What is asked is a filter in the low 16 bits, and what to do with it in the next.
+ */
+private macos_words = 4
+
+/** The filters, as the 16 bits they are stored in. */
+const macos_reading: i64 = 0xFFFF
+const macos_writing: i64 = 0xFFFE
+
+/** To ask once, and to ask no more. */
+const macos_ask_once: i64 = 0x11 << 16
+const macos_ask_no_more: i64 = 2 << 16
+
+/** What Linux's `epoll_ctl` does with a handle: adds it, takes it out, or changes what is asked. */
+const linux_add: i32 = 1
+const linux_remove: i32 = 2
+const linux_change: i32 = 3
+
+/** What Linux finds of a handle, the last when it failed or its other end is gone. */
+const linux_reading: u32 = 1
+const linux_writing: u32 = 4
+const linux_lost: u32 = 0x18
+
+/** The queue is closed in the programs this one starts. */
+const linux_close_in_others: i32 = 0x80000
+
+/**
+ * How many words of 32 bits Linux's event takes: what was found, and then 64 bits that say
+ * of which handle, which follow at once on x86-64 and after a word of nothing elsewhere.
+ */
+private linux_words = const if ($target().arch == #x86_64) 3 else 4
+private linux_handle_at = const if ($target().arch == #x86_64) 1 else 2
+
+/** How many events are taken from the system at once. */
+const most_events = 64
+
+/** The queue the system puts what it finds in, or -1 before any handle was waited for. */
+private var queue: i32 = -1
+
+/** A handle that can go on, and which of reading and writing it can. */
+const found = record {
+    handle: int,
+    ways: int
+}
+
+/** The queue, which is made the first time it is asked for. */
+private queue_of_program = (): i32 {
+    if (queue < 0) {
+        queue = const if (is_linux) linux_queue(linux_close_in_others) else macos_queue()
+
+        if (queue < 0) $panic("the system gave no queue to wait for handles with")
+    }
+
+    queue
+}
+
+/** Whether a handle can be read, or written, at once. One that is not open can, to be told so. */
+const is_ready = (handle: int, ways: int): bool {
+    // What is asked is the low half of the second word, and what is found the high half.
+    let asked: i32 = (if (ways & reading != 0) 1 else 0) | (if (ways & writing != 0) 4 else 0)
+    var words: [2]i32 = [$cast(handle), asked]
+
+    system_poll(raw.items(words), 1, 0) > 0
+}
+
+/**
+ * Changes what is asked of a handle from `before` to `after`, each of which is `reading`,
+ * `writing`, both or 0. Gives whether the system can be asked: it cannot of some handles, such
+ * as a file's on Linux, which never wait.
+ */
+const change = (handle: int, before: int, after: int): bool {
+    if (before == after) return true
+
+    const if (is_linux) {
+        change_on_linux(handle, before, after)
+    } else {
+        change_way(handle, before, after, reading, macos_reading) and
+            change_way(handle, before, after, writing, macos_writing)
+    }
+}
+
+/**
+ * What is still asked of a handle once `ways` were found of it, where `before` was asked:
+ * macOS asks once, and Linux until it is told not to.
+ */
+const still_asked = (before: int, ways: int): int {
+    const if (is_linux) before else before & not ways
+}
+
+/** Changes whether one way is asked of a handle on macOS. */
+private change_way = (handle: int, before: int, after: int, way: int, filter: i64): bool {
+    if (before & way == after & way) return true
+
+    let is_asked = after & way != 0
+
+    let what = filter | (if (is_asked) macos_ask_once else macos_ask_no_more)
+    var event: [macos_words]i64 = [$cast(handle), what, 0, 0]
+    let outcome = macos_events(queue_of_program(), #some(raw.items(event)), 1, #none, 0, #none)
+
+    // One that was found already is asked no more, so taking it out may find nothing.
+    outcome >= 0 or not is_asked
+}
+
+/** Changes what is asked of a handle on Linux. */
+private change_on_linux = (handle: int, before: int, after: int): bool {
+    let what = if (before == 0) linux_add else if (after == 0) linux_remove else linux_change
+    var words: [4]u32 = $fill(0)
+
+    if (after & reading != 0) {
+        words[0] = words[0] | linux_reading
+    }
+
+    if (after & writing != 0) {
+        words[0] = words[0] | linux_writing
+    }
+
+    words[linux_handle_at] = $cast(handle)
+
+    linux_watch(queue_of_program(), what, $cast(handle), raw.items(words)) == 0
+}
+
+/**
+ * Waits until something is found of a handle that is asked of, or for so many nanoseconds, or
+ * with no end for a negative number, and gives what was found. A signal may end it early.
+ */
+const wait = (nanoseconds: int): []found {
+    const if (is_linux) wait_on_linux(nanoseconds) else wait_on_macos(nanoseconds)
+}
+
+private wait_on_macos = (nanoseconds: int): []found {
+    var events: [most_events * macos_words]i64 = $fill(0)
+    var time: [2]i64 = [$cast(nanoseconds / 1000000000), $cast(nanoseconds % 1000000000)]
+    let limit = if (nanoseconds < 0) #none else #some(raw.items(time))
+    let count = macos_events(queue_of_program(), #none, 0, #some(raw.items(events)), most_events, limit)
+    var all: []found = []
+
+    for (place in 0..count) {
+        let start = place * macos_words
+        let is_written = events[start + 1] & 0xFFFF == macos_writing
+
+        all.push({ handle = $cast(events[start]), ways = if (is_written) writing else reading })
+    }
+
+    all
+}
+
+private wait_on_linux = (nanoseconds: int): []found {
+    var words: [most_events * 4]u32 = $fill(0)
+
+    // It counts in milliseconds, and is never to come back before the time.
+    let milliseconds = if (nanoseconds < 0) -1 else (nanoseconds + 999999) / 1000000
+    let limit: i32 = $cast(if (milliseconds > 1000000000) 1000000000 else milliseconds)
+    let count = linux_events(queue_of_program(), raw.items(words), most_events, limit)
+    var all: []found = []
+
+    for (place in 0..count) {
+        let start = place * linux_words
+        let what = words[start]
+        // One that is lost does not wait any more, whichever way it was waited for.
+        let is_lost = what & linux_lost != 0
+        var ways = 0
+
+        if (what & linux_reading != 0 or is_lost) {
+            ways = ways | reading
+        }
+
+        if (what & linux_writing != 0 or is_lost) {
+            ways = ways | writing
+        }
+
+        all.push({ handle = $cast(words[start + linux_handle_at]), ways })
+    }
+
+    all
+}

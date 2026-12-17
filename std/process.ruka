@@ -1,5 +1,7 @@
 /*!
- * The running program: the arguments it was started with, and how it ends.
+ * The running program: the arguments it was started with, and how it ends; and other programs,
+ * which are run to their end, or started to be written to and read from while they run. Other
+ * tasks run while one waits for another program.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-07
@@ -7,6 +9,7 @@
 
 private host = $import("host.ruka")
 private files = $import("files.ruka")
+private check = $import("check.ruka")
 
 /** Why a program could not be run: what `std.files` gives when a file cannot be reached. */
 const error = files.error
@@ -34,6 +37,9 @@ const exit = (code: u8) {
 /**
  * Runs the program at `path` with arguments, waits for it to end, and gives its exit
  * code. What it prints goes where this program's own output goes.
+ *
+ * Cancelling a task that is in this stops the program as `stop` does, and so it is with
+ * `output`.
  */
 const run = (path: string, arguments: [&]string): int!error {
     files.converted(host.run_program(path, arguments))
@@ -53,4 +59,279 @@ const output = (path: string, arguments: [&]string): ending!error {
     let found = files.converted(host.program_output(path, arguments))?
 
     #ok({ code = found.code, text = found.text })
+}
+
+/**
+ * One end of a pipe to another program, which every copy of a reader or a writer has. It is
+ * closed only once no task uses it, as one that waits for it would not be told.
+ */
+private pipe_end = record {
+    handle: int,
+    /** How many tasks read or write it now. */
+    users: int,
+    /** Whether it is done with, and closed when its last user leaves. */
+    is_over: bool,
+    /** What was read and not given yet: the items of `kept` from `start` on. */
+    kept: []u8,
+    start: int
+}
+
+private new_end = (handle: int): &pipe_end {
+    $ref(pipe_end { handle, users = 0, is_over = false, kept = [], start = 0 })
+}
+
+/** Notes that a task uses a pipe's end. */
+private enter = (used: &pipe_end) {
+    var found = used
+
+    found.users = found.users + 1
+}
+
+/** Notes that a task uses a pipe's end no more. */
+private leave = (used: &pipe_end) {
+    var found = used
+
+    found.users = found.users - 1
+
+    if (found.is_over and found.users == 0) host.close(found.handle)
+}
+
+/** Is done with a pipe's end, which closes it unless a task still uses it. */
+private finish = (used: &pipe_end) {
+    var found = used
+
+    if (found.is_over) return
+
+    found.is_over = true
+
+    if (found.users == 0) host.close(found.handle)
+}
+
+/** Keeps what there is to read now. Gives whether there was anything, or it was the end. */
+private keep_more = (used: &pipe_end): bool {
+    var found = used
+
+    match (host.take(found.handle)) {
+        #bytes(more) => {
+            if (found.start == found.kept.len()) {
+                found.kept = more
+                found.start = 0
+            } else {
+                for (byte in more) found.kept.push(byte)
+            }
+
+            true
+        },
+        #end => {
+            finish(found)
+
+            true
+        },
+        #nothing_yet => false
+    }
+}
+
+/** Reads from a pipe what there is next, and waits for it. Gives `false` at the end. */
+private read_more = (used: &pipe_end): bool {
+    if (used.is_over) return false
+
+    enter(used)
+    defer leave(used)
+
+    if (not keep_more(used)) host.wait_to_read(used.handle)
+
+    true
+}
+
+/** What a program reads, as this one writes it. */
+const writer = record {
+    private end: &pipe_end
+}
+
+/**
+ * Writes a text to the program's input, and waits while the program has no room for more. It
+ * is an error when the program has ended, or the input was closed.
+ */
+const write (self: writer) = (text: string): void!error {
+    if (self.end.is_over) return #err(files.failure("the input was closed"))
+
+    enter(self.end)
+    defer leave(self.end)
+
+    files.converted(host.write_all(self.end.handle, text))
+}
+
+/** Closes the program's input, so that the program finds its end. */
+const close (self: writer) = () {
+    finish(self.end)
+}
+
+/** What a program prints, as this one reads it. */
+const reader = record {
+    private end: &pipe_end
+}
+
+/** The bytes the program printed since the last read, once there are any, or `#none` at the end. */
+const read (self: reader) = (): ?[]u8 {
+    var end = self.end
+
+    while (end.start == end.kept.len()) {
+        if (not read_more(end)) return #none
+    }
+
+    let found = end.kept[end.start..end.kept.len()].to_array()
+
+    end.kept = []
+    end.start = 0
+
+    #some(found)
+}
+
+/**
+ * The next line the program prints, without the `\n` or `\r\n` that ends it, or `#none` when
+ * there are no more. A last line with no end is still given.
+ */
+const read_line (self: reader) = (): ?string {
+    var end = self.end
+
+    while (true) {
+        // It is looked through from the start each time, as another task may have read some.
+        for (place in end.start..end.kept.len()) {
+            if (end.kept[place] != 10) continue
+
+            let line = line_of(end.kept[end.start..place])
+
+            end.start = place + 1
+
+            return #some(line)
+        }
+
+        if (not read_more(end)) break
+    }
+
+    if (end.start == end.kept.len()) return #none
+
+    let line = line_of(end.kept[end.start..end.kept.len()])
+
+    end.start = end.kept.len()
+
+    #some(line)
+}
+
+/** A line's bytes as a text, without a `\r` at its end. */
+private line_of = (bytes: [&]u8): string {
+    let count = bytes.len()
+
+    if (count > 0 and bytes[count - 1] == 13) return host.text_of(bytes[0..count - 1])
+
+    host.text_of(bytes)
+}
+
+/**
+ * A program that was started and runs beside this one. It runs on when this one does not wait
+ * for it, and when this one ends.
+ */
+const running = record {
+    input: writer,
+    output: reader,
+    private program: &host.program
+}
+
+/**
+ * Starts the program at `path` with arguments, and goes on while it runs. What is written to
+ * its input it reads, and what it prints to standard output is read from its output. What it
+ * prints to standard error goes where this program's does.
+ *
+ * A program that reads to the end of its input does not find it before the input is closed,
+ * and one that prints much waits until some of it is read.
+ */
+const start = (path: string, arguments: [&]string): running!error {
+    let found = files.converted(host.start_piped(path, arguments, true))?
+
+    #ok(running {
+        input = { end = new_end(found.input!) },
+        output = { end = new_end(found.output) },
+        program = found.running
+    })
+}
+
+/**
+ * Waits for the program to end, and gives its exit code, or 128 and the signal that ended it.
+ * What it printed and was not read can still be read after.
+ */
+const exit_code (self: running) = (): int!error {
+    let code = files.converted(host.exit_code(self.program))?
+    let end = self.output.end
+
+    // Nothing reads its input any more, and what it printed is kept, so that neither pipe
+    // stays open for a program that is gone. A task that reads keeps what it finds itself.
+    finish(self.input.end)
+
+    while (not end.is_over and end.users == 0 and keep_more(end)) {}
+
+    #ok(code)
+}
+
+/**
+ * Stops the program, and waits until it has ended: asks it to end, so that it can clean up,
+ * and makes it when it has not after 5 seconds. One that has ended is left as it is.
+ */
+const stop (self: running) = () {
+    host.stop_program(self.program, host.most_patience)
+}
+
+test "a program that does not end when it is asked to is made to" {
+    let found = host.start_piped("/bin/sh", ["-c", "trap '' TERM; echo ready; while :; do sleep 0.01; done"], false)!
+
+    // It is asked only once it has said that it does not listen.
+    host.wait_to_read(found.output)
+    host.stop_program(found.running, 20)
+    host.close(found.output)
+
+    check.equal(host.exit_code(found.running), #ok(137))?
+}
+
+test "no handle is left open by a program that was run, started, stopped or not there" {
+    // New handles have the lowest numbers that are free, so one that is kept moves the sum of some.
+    let next_handles = (): int {
+        let pipes = [host.new_pipe()! for (0..6)]
+        var sum = 0
+
+        for (pipe in pipes) {
+            sum = sum + pipe.read + pipe.written
+            host.close(pipe.read)
+            host.close(pipe.written)
+        }
+
+        sum
+    }
+
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    let _ = output("/bin/sh", ["-c", "sleep 0.01"])!
+    let before = next_handles()
+
+    let _ = run("/usr/bin/true", [])!
+    let _ = output("/bin/echo", ["one"])!
+    let _ = output("/no/such/program", [])
+
+    // An emulator may say that it was started, and that it ended at once.
+    if (#ok(running) = start("/no/such/program", [])) {
+        let _ = running.exit_code()!
+    }
+
+    let ended = start("/bin/echo", ["not read"])!
+    let _ = ended.exit_code()!
+
+    let stopped = start("/bin/cat", [])!
+
+    stopped.stop()
+
+    let _ = stopped.exit_code()!
+    let read = start("/bin/echo", ["read"])!
+
+    while (read.output.read_line() != #none) {}
+
+    let _ = read.exit_code()!
+
+    check.equal(next_handles(), before)?
 }

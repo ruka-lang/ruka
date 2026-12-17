@@ -1436,7 +1436,7 @@ const size_of = (path: string) {
 
 ### Unused results
 
-A result that is not used is a compile error, so a failure cannot be dropped by accident. A result is used when it is handled with `catch` or `match`, passed on with `?`, unwrapped with `!`, or bound to a name. Binding it to `_` discards it on purpose.
+A result that is not used is a compile error, so a failure cannot be dropped by accident. A result is used when it is handled with `catch` or `match`, passed on with `?`, unwrapped with `!`, or bound to a name. Binding it to `_` discards it on purpose. A value that holds a result, as an array of them does, is not dropped either; what a view or a reference leads to does not count.
 
 ```ruka
 // error: this result is not used

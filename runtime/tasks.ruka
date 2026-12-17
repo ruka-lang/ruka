@@ -1,10 +1,10 @@
 /*!
  * The tasks of a program, and which of them runs.
  *
- * One task runs at a time, and goes on until it waits: for another task, or for a time. The
- * next is then the one that has been ready the longest. The program's `main` runs as the
- * first task, on the program's own stack, and each other one on a stack of its own, which it
- * has from when it first runs until it is done.
+ * One task runs at a time, and goes on until it waits: for another task, for a time, or for a
+ * handle of the system. The next is then the one that has been ready the longest. The
+ * program's `main` runs as the first task, on the program's own stack, and each other one on a
+ * stack of its own, which it has from when it first runs until it is done.
  *
  * `async` makes a task ready and no more, so a program that never waits never runs one, and
  * one whose tasks never wait has no more stacks than it has tasks waiting for each other.
@@ -19,8 +19,10 @@
 
 private raw = $import("raw")
 private stack = $import("stack.ruka")
+private events = $import("events.ruka")
 
 const system_clock: (i32, raw.ptr(i64)) -> i32 = raw.extern("clock_gettime")
+const system_copy_handle: (i32, i32) -> i32 = raw.extern("dup2")
 const system_sleep: (raw.ptr(i64), ?raw.ptr(i64)) -> i32 = raw.extern("nanosleep")
 
 /** The number of the clock that only goes forward. */
@@ -84,6 +86,11 @@ const task = record {
     waits_for: ?&task,
     /** Its place among those that sleep, or -1. */
     sleeps_at: int,
+    /** The handle it waits for, or -1, and whether for reading, writing or both. */
+    handle: int,
+    ways: int,
+    /** Whether the handle it waited for last was found ready. */
+    is_found: bool,
     /** The first of its watches of other tasks, while it waits for any of several to end. */
     watching: ?&watch,
     /** The first of the watches that others have of it. */
@@ -106,12 +113,29 @@ const watch = record {
     before: ?&watch
 }
 
+/** The tasks that wait for one handle, and what the system is asked of it for them. */
+private handle_wait = record {
+    asked: int,
+    waiting: []&task
+}
+
 /** A task that sleeps, when it is to wake, and how many had slept before it did. */
 private sleeper = record {
     wakes_at: int,
     number: int,
     sleeping: &task
 }
+
+/** What waits for each handle, at the handle's own number, and how many tasks wait for any. */
+private var handle_waits: []&handle_wait = []
+private var waiting_for_handles = 0
+
+/**
+ * How many tasks had their turn since the system was last asked what is ready. It is asked
+ * after so many even when some are ready, so that those cannot keep the others waiting.
+ */
+private var turns = 0
+const most_turns = 64
 
 /** How many tasks were started, and how many have ended. */
 private var started_count = 0
@@ -151,6 +175,9 @@ private new_task = (block: ?raw.ptr(u8), run: () -> void, state: task_state): &t
         before = #none,
         waits_for = #none,
         sleeps_at = -1,
+        handle = -1,
+        ways = 0,
+        is_found = false,
         watching = #none,
         watched = #none,
         ended_after = 0,
@@ -283,10 +310,9 @@ private stop_waiting = (stopped: &task) {
     found.is_cancelled = true
     stack.cancel_calls(stack.stopped_at(found.stack), found.frame)
 
-    let is_stopped =
-        found.is_stuck or found.waits_for != #none or found.watching != #none or found.sleeps_at >= 0
+    let waits_for_task = found.is_stuck or found.waits_for != #none or found.watching != #none
 
-    if (is_stopped) wake(found)
+    if (waits_for_task or found.sleeps_at >= 0 or found.handle >= 0) wake(found)
 }
 
 /** Takes a task out of everything it waits for, and makes it ready. */
@@ -298,6 +324,8 @@ private wake = (woken: &task) {
     if (found.sleeps_at >= 0) {
         let _ = take_sleeper(found.sleeps_at)
     }
+
+    if (found.handle >= 0) leave_handle(found)
 
     while (#some(one) = found.watching) {
         found.watching = one.beside
@@ -530,6 +558,106 @@ const sleep = (milliseconds: int) {
     run_others()
 }
 
+/**
+ * Waits until a handle can be read, or written, as `ways` says, or until so many milliseconds
+ * have gone by, with no end for a negative number, and says whether it can. Others run
+ * meanwhile. A handle the system cannot be asked of never waits, so it can at once.
+ */
+const wait_ready = (handle: int, ways: int, milliseconds: int): bool {
+    if (events.is_ready(handle, ways)) return true
+
+    var own = running_task()
+
+    while (handle_waits.len() <= handle) handle_waits.push($ref(handle_wait { asked = 0, waiting = [] }))
+
+    var found = handle_waits[handle]
+
+    if (not ask(handle, found.asked | ways)) return true
+
+    found.waiting.push(own)
+    own.handle = handle
+    own.ways = ways
+    own.is_found = false
+    waiting_for_handles = waiting_for_handles + 1
+
+    if (milliseconds < 0) run_others() else sleep(milliseconds)
+
+    own.is_found
+}
+
+/** Whether no other task could run while the running one waits. */
+const is_alone = (): bool {
+    first_ready == #none and sleepers.len() == 0 and waiting_for_handles == 0
+}
+
+/** Has the system asked `ways` of a handle, and no more. Gives whether it can be. */
+private ask = (handle: int, ways: int): bool {
+    var found = handle_waits[handle]
+
+    if (not events.change(handle, found.asked, ways)) return false
+
+    found.asked = ways
+
+    true
+}
+
+/** Takes a task out of those that wait for a handle. */
+private leave_handle = (waiting: &task) {
+    var own = waiting
+    var found = handle_waits[own.handle]
+    var left: []&task = []
+    var ways = 0
+
+    for (one in found.waiting) {
+        if (one.number == own.number) continue
+
+        left.push(one)
+        ways = ways | one.ways
+    }
+
+    found.waiting = left
+
+    let _ = ask(own.handle, ways)
+
+    own.handle = -1
+    waiting_for_handles = waiting_for_handles - 1
+}
+
+/** Makes ready the tasks whose handles are, having waited for one for so many nanoseconds. */
+private wake_handles = (nanoseconds: int) {
+    turns = 0
+
+    for (event in events.wait(nanoseconds)) {
+        var found = handle_waits[event.handle]
+        var woken: []&task = []
+        var left: []&task = []
+        var ways = 0
+
+        for (one in found.waiting) {
+            if (one.ways & event.ways != 0) {
+                woken.push(one)
+            } else {
+                left.push(one)
+                ways = ways | one.ways
+            }
+        }
+
+        found.waiting = left
+        found.asked = events.still_asked(found.asked, event.ways)
+
+        let _ = ask(event.handle, ways)
+
+        for (one in woken) {
+            var own = one
+
+            own.handle = -1
+            own.is_found = true
+            waiting_for_handles = waiting_for_handles - 1
+            wake(own)
+        }
+    }
+}
+
 /** The task that runs. The program's own is made the first time it is asked for. */
 private running_task = (): &task {
     if (#some(found) = current) return found
@@ -615,10 +743,23 @@ private next_ready = (): &task {
 private take_ready = (): &task {
     wake_sleepers()
 
-    while (first_ready == #none) {
-        if (sleepers.len() == 0) $panic("every task waits for another, so none can go on")
+    if (waiting_for_handles > 0 and first_ready != #none) {
+        turns = turns + 1
 
-        wait_until(sleepers[0].wakes_at)
+        if (turns >= most_turns) wake_handles(0)
+    }
+
+    while (first_ready == #none) {
+        if (waiting_for_handles > 0) {
+            let rest = if (sleepers.len() == 0) -1 else sleepers[0].wakes_at - now()
+
+            wake_handles(if (sleepers.len() > 0 and rest < 0) 0 else rest)
+        } else {
+            if (sleepers.len() == 0) $panic("every task waits for another, so none can go on")
+
+            wait_until(sleepers[0].wakes_at)
+        }
+
         wake_sleepers()
     }
 
@@ -831,62 +972,88 @@ test "a task has its stack only while it runs" {
     if (stack.stack_count > 21) return #err("{stack.stack_count} stacks were made for 20 tasks at a time")
 }
 
-/** Runs something in a copy of the program, and gives the status the copy ended with. */
-private status_of = (run: () -> void): i32 {
+/** Runs `run` in a copy of the program, and gives what it says as it panics. */
+private panic_of = (run: () -> void): string {
+    let pipe = new_pipe()
     let copy = stack.copy_program()
 
     if (copy == 0) {
-        // What it says is not part of the report.
-        let _ = stack.system_close(2)
+        let _ = system_copy_handle($cast(pipe.written), 2)
 
         run()
         stack.system_leave(0)
     }
 
+    let _ = events.system_close($cast(pipe.written))
+    var room: [512]u8 = $fill(0)
+    var length = 0
+
+    // What is said may come in parts, and ends when the copy does.
+    while (length < 512) {
+        let place = raw.items(room).offset(length)
+        let count = events.system_read($cast(pipe.read), place, $cast(512 - length))
+
+        if (count <= 0) break
+
+        length = length + count
+    }
+
+    let _ = events.system_close($cast(pipe.read))
     var status: i32 = 0
     let _ = stack.system_wait(copy, raw.address_of(var status), 0)
+    let said: strand = raw.text(raw.items(room), length)
 
-    status
+    "{status}: {said}"
+}
+
+/** Checks that `run` panics with a message. */
+private expect_panic = (run: () -> void, message: string): !void {
+    let found = panic_of(run)
+    let wanted = "256: panic: {message}\n"
+
+    if (found.len() < wanted.len() or found[0..wanted.len()] != wanted) return #err("it ended with {found}")
 }
 
 test "awaiting a task that was cancelled is a panic, whether before it is or after" {
-    let after = status_of(() {
+    let message = "a task was awaited that was cancelled, so it has no value to give"
+
+    expect_panic(() {
         let one = start_task(#none, no_call)
 
         cancel(one)
         wait_for(one)
-    })
+    }, message)?
 
-    let before = status_of(() {
-        let one = start_task(#none, () { sleep(60000) })
+    // A runtime's test has no table of cleanups, so what it cancels has not begun.
+    expect_panic(() {
+        var later: ?&task = #none
 
-        start_task(#none, () { cancel(one) })
-        wait_for(one)
-    })
+        let _ = start_task(#none, () { cancel(later!) })
 
-    if (after != 256 or before != 256) return #err("they ended with the statuses {after} and {before}")
+        later = #some(start_task(#none, no_call))
+        wait_for(later!)
+    }, message)?
 }
 
 test "waiting for the first of no tasks, or of cancelled ones, is a panic" {
-    let of_none = status_of(() {
+    expect_panic(() {
         var none_given: [1]&task = $fill(start_task(#none, no_call))
-
         let _ = first_of(raw.address_of(var none_given[0]), 0)
-    })
+    }, "$first was given no tasks, so none can be the first")?
 
-    let of_cancelled = status_of(() {
-        var given: [2]&task = [start_task(#none, () { sleep(60000) }), start_task(#none, () { sleep(60000) })]
+    expect_panic(() {
+        var given: []&task = []
 
-        start_task(#none, () {
+        let _ = start_task(#none, () {
             cancel(given[0])
             cancel(given[1])
         })
-        let _ = first_of(raw.address_of(var given[0]), 2)
-    })
 
-    if (of_none != 256 or of_cancelled != 256) {
-        return #err("they ended with the statuses {of_none} and {of_cancelled}")
-    }
+        given.push(start_task(#none, no_call))
+        given.push(start_task(#none, no_call))
+
+        let _ = first_of(raw.items(given), 2)
+    }, "every task $first was given was cancelled, so it has no value to give")?
 }
 
 test "a task that waits for any of several watches none of them once it goes on" {
@@ -903,4 +1070,168 @@ test "a task that waits for any of several watches none of them once it goes on"
     if (slow.first_waiting != #none or running_task().waits_for != #none) return #err("it is still waited for")
 
     wait_for(slow)
+}
+
+/** A pipe, as the handle it is read by and the one it is written by. */
+private ends = record {
+    read: int,
+    written: int
+}
+
+private new_pipe = (): ends {
+    var handles: [2]i32 = $fill(0)
+
+    if (events.system_pipe(raw.items(handles)) != 0) $panic("there is no pipe to test with")
+
+    { read = $cast(handles[0]), written = $cast(handles[1]) }
+}
+
+/** Puts a byte in a pipe. */
+private put_byte = (handle: int) {
+    let _ = events.system_write($cast(handle), raw.bytes("."), 1)
+}
+
+/** Takes a byte from a pipe that has one. */
+private take_byte = (handle: int) {
+    var room: [1]u8 = $fill(0)
+    let _ = events.system_read($cast(handle), raw.items(room), 1)
+}
+
+private close_pipe = (pipe: ends) {
+    let _ = events.system_close($cast(pipe.read))
+    let _ = events.system_close($cast(pipe.written))
+}
+
+/** What the tasks of the test that runs have done. */
+private var happened = 0
+
+test "a task waits for a handle while others run, and for no longer than it says" {
+    let pipe = new_pipe()
+
+    if (not wait_ready(pipe.written, events.writing, -1)) return #err("an empty pipe cannot be written")
+    if (wait_ready(pipe.read, events.reading, 2)) return #err("an empty pipe can be read")
+
+    let writer = start_task(#none, () {
+        sleep(1)
+        put_byte(pipe.written)
+    })
+
+    if (not wait_ready(pipe.read, events.reading, -1)) return #err("what was written cannot be read")
+    if (writer.state != #done) return #err("the writer did not run")
+
+    take_byte(pipe.read)
+    put_byte(pipe.written)
+
+    if (not wait_ready(pipe.read, events.reading, 0)) return #err("a pipe that holds a byte cannot be read")
+
+    expect(waiting_for_handles, 0)?
+    close_pipe(pipe)
+}
+
+test "several tasks wait for one handle, and one that is taken from it waits no more" {
+    let pipe = new_pipe()
+
+    let waits = () {
+        let _ = wait_ready(pipe.read, events.reading, -1)
+
+        happened = happened + 1
+    }
+
+    let first = start_task(#none, waits)
+    let stopped = start_task(#none, waits)
+    let last = start_task(#none, waits)
+
+    sleep(0)
+    expect(waiting_for_handles, 3)?
+    wake(stopped)
+    expect(waiting_for_handles, 2)?
+    expect(handle_waits[pipe.read].asked, events.reading)?
+
+    put_byte(pipe.written)
+    wait_for(first)
+    wait_for(last)
+
+    expect(happened, 3)?
+    expect(waiting_for_handles, 0)?
+    expect(handle_waits[pipe.read].asked, 0)?
+
+    // Nothing is left of those that waited that would wake one that comes later.
+    take_byte(pipe.read)
+
+    if (wait_ready(pipe.read, events.reading, 1)) return #err("the pipe holds nothing more")
+
+    close_pipe(pipe)
+}
+
+test "a handle whose other end is closed can be read, to find the end" {
+    let pipe = new_pipe()
+
+    let closer = start_task(#none, () {
+        sleep(1)
+
+        let _ = events.system_close($cast(pipe.written))
+    })
+
+    if (not wait_ready(pipe.read, events.reading, -1)) return #err("the end was not found")
+
+    wait_for(closer)
+
+    let _ = events.system_close($cast(pipe.read))
+}
+
+test "tasks that are always ready do not keep one waiting whose handle is" {
+    let pipe = new_pipe()
+    var is_done = false
+    var rounds = 0
+
+    // Each starts the next, so one is always ready.
+    var again = () {}
+
+    again = () {
+        rounds = rounds + 1
+
+        if (not is_done and rounds < 100000) {
+            let _ = start_task(#none, again)
+        }
+    }
+
+    let waiter = start_task(#none, () {
+        let _ = wait_ready(pipe.read, events.reading, -1)
+
+        is_done = true
+    })
+
+    let _ = start_task(#none, again)
+
+    sleep(0)
+    put_byte(pipe.written)
+    wait_for(waiter)
+
+    if (rounds >= 100000) return #err("the task waited until no other was ready")
+
+    close_pipe(pipe)
+}
+
+test "many handles are waited for at once, more than are taken from the system together" {
+    var pipes: []ends = []
+    var waiters: []&task = []
+
+    for (0..80) pipes.push(new_pipe())
+
+    for (pipe in pipes) {
+        waiters.push(start_task(#none, () {
+            let _ = wait_ready(pipe.read, events.reading, -1)
+
+            happened = happened + 1
+        }))
+    }
+
+    sleep(0)
+
+    for (pipe in pipes) put_byte(pipe.written)
+    for (one in waiters) wait_for(one)
+
+    expect(happened, 80)?
+
+    for (pipe in pipes) close_pipe(pipe)
 }

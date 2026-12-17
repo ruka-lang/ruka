@@ -1,0 +1,223 @@
+/*!
+ * Other programs, run and started: what else runs while one does, what is written to one and
+ * read from it, and how it is stopped.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+
+const shell = "/bin/sh"
+
+/** What the tasks of a test did, in order. The tests are each a program of their own. */
+private var trail: string = ""
+
+/** Adds a word to the trail. */
+private note = (word: string) {
+    trail = trail + word + " "
+}
+
+/** Starts a shell with a script. */
+private start_script = (script: string): std.process.running!std.process.error {
+    std.process.start(shell, ["-c", script])
+}
+
+/** What a shell prints as it runs a script. */
+private printed = (script: string): string!std.process.error {
+    std.process.output(shell, ["-c", script])?.text
+}
+
+/** A new folder for what a test writes, which the test removes. */
+private new_folder = (): string!std.process.error {
+    let made = printed("mktemp -d")?
+
+    made[0..made.len() - 1].to_string()
+}
+
+/** Waits until a file holds a text, as another program writes it. */
+private wait_until_holds = (path: string, text: string) {
+    while (true) {
+        let found = std.files.read(path) catch ""
+
+        if (found == text) return
+
+        std.time.sleep(1)
+    }
+}
+
+/** Reads lines until there are no more. */
+private lines_of = (output: std.process.reader): []string {
+    var lines = []
+
+    while (#some(line) = output.read_line()) lines.push(line)
+
+    lines
+}
+
+test "other tasks run while a program does" {
+    // The program ends only once another task has made the file it looks for.
+    let folder = new_folder()!
+    let path = folder + "/go"
+    let waits = async std.process.run(shell, ["-c", "until [ -e '{path}' ]; do sleep 0.01; done; exit 7"])
+
+    std.time.sleep(5)
+    std.files.write(path, "")!
+
+    std.check.equal(waits.await, #ok(7))?
+    std.files.remove_folder(folder)!
+}
+
+test "programs run at once, and each gives what it printed" {
+    let outputs = [async printed("sleep 0.0{number}; echo {number}") for (number in 0..6)]
+
+    std.check.equal($all(outputs), [#ok("{number}\n") for (number in 0..6)])?
+}
+
+test "the end of one program's output is found while another still runs" {
+    let long = async printed("echo started; exec sleep 30")
+
+    std.time.sleep(5)
+
+    std.check.equal($timeout(async printed("echo short"), 5000), #some(#ok("short\n")))?
+    long.cancel()
+}
+
+test "a program that a cancelled task runs is asked to end, and has ended once the task has" {
+    let folder = new_folder()!
+    let path = folder + "/state"
+    let script = "trap 'echo cleaned > \"{path}\"; exit 0' TERM; echo ready > \"{path}\"; while :; do sleep 0.01; done"
+    let running = async std.process.run(shell, ["-c", script])
+
+    wait_until_holds(path, "ready\n")
+    running.cancel()
+
+    std.check.equal(std.files.read(path), #ok("cleaned\n"))?
+    std.files.remove_folder(folder)!
+}
+
+test "what a program prints is read as it prints it, a line or a part at a time" {
+    let running = start_script("echo one; read answer; printf 'two %s\\r\\n' \"$answer\"; printf 'three\\nlast'; exit 3")!
+
+    std.check.equal(running.output.read_line(), #some("one"))?
+
+    running.input.write("yes\n")!
+
+    std.check.equal(running.output.read_line(), #some("two yes"))?
+    std.check.equal(running.exit_code(), #ok(3))?
+
+    // What it had printed is still there to be read once it has ended.
+    std.check.equal(running.output.read_line(), #some("three"))?
+    std.check.equal(running.output.read_line(), #some("last"))?
+    std.check.equal(running.output.read_line(), #none)?
+    std.check.equal(running.output.read(), #none)?
+    std.check.equal(running.exit_code(), #ok(3))?
+}
+
+test "bytes are read as they come, and go on from the line that was read last" {
+    let running = start_script("printf 'a\\nbc'")!
+
+    std.check.equal(running.exit_code(), #ok(0))?
+    std.check.equal(running.output.read_line(), #some("a"))?
+    std.check.equal(running.output.read(), #some([98, 99]))?
+    std.check.equal(running.output.read(), #none)?
+}
+
+test "much is written to a program while what it gives is read" {
+    let running = std.process.start("/bin/cat", [])!
+    let line = "0123456789012345678901234567890123456789012345678901234567890123456789"
+
+    let writes = () {
+        for (turn in 0..10000) running.input.write(line + "\n")!
+
+        running.input.close()
+    }
+
+    let writing = async writes()
+    let lines = lines_of(running.output)
+
+    writing.await
+
+    std.check.equal(lines.len(), 10000)?
+    std.check.equal(lines[9999], line)?
+    std.check.equal(running.exit_code(), #ok(0))?
+}
+
+test "writing to a program that has ended, or to input that was closed, is an error" {
+    let running = start_script("exit 0")!
+
+    std.check.equal(running.exit_code(), #ok(0))?
+
+    match (running.input.write("too late")) {
+        #ok => return #err("it was written"),
+        #err(problem) => {}
+    }
+
+    // This one still runs, but reads no more, which a write is told of and does not end this one.
+    let deaf = start_script("exec 0<&-; echo closed; exec sleep 30")!
+
+    std.check.equal(deaf.output.read_line(), #some("closed"))?
+
+    match (deaf.input.write("not heard")) {
+        #ok => return #err("it was written"),
+        #err(problem) => deaf.stop()
+    }
+
+    let other = std.process.start("/bin/cat", [])!
+
+    other.input.close()
+    other.input.close()
+
+    match (other.input.write("too late")) {
+        #ok => return #err("it was written"),
+        #err(problem) => {}
+    }
+
+    std.check.equal(other.output.read(), #none)?
+    std.check.equal(other.exit_code(), #ok(0))?
+}
+
+test "stop ends a program, once, and several tasks may wait for its end" {
+    let running = start_script("exec sleep 30")!
+    let first = async running.exit_code()
+    let second = async running.exit_code()
+
+    std.time.sleep(1)
+    running.stop()
+    running.stop()
+
+    // It was ended by the signal 15.
+    std.check.equal(first.await, #ok(143))?
+    std.check.equal(second.await, #ok(143))?
+    std.check.equal(running.exit_code(), #ok(143))?
+}
+
+test "a program that is started runs on when a task that waits for it is cancelled" {
+    let running = start_script("read answer; exit 4")!
+    let waits = async running.exit_code()
+
+    std.time.sleep(1)
+    waits.cancel()
+    running.input.write("go\n")!
+
+    std.check.equal(running.exit_code(), #ok(4))?
+}
+
+test "a program that is not there is an error, however it is asked for" {
+    let missing = "/nowhere/to/be/found"
+
+    // Where an emulator runs the test, starting it is said to work, and it ends with 127 at once.
+    let gives = (outcome: int!std.process.error): !void {
+        match (outcome) {
+            #ok(code) => std.check.equal(code, 127)?,
+            #err(problem) => std.check.equal(problem, #not_found)?
+        }
+    }
+
+    gives(std.process.run(missing, []))?
+
+    match (std.process.start(missing, [])) {
+        #ok(running) => gives(running.exit_code())?,
+        #err(problem) => gives(#err(problem))?
+    }
+}
