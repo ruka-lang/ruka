@@ -67,6 +67,20 @@ const macos_queue: () -> i32 = raw.extern("kqueue")
 const macos_events: (i32, ?raw.ptr(i64), i32, ?raw.ptr(i64), i32, ?raw.ptr(i64)) -> i32 = raw.extern("kevent")
 const linux_call: (int, int, int) -> int = raw.extern("syscall")
 const system_fork: () -> i32 = raw.extern("fork")
+const system_is_terminal: (i32) -> i32 = raw.extern("isatty")
+const system_terminal_get: (i32, raw.ptr(u8)) -> i32 = raw.extern("tcgetattr")
+const system_terminal_set: (i32, i32, raw.ptr(u8)) -> i32 = raw.extern("tcsetattr")
+const system_control: (i32, uint, raw.ptr(u16)) -> i32 = raw.extern_varying("ioctl", 2)
+const macos_at_exit: (uint) -> i32 = raw.extern("atexit")
+const linux_at_exit: (uint, uint, uint) -> i32 = raw.extern("__cxa_atexit")
+const system_own_number: () -> i32 = raw.extern("getpid")
+const system_new_terminal: (
+    raw.ptr(i32),
+    raw.ptr(i32),
+    ?raw.ptr(u8),
+    ?raw.ptr(u8),
+    ?raw.ptr(u8)
+) -> i32 = raw.extern("openpty")
 const system_signal_stack: (?raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaltstack")
 const system_link: (raw.ptr(u8), raw.ptr(u8)) -> i32 = raw.extern("symlink")
 const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
@@ -1248,6 +1262,170 @@ const send = (handle: int, bytes: [&]u8): sent {
     }
 
     #nothing_yet
+}
+
+/** Room for what the system keeps of how a terminal behaves, which is 72 bytes at most. */
+const terminal_room: uint = 128
+
+/**
+ * A change to a terminal is made at once. Waiting until what was printed is out would stop the
+ * whole program for as long as nobody reads it.
+ */
+const change_now: i32 = 0
+
+/** How a terminal behaves now, in a block of its own, or `#none` for what is no terminal. */
+const terminal_settings = (handle: int): ?raw.ptr(u8) {
+    let block = allocate(terminal_room)
+
+    if (system_terminal_get($cast(handle), block) != 0) return #none
+
+    #some(block)
+}
+
+/**
+ * The settings of a terminal that gives each key as it is typed: nothing typed is shown, no
+ * line has to be ended, and no key is the system's own, to end the program or to stop it. What
+ * is printed is left as it was, so a line that is ended still starts the next at the left.
+ *
+ * Each system lays the settings out its own way: four words of flags, of which the first is for
+ * what comes in and the last for how it is handled, and then the keys with a meaning.
+ */
+const key_settings = (settings: raw.ptr(u8)): raw.ptr(u8) {
+    let block = allocate(terminal_room)
+    let _ = system_copy(block, settings, terminal_room)
+
+    const if (is_linux) {
+        let flags = block.cast(raw.ptr(u32))
+
+        // No turning of what Enter sends into a line end, nor stopping what is printed for a key.
+        flags.value = flags.value & not 0x532
+        // No showing, no lines, no keys of the system's own.
+        flags.offset(3).value = flags.offset(3).value & not 0x800B
+        // A read gives as soon as there is one byte, and waits for it without end.
+        block.offset(17 + 6).value = 1
+        block.offset(17 + 5).value = 0
+    } else {
+        let flags = block.cast(raw.ptr(u64))
+
+        flags.value = flags.value & not 0x332
+        flags.offset(3).value = flags.offset(3).value & not 0x588
+        block.offset(32 + 16).value = 1
+        block.offset(32 + 17).value = 0
+    }
+
+    block
+}
+
+/** Whether a terminal shows what is typed, as one does until it is told not to. */
+const terminal_echoes = (handle: int): bool {
+    let settings = terminal_settings(handle) or return false
+
+    const if (is_linux) {
+        settings.cast(raw.ptr(u32)).offset(3).value & 0x8 != 0
+    } else {
+        settings.cast(raw.ptr(u64)).offset(3).value & 0x8 != 0
+    }
+}
+
+/** How many columns and rows a terminal has. */
+const terminal_extent = record {
+    columns: int,
+    rows: int
+}
+
+/** What asks a terminal its size, and what tells it one. */
+const ask_size: uint = const if (is_linux) 0x5413 else 0x40087468
+const tell_size: uint = const if (is_linux) 0x5414 else 0x80087467
+
+/** The size of a terminal, or nothing by nothing when the system does not say. */
+const terminal_size = (handle: int): terminal_extent {
+    // The rows, then the columns, and its size in dots, which is not used.
+    var words: [4]u16 = $fill(0)
+
+    if (system_control($cast(handle), ask_size, raw.items(words)) != 0) return { columns = 0, rows = 0 }
+
+    { columns = words[1], rows = words[0] }
+}
+
+/** Tells a terminal its size, as the window it is shown in does. */
+const set_terminal_size = (handle: int, columns: int, rows: int) {
+    var words: [4]u16 = [$cast(rows), $cast(columns), 0, 0]
+    let _ = system_control($cast(handle), tell_size, raw.items(words))
+}
+
+/** A terminal the system makes, and the end that stands for its keyboard and its screen. */
+const terminal_pair = record {
+    controller: int,
+    terminal: int
+}
+
+/** A new terminal with nobody at it, for a program that is to be one's keyboard and screen. */
+const new_terminal_pair = (): terminal_pair!string {
+    var controller: i32 = 0
+    var terminal: i32 = 0
+
+    let outcome = system_new_terminal(
+        raw.address_of(var controller),
+        raw.address_of(var terminal),
+        #none,
+        #none,
+        #none
+    )
+
+    if (outcome != 0) return #err(reason())
+
+    #ok({ controller = $cast(controller), terminal = $cast(terminal) })
+}
+
+/**
+ * Has the function at an address called as the program ends, by returning or by `exit`. The
+ * C library of Linux gives programs no `atexit` to call, only what that is written over.
+ */
+const call_at_exit = (place: uint) {
+    const if (is_linux) {
+        let _ = linux_at_exit(place, 0, 0)
+    } else {
+        let _ = macos_at_exit(place)
+    }
+}
+
+/** Sends the program itself a signal. */
+const signal_self = (signal: int) {
+    let _ = system_stop(system_own_number(), $cast(signal))
+}
+
+/** Waits until a handle can be read, for so many milliseconds at most, and says whether it can. */
+const wait_to_read_for = (handle: int, milliseconds: int): bool {
+    provided.wait_ready(handle, reading, milliseconds)
+}
+
+/** Has a function at an address called before a program that ran out of stack is ended. */
+const before_fault = (place: uint) {
+    provided.before_fault(place)
+}
+
+/** Whether a handle has something to read now. */
+const is_readable = (handle: int): bool {
+    provided.wait_ready(handle, reading, 0)
+}
+
+/**
+ * Where the code of a function is, for the system to call: a function as a value is that
+ * address and then what it captured, which must be nothing.
+ */
+const place_of_function = (const t: type, called: t): uint {
+    var held = called
+
+    raw.address_of(var held).cast(raw.ptr(uint)).value
+}
+
+/** The number of the last failure, which what the system calls at any time must leave as it found it. */
+const set_failure_code = (code: i32) {
+    const if (is_linux) {
+        linux_error().value = code
+    } else {
+        macos_error().value = code
+    }
 }
 
 /** How a program ended, and what it printed to standard output. */
