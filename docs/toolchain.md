@@ -465,6 +465,7 @@ A build compiles the whole program, every package included, in one run and write
 | Lower | `lower.ruka` | checked trees | linear form, one function at a time |
 | Waits | `waits.ruka` | linear form | which functions a task may wait in, in a program with tasks |
 | Evaluate | `evaluate.ruka` | linear form | the values of compile-time code, for Check and Lower |
+| Inline | `inline.ruka` | linear form | each function with its calls of small functions replaced by their instructions |
 | Emit | `emit/emit.ruka` | linear form | steps, which the processor's part turns into machine code and a list of fixups |
 | Write | `write/write.ruka` | machine code, fixups | the signed executable |
 
@@ -615,6 +616,17 @@ Runs functions of the linear form while the program is built, for the checker, w
 - **Every instruction counts a step,** up to a fixed limit, and a panic is a compile error, each with the trail of calls.
 
 Built so far: all of the reference's [Compile-time evaluation](./reference.md#compile-time-evaluation), with these gaps. A path read at compile time is not yet recorded for a rebuild, `break` and `continue` in a `const for` are not handled, a function value is not a `const` argument, and a method that uses `$caller()` is called but is not made a value. **Generics:** an instance is a copy of the function's syntax tree, checked with its `const` parameters bound, kept by its arguments and named by them, as `swap(int)`; an argument left out is solved from the others or from where the result goes, and a record literal there is an inline record, as an array of them is an array of one. **Types:** a function that gives a type is run where it is called, a type declared in a function is its own type with its own members, and a member with a `const` parameter declared there is generic, seeing the names of the function it is in. A function that takes or gives a type, or that may reach `$error`, runs only while the program is built; Lower reports the running program calling it. **`const if` and `const for`** keep a branch, or copy their body once for each item, as an instance copies a function. **Reflection** gives the prelude's `type_info` and the associated values of its types, and `$type` builds a record, a variant or an interface. **`$caller()`** is inferred: the checker notes each function whose body uses it, and Lower gives those a hidden last parameter, the address of a `record { file: string, line: u32 }`, which every direct call fills. Where such a function becomes a value, Lower makes a function that carries that place and passes it. One written inside another function gives its own place.
+
+### Inline
+
+Replaces a call of a small function by the function's own instructions, in the linear form, as Emit comes to each function it reaches. It is done in every build: it adds about 2% to the time a build takes, and a call that it replaces costs nothing. At 0.8.0 a loop of 200 million calls of a function that doubles a number took 214 ms before and 117 ms with it, where the same work written in place took 125 ms, and one of a method that adds two fields of a record took 376 ms and 106 ms.
+
+- **A function is small when it has 8 instructions or fewer,** counted once its own calls of small functions are replaced, so a function that only passes on to a small one is small with it. Of the limits tried, 4, 8, 12, 20 and 40, the tool built itself fastest with 8, and was 2% larger than with none; with 40 it was 21% larger and slower than with none.
+- **The callee's temporaries come after the caller's, and its blocks where the call was.** What it gives is copied to where the call's result went. A callee of one block goes on in the caller's block, and one of several has its other blocks after that one and a new block after them, which each way out of it jumps to. The blocks keep the order they run in, as Emit's ranges count on.
+- **A parameter is read as the argument itself where nothing can change the argument meanwhile:** the callee stores through no address and calls nothing, or the caller takes no address that leads to the argument. Otherwise the argument is copied first, as a call copies it. A number written in place is made a value first.
+- **Some functions stay calls:** one that calls itself, also by way of others; one that reads what it captured; one with a cleanup for when its task is cancelled; one that never gives anything; and a test. So does a function whose body Emit writes, and one that calls such a function, since `frame_start` gives the frame of what called it.
+- **A function that is only ever called so is left out of the program,** as Emit builds only what a call or a function value still reaches.
+- **A panic's trace will name the caller for what was put in it,** once there are traces, unless the lines say otherwise.
 
 ### Emit
 

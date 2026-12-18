@@ -1,0 +1,849 @@
+/*!
+ * Inline: a call of a small function is replaced by the function's own instructions.
+ *
+ * It works on the linear form, a function at a time, as Emit comes to each. The callee's
+ * temporaries are added after the caller's. Its blocks are put where the call was, and what
+ * it gives is copied to where the call's result went. A function is small when, with its own
+ * calls of small functions already replaced, it has few instructions.
+ *
+ * A parameter is read as the argument itself where nothing can change the argument while
+ * the callee's instructions run: the callee writes through no address and calls nothing, or
+ * nothing in the caller can lead to the argument. Otherwise the argument is copied first, as
+ * a call would have.
+ *
+ * Some functions stay calls whatever their size: one that calls itself, one that reads what
+ * it captured, one with something to run when its task is cancelled, and one that never
+ * gives anything. So does one whose body is Emit's, and one that calls such a function, as
+ * what `frame_start` gives is the frame of what called it.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-18
+ */
+
+private std = $import("std")
+private linear = $import("linear.ruka")
+private types = $import("types.ruka")
+private lower = $import("lower.ruka")
+private check = $import("check.ruka")
+private parse = $import("parse.ruka")
+
+const block_id = linear.block_id
+const function_id = linear.function_id
+const instruction = linear.instruction
+const operand = linear.operand
+const temporary = linear.temporary
+
+/** The most instructions a function may have and still be put where it is called. */
+private most_instructions = 8
+
+/** The functions of the runtime whose bodies Emit writes, which are never read as they are lowered. */
+private filled_names = [_]string [
+    "runtime.switch_stack",
+    "runtime.stack_fault_place",
+    "runtime.first_place",
+    "runtime.stack_maps",
+    "runtime.cleanup_places",
+    "runtime.frame_start",
+    "runtime.variables_start"
+]
+
+/** A small function as it is put where it is called. */
+private small = record {
+    body: linear.function,
+    /** Whether it writes through no address and calls nothing. */
+    is_pure: bool,
+    /** Whether each parameter is only ever read, and never has its address taken. */
+    is_only_read: []bool
+}
+
+/** What is known of each function of a program. */
+private state = variant {
+    unknown,
+    /** Being worked out, so a call of it met meanwhile is one of a circle. */
+    open,
+    stays,
+    fits: small
+}
+
+/** The functions of a program, and those of them whose calls are already replaced. */
+const t = record {
+    functions: []linear.function,
+    is_filled: []bool,
+    done: []?linear.function,
+    known: []state
+}
+
+/** What replaces calls in the functions of a program. */
+const new = (functions: []linear.function): t {
+    var is_filled: []bool = []
+
+    for (one in functions) {
+        var found = false
+
+        if (one.name.len() > 8 and one.name[0..8] == "runtime.") {
+            for (name in filled_names) {
+                if (one.name == name) {
+                    found = true
+                }
+            }
+        }
+
+        is_filled.push(found)
+    }
+
+    {
+        functions,
+        is_filled,
+        done = [#none for (0..functions.len())],
+        known = [state.unknown for (0..functions.len())]
+    }
+}
+
+/** How the temporaries and blocks of a callee are named in its caller. */
+private renaming = record {
+    /** What is added to a temporary of the callee to give its own in the caller. */
+    first: temporary,
+    /** The argument each parameter is read as, where it is not copied. */
+    given: []?operand,
+    /** The block of the caller that each block of the callee becomes. */
+    blocks: []block_id
+}
+
+private temporary_of (self: renaming) = (held: temporary): temporary {
+    held + self.first
+}
+
+private target_of (self: renaming) = (held: ?temporary): ?temporary {
+    match (held) {
+        #some(found) => #some(found + self.first),
+        #none => #none
+    }
+}
+
+private operand_of (self: renaming) = (value: operand): operand {
+    match (value) {
+        #held(found) => {
+            if (found < self.given.len()) {
+                if (#some(read) = self.given[found]) return read
+            }
+
+            operand.held(found + self.first)
+        },
+        else => value
+    }
+}
+
+private operands_of (self: renaming) = (values: []operand): []operand {
+    [self.operand_of(one) for (one in values)]
+}
+
+/** An instruction of the callee as it is written in the caller. One that gives is not given here. */
+private renamed (self: renaming) = (one: instruction): instruction {
+    match (one) {
+        #constant(parts) => instruction.constant({
+            target = self.temporary_of(parts.target),
+            value = self.operand_of(parts.value)
+        }),
+        #copy(parts) => instruction.copy({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source)
+        }),
+        #binary(parts) => instruction.binary({
+            target = self.temporary_of(parts.target),
+            operation = parts.operation,
+            mode = parts.mode,
+            left = self.operand_of(parts.left),
+            right = self.operand_of(parts.right)
+        }),
+        #unary(parts) => instruction.unary({
+            target = self.temporary_of(parts.target),
+            operation = parts.operation,
+            mode = parts.mode,
+            source = self.operand_of(parts.source)
+        }),
+        #convert(parts) => instruction.convert({
+            target = self.temporary_of(parts.target),
+            operation = parts.operation,
+            source = self.operand_of(parts.source)
+        }),
+        #field(parts) => instruction.field({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source),
+            owner = parts.owner,
+            place = parts.place
+        }),
+        #set_field(parts) => instruction.set_field({
+            target = self.temporary_of(parts.target),
+            owner = parts.owner,
+            place = parts.place,
+            value = self.operand_of(parts.value),
+            is_first = parts.is_first
+        }),
+        #text(parts) => instruction.text({ target = self.temporary_of(parts.target), value = parts.value }),
+        #constant_data(parts) => instruction.constant_data({
+            target = self.temporary_of(parts.target),
+            data = parts.data
+        }),
+        #length(parts) => instruction.length({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source)
+        }),
+        #shared(parts) => instruction.shared({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source)
+        }),
+        #check_index(parts) => instruction.check_index({
+            index = self.operand_of(parts.index),
+            length = self.operand_of(parts.length)
+        }),
+        #check_range(parts) => instruction.check_range({
+            from = self.operand_of(parts.from),
+            to = self.operand_of(parts.to),
+            length = self.operand_of(parts.length)
+        }),
+        #start_items(target) => instruction.start_items(self.temporary_of(target)),
+        #item_address(parts) => instruction.item_address({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source),
+            index = self.operand_of(parts.index)
+        }),
+        #call_runtime(parts) => instruction.call_runtime({
+            target = self.target_of(parts.target),
+            name = parts.name,
+            arguments = self.operands_of(parts.arguments)
+        }),
+        #call_outside(parts) => instruction.call_outside({
+            target = self.target_of(parts.target),
+            name = parts.name,
+            arguments = self.operands_of(parts.arguments),
+            fixed = parts.fixed
+        }),
+        #make_variant(parts) => instruction.make_variant({
+            target = self.temporary_of(parts.target),
+            owner = parts.owner,
+            place = parts.place,
+            payload = self.operand_of(parts.payload)
+        }),
+        #tag(parts) => instruction.tag({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source)
+        }),
+        #payload(parts) => instruction.payload({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source),
+            owner = parts.owner,
+            place = parts.place
+        }),
+        #address_of(parts) => instruction.address_of({
+            target = self.temporary_of(parts.target),
+            source = self.temporary_of(parts.source),
+            taken_for = parts.taken_for
+        }),
+        #variable_address(parts) => instruction.variable_address({
+            target = self.temporary_of(parts.target),
+            variable = parts.variable
+        }),
+        #field_address(parts) => instruction.field_address({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source),
+            owner = parts.owner,
+            place = parts.place
+        }),
+        #payload_address(parts) => instruction.payload_address({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source),
+            owner = parts.owner,
+            place = parts.place
+        }),
+        #load(parts) => instruction.load({
+            target = self.temporary_of(parts.target),
+            source = self.operand_of(parts.source)
+        }),
+        #store(parts) => instruction.store({
+            address = self.operand_of(parts.address),
+            value = self.operand_of(parts.value)
+        }),
+        #call(parts) => instruction.call({
+            target = self.target_of(parts.target),
+            callee = parts.callee,
+            arguments = self.operands_of(parts.arguments)
+        }),
+        #function_value(parts) => instruction.function_value({
+            target = self.temporary_of(parts.target),
+            callee = parts.callee,
+            captured = self.operand_of(parts.captured)
+        }),
+        #environment(target) => instruction.environment(self.temporary_of(target)),
+        #call_value(parts) => instruction.call_value({
+            target = self.target_of(parts.target),
+            callee = self.operand_of(parts.callee),
+            arguments = self.operands_of(parts.arguments)
+        }),
+        #jump(target) => instruction.jump(self.blocks[target]),
+        #branch(parts) => instruction.branch({
+            condition = self.operand_of(parts.condition),
+            then = self.blocks[parts.then],
+            otherwise = self.blocks[parts.otherwise]
+        }),
+        #give(value) => instruction.give(self.operand_of(value)),
+        #panic(message) => instruction.panic(self.operand_of(message)),
+        instruction.cleanup => instruction.cleanup,
+        instruction.end_cleanup => instruction.end_cleanup
+    }
+}
+
+/** The temporary an instruction writes or takes the address of, which a parameter read as its argument cannot be. */
+private changed_by = (one: instruction): ?temporary {
+    match (one) {
+        #constant(parts) => #some(parts.target),
+        #copy(parts) => #some(parts.target),
+        #binary(parts) => #some(parts.target),
+        #unary(parts) => #some(parts.target),
+        #convert(parts) => #some(parts.target),
+        #field(parts) => #some(parts.target),
+        #set_field(parts) => #some(parts.target),
+        #text(parts) => #some(parts.target),
+        #constant_data(parts) => #some(parts.target),
+        #length(parts) => #some(parts.target),
+        #shared(parts) => #some(parts.target),
+        #start_items(target) => #some(target),
+        #item_address(parts) => #some(parts.target),
+        #make_variant(parts) => #some(parts.target),
+        #tag(parts) => #some(parts.target),
+        #payload(parts) => #some(parts.target),
+        #address_of(parts) => #some(parts.source),
+        #variable_address(parts) => #some(parts.target),
+        #field_address(parts) => #some(parts.target),
+        #payload_address(parts) => #some(parts.target),
+        #load(parts) => #some(parts.target),
+        #function_value(parts) => #some(parts.target),
+        else => #none
+    }
+}
+
+/**
+ * What a function is as a callee, from its instructions once its own calls are replaced:
+ * `#none` when it stays a call.
+ */
+private measured (self: t) = (place: function_id, body: linear.function): ?small {
+    if (body.is_test or body.blocks.len() == 0 or self.is_filled[place]) return #none
+
+    var count = 0
+    var gives = false
+    var is_pure = true
+    var is_only_read = [true for (0..body.parameter_count)]
+
+    for (block in body.blocks) {
+        if (block.cleanup != #none) return #none
+
+        count = count + block.instructions.len()
+
+        if (count > most_instructions) return #none
+
+        for (one in block.instructions) {
+            match (one) {
+                #call(parts) => {
+                    if (parts.callee == place or self.is_filled[parts.callee]) return #none
+
+                    is_pure = false
+                },
+                #call_value or #call_runtime or #call_outside or #store => {
+                    is_pure = false
+                },
+                #give => {
+                    gives = true
+                },
+                #environment or instruction.cleanup or instruction.end_cleanup => return #none,
+                else => {}
+            }
+
+            if (#some(held) = changed_by(one)) {
+                if (held < body.parameter_count) {
+                    is_only_read[held] = false
+                }
+            }
+
+            // An address the callee takes is of its own copy, whatever else it does.
+            match (one) {
+                #address_of(parts) => {
+                    if (parts.target < body.parameter_count) {
+                        is_only_read[parts.target] = false
+                    }
+                },
+                else => {}
+            }
+        }
+    }
+
+    if (not gives) return #none
+
+    #some({ body, is_pure, is_only_read })
+}
+
+/** A function as it is put where it is called, or `#none` when a call of it stays a call. */
+private callee (var self: t) = (place: function_id): ?small {
+    match (self.known[place]) {
+        #fits(found) => return #some(found),
+        state.stays or state.open => return #none,
+        state.unknown => {}
+    }
+
+    let body = self.expanded(place)
+    let found = self.measured(place, body)
+
+    self.known[place] = match (found) {
+        #some(fitting) => state.fits(fitting),
+        #none => state.stays
+    }
+
+    found
+}
+
+/** A function with each of its calls of a small function replaced by that function's instructions. */
+const expanded (var self: t) = (place: function_id): linear.function {
+    if (#some(found) = self.done[place]) return found
+
+    let written = self.functions[place]
+
+    // A function met again while it is worked out calls itself by way of others.
+    if (self.known[place] == state.open) return written
+
+    let before = self.known[place]
+
+    self.known[place] = state.open
+
+    var temporaries = written.temporaries
+    var blocks: []linear.block = []
+    var ends_as_written: []bool = []
+    var first_of: []block_id = []
+    var is_changed = false
+    var reached: ?[]bool = #none
+
+    for (block in written.blocks) {
+        var current: []instruction = []
+
+        first_of.push($cast(blocks.len()))
+
+        for (one in block.instructions) {
+            let call = match (one) {
+                #call(parts) => parts,
+                else => {
+                    current.push(one)
+
+                    continue
+                }
+            }
+
+            let found = match (self.callee(call.callee)) {
+                #some(fitting) => fitting,
+                #none => {
+                    current.push(one)
+
+                    continue
+                }
+            }
+
+            let body = found.body
+
+            if (call.arguments.len() != body.parameter_count) {
+                current.push(one)
+
+                continue
+            }
+
+            is_changed = true
+
+            var names: renaming = { first = $cast(temporaries.len()), given = [], blocks = [] }
+
+            for (held in body.temporaries) temporaries.push(held)
+
+            for (parameter in 0..body.parameter_count) {
+                let argument = call.arguments[parameter]
+
+                let source = match (argument) {
+                    #held(held) => held,
+                    operand.nothing => {
+                        names.given.push(#some(argument))
+
+                        continue
+                    },
+                    // A number written in place is made a value, as not every instruction reads one.
+                    else => {
+                        names.given.push(#none)
+                        current.push(instruction.constant({ target = names.temporary_of($cast(parameter)), value = argument }))
+
+                        continue
+                    }
+                }
+
+                var is_read_in_place = found.is_only_read[parameter]
+
+                // A value the caller holds may change under a callee that stores or calls,
+                // when an address leads to it.
+                if (is_read_in_place and not found.is_pure) {
+                    if (reached == #none) {
+                        reached = #some(reached_by_address(written))
+                    }
+
+                    is_read_in_place = not reached![source]
+                }
+
+                if (is_read_in_place) {
+                    names.given.push(#some(argument))
+
+                    continue
+                }
+
+                names.given.push(#none)
+                current.push(instruction.copy({ target = names.temporary_of($cast(parameter)), source = argument }))
+            }
+
+            // The callee's first block goes on in the caller's, and the rest come after it.
+            for (inner in 0..body.blocks.len()) names.blocks.push($cast(blocks.len() + inner))
+
+            let is_one_block = body.blocks.len() == 1
+            let after: block_id = $cast(blocks.len() + body.blocks.len())
+
+            for (inner in 0..body.blocks.len()) {
+                for (step in body.blocks[inner].instructions) {
+                    let given = match (step) {
+                        #give(value) => names.operand_of(value),
+                        else => {
+                            current.push(names.renamed(step))
+
+                            continue
+                        }
+                    }
+
+                    if (#some(target) = call.target) {
+                        if (given != operand.nothing) {
+                            current.push(instruction.copy({ target, source = given }))
+                        }
+                    }
+
+                    if (not is_one_block) current.push(instruction.jump(after))
+                }
+
+                if (is_one_block) break
+
+                blocks.push({ instructions = current, cleanup = block.cleanup })
+                ends_as_written.push(false)
+                current = []
+            }
+        }
+
+        blocks.push({ instructions = current, cleanup = block.cleanup })
+        ends_as_written.push(true)
+    }
+
+    self.known[place] = before
+
+    if (not is_changed) {
+        self.done[place] = #some(written)
+
+        return written
+    }
+
+    // What the caller's own blocks go on to, and where its calls go on when cancelled, have moved.
+    for (new_place in 0..blocks.len()) {
+        if (#some(cleanup) = blocks[new_place].cleanup) {
+            blocks[new_place].cleanup = #some(first_of[cleanup])
+        }
+
+        let count = blocks[new_place].instructions.len()
+
+        if (not ends_as_written[new_place] or count == 0) continue
+
+        match (blocks[new_place].instructions[count - 1]) {
+            #jump(target) => {
+                blocks[new_place].instructions[count - 1] = instruction.jump(first_of[target])
+            },
+            #branch(parts) => {
+                blocks[new_place].instructions[count - 1] = instruction.branch({
+                    condition = parts.condition,
+                    then = first_of[parts.then],
+                    otherwise = first_of[parts.otherwise]
+                })
+            },
+            else => {}
+        }
+    }
+
+    var made = written
+
+    made.temporaries = temporaries
+    made.blocks = blocks
+
+    self.done[place] = #some(made)
+
+    made
+}
+
+/**
+ * Whether each temporary of a function may be reached by an address, so that a store or a
+ * call may change it: one whose address is taken, and one that items are reached in or that
+ * the runtime is given, which may be a fixed array that a view is made of.
+ */
+private reached_by_address = (written: linear.function): []bool {
+    var found = [false for (0..written.temporaries.len())]
+
+    for (block in written.blocks) {
+        for (one in block.instructions) {
+            match (one) {
+                #address_of(parts) => {
+                    found[parts.source] = true
+                },
+                #item_address(parts) => {
+                    if (#held(source) = parts.source) {
+                        found[source] = true
+                    }
+                },
+                #call_runtime(parts) => {
+                    for (argument in parts.arguments) {
+                        if (#held(source) = argument) {
+                            found[source] = true
+                        }
+                    }
+                },
+                else => {}
+            }
+        }
+    }
+
+    found
+}
+
+/** One function of a source text, by its name, as it is with its calls replaced. */
+private expanded_text = (source: string, name: string): string {
+    var made = lower.program([check.file(parse.file(source))]).program
+    var replaces = new(made.functions)
+
+    for (place in 0..made.functions.len()) {
+        if (made.functions[place].name != name) continue
+
+        made.functions[place] = replaces.expanded($cast(place))
+
+        return made.print_function($cast(place))
+    }
+
+    "no function {name}"
+}
+
+test "a call of a small function is its instructions, and reads the argument where nothing can change it" {
+    let source =
+        |"
+        | const twice = (given: int): int \{
+        |     given * 2
+        | \}
+        |
+        | const f = (a: int): int \{
+        |     twice(a) + twice(3)
+        | \}
+        |"
+
+    std.check.equal(
+        expanded_text(source, "f"),
+        "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t5 = multiply checked t0, 2\n" +
+            "    t1 = copy t5\n" +
+            "    t6 = constant 3\n" +
+            "    t7 = multiply checked t6, 2\n" +
+            "    t2 = copy t7\n" +
+            "    t3 = add checked t1, t2\n" +
+            "    return t3"
+    )?
+}
+
+test "a callee of several blocks has them after the call's, and each way out goes on after them" {
+    let source =
+        |"
+        | const larger = (a: int, b: int): int \{
+        |     if (a > b) return a
+        |
+        |     b
+        | \}
+        |
+        | const f = (a: int): int \{
+        |     var most = 0
+        |
+        |     while (most < 10) \{
+        |         most = larger(most, a) + 1
+        |     \}
+        |
+        |     most
+        | \}
+        |"
+
+    std.check.equal(
+        expanded_text(source, "f"),
+        "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = constant 0\n" +
+            "    jump block1\n" +
+            "block1:\n" +
+            "    t2 = less t1, 10\n" +
+            "    branch t2, block2, block6\n" +
+            "block2:\n" +
+            "    t7 = greater t1, t0\n" +
+            "    branch t7, block3, block4\n" +
+            "block3:\n" +
+            "    t3 = copy t1\n" +
+            "    jump block5\n" +
+            "block4:\n" +
+            "    t3 = copy t0\n" +
+            "    jump block5\n" +
+            "block5:\n" +
+            "    t4 = add checked t3, 1\n" +
+            "    t1 = copy t4\n" +
+            "    jump block1\n" +
+            "block6:\n" +
+            "    return t1"
+    )?
+}
+
+test "an argument is copied for a callee that calls or stores, and one it writes to always" {
+    let source =
+        |"
+        | const point = record \{ x: int, y: int \}
+        |
+        | const set = (var into: point, from: point): int \{
+        |     into.x = 5
+        |
+        |     from.x
+        | \}
+        |
+        | const f = (): int \{
+        |     var made: point = \{ x = 1, y = 2 \}
+        |
+        |     set(var made, made)
+        | \}
+        |"
+
+    std.check.equal(
+        expanded_text(source, "f"),
+        "function f(): int\n" +
+            "block0:\n" +
+            "    set_field t0, x, 1\n" +
+            "    set_field t0, y, 2\n" +
+            "    t1 = copy t0\n" +
+            "    t2 = address_of t1\n" +
+            "    t5 = copy t1\n" +
+            "    t6 = field_address t2, x\n" +
+            "    store t6, 5\n" +
+            "    t7 = field t5, x\n" +
+            "    t3 = copy t7\n" +
+            "    return t3"
+    )?
+}
+
+test "a wrapper of a small function is small with it, and a function that calls itself stays a call" {
+    let source =
+        |"
+        | const twice = (given: int): int \{
+        |     given * 2
+        | \}
+        |
+        | const four_times = (given: int): int \{
+        |     twice(twice(given))
+        | \}
+        |
+        | const down = (given: int): int \{
+        |     if (given == 0) return 0
+        |
+        |     down(given - 1)
+        | \}
+        |
+        | const f = (a: int): int \{
+        |     four_times(a) + down(a)
+        | \}
+        |"
+
+    std.check.equal(
+        expanded_text(source, "f"),
+        "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t8 = multiply checked t0, 2\n" +
+            "    t5 = copy t8\n" +
+            "    t10 = multiply checked t5, 2\n" +
+            "    t6 = copy t10\n" +
+            "    t1 = copy t6\n" +
+            "    t2 = call down(t0)\n" +
+            "    t3 = add checked t1, t2\n" +
+            "    return t3"
+    )?
+}
+
+test "a function with more instructions than fit stays a call" {
+    let source =
+        |"
+        | const long = (a: int): int \{
+        |     var total = a
+        |
+        |     total = total + 1
+        |     total = total * 2
+        |     total = total + 3
+        |     total = total * 4
+        |     total = total + 5
+        |     total = total * 6
+        |     total = total + 7
+        |
+        |     total
+        | \}
+        |
+        | const f = (a: int): int \{
+        |     long(a)
+        | \}
+        |"
+
+    std.check.equal(
+        expanded_text(source, "f"),
+        "function f(t0: int): int\n" +
+            "block0:\n" +
+            "    t1 = call long(t0)\n" +
+            "    return t1"
+    )?
+}
+
+/** A function of one block, that takes nothing and gives an int, for the test below. */
+private function_of = (name: string, instructions: []instruction): linear.function {
+    {
+        name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = [types.int_type],
+        result = types.int_type,
+        blocks = [{ instructions }]
+    }
+}
+
+test "a function whose body is Emit's stays a call, and so does one that calls it" {
+    let zero = operand.whole({ magnitude = 0, is_negative = false })
+
+    let calling = (callee: function_id): []instruction {
+        [instruction.call({ target = #some(0), callee, arguments = [] }), instruction.give(operand.held(0))]
+    }
+
+    var replaces = new([
+        function_of("runtime.frame_start", [instruction.give(zero)]),
+        function_of("reads_frame", calling(0)),
+        function_of("f", calling(1)),
+        function_of("plain", [instruction.give(zero)]),
+        function_of("g", calling(3))
+    ])
+
+    let counts = [replaces.expanded($cast(place)).blocks[0].instructions.len() for (place in 0..5)]
+    let is_call = (found: linear.function): bool {
+        match (found.blocks[0].instructions[0]) {
+            #call => true,
+            else => false
+        }
+    }
+
+    std.check.equal(is_call(replaces.expanded(1)), true)?
+    std.check.equal(is_call(replaces.expanded(2)), true)?
+
+    // What `plain` gives is copied to where the call's result went.
+    std.check.equal(is_call(replaces.expanded(4)), false)?
+    std.check.equal(counts, [1, 2, 2, 1, 2])?
+}

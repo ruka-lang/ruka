@@ -35,6 +35,7 @@ private check = $import("../check.ruka")
 private describe = $import("../describe.ruka")
 private float_bits = $import("../float_bits.ruka")
 private homes = $import("homes.ruka")
+private inline = $import("../inline.ruka")
 private layout = $import("../layout.ruka")
 private linear = $import("../linear.ruka")
 private names = $import("../names.ruka")
@@ -573,10 +574,12 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
  * Emits the function named `entry` and every function it reaches, through however
  * many calls. This is what a built program holds: a function nothing calls, such as
  * the part of a library the program does not use, is left out, and so is whatever
- * in it could not be emitted. A test is never the entry.
+ * in it could not be emitted. A test is never the entry. With `inlines`, a call of a small
+ * function is that function's instructions, and a function only ever called so is left out.
  */
-const reached_from = (lowered: linear.program, entry: string, built_for: targets.t): t {
+const reached_from = (lowered: linear.program, entry: string, built_for: targets.t, inlines: bool): t {
     var state = new_emitter(lowered, built_for)
+    var replaces = inline.new(if (inlines) lowered.functions else [])
     var routines: []steps.routine = []
     var errors: []failure = []
 
@@ -603,7 +606,7 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
 
         if (found.blocks.len() == 0) continue
 
-        state.emit_function(found)
+        state.emit_function(if (inlines) replaces.expanded(place) else found)
 
         match (state.problem) {
             #some(message) => errors.push({ function = found.name, message }),
@@ -5521,7 +5524,7 @@ test "a program is emitted from its entry: what nothing reaches is left out" {
         |"
 
     let made = lower.program([check.file(parse.file(source))])
-    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos })
+    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos }, false)
 
     std.check.equal(found.errors.len(), 0)?
     std.check.equal(found.routines.len(), 2)?
@@ -5561,7 +5564,7 @@ test "a value that is printed goes to the runtime in a box that says what it is"
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
     ]))
 
-    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos })
+    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos }, false)
 
     std.check.equal(found.routines.len(), 5)?
     std.check.equal(
@@ -5637,7 +5640,7 @@ test "an array that grows is a pointer: its items and length are read through it
         { path = "runtime:root.ruka", tree = parse.file(runtime) }
     ]))
 
-    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos })
+    let found = reached_from(made.program, "main", { arch = #aarch64, os = #macos }, false)
 
     std.check.equal(found.errors.len(), 0)?
 
