@@ -139,11 +139,12 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section. T
 
 ### 0.8.0: the remaining gaps
 
-What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release.
+What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release. The [plan](./plans/0.8.0.md) has the details.
 
 - **Everything declared in Ruka source,** first, as the gaps below are then written once. Decided on 2026-12-17:
-  - **The types of the prelude are records and variants,** declared in a prelude file by functions that give a type, and their syntax is short for those: `?T` for a variant with `some` and `none`, `T!E`, `[]T`, `[n]T`, `[&]T`, `string`, `strand`, the ranges, `&T` and `async T`. Their methods are declared there with their doc comments, so the checker has no list of them and the language server no tables of its own. Integers, floats, `bool`, `rune`, raw pointers and functions stay built in. The tool's build of itself is timed before and after each type.
+  - **Every type the compiler provides is declared in a prelude file,** and is a record or a variant to the checker, so that methods and doc comments are given to all of them in one way and the checker has no list of them, nor the language server tables of its own. The syntax of a type is short for its declaration: `?t` is `option(t)`. One whose storage is the compiler's, as `int`, `&t` and `[n]t`, is declared with `$builtin`. How each is laid out does not change.
   - **No function has its body from the compiler.** `raw` gets the address of a function, the address of a table the tool lays out, and machine instructions written in place, for each processor. With them the seven functions of the runtime that Emit fills in are written out.
+  - **A small function's code is put where it is called,** before any type moves, so that a method in source costs what the compiler's own did.
   - **`host` goes.** `std` imports the runtime as source, and no other package may. `raw` stays, as what is not safe in the language, with only its innermost operations the compiler's.
 - **The language:** the pipe `|>`, a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, comparing records and variants in every place, and a function called straight out of an array literal, as `[f, g][1](5)`.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
@@ -162,7 +163,7 @@ The tool made faster, and the programs it builds, once every part that has to be
 - **A task that gives way without the clock being read.** Of the 74 ns that `std.time.sleep(0)` takes at 0.7.0, two fifths are reading the clock, twice.
 - **The search for tasks only where there are tasks.** One `async` anywhere in a program, also in a part of `std` it does not use, has every method of every type that may hold a function looked through. Since `std.http` that is every program that imports `std`, and 8% of checking the tool.
 - **The tests of `std` left out of other programs.** Whatever imports `std` has the `test` blocks of its files checked too. At 0.7.0 that is about a tenth of checking a small program, and a single test that used `async` made checking the tool 7% slower, as the whole program is then looked through for tasks.
-- **Simpler optimisations for releases,** such as putting a small function's code where it is called, and leaving out work whose result nothing uses. Only a release runs those that make building slower or code harder to debug.
+- **Simpler optimisations for releases,** such as leaving out work whose result nothing uses. Putting a small function's code where it is called is in 0.8.0, which needs it. Only a release runs those that make building slower or code harder to debug.
 - **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.
 - **Whether a pointer may stay in a register through a call,** with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
 
