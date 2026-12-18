@@ -127,7 +127,7 @@ The [packages](./toolchain.md#packages) of the toolchain, the server working on 
 
 ### 0.7.0: asynchronous code
 
-The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
+The reference's [Asynchronous code](./reference.md#asynchronous-code) section. The [plan](./plans/0.7.0.md) has the details.
 
 - **`async`, `async T` and `.await`.**
 - **The scheduler** in the runtime, with `main` as the first task.

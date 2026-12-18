@@ -1503,25 +1503,27 @@ A panic (overflow, out-of-bounds index, failed `!`, division by zero, running ou
 Any call can run as a task. `async f(x)` starts the call and gives a task, of the type `async T`, where `T` is the function's return type, and the caller carries on. Postfix `.await` waits for a task and gives its value. A plain call `f(x)` runs the call and waits for it. Functions are not marked as asynchronous, so every function can be called either way.
 
 ```ruka
-const fetch_both = (a: string, b: string): !record { first: page, second: page } {
-    let first = async fetch_page(a)
-    let second = async fetch_page(b)
+const fetch_both = (first_url: string, second_url: string): !record { first: page, second: page } {
+    let first = async fetch_page(first_url)
+    let second = async fetch_page(second_url)
 
     #ok({ first = first.await?, second = second.await? })
 }
 ```
 
-`async` applies to the call it precedes, so `async f(x)?` is an error: the task is not a result. To use a task's value, await it: `t.await?`. A task may be awaited more than once; once it has finished, `.await` gives its value immediately.
+`async` applies to the call it precedes, so `async f(x)?` is an error: the task is not a result. To use a task's value, await it: `task.await?`. A task may be awaited more than once; once it has finished, `.await` gives its value immediately. The call may be of a function, a method, a closure, or a function written in place, and may have a `var` argument: the task and its caller then share the variable.
+
+A task whose value is a result is not dropped, as a [result](#unused-results) is not: `async save(page)` alone is an error, and `let _ = async save(page)` drops it on purpose.
 
 ### Concurrency
 
-Tasks are concurrent on one thread: one task runs at a time, and another can run only while it waits, at an `.await` or inside a waiting operation such as file or network I/O. Shared references and the variables closures share therefore have no data races. A program's `main` runs as its first task. Running work on several threads in parallel is a separate feature, not yet designed.
+Tasks are concurrent on one thread: one task runs at a time, and another can run only while it waits, at an `.await` or inside an operation that waits, as reading from a connection, running another program or `std.time.sleep` do. A task does not start at its `async`: it starts when the task that started it next waits. Shared references and the variables closures share therefore have no data races. A program's `main` runs as its first task. Running work on several threads in parallel is a separate feature, not yet designed.
+
+Reading and writing a file on a disk, and finding the address of a host by its name, do not let other tasks run yet: the program waits until they are done.
 
 ### Lifetime and cancellation
 
-Tasks are structured: a task cannot outlive the block that started it. It cannot be returned from that block, stored somewhere that outlives it, or captured by an escaping closure. A task that is still unfinished when its block exits is cancelled.
-
-A cancelled task stops at the wait it is parked on and unwinds, running its `defer`s and `errdefer`s; a task that has not started yet never runs. The wait never returns, and the task cannot catch the cancellation. Unlike a [panic](#panics), cancellation runs cleanup, and it ends only the cancelled task, whatever that task's return type.
+Tasks are structured: a task cannot outlive the function that started it. It cannot be returned from that function, stored somewhere that outlives it, or captured by a closure that does. A task started in a loop runs on after its turn of the loop. A task that is still unfinished when its function returns is cancelled, and the function waits until it has ended.
 
 ```ruka
 const warm_cache = (urls: [&]string) {
@@ -1531,6 +1533,39 @@ const warm_cache = (urls: [&]string) {
     cache.put(first.await!)
 
     // second is cancelled here if it is still running
+}
+```
+
+`task.cancel()` cancels a task before then, and waits until it has ended. Cancelling a task that has finished, or was cancelled already, does nothing.
+
+A cancelled task stops at the wait it is stopped in and leaves each function it is in, running their `defer`s; a task that has not started yet never runs. Its `errdefer`s do not run, as it gives back no error. The wait never returns, and the task cannot catch the cancellation. Unlike a [panic](#panics), cancellation runs cleanup, and it ends only the cancelled task, whatever that task's return type.
+
+A function ends its tasks as if each were a `defer` written at its `async`: the latest first, in turn with the function's own `defer`s. What a task uses is therefore closed after the task has ended, when its `defer` is written first:
+
+```ruka
+const serve_one = (listener: std.network.listener): !void {
+    let connection = listener.accept() catch (why) { return #err("no connection: {why}") }
+
+    defer connection.close()
+
+    let answering = async answer(connection)
+
+    wait_for_shutdown()
+
+    // answering is cancelled here, and then the connection is closed
+}
+```
+
+A cancelled task has no value. Awaiting one is a panic. `task.outcome()` waits as `.await` does and gives `?T`: `#some` of the task's value, or `#none` when it was cancelled.
+
+```ruka
+let loading = async load(path)
+
+if (is_too_late()) loading.cancel()
+
+match (loading.outcome()) {
+    #some(loaded) => show(loaded),
+    #none => show_nothing()
 }
 ```
 
@@ -1544,19 +1579,20 @@ Three prelude functions wait on more than one task. Each waits and returns its r
 | `$all(tasks)` | a record of tasks | a record with the same field names, each holding its task's result |
 | `$first(tasks)` | an array of `async T` | `T`, the result of the first task to finish |
 | `$first(tasks)` | a record of tasks | a variant with one tag per field, carrying that task's result |
-| `$timeout(task, milliseconds)` | a `async T` | `?T`: `#some(result)` if the task finished in time, `#none` otherwise |
+| `$timeout(task, milliseconds)` | an `async T` | `?T`: `#some(result)` if the task finished in time, `#none` otherwise |
 
 The record forms take tasks of different types. The record may use the shorthand for fields: `$all({ user, posts })` gives a record with the fields `user` and `posts`.
 
 ```ruka
-const fetch_all = (urls: [&]string) {
-    var requests = []
+const fetch_all = (urls: [&]string): []page!string {
+    let requests = [async fetch_page(url) for (url in urls)]
+    var pages: []page = []
 
-    for (url in urls) {
-        requests.push(async fetch_page(url))
+    for (fetched in $all(requests)) {
+        pages.push(fetched?)
     }
 
-    $all(requests)
+    #ok(pages)
 }
 
 const load_profile = (id: int): !profile {
@@ -1583,12 +1619,12 @@ const fetch_mirrored = (url: string, mirror_url: string): !page {
     #err("the fastest server failed")
 }
 
-const next_event = (socket: &connection, keyboard: &input) {
-    let incoming = async socket.receive()
+const next_event = (socket: std.network.connection, keyboard: std.terminal.terminal) {
+    let incoming = async socket.read()
     let typed = async keyboard.read_key()
 
     match ($first({ message = incoming, key = typed })) {
-        #message(text) => handle_message(text),
+        #message(bytes) => handle_message(bytes),
         #key(pressed) => handle_key(pressed)
     }
 }
@@ -1600,7 +1636,11 @@ const fetch_with_timeout = (url: string): !page {
 }
 ```
 
-These functions do not cancel the tasks they are given. A task that was not first, or that outlasted its timeout, keeps running under its own block's lifetime: in `fetch_mirrored`, the slower request is cancelled when the function returns.
+These functions do not cancel the tasks they are given. A task that was not first, or that outlasted its timeout, keeps running until it is cancelled or the function that started it returns: in `fetch_mirrored`, the slower request is cancelled when the function returns.
+
+A task that was cancelled is none of these functions' to give a value for. `$first` passes over it, and is a panic when every task was cancelled or it is given none; `$first` of an array written with no items is a compile error. `$all` is a panic for a cancelled task, as `.await` is. `$timeout` gives `#none` for one, since it was not done in time, and with 0 milliseconds lets the tasks that are ready run and then looks.
+
+What these functions give is not dropped when it holds a [result](#unused-results), as the array of results that `$all` gives of tasks that can fail.
 
 ## Type inference
 
@@ -2079,11 +2119,11 @@ The **standard library** is the package `std`. It is imported like any other pac
 private std = $import("std")
 ```
 
-It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.json`, `std.time`, `std.memory`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
+It holds everything that is not in the prelude, including `std.console`, `std.math` (constants such as `pi`, random numbers), `std.map`, `std.set`, `std.files`, `std.process`, `std.network`, `std.http`, `std.terminal`, `std.json`, `std.time`, `std.memory`, and `std.check`. Every toolchain ships it, so it needs no entry in a package's dependencies. Examples in this document that use `std` assume this import.
 
 ### Files, streams, and the process
 
-The parts of `std` that reach outside the program:
+The parts of `std` that reach the files, the console and other programs:
 
 | Written | Type | Meaning |
 | --- | --- | --- |
@@ -2109,6 +2149,15 @@ The parts of `std` that reach outside the program:
 | `std.process.exit(code)` | | ends the program now with a `u8` exit code; no `defer` runs |
 | `std.process.run(path, arguments)` | `int!std.process.error` | runs the program at `path` with `arguments`, waits for it to end, and gives its exit code. What it prints goes where this program's output goes. `std.process.error` is `std.files.error` |
 | `std.process.output(path, arguments)` | `std.process.ending!std.process.error` | runs a program as `run` does, and gives its exit code as `code` and what it printed to standard output as `text` |
+| `std.process.start(path, arguments)` | `std.process.running!std.process.error` | starts a program and carries on while it runs. It runs on when the function that started it returns, and when this program ends |
+| `running.input.write(text)` | `void!std.process.error` | writes to the program's standard input |
+| `running.input.close()` | `void` | ends the program's standard input, which it reads as the end |
+| `running.output.read_line()` | `?string` | the next line the program prints to standard output; `#none` when it will print no more |
+| `running.output.read()` | `?[]u8` | the bytes it has printed since the last read, once there are any; `#none` when it will print no more |
+| `running.exit_code()` | `int!std.process.error` | waits for the program to end, and gives its exit code |
+| `running.stop()` | `void` | asks the program to end, and makes it when it still runs 5 seconds later |
+
+Other tasks run while a program that was started is waited for, by `run`, `output`, `exit_code()` or a read of what it prints, and while a line of standard input is. Cancelling a task that is in `run` or `output` stops the program as `stop()` does. What a started program prints to standard error goes where this program's does.
 
 `std.files.error` says why a file operation failed:
 
@@ -2140,6 +2189,203 @@ const main = (): !void {
 
 A program that ends by reaching the end of `main` exits with code 0. Files that are read or written in pieces, through a handle that is opened and closed, are a later addition.
 
+### Networks
+
+`std.network` connects programs over TCP. Every operation that waits lets other [tasks](#asynchronous-code) run meanwhile, so a server answers each connection in a task of its own.
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.network.listen(address, port)` | `listener!std.network.error` | listens for connections to a port of one of this machine's addresses: `"127.0.0.1"` for this machine alone, `"0.0.0.0"` for all its addresses. For port 0 the system picks a free one |
+| `listener.port()` | `int` | the port it listens at |
+| `listener.accept()` | `connection!std.network.error` | waits for the next connection |
+| `listener.close()` | `void` | listens no more; a task that waits in `accept()` is given `#err(#closed)` |
+| `std.network.connect(address, port)` | `connection!std.network.error` | connects to a port of a host, given by name or in numbers |
+| `connection.read()` | `?[]u8!std.network.error` | the bytes that have come since the last read, once there are any; `#none` when the other end will send no more |
+| `connection.write(bytes)` | `void!std.network.error` | sends a `[&]u8`, waiting while the system has no room for more |
+| `connection.has_more()` | `bool` | whether a read would give something at once: bytes, the end, or an error |
+| `connection.end_writing()` | `void` | sends no more, which the other end reads as the end; it can still be read from |
+| `connection.close()` | `void` | closes it; a task that waits to read or write is given `#err(#closed)` |
+| `connection.silent_milliseconds` | `int` | how long a read through this copy waits before it gives `#err(#timed_out)`; 0, as it is at first, waits without end |
+
+```ruka
+const error = variant {
+    refused,
+    in_use,
+    not_found,
+    permission_denied,
+    timed_out,
+    closed,
+    other: string
+}
+```
+
+Text is sent as its bytes, `text.bytes()`, and what is read is made text with `bytes.to_text()`. There is no TLS.
+
+```ruka
+const echo = (connection: std.network.connection) {
+    defer connection.close()
+
+    while (#some(bytes) = connection.read() catch #none) {
+        connection.write(bytes) catch return
+    }
+}
+
+const main = (): !void {
+    let listener = std.network.listen("127.0.0.1", 9000) catch (why) { return #err("cannot listen: {why}") }
+
+    while (#ok(connection) = listener.accept()) {
+        let _ = async echo(connection)
+    }
+}
+```
+
+### HTTP
+
+`std.http` is a client and a server of HTTP/1.1 over `std.network`. An address begins with `http://`; `https` is an error, as there is no TLS.
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.http.get(url)` | `response!std.http.error` | asks for an address |
+| `std.http.post(url, body)` | `response!std.http.error` | sends a `[&]u8` to an address |
+| `std.http.send(request)` | `response!std.http.error` | sends a request of any method |
+| `std.http.close_idle()` | `void` | closes the connections the client keeps for the requests that follow |
+| `std.http.serve(address, port, limits, handler)` | `void!std.http.error` | listens, and answers each request with what `handler` gives for it, until its task is cancelled |
+| `std.http.serve_on(listener, limits, handler)` | `void!std.http.error` | the same, for a listener the program made, until that is closed |
+| `std.http.respond(status, body)` | `response` | a response with a status and a body |
+| `request.path()` | `strand` | the address without what follows a `?` |
+| `response.text()` | `?string` | the body as text; `#none` when it is not UTF-8 |
+| `headers.get(name)` | `?string` | the value of a header, whatever the case of its name |
+| `headers.set(name, value)`, `headers.add(name, value)` | `void` | gives a header one value, or one more |
+| `headers.all()` | `[&]std.http.header` | every header, each a `name` and a `value` |
+
+```ruka
+const request = record {
+    method: string = "GET",
+    url: string,
+    headers: headers = headers {},
+    body: []u8 = []
+}
+
+const response = record {
+    status: int,
+    headers: headers = headers {},
+    body: []u8 = []
+}
+
+const limits = record {
+    most_body: int = 1048576,
+    most_head: int = 65536,
+    silent_milliseconds: int = 60000
+}
+
+const error = variant {
+    invalid_url,
+    no_tls,
+    too_many_redirects,
+    invalid_response,
+    network: std.network.error
+}
+```
+
+A handler is a `(request) -> response`, and each connection is answered in a task of its own, so a handler that waits holds up no other. The limits are what a server takes from a client before it refuses it: a body longer than `most_body` bytes is answered 413, a first line and headers longer than `most_head` together 431, and a connection that sends nothing for `silent_milliseconds` while it is waited for is closed. `{}` is all three as written, and 0 is no limit.
+
+```ruka
+const answer = (asked: std.http.request): std.http.response {
+    match (asked.path()) {
+        "/" => std.http.respond(200, "hello".bytes()),
+        else => std.http.respond(404, "nothing here".bytes())
+    }
+}
+
+const main = (): !void {
+    std.http.serve("127.0.0.1", 8080, {}, answer) catch (why) { return #err("cannot serve: {why}") }
+}
+```
+
+The client follows a response that points to another address, ten times at most, and keeps a connection for the requests that follow to the same server. It has no limits of its own: a request is given up on by waiting for it with `$timeout` and cancelling it.
+
+```ruka
+const fetch = (url: string): !std.http.response {
+    let asking = async std.http.get(url)
+    let answered = $timeout(asking, 5000)
+
+    asking.cancel()
+
+    match (answered) {
+        #some(#ok(found)) => #ok(found),
+        #some(#err(why)) => #err("the request failed: {why}"),
+        #none => #err("no answer in five seconds")
+    }
+}
+```
+
+### The terminal
+
+`std.terminal` is for programs that take each key as it is typed and draw on the whole screen. While a terminal is open nothing typed is shown, and no key is the system's own: Ctrl+C is a key as any other. It is put back as it was when it is closed and when the program ends, by returning, by `std.process.exit`, by a panic, or by a signal that asks it to end.
+
+| Written | Type | Meaning |
+| --- | --- | --- |
+| `std.terminal.open()` | `terminal!std.terminal.error` | opens the terminal the program runs in; an error when its input is not one. One is open at a time |
+| `terminal.read_key()` | `?std.terminal.key` | waits for the next key, while other tasks run; `#none` once the terminal is closed or gone |
+| `terminal.size()` | `std.terminal.size` | its `columns` and `rows` |
+| `terminal.clear()` | `void` | empties the screen, and puts the cursor at its top left |
+| `terminal.move_to(column, row)` | `void` | puts the cursor at a column and a row, each counted from 0 at the top left |
+| `terminal.hide_cursor()`, `terminal.show_cursor()` | `void` | hides the cursor, and shows it again |
+| `terminal.enter_screen()`, `terminal.leave_screen()` | `void` | goes to another, empty screen, and back to what was there before |
+| `terminal.close()` | `void` | puts the terminal back as it was, with the cursor shown and the first screen |
+
+```ruka
+const key = variant {
+    character: rune,
+    enter,
+    tab,
+    backspace,
+    escape,
+    up,
+    down,
+    left,
+    right,
+    home,
+    end,
+    page_up,
+    page_down,
+    insert,
+    delete,
+    function: int,
+    control: rune,
+    alt: rune,
+    resized
+}
+
+const error = variant {
+    not_a_terminal,
+    already_open,
+    other: string
+}
+```
+
+`#character` holds what a key types, in any script. `#function(5)` is F5, `#control('c')` a key held with Ctrl, its letter in lower case, and `#alt('x')` one held with Alt. `#resized` says that the terminal has another size than it had. What is printed with `$print` goes to the terminal as before.
+
+```ruka
+const main = (): !void {
+    let opened = std.terminal.open() catch (why) { return #err("no terminal: {why}") }
+
+    defer opened.close()
+
+    opened.enter_screen()
+    opened.clear()
+    $println("press a key, or q to leave")
+
+    while (#some(pressed) = opened.read_key()) {
+        match (pressed) {
+            #character('q') or #control('c') => break,
+            #resized => $println("now {opened.size().columns} columns"),
+            else => $println(pressed)
+        }
+    }
+}
+```
+
 ### Time and memory
 
 `std.time` reads a clock that only goes forward, for measuring how long something takes. A clock of the date and time is a later addition.
@@ -2150,6 +2396,7 @@ A program that ends by reaching the end of `main` exits with code 0. Files that 
 | `later.since(earlier)` | `std.time.duration` | how long it is from `earlier` to `later` |
 | `started.elapsed()` | `std.time.duration` | how long it is from `started` to now |
 | `taken.nanoseconds()`, `microseconds()`, `milliseconds()`, `seconds()` | `int` | the duration in whole units, any part of one left out |
+| `std.time.sleep(milliseconds)` | `void` | waits that long while other [tasks](#asynchronous-code) run; with 0, only lets those that are ready run |
 
 `std.memory` shows the garbage collector's work, for programs and tests:
 
