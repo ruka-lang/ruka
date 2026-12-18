@@ -141,6 +141,10 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section. T
 
 What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release.
 
+- **Everything declared in Ruka source,** first, as the gaps below are then written once. Decided on 2026-12-17:
+  - **The types of the prelude are records and variants,** declared in a prelude file by functions that give a type, and their syntax is short for those: `?T` for a variant with `some` and `none`, `T!E`, `[]T`, `[n]T`, `[&]T`, `string`, `strand`, the ranges, `&T` and `async T`. Their methods are declared there with their doc comments, so the checker has no list of them and the language server no tables of its own. Integers, floats, `bool`, `rune`, raw pointers and functions stay built in. The tool's build of itself is timed before and after each type.
+  - **No function has its body from the compiler.** `raw` gets the address of a function, the address of a table the tool lays out, and machine instructions written in place, for each processor. With them the seven functions of the runtime that Emit fills in are written out.
+  - **`host` goes.** `std` imports the runtime as source, and no other package may. `raw` stays, as what is not safe in the language, with only its innermost operations the compiler's.
 - **The language:** the pipe `|>`, a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, comparing records and variants in every place, and a function called straight out of an array literal, as `[f, g][1](5)`.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic, with functions and source lines in debug builds and releases alike.
