@@ -78,17 +78,59 @@ const os = $builtin("os")
 /** The processors a program is built for, which `$target().arch` is one of. */
 const arch = $builtin("arch")
 
-/** What `$type_info` gives: a description of a record, a variant or an interface. */
-const type_info = $builtin("type_info")
-
 /** One field of a record, as `$type_info` describes it. */
-const field_info = $builtin("field_info")
+const field_info = record {
+    name: string,
+    value: type,
+    is_private: bool,
+    /** Whether the field has a default, which cannot be read. */
+    has_default: bool
+}
 
 /** One tag of a variant, as `$type_info` describes it. */
-const tag_info = $builtin("tag_info")
+const tag_info = record {
+    name: string,
+    /** The type of what the tag holds, when it holds something. */
+    holds: ?type,
+    /** The number the tag is stored as, when the variant has a backing type. */
+    number: ?i64
+}
 
-/** One declaration of a type, as `$type_info` describes it. */
-const declaration_info = $builtin("declaration_info")
+/**
+ * One declaration of a type, as `$type_info` describes it: a method, by its method type, an
+ * associated function or an associated value.
+ */
+const declaration_info = record {
+    name: string,
+    value: type
+}
+
+/**
+ * What `$type_info` gives: a description of a record, a variant or an interface. The size and
+ * the alignment are those the compiler chose, in bytes. A description written to build a type
+ * leaves them out, as a type is laid out once it is built.
+ */
+const type_info = variant {
+    record_info: record {
+        name: ?string,
+        fields: []field_info,
+        declarations: []declaration_info,
+        size: uint = 0,
+        alignment: uint = 0
+    },
+    variant_info: record {
+        name: ?string,
+        backing: ?type,
+        tags: []tag_info,
+        declarations: []declaration_info,
+        size: uint = 0,
+        alignment: uint = 0
+    },
+    interface_info: record {
+        name: ?string,
+        declarations: []declaration_info
+    }
+}
 
 /** Imports a file or a package: what it declares, read by name through what this gives. */
 const import = (const path: string): type {
@@ -136,11 +178,11 @@ const fill = (const count: int, const t: type, value: t): [count]t {
 }
 
 /**
- * Reads or writes a field by a name known while the program is built. On a variant it gives
- * `?` what the tag of that name holds.
+ * Builds a record, a variant or an interface from a description of one. The type is laid out
+ * once it is built, so the size and the alignment the description says are not read.
  */
-const field = (const t: type, value: t, const name: string) {
-    $builtin("field", t, value, name)
+const type_from = (const info: type_info): type {
+    $builtin("type_from", info)
 }
 
 /** Whether a type satisfies an interface, known while the program is built. */
@@ -235,12 +277,24 @@ const target = (): record { os: os, arch: arch } {
 
 /** The size of a type, in bytes. */
 const size_of = (const t: type): uint {
-    $builtin("size_of", t)
+    const if (#record_info(info) = $type_info(t)) {
+        info.size
+    } else if (#variant_info(info) = $type_info(t)) {
+        info.size
+    } else {
+        $error("{t} is an interface, which no value has, so it has no size")
+    }
 }
 
 /** The alignment of a type, in bytes. */
 const align_of = (const t: type): uint {
-    $builtin("align_of", t)
+    const if (#record_info(info) = $type_info(t)) {
+        info.alignment
+    } else if (#variant_info(info) = $type_info(t)) {
+        info.alignment
+    } else {
+        $error("{t} is an interface, which no value has, so it has no alignment")
+    }
 }
 
 /** The file and the line this is written at. */

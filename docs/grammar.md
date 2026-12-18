@@ -212,6 +212,7 @@ assignment    ::=  place "=" expr
                    -- block, never a branch or an arm body on its own
 place         ::=  identifier
                |   postfix-expr "." identifier
+               |   postfix-expr "." "[" expr "]"
                |   postfix-expr "[" expr "]"
 
 defer-stmt    ::=  "defer" branch
@@ -399,6 +400,9 @@ postfix-op    ::=  "(" arg-list? ")" trailing-fn?
                    -- call
                |   "." identifier
                    -- field, method, tag, or associated name
+               |   "." "[" expr "]"
+                   -- the same, by a name known at compile time: the
+                   -- expression is a const string
                |   "." "await"
                    -- wait for a task
                |   "[" expr "]"
@@ -467,6 +471,9 @@ literal       ::=  integer-lit
 bare-tag      ::=  "#" identifier
                    -- a tag without its type: #empty, and #circle(2.0) as the
                    -- callee of a call. There is no space after the "#"
+               |   "#" "[" expr "]"
+                   -- a tag by a name known at compile time: the expression
+                   -- is a const string. There is no space after the "#"
 ```
 
 ### Data literals
@@ -575,6 +582,8 @@ simple-pattern
                    -- array; a qualifier distributes
                |   "#" identifier ( "(" pattern ")" )?
                    -- variant tag without its type, with optional payload
+               |   "#" "[" expr "]" ( "(" pattern ")" )?
+                   -- variant tag by a name known at compile time
                |   identifier ( "." identifier )+ ( "(" pattern ")" )?
                    -- variant tag through its type, with optional payload
                |   "(" pattern ")"

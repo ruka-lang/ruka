@@ -1784,7 +1784,7 @@ let xs: []i32 = empty()
 
 A record literal normally takes its type from the result location. When the result location is a type that a `const` parameter is still inferring, the literal gets an inline record type built from its own fields, whatever records the file names: `{ dave = 35, george = 27 }` becomes `record { dave: int, george: int }`. Only the type is fixed at compile time; the field values may be runtime values.
 
-This is how a function accepts records of any shape. It inspects the inferred type with `$type_info` and reads the fields with `$field`, and anything it cannot handle is a compile error:
+This is how a function accepts records of any shape. It inspects the inferred type with `$type_info` and reads each field by its name, as `values.[field.name]`, and anything it cannot handle is a compile error:
 
 ```ruka
 const from (map) = (const t: type, values: t): map {
@@ -1792,7 +1792,7 @@ const from (map) = (const t: type, values: t): map {
 
     const if (#record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
-            result.set(field.name, $field(values, field.name))
+            result.set(field.name, values.[field.name])
         }
     } else {
         $error("map.from expects a record, got {t}")
@@ -1915,7 +1915,7 @@ const to_text = (const t: type, value: t): string {
 
     const if (#record_info(info) = $type_info(t)) {
         const for (field in info.fields) {
-            out = out + "{field.name} = {$field(value, field.name)} "
+            out = out + "{field.name} = {value.[field.name]} "
         }
     } else {
         out = "{value}"
@@ -1927,7 +1927,7 @@ const to_text = (const t: type, value: t): string {
 
 ### Reflection
 
-`$type_of(e)` gives the type of an expression, without running it. `$type_info(t)` gives a variant of the prelude describing a type, and `$type(info)` builds a type from one. There is no runtime reflection: these run while the program is built (see [Compile-time values in runtime code](#compile-time-values-in-runtime-code)).
+`$type_of(e)` gives the type of an expression, without running it. `$type_info(t)` gives a variant of the prelude describing a type, and `$type_from(info)` builds a type from one. There is no runtime reflection: these run while the program is built (see [Compile-time values in runtime code](#compile-time-values-in-runtime-code)).
 
 Every type is a record or a variant, the prelude's types too, so a description of a type that values have is one of two cases. An interface is described by a third:
 
@@ -1936,13 +1936,17 @@ const type_info = variant {
     record_info: record {
         name: ?string,
         fields: []field_info,
-        declarations: []declaration_info
+        declarations: []declaration_info,
+        size: uint = 0,
+        alignment: uint = 0
     },
     variant_info: record {
         name: ?string,
         backing: ?type,
         tags: []tag_info,
-        declarations: []declaration_info
+        declarations: []declaration_info,
+        size: uint = 0,
+        alignment: uint = 0
     },
     interface_info: record {
         name: ?string,
@@ -1957,9 +1961,10 @@ const declaration_info = record { name: string, value: type }
 
 - **`name`** is the type's name, and `#none` for an inline record or variant.
 - **Fields and tags are in the order written,** not the order they are stored in.
-- **`declarations`** lists a type's methods, associated functions and associated values, by name and type. A method's type is its [method type](#method-values), which says how it takes `self`. A value is read with `$field`, so a description never holds a value of any type. An interface's are its members, those of the interfaces it embeds among them, in the order written.
+- **`declarations`** lists a type's methods, associated functions and associated values, by name and type. A method's type is its [method type](#method-values), which says how it takes `self`. A value is read by its name, as `t.[one.name]`, so a description never holds a value of any type. An interface's are its members, those of the interfaces it embeds among them, in the order written.
 - **A private field or declaration is listed** only when `$type_info` is called in the type's own file, so generic code never lists a field it could not read.
 - **`has_default`** says whether a field has a default; its value cannot be read.
+- **`size` and `alignment`** are those of the type, in bytes, as the compiler laid it out. `$size_of(t)` and `$align_of(t)` read them.
 
 A prelude type's parameters and properties are associated values that the prelude declares on it, read from the type as any associated value is: `i32.bits`, `t.item`.
 
@@ -1979,9 +1984,27 @@ A prelude type's parameters and properties are associated values that the prelud
 
 What a prelude type holds inside, such as an array's pointer and length, is private to the prelude.
 
-`$type` builds only records, variants and interfaces, each a type of its own named as `name` says; building from the same description twice gives the same type. A description of a record or a variant with declarations, or with a field that has a default, is a compile error, since `$type` has no values for them. Every other type is written as it is: `[]t`, `?t`, `&t`.
+`$type_from` builds only records, variants and interfaces, each a type of its own named as `name` says; building from the same description twice gives the same type. A description of a record or a variant with declarations, or with a field that has a default, is a compile error, since `$type_from` has no values for them. A type is laid out once it is built, so a description leaves `size` and `alignment` out, and what one says of them is not read. Every other type is written as it is: `[]t`, `?t`, `&t`.
 
-`$field(value, name)` reads or writes a field by a compile-time name, and on a type reads an associated value: `$field(t, "bits")` is `t.bits`. On a variant it reads a tag by its name, and gives `#some` with what the tag holds when the value has that tag and `#none` when it does not; a tag that holds nothing gives a `?void`. So generic code walks a variant's tags with `const for (tag in info.tags)`.
+A field is named by a string known at compile time with `value.[name]`, which is `value.x` when `name` holds `"x"`. It is a field access in every way: it is assigned to when `value` is a `var`, it calls a method, and on a type it reads an associated value, so `t.["bits"]` is `t.bits`. A name the type does not have is the compile error it is when written out, and a name that is not known at compile time is one too.
+
+A tag is named the same way with `#[name]`, which is `#line` when `name` holds `"line"`, wherever a tag is written: in a pattern, as `#[name](held)`, and where a value is made. So generic code walks a record's fields and a variant's tags:
+
+```ruka
+const tag_of = (const t: type, value: t): string {
+    const if (#variant_info(info) = $type_info(t)) {
+        const for (tag in info.tags) {
+            const if (#some(inner) = tag.holds) {
+                if (#[tag.name](held) = value) return tag.name
+            } else {
+                if (#[tag.name] = value) return tag.name
+            }
+        }
+    }
+
+    "none of them"
+}
+```
 
 `$target()` gives the target the program is built for, `record { os: os, arch: arch }`, with `os = variant { macos, linux }` and `arch = variant { aarch64, x86_64 }`, so that `const if ($target().os == #linux)` reads as it should. `$location()` gives `record { file: string, line: u32 }` of where it is written.
 
@@ -2127,8 +2150,7 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `$fill(value)` | A fixed array with every item equal to `value`; its length comes from the result location. |
 | `$type_of(e)` | The type of an expression. |
 | `$type_info(t)` | A description of a type, a `type_info`. |
-| `$type(info)` | Build a type from a description. |
-| `$field(value, name)` | Read or write a field by compile-time name; on a variant, gives `?` what a tag holds. |
+| `$type_from(info)` | Build a type from a description. |
 | `$satisfies(t, interface)` | Whether a type satisfies an interface, a `bool` known at compile time. |
 | `$error(message)` | Report a compile error. |
 | `$panic(message)` | Panic at runtime. |

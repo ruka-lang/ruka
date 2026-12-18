@@ -40,6 +40,8 @@ const parser = record {
     nodes: []node,
     spans: []tree.span,
     lists: []node_id,
+    /** The fields and tags named by an expression in brackets, as the tree keeps them. */
+    worked_names: []tree.worked_name,
     errors: []error.t,
     /** The labels of the loops the parser is inside, innermost last. */
     labels: []string,
@@ -131,6 +133,7 @@ const new_parser = (source: string): parser {
         nodes = [],
         spans = [],
         lists = [],
+        worked_names = [],
         errors,
         labels = [],
         label_floor = 0
@@ -146,7 +149,8 @@ const finish (self: parser) = (root: node_id): tree.t {
         spans = self.spans,
         lists = self.lists,
         root,
-        errors = self.errors
+        errors = self.errors,
+        worked_names = self.worked_names
     }
 }
 
@@ -397,6 +401,10 @@ const restore (var self: parser) = (saved: mark, keeps_errors: bool) {
     while (self.nodes.len() > saved.nodes) {
         self.nodes.pop()
         self.spans.pop()
+    }
+
+    while (self.worked_names.len() > 0 and self.worked_names[self.worked_names.len() - 1].node >= saved.nodes) {
+        self.worked_names.pop()
     }
 
     while (self.lists.len() > saved.lists) {
@@ -999,11 +1007,44 @@ const parse_field (var self: parser) = (target: node_id): node_id {
         return self.add(node.await_expression(target), self.start_of(target), self.previous_end())
     }
 
+    if (self.at(kind.left_bracket)) {
+        let bracket = self.advance()
+        let name = self.parse_worked_name()
+        let made = self.add(node.field({ target, name = bracket }), self.start_of(target), self.previous_end())
+
+        self.worked_names.push({ node = made, name })
+
+        return made
+    }
+
     if (not self.at(kind.name)) return self.fail("expected a name after .")
 
     let name = self.advance()
 
     self.add(node.field({ target, name }), self.start_of(target), self.previous_end())
+}
+
+/**
+ * Parses the expression that names a field or a tag, from after the `[` that opens it to the
+ * `]` that closes it: the `field.name` of `value.[field.name]`.
+ */
+const parse_worked_name (var self: parser) = (): node_id {
+    let name = self.parse_expression()
+
+    if (not self.accept(kind.right_bracket)) {
+        self.add_error("expected ] after the name")
+    }
+
+    name
+}
+
+/** Whether the parser is at a `#` with a `[` right after it, which opens a tag's worked-out name. */
+const at_worked_tag (self: parser) = (): bool {
+    if (not self.at(kind.hash) or self.peek(1).kind != kind.left_bracket) return false
+
+    let hash: token_id = $cast(self.index)
+
+    self.token_start(hash + 1) == self.token_end(hash)
 }
 
 /** Parses a call from its opening parenthesis on. */
@@ -1191,6 +1232,18 @@ const parse_string (var self: parser) = (): node_id {
 /** Parses a tag written without its type, as `#none`, or the `#some` of `#some(x)`. */
 const parse_bare_tag (var self: parser) = (): node_id {
     let start = self.here()
+
+    if (self.at_worked_tag()) {
+        self.index = self.index + 1
+
+        let bracket = self.advance()
+        let name = self.parse_worked_name()
+        let made = self.add(node.bare_tag(bracket), start, self.previous_end())
+
+        self.worked_names.push({ node = made, name })
+
+        return made
+    }
 
     if (#some(name) = self.accept_tag_name()) {
         return self.add(node.bare_tag(name), start, self.previous_end())
@@ -2935,6 +2988,21 @@ const try_simple_pattern (var self: parser) = (): ?node_id {
 
     if (qualifiers > 0) return #none
 
+    if (self.at_worked_tag()) {
+        self.index = self.index + 1
+
+        let bracket = self.advance()
+        let name = self.parse_expression()
+
+        if (not self.accept(kind.right_bracket)) return #none
+
+        let made = self.try_tag_pattern(bracket, start) or return #none
+
+        self.worked_names.push({ node = made, name })
+
+        return #some(made)
+    }
+
     if (self.at(kind.hash)) {
         let name = self.accept_tag_name() or return #none
 
@@ -3276,6 +3344,17 @@ test "an array in braces is an error that shows it in brackets" {
 
     // Names alone are fields of a record.
     std.check.equal(said("\{ x, y \}"), "0 errors")?
+}
+
+test "a field and a tag are named by an expression in brackets" {
+    std.check.equal(printed("values.[name]"), "(.[] values name)")?
+    std.check.equal(printed("values.[field.name].x"), "(. (.[] values (. field name)) x)")?
+    std.check.equal(printed("t.[\"bits\"]"), "(.[] t \"bits\")")?
+    std.check.equal(printed("values[name]"), "(index values name)")?
+    std.check.equal(printed("#[name]"), "#[name]")?
+    std.check.equal(printed("#[tag.name](4)"), "(call #[(. tag name)] 4)")?
+    std.check.equal(printed("if (#[tag.name](held) = key) held"), "(if (is #[(. tag name)](held) key) held)")?
+    std.check.equal(printed("match (x) \{ #[name] => 1, else => 0 \}"), "(match x (#[name] => 1) (else => 0))")?
 }
 
 test "a tag without its type has a # in front" {

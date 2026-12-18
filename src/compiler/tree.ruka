@@ -361,7 +361,27 @@ const t = record {
     /** The children of the nodes that have a run of them. */
     lists: []node_id,
     root: node_id,
-    errors: []error.t
+    errors: []error.t,
+    /**
+     * The fields and tags named by an expression in brackets, as `value.[name]` and `#[name]`.
+     * The node of each is a field, a tag or a tag pattern whose name is the `[` token.
+     */
+    worked_names: []worked_name = []
+}
+
+/** A field or a tag whose name is worked out, and the expression that gives the name. */
+const worked_name = record {
+    node: node_id,
+    name: node_id
+}
+
+/** The expression that names the field or the tag at a node, when it is not written as a name. */
+const name_node_of (self: t) = (id: node_id): ?node_id {
+    for (found in self.worked_names) {
+        if (found.node == id) return #some(found.name)
+    }
+
+    #none
 }
 
 /**
@@ -372,6 +392,21 @@ const t = record {
  * what it was copied from, so an error in it points at the same source.
  */
 const copy (var self: t) = (id: node_id): node_id {
+    // A name in brackets is copied where the parser read it: after what a field is read
+    // from, and before what a tag holds.
+    let written_name = self.name_node_of(id)
+
+    let is_field = match (self.nodes[id]) {
+        #field(parts) => true,
+        else => false
+    }
+
+    var name: ?node_id = #none
+
+    if (not is_field) {
+        name = self.copy_optional(written_name)
+    }
+
     let made = match (self.nodes[id]) {
         #string_literal(run) => node.string_literal(self.copy_run(run)),
         #unary(parts) => node.unary({ operator = parts.operator, operand = self.copy(parts.operand) }),
@@ -623,10 +658,16 @@ const copy (var self: t) = (id: node_id): node_id {
         else => self.nodes[id]
     }
 
+    if (is_field) {
+        name = self.copy_optional(written_name)
+    }
+
     let place: node_id = $cast(self.nodes.len())
 
     self.nodes.push(made)
     self.spans.push(self.spans[id])
+
+    if (#some(found) = name) self.worked_names.push({ node = place, name = found })
 
     place
 }
@@ -993,7 +1034,10 @@ const print_node (self: t) = (id: node_id): string {
         #string_literal(parts) => self.print_string(parts),
         #string_text(literal) => quote(unescape(self.token_text(literal), true)),
         #name(literal) => self.token_text(literal).to_string(),
-        #bare_tag(literal) => "#" + self.token_text(literal),
+        #bare_tag(literal) => match (self.name_node_of(id)) {
+            #some(name) => "#[{self.print_node(name)}]",
+            #none => "#" + self.token_text(literal)
+        },
         node.self_value => "self",
         #prelude_name(literal) => self.token_text(literal).to_string(),
         #unary(parts) => "({self.token_text(parts.operator)} {self.print_node(parts.operand)})",
@@ -1021,7 +1065,10 @@ const print_node (self: t) = (id: node_id): string {
 
             value
         },
-        #field(parts) => "(. {self.print_node(parts.target)} {self.token_text(parts.name)})",
+        #field(parts) => match (self.name_node_of(id)) {
+            #some(name) => "(.[] {self.print_node(parts.target)} {self.print_node(name)})",
+            #none => "(. {self.print_node(parts.target)} {self.token_text(parts.name)})"
+        },
         #index(parts) => "(index {self.print_node(parts.target)} {self.print_node(parts.index)})",
         #propagate(operand) => "(? {self.print_node(operand)})",
         #unwrap(operand) => "(! {self.print_node(operand)})",
@@ -1232,6 +1279,8 @@ const print_node (self: t) = (id: node_id): string {
         },
         #tag_pattern(parts) => {
             let payload = self.print_optional("(", parts.payload, ")")
+
+            if (#some(name) = self.name_node_of(id)) return "#[{self.print_node(name)}]{payload}"
 
             let mark = if (self.follows_hash(parts.path.first)) "#" else ""
 
