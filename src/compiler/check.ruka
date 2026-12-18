@@ -553,6 +553,10 @@ const checker = record {
     /** What each declaration, member, capture and error of each file was made for, at its place. */
     declaration_owners: []?node_place = [],
     member_owners: []?node_place = [],
+    /** The file of the prelude that declares what every file can name, when the program has it. */
+    prelude_place: ?file_id = #none,
+    /** The prelude's file of raw memory, which `$import("raw")` gives, where a file imports it. */
+    raw_place: ?file_id = #none,
     capture_owners: []?node_place = [],
     error_owners: [][]?node_place = [],
     /** That an owner used what was found for another, once each. */
@@ -963,6 +967,14 @@ const file = (parsed: tree.t): t {
 }
 
 /**
+ * Checks the one file `parsed` is the tree of, and gives what was found for every file of the
+ * program it is, that file first: the prelude is one too, and what is lowered may reach into it.
+ */
+const alone = (parsed: tree.t): []t {
+    program([{ path = "main.ruka", tree = parsed }])
+}
+
+/**
  * Checks the files of a program together, and gives what was found for each, in the
  * order they were given. Compile-time code may read files below the folder of the
  * first, which the program starts in. The program is for the machine the tool runs on.
@@ -975,7 +987,106 @@ const program = (files: [&]load.source_file): []t {
 const program_for = (files: [&]load.source_file, built_for: targets.t): []t {
     if (files.len() == 0) return []
 
-    program_within(files, { boundary = load.folder_of(files[0].path) }, built_for)
+    program_within(with_prelude(files), { boundary = load.folder_of(files[0].path) }, built_for)
+}
+
+/** The source of the prelude as it was when the tool was built, for files checked with no toolchain. */
+private prelude_text = $embed("../../prelude/root.ruka")
+
+/** The tree of `prelude_text`, once it has been parsed. */
+private var prelude_tree: ?tree.t = #none
+
+/** The prelude's file of raw memory the tool was built with, for the same. */
+private raw_text = $embed("../../prelude/raw.ruka")
+
+/** That file parsed, once it has been wanted. */
+private var raw_tree: ?tree.t = #none
+
+/**
+ * The names the prelude declares for every file, as the tool was built with it: its types, or
+ * with `are_functions` its functions, each without the `$` it is called with.
+ */
+const prelude_names = (are_functions: bool): std.set(string) {
+    let parsed = parse.file(prelude_text)
+    var names = std.set(string).empty()
+
+    let top = match (parsed.nodes[parsed.root]) {
+        #file(found) => parsed.children(found),
+        else => return names
+    }
+
+    for (id in top) {
+        let parts = match (parsed.nodes[id]) {
+            #declaration(found) => found,
+            else => continue
+        }
+
+        if (parsed.token_text(parts.keyword) != "const") continue
+
+        let is_function = match (parsed.nodes[parts.value]) {
+            #function_literal => true,
+            else => false
+        }
+
+        if (is_function != are_functions) continue
+
+        match (parsed.nodes[parts.pattern]) {
+            #bind_pattern(found) => names.add(parsed.token_text(found.name).to_string()),
+            else => {}
+        }
+    }
+
+    names
+}
+
+/**
+ * Files with the prelude after them, unless it is among them. The tool reads the prelude from
+ * its toolchain; what is checked from text alone, as the tests of the compiler and of the
+ * language server are, has the one the tool was built with.
+ */
+const with_prelude = (files: [&]load.source_file): []load.source_file {
+    var every: []load.source_file = []
+    var has_root = false
+    var has_raw = false
+    var imports_raw = false
+
+    for (one in files) {
+        if (one.path == load.prelude_root) {
+            has_root = true
+        }
+
+        if (one.path == load.raw_file) {
+            has_raw = true
+        }
+
+        if (not imports_raw) {
+            for (written in load.imports_of(one.tree)) {
+                if (written == "raw") {
+                    imports_raw = true
+                }
+            }
+        }
+
+        every.push(one)
+    }
+
+    if (not has_root) {
+        if (prelude_tree == #none) {
+            prelude_tree = #some(parse.file(prelude_text))
+        }
+
+        every.push({ path = load.prelude_root, tree = prelude_tree! })
+    }
+
+    if (imports_raw and not has_raw) {
+        if (raw_tree == #none) {
+            raw_tree = #some(parse.file(raw_text))
+        }
+
+        every.push({ path = load.raw_file, tree = raw_tree! })
+    }
+
+    every
 }
 
 /**
@@ -1015,7 +1126,7 @@ const program_reporting = (
  * found for some of its declarations may be checked again. It has at least one file.
  */
 const kept_program = (files: [&]load.source_file): checker {
-    kept_program_within(files, { boundary = load.folder_of(files[0].path) }, evaluate.step_limit)
+    kept_program_within(with_prelude(files), { boundary = load.folder_of(files[0].path) }, evaluate.step_limit)
 }
 
 /** A program kept as `kept_program` keeps one, checked among packages and with a limit on its steps. */
@@ -1081,6 +1192,15 @@ private checked_state = (
 
     for (place in 0..files.len()) {
         state.enter($cast(place))
+
+        // What the prelude declares is checked as a program uses it, unless its file is the
+        // one asked about. A program that is kept has it checked whole, so that checking a
+        // part of the program again never finds a declaration of the prelude half made.
+        if (place > 0 and not is_kept and state.is_of_prelude($cast(place))) {
+            report(place + 1, files.len())
+
+            continue
+        }
 
         for (index in 0..state.unit.file_level.len()) {
             state.require(state.unit.file_level[index])
@@ -2723,6 +2843,8 @@ const new_checker = (files: [&]load.source_file): checker {
         error_owners,
         units,
         unit = first,
+        prelude_place = unit_paths.get(load.prelude_root),
+        raw_place = unit_paths.get(load.raw_file),
         unit_paths,
         current = 0,
         homes = std.map(type_id, file_id).empty(),
@@ -3690,20 +3812,9 @@ const type_info_type (var self: checker) = (): type_id {
     self.reflection_types_of().type_info
 }
 
-/** A type of the prelude by its name: one the store knows, or one that describes a type. */
+/** The integer a name is short for, as `i17` is: the one type of the prelude that no declaration names. */
 const prelude_type (var self: checker) = (text: strand): ?type_id {
-    if (#some(found) = self.store.prelude(text)) return #some(found)
-
-    match (text) {
-        "os" => #some(self.platform_types_of().os),
-        "file_error" => #some(self.file_error_type()),
-        "arch" => #some(self.platform_types_of().arch),
-        "type_info" => #some(self.reflection_types_of().type_info),
-        "field_info" => #some(self.reflection_types_of().field_info),
-        "tag_info" => #some(self.reflection_types_of().tag_info),
-        "declaration_info" => #some(self.reflection_types_of().declaration_info),
-        else => #none
-    }
+    self.store.sized_integer(text)
 }
 
 /**
@@ -5302,6 +5413,13 @@ const text_of (self: checker) = (id: token_id): strand {
 
 /** The declaration a name refers to: the innermost one in scope with that name. */
 const lookup (self: checker) = (name: name_id): ?declaration_id {
+    if (#some(found) = self.own_declared(name)) return #some(found)
+
+    self.prelude_declared(name, false)
+}
+
+/** The declaration a name refers to among those of the file being checked, the innermost in scope. */
+const own_declared (self: checker) = (name: name_id): ?declaration_id {
     var place = self.visible.len()
 
     while (place > 0) {
@@ -5313,6 +5431,48 @@ const lookup (self: checker) = (name: name_id): ?declaration_id {
     }
 
     self.unit.file_names.get(name)
+}
+
+/**
+ * What the prelude declares for every file under a name: a type, which is named as it is
+ * declared, or with `is_function` a function, which is named with a `$` before it. What it
+ * declares with `private` is its own.
+ */
+const prelude_declared (self: checker) = (name: name_id, is_function: bool): ?declaration_id {
+    let place = self.prelude_place?
+    let home = self.units[place]
+    let found = home.file_names.get(name)?
+    let declared = self.program.declarations[found]
+
+    if (declared.is_private) return #none
+
+    let value = match (home.tree.nodes[declared.node]) {
+        #declaration(parts) => parts.value,
+        else => return #none
+    }
+
+    let is_written_as_function = match (home.tree.nodes[value]) {
+        #function_literal => true,
+        else => false
+    }
+
+    if (is_written_as_function != is_function) return #none
+
+    #some(found)
+}
+
+/** Whether a file is one of the prelude's own two, which alone may use `$builtin`. */
+const is_of_prelude (self: checker) = (place: file_id): bool {
+    let path = self.units[place].path
+
+    path == load.prelude_root or path == load.raw_file
+}
+
+/** Whether a name is the prelude's and cannot be declared again, which only the prelude declares. */
+const is_reserved (var self: checker) = (text: strand): bool {
+    if (self.is_of_prelude(self.current)) return false
+
+    self.store.is_reserved(text)
 }
 
 /** Adds a declaration at the top of the file being checked. The first with a name is the one its name finds. */
@@ -5338,7 +5498,7 @@ const declare (var self: checker) = (
 ): declaration_id {
     let text = self.text_of(name)
 
-    if (self.store.is_reserved(text)) {
+    if (self.is_reserved(text)) {
         self.fail_with_help(
             name_node,
             "{text} is a name of the prelude and cannot be declared again",
@@ -5450,7 +5610,7 @@ const declare_at_top (var self: checker) = (
 ): ?declaration_id {
     let text = self.text_of(name)
 
-    if (self.lookup(self.store.tables.names.intern(text)) != #none) {
+    if (self.own_declared(self.store.tables.names.intern(text)) != #none) {
         self.fail_with_help(
             name_node,
             "{text} is declared twice in this file",
@@ -10338,6 +10498,9 @@ const check_name (var self: checker) = (
         return types.unknown_type
     }
 
+    // `void` is the empty type and also its only value.
+    if (text == "void" and self.wants_void(wanted)) return types.void_type
+
     // A name in scope is always that name, even where a tag of the same name is wanted.
     if (#some(found) = self.lookup(self.store.tables.names.intern(text))) {
         self.unit.references[id] = #some(found)
@@ -10369,9 +10532,6 @@ const check_name (var self: checker) = (
 
         return declared
     }
-
-    // `void` is the empty type and also its only value.
-    if (text == "void" and self.wants_void(wanted)) return types.void_type
 
     if (#some(found) = self.prelude_type(text)) {
         return self.store.add(type_kind.meta(found))
@@ -11230,6 +11390,12 @@ const check_call (var self: checker) = (
 
     self.called = outer_called
 
+    // What raw gives refers to its declaration in the prelude, and is the compiler's to check.
+    match (self.store.kind_of(callee_type)) {
+        #raw_member(which) => return self.check_raw_call(id, which, arguments, wanted),
+        else => {}
+    }
+
     // A function with a `const` parameter reached through a path, a type or a
     // value, as `std.check.equal`, `bag(int).from` or `made.label` are.
     if (#some(found) = self.unit.references[callee]) {
@@ -11767,7 +11933,33 @@ const check_prelude_call (var self: checker) = (
     let name = self.unit.tree.prelude_text(literal)
     let given = self.unit.tree.children(arguments)
 
+    if (name == "$builtin") return self.check_builtin(id, given, wanted)
+
+    // What the prelude declares is what there is to call, and a call refers to its declaration.
+    let bare = name[1..name.len()]
+
+    match (self.prelude_declared(self.store.tables.names.intern(bare), true)) {
+        #some(found) => {
+            self.unit.references[callee] = #some(found)
+        },
+        #none => {
+            if (not is_awaiting_declaration(name)) {
+                self.fail(callee, "the prelude has nothing named {name}")
+
+                for (argument in given) self.check(self.argument_value(argument), expectation.anything)
+
+                return types.unknown_type
+            }
+        }
+    }
+
     if (name == "$println" or name == "$print") {
+        if (given.len() != 1) {
+            let were = if (given.len() == 1) "was" else "were"
+
+            self.fail(id, "{name} takes one value, but {given.len()} {were} given")
+        }
+
         for (argument in given) {
             self.check_argument(argument, self.held_expectation(self.argument_value(argument)))
         }
@@ -11848,11 +12040,130 @@ const check_prelude_call (var self: checker) = (
         return types.never_type
     }
 
-    self.refuse_prelude_name(callee, name)
+    // The prelude declares it, and the compiler has yet to provide it.
+    self.fail(callee, "{name} is not handled yet")
 
     for (argument in given) self.check(self.argument_value(argument), expectation.anything)
 
     types.unknown_type
+}
+
+/**
+ * Checks `$builtin(name, …)`, which only the prelude's own files write: what the compiler
+ * provides under that name. A type whose storage is the compiler's is at home in the file
+ * that names it so, which is where its methods are declared.
+ */
+const check_builtin (var self: checker) = (id: node_id, given: [&]node_id, wanted: expectation): type_id {
+    if (not self.is_of_prelude(self.current)) {
+        self.fail_with_help(
+            id,
+            "$builtin names what the compiler provides, and only the prelude's own files use it",
+            "what it names is declared in the prelude, and is used by the name it has there"
+        )
+
+        for (argument in given) self.check_argument(argument, expectation.anything)
+
+        return types.unknown_type
+    }
+
+    let name = if (given.len() > 0) load.text_argument(self.unit.tree, given[0]) else #none
+
+    let text = match (name) {
+        #some(written) => written,
+        #none => {
+            self.fail(id, "$builtin takes the name of what the compiler provides, as a string")
+
+            return types.unknown_type
+        }
+    }
+
+    let made = match (self.builtin_type(id, text, given[1..given.len()])) {
+        #some(found) => found,
+        #none => {
+            // As the body of a function it is an operation, which gives what the function says
+            // it gives: nothing is beneath it to check it against. Any name is taken, so that a
+            // tool checks the prelude of the one it builds, and a call of what the compiler
+            // does not provide is refused where it is written.
+            if (self.is_in_function) {
+                for (argument in given[1..given.len()]) self.check_argument(argument, expectation.anything)
+
+                return match (wanted) {
+                    #exactly(known) => known,
+                    else => types.never_type
+                }
+            }
+
+            self.fail(id, "the compiler provides nothing named {text}")
+
+            return types.unknown_type
+        }
+    }
+
+    if (made != types.unknown_type) self.add_home(made)
+
+    self.store.add(type_kind.meta(made))
+}
+
+/** The type the compiler provides under a name, with what it is made from, if it provides one. */
+const builtin_type (var self: checker) = (id: node_id, text: string, given: [&]node_id): ?type_id {
+    if (text == "signed" or text == "unsigned") {
+        return #some(self.sized_integer(id, if (text == "signed") "$int" else "$uint", given))
+    }
+
+    if (text == "pointer") {
+        let value = self.one_value(id, text, given) or return #some(types.unknown_type)
+
+        return #some(self.store.add(type_kind.pointer(self.type_from(value))))
+    }
+
+    if (text == "reference") {
+        let value = self.one_value(id, text, given) or return #some(types.unknown_type)
+
+        return #some(self.store.add(type_kind.reference(self.type_from(value))))
+    }
+
+    if (text == "fixed") {
+        if (given.len() != 2) {
+            self.fail(id, "fixed takes a length and a type")
+
+            return #some(types.unknown_type)
+        }
+
+        let length = self.written_length(self.argument_value(given[0])) or return #some(types.unknown_type)
+        let element = self.type_from(self.argument_value(given[1]))
+
+        return #some(self.store.add(type_kind.fixed_array({ element, length })))
+    }
+
+    let named = match (text) {
+        "int" => #some(types.int_type),
+        "uint" => #some(types.uint_type),
+        "float" or "f64" => #some(types.float_type),
+        "f32" => #some(self.store.add(type_kind.floating(32))),
+        "bool" => #some(types.bool_type),
+        "rune" => #some(types.rune_type),
+        "string" => #some(types.string_type),
+        "strand" => #some(types.strand_type),
+        "void" => #some(types.void_type),
+        "never" => #some(types.never_type),
+        "type" => #some(types.type_type),
+        "os" => #some(self.platform_types_of().os),
+        "arch" => #some(self.platform_types_of().arch),
+        "file_error" => #some(self.file_error_type()),
+        "type_info" => #some(self.reflection_types_of().type_info),
+        "field_info" => #some(self.reflection_types_of().field_info),
+        "tag_info" => #some(self.reflection_types_of().tag_info),
+        "declaration_info" => #some(self.reflection_types_of().declaration_info),
+        else => return #none
+    }
+
+    if (given.len() > 0) {
+        self.fail(id, "{text} is made from nothing, but {given.len()} were given")
+
+        return #some(types.unknown_type)
+    }
+
+    named
 }
 
 /**
@@ -11964,7 +12275,7 @@ private check_record_of_tasks (var self: checker) = (id: node_id, name: strand, 
         let field_name = held[place].name
         let text = self.store.tables.names.text(field_name)
 
-        if (name == "$first" and self.store.is_reserved(text)) {
+        if (name == "$first" and self.is_reserved(text)) {
             self.fail_with_help(
                 id,
                 "$first gives a tag for each field, and a tag cannot be named {text}, a name of the prelude",
@@ -12031,49 +12342,33 @@ private check_timeout (var self: checker) = (id: node_id, given: [&]node_id): ty
     types.unknown_type
 }
 
-/** The functions of the prelude that are called with a `$` before their names. */
-const prelude_functions: []string = [
-    "$println",
-    "$print",
-    "$cast",
-    "$ref",
-    "$field",
-    "$type_info",
-    "$satisfies",
-    "$type_of",
-    "$type",
-    "$int",
-    "$uint",
-    "$error",
-    "$read_file",
-    "$list_dir",
-    "$embed",
-    "$caller",
-    "$all",
-    "$first",
-    "$timeout",
-    "$target",
-    "$location",
-    "$fill",
-    "$import",
-    "$size_of",
-    "$align_of",
-    "$panic"
-]
+/**
+ * Whether a function of the prelude has no declaration yet, because its name is that of a
+ * type the prelude declares: `$type_info` and `$type` until a type is read by `match`, and
+ * `$int` and `$uint` while a width that is worked out has no other way to be written. Nor
+ * has `$type_of`, which takes a value and gives a type, as no function that is written may.
+ */
+private is_awaiting_declaration = (name: strand): bool {
+    match (name) {
+        "$type_info" or "$type" or "$int" or "$uint" or "$type_of" => true,
+        else => false
+    }
+}
 
 /**
- * Reports a name with a `$` that the prelude has no function of, or has one of that is not
- * called where it is written.
+ * Reports a name with a `$` that is not called where it is written: a function of the
+ * prelude can only be called, and any other name is none of its.
  */
 const refuse_prelude_name (var self: checker) = (id: node_id, name: strand) {
-    for (known in prelude_functions) {
-        if (name == known) {
-            return self.fail_with_help(
-                id,
-                "{name} can only be called",
-                "to pass it on, write a function that calls it"
-            )
-        }
+    let bare = name[1..name.len()]
+    let is_declared = self.prelude_declared(self.store.tables.names.intern(bare), true) != #none
+
+    if (is_declared or is_awaiting_declaration(name)) {
+        return self.fail_with_help(
+            id,
+            "{name} can only be called",
+            "to pass it on, write a function that calls it"
+        )
     }
 
     self.fail(id, "the prelude has nothing named {name}")
@@ -16660,7 +16955,7 @@ const build_tags (var self: checker) = (written: node_range, backing: ?type_id):
             continue
         }
 
-        if (self.store.is_reserved(text)) {
+        if (self.is_reserved(text)) {
             self.fail_with_help(
                 id,
                 "a tag cannot be named {text}, which is a name of the prelude",
@@ -20646,34 +20941,63 @@ const host_member (var self: checker) = (id: node_id, text: strand): type_id {
     types.unknown_type
 }
 
-/** What is said beside a name the layer of raw memory does not have. */
-const raw_help = "it has {raw_names()}"
+/** The names of everything the prelude's file of raw memory declares for others, as a sentence lists them. */
+const raw_names (self: checker) = (): string {
+    let place = self.raw_place or return ""
+    var names: []string = []
 
-/** The names of everything the layer of raw memory provides, as a sentence lists them. */
-const raw_names = (): string {
+    for (id in self.units[place].file_level) {
+        let declared = self.program.declarations[id]
+
+        if (not declared.is_private) names.push(self.store.tables.names.text(declared.name))
+    }
+
     var listed = ""
-    let last = types.raw_members.len() - 1
 
-    for (place in 0..types.raw_members.len()) {
-        let between = if (place == 0) "" else if (place == last) " and " else ", "
+    for (index in 0..names.len()) {
+        let between = if (index == 0) "" else if (index == names.len() - 1) " and " else ", "
 
-        listed = "{listed}{between}{types.raw_name(types.raw_members[place])}"
+        listed = "{listed}{between}{names[index]}"
     }
 
     listed
 }
 
-/** Something named through the layer of raw memory, as `raw.ptr` is. */
+/**
+ * Something named through the layer of raw memory, as `raw.ptr` is: what the prelude's
+ * `raw.ruka` declares under that name, which the compiler provides.
+ */
 const raw_member (var self: checker) = (id: node_id, text: strand): type_id {
+    let place = match (self.raw_place) {
+        #some(found) => found,
+        #none => {
+            self.fail(id, "the prelude's raw.ruka, which says what raw has, is not among the files of the toolchain")
+
+            return types.unknown_type
+        }
+    }
+
+    let declared = match (self.units[place].file_names.get(self.store.tables.names.intern(text))) {
+        #some(found) => if (self.program.declarations[found].is_private) #none else #some(found),
+        #none => #none
+    }
+
+    let found = match (declared) {
+        #some(known) => known,
+        #none => {
+            self.fail_with_help(id, "raw has nothing named {text}", "it has {self.raw_names()}")
+
+            return types.unknown_type
+        }
+    }
+
+    self.unit.references[id] = #some(found)
+
     for (one in types.raw_members) {
         if (types.raw_name(one) == text) return self.store.add(type_kind.raw_member(one))
     }
 
-    self.fail_with_help(
-        id,
-        "raw has nothing named {text}",
-        raw_help
-    )
+    self.fail(id, "raw.{text} is not handled yet")
 
     types.unknown_type
 }
@@ -20969,6 +21293,7 @@ private signatures = (source: string): string {
         let one = found.program.declarations[id]
 
         if (not one.is_file_level or found.program.is_removed($cast(id))) continue
+        if (one.file != found.file) continue
 
         match (found.types.kind_of(one.declared_type)) {
             #function(parts) => {
@@ -22145,7 +22470,7 @@ test "functions that call each other in a large circle are checked a few times e
     }
 
     let files: []load.source_file = [{ path = "circle.ruka", tree = parse.file(source) }]
-    let state = checked_state(files, { boundary = "" }, targets.this_machine(), evaluate.step_limit, false, (done: int, total: int) {})
+    let state = checked_state(with_prelude(files), { boundary = "" }, targets.this_machine(), evaluate.step_limit, false, (done: int, total: int) {})
 
     std.check.equal(state.units[0].errors.len(), 0)?
     std.check.equal(state.passes_made < count * 10, true)?
@@ -23169,6 +23494,108 @@ test "what waits for several tasks gives a type made from theirs, and takes noth
         body_messages("    let c = $all([])"),
         "the type of [] cannot be told from how it is used\n"
     )?
+}
+
+test "a function of the prelude is one its file declares without private, called with a $" {
+    std.check.equal(messages("const f = () \{ $println(1, 2) \}"), "$println takes one value, but 2 were given\n")?
+    std.check.equal(messages("const f = () \{ $print() \}"), "$print takes one value, but 0 were given\n")?
+    std.check.equal(messages("const f = () \{ $println(1) \}"), "")?
+
+    // What the prelude keeps to itself is not a function of it, and a type is not called so.
+    std.check.equal(messages("const a = $signed(8)"), "the prelude has nothing named $signed\n")?
+    std.check.equal(messages("const a = $bool()"), "the prelude has nothing named $bool\n")?
+
+    // A function of the prelude is no name of a file, which may declare its own.
+    std.check.equal(messages("const first = 1\nconst panic = (n: int) \{ n + first \}"), "")?
+}
+
+test "$builtin is the prelude's own, and names only what the compiler provides" {
+    std.check.equal(
+        messages("const whole = $builtin(\"int\")"),
+        "$builtin names what the compiler provides, and only the prelude's own files use it\n"
+    )?
+
+    let prelude_of = (source: string): string {
+        var listed = ""
+
+        for (found in program([{ path = load.prelude_root, tree = parse.file(source) }])[0].unit.errors) {
+            listed = listed + found.message + "\n"
+        }
+
+        listed
+    }
+
+    std.check.equal(prelude_of("const int = $builtin(\"int\")\nconst f = (n: int): int \{ $builtin(\"panic\", n) \}"), "")?
+    std.check.equal(prelude_of("const whole = $builtin(\"whole\")"), "the compiler provides nothing named whole\n")?
+    std.check.equal(prelude_of("const whole = $builtin(8)"), "$builtin takes the name of what the compiler provides, as a string\n")?
+}
+
+test "the prelude the tool is built with checks, every declaration of it" {
+    var listed = ""
+
+    for (found in program([{ path = load.prelude_root, tree = parse.file(prelude_text) }])[0].unit.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    std.check.equal(listed, "")?
+}
+
+test "what raw gives is what the prelude's raw.ruka declares, and a name read from it is its declaration" {
+    let every = alone(parse.file("private raw = $import(\"raw\")\nconst block: ?raw.ptr(u8) = #none\n"))
+    let found = every[0]
+    var named = ""
+
+    for (node in 0..found.unit.references.len()) {
+        let declared = found.unit.references[node] or continue
+        let one = found.program.declarations[declared]
+
+        if (every[one.file].path != load.raw_file) continue
+
+        named = named + found.types.tables.names.text(one.name) + " "
+    }
+
+    std.check.equal(found.unit.errors.len(), 0)?
+    std.check.equal(named, "ptr ")?
+
+    // What it keeps to itself, or does not declare, it does not have.
+    let raw_of = (source: string, user: string): string {
+        var listed = ""
+
+        let files: []load.source_file = [
+            { path = "main.ruka", tree = parse.file(user) },
+            { path = load.raw_file, tree = parse.file(source) }
+        ]
+
+        for (problem in program(files)[0].unit.errors) {
+            listed = listed + problem.message + "\n"
+        }
+
+        listed
+    }
+
+    let small = "const ptr = (const t: type): type \{ $builtin(\"pointer\", t) \}\nprivate kept = 1\n" +
+        "const mapped = (const t: type): type \{ $builtin(\"pointer\", t) \}\n"
+
+    std.check.equal(
+        raw_of(small, "private raw = $import(\"raw\")\nconst a = raw.kept\nconst b = raw.items\n"),
+        "raw has nothing named kept\nraw has nothing named items\n"
+    )?
+    std.check.equal(
+        raw_of(small, "private raw = $import(\"raw\")\nconst a = raw.mapped(u8)\n"),
+        "raw.mapped is not handled yet\n"
+    )?
+}
+
+test "the raw.ruka the tool is built with checks, every declaration of it" {
+    var listed = ""
+
+    let files: []load.source_file = [{ path = load.raw_file, tree = parse.file(raw_text) }]
+
+    for (found in program(files)[0].unit.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    std.check.equal(listed, "")?
 }
 
 test "a name with a $ that the prelude does not have is an error that says so" {
@@ -25049,7 +25476,7 @@ private small_runtime =
 
 /** The messages of the errors of a file whose compile-time code makes arrays or joins strings. */
 private messages_with_runtime = (source: string): string {
-    let checked = check_sources(["main.ruka", source, "runtime:root.ruka", small_runtime])
+    let checked = check_sources(["main.ruka", source, "runtime:support.ruka", small_runtime])
 
     messages_of(checked[0]) + messages_of(checked[1])
 }
@@ -28333,7 +28760,7 @@ test "a map refuses a key it cannot hash, and from refuses what it cannot take" 
         | \}
         |"
 
-    let checked = check_sources(["main.ruka", main, "map.ruka", map_source, "runtime:root.ruka", small_runtime])
+    let checked = check_sources(["main.ruka", main, "map.ruka", map_source, "runtime:support.ruka", small_runtime])
 
     std.check.equal(
         messages_of(checked[1]),
@@ -29060,6 +29487,10 @@ const summary = (checked: [&]t): []string {
     var shown: []string = []
 
     for (one in checked) {
+        // How much of the prelude's own files is checked is how much a program has used,
+        // and all of it in a program that is kept, so it is no part of what is compared.
+        if (one.path == load.prelude_root or one.path == load.raw_file) continue
+
         shown.push("file {one.path}")
 
         var errors: []string = []

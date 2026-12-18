@@ -402,6 +402,12 @@ const place_from (var self: lowerer) = (start: int) {
 
         if (not self.is_function($cast(id))) continue
 
+        // A function of the prelude is what the compiler does where it is called: its body
+        // names that, and is nothing to lower.
+        let home = self.files[self.program.declarations[id].file].path
+
+        if (home == load.prelude_root or home == load.raw_file) continue
+
         let place = self.functions.len()
 
         self.function_of[id] = #some($cast(place))
@@ -8845,7 +8851,7 @@ const lower_jump (var self: lowerer) = (
 
 /** The linear form of a file on its own, with what could not be lowered listed after it. */
 private lowered = (source: string): string {
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var printed = made.program.print()
 
     for (problem in made.errors) {
@@ -8857,7 +8863,7 @@ private lowered = (source: string): string {
 
 /** The linear form of the last function of a file, with what could not be lowered. */
 private last_lowered = (source: string): string {
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var printed = made.program.print_function($cast(made.program.functions.len() - 1))
 
     for (problem in made.errors) {
@@ -10061,7 +10067,7 @@ test "a view passed to a function that keeps it marks the array it was cut from"
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     let functions = made.program.functions
 
     for (place in 0..functions.len()) {
@@ -10101,7 +10107,7 @@ test "a strand of a string marks the string only when it is kept" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     let functions = made.program.functions
 
     for (place in 0..functions.len()) {
@@ -10500,7 +10506,7 @@ test "a function that uses $caller is given the place of each call after its arg
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
 
     std.check.equal(
         made.program.print(),
@@ -11697,7 +11703,7 @@ test "a value worked out when the program is built is read from the program's da
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
 
     std.check.equal(
         made.program.print_function($cast(made.program.functions.len() - 1)),
@@ -11744,7 +11750,7 @@ test "a variable of a file is set to the value it was worked out to when the pro
 test "the runtime's variables are set before those of the program's files, as setting one may allocate" {
     let made = program(check.program([
         { path = "main.ruka", tree = parse.file("var count = 4\n") },
-        { path = "runtime:root.ruka", tree = parse.file("var made: uint = 5\n") }
+        { path = "runtime:support.ruka", tree = parse.file("var made: uint = 5\n") }
     ]))
 
     std.check.equal(
@@ -11771,7 +11777,7 @@ test "each set of const arguments a function is called with is a function of its
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var names = ""
 
     for (found in made.program.functions) {
@@ -11808,7 +11814,7 @@ test "a const argument that is left out names the instance as one given" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var names = ""
 
     for (found in made.program.functions) {
@@ -11830,7 +11836,7 @@ test "an instance for a record literal is named by its inline record type" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var names = ""
 
     for (found in made.program.functions) {
@@ -11865,7 +11871,7 @@ test "a function that gives a type is not built into the program" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var names = ""
 
     for (found in made.program.functions) {
@@ -11889,7 +11895,7 @@ test "a const if is lowered as the branch it takes, and a const for as a copy of
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
 
     std.check.equal(
         made.program.print_function(0),
@@ -11921,7 +11927,7 @@ test "a type, or a value that holds one, is not held by running code" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var listed = ""
 
     for (found in made.errors) {
@@ -11951,7 +11957,7 @@ test "a function that takes or gives a type is run only while the program is bui
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
 
     for (found in made.errors) std.check.equal(found.found.message, "")?
 
@@ -11977,7 +11983,7 @@ test "a function that may reach $error runs only while the program is built" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var listed = ""
 
     for (found in made.errors) {
@@ -12007,7 +12013,7 @@ test "a method that uses $caller is called, and is not made a value" {
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
     var listed = ""
 
     for (found in made.errors) {
@@ -12043,7 +12049,7 @@ test "a function with a const parameter that belongs to a built type is lowered 
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
 
     for (found in made.errors) std.check.equal(found.found.message, "")?
 
@@ -12071,7 +12077,7 @@ test "what a function put off is written out for a call of it that is cancelled,
         | \}
         |"
 
-    let made = program([check.file(parse.file(source))])
+    let made = program(check.alone(parse.file(source)))
 
     std.check.equal(
         made.program.print_function(1),

@@ -27,7 +27,7 @@ failed=0
 
 "$ruka" test || failed=1
 
-for folder in std runtime; do
+for folder in std prelude; do
     "$ruka" test "$folder" || failed=1
 done
 

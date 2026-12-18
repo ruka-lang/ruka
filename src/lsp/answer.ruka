@@ -77,9 +77,10 @@ const checked = (
     var also = starts[1..starts.len()].to_array()
 
     also.push(load.runtime_root)
+    also.push(load.prelude_root)
 
     let reads = load.read_by_name(read)
-    let files = load.program_keeping(entry, also, set.around, reads, var held.trees)
+    let files = check.with_prelude(load.program_keeping(entry, also, set.around, reads, var held.trees))
 
     if (files.len() == 0) return []
 
@@ -116,8 +117,10 @@ const checked_asking = (
     var also = starts[1..starts.len()].to_array()
 
     also.push(load.runtime_root)
+    also.push(load.prelude_root)
 
-    let files = load.program_keeping(entry, also, set.around, load.read_by_name(read_changed), var held.trees)
+    let read_files = load.program_keeping(entry, also, set.around, load.read_by_name(read_changed), var held.trees)
+    let files = check.with_prelude(read_files)
     var asked_in: ?int = #none
 
     for (place in 0..files.len()) {
@@ -924,6 +927,11 @@ const add_names = (
     let parsed = checked.unit.tree
     let declared = checked.unit.references[callee] or return
     let made = checked.program.declarations[declared]
+
+    // Which argument of a call of the prelude is which parameter is the compiler's to say
+    // yet, as `$cast(u8, 3)` leaves one out, so none is named.
+    if (every[made.file].path == load.prelude_root) return
+
     let home = every[made.file].unit.tree
 
     let value = match (home.nodes[made.node]) {
@@ -1060,7 +1068,8 @@ const find = (text: string, wanted: string): int {
 test "the errors of every file of a program are given, with the files that have none" {
     let found = errors_of(checked_by("main.ruka", read))
 
-    std.check.equal(found.len(), 2)?
+    // The prelude is a file of every program.
+    std.check.equal(found.len(), 3)?
     std.check.equal(found[0].path, "main.ruka")?
     std.check.equal(found[0].errors.len(), 1)?
     std.check.equal(found[0].errors[0].message, "nothing here is named missing")?
@@ -1097,7 +1106,7 @@ test "a program kept from one check to the next is checked again only where a fi
     // Without its import, the program has other files, and is checked whole again.
     let alone = errors_of(checked(["main.ruka"], package.alone("main.ruka"), reader("const one = 1\n"), var held))
 
-    std.check.equal(alone.len(), 1)?
+    std.check.equal(alone.len(), 2)?
     std.check.equal(alone[0].errors.len(), 0)?
 }
 
@@ -1110,7 +1119,7 @@ test "a file that does not parse gives the errors of reading it" {
 
     let found = errors_of(checked_by("main.ruka", broken))
 
-    std.check.equal(found.len(), 1)?
+    std.check.equal(found.len(), 2)?
     std.check.equal(found[0].errors.len() > 0, true)?
 }
 
@@ -1308,11 +1317,41 @@ test "the prelude's functions and types are described" {
     let casting = describe(checked_by("figures.ruka", reading), 0, find(figures, "$cast") + 1)!
     let whole = describe(checked_by("figures.ruka", reading), 0, find(figures, "int, 1.5"))!
 
-    std.check.equal(printing.signature, "$println(value)")?
+    // Each is described as any declaration is, by the comment above it in the prelude.
     std.check.equal(printing.documentation, "Writes a value to standard output, and ends the line.")?
-    std.check.equal(casting.signature, "$cast(T, value)")?
-    std.check.equal(whole.signature, "int")?
-    std.check.equal(shown_at("(): int", 4), "int")?
+    std.check.equal(casting.documentation, "Converts a value to another type. The type may come from where the result goes.")?
+    std.check.equal(whole.signature, "const int = $builtin(\"int\")")?
+    std.check.equal(whole.documentation, "A whole number as wide as a pointer, with a sign: 64 bits.")?
+    std.check.equal(shown_at("(): int", 4), "const int = $builtin(\"int\")")?
+}
+
+test "a function with a const parameter is described" {
+    let source = "const half = (const t: type, value: t): t \{ value \}\n\nconst two = half(4)\n"
+
+    let reading = (path: string): ?string {
+        if (path == "main.ruka") return #some("const half = (const t: type, value: t): t \{ value \}\n\nconst two = half(4)\n")
+
+        #none
+    }
+
+    let used = describe(checked_by("main.ruka", reading), 0, find(source, "half(4)") + 1)!
+
+    std.check.equal(used.signature, "half(int): (int) -> int")?
+}
+
+test "what raw gives is described as the prelude's raw.ruka declares it" {
+    let source = "private raw = $import(\"raw\")\n\nconst block: ?raw.ptr(u8) = #none\n"
+
+    let reading = (path: string): ?string {
+        if (path == "main.ruka") return #some("private raw = $import(\"raw\")\n\nconst block: ?raw.ptr(u8) = #none\n")
+
+        #none
+    }
+
+    let pointer = describe(checked_by("main.ruka", reading), 0, find(source, "ptr") + 1)!
+
+    std.check.equal(pointer.documentation.len() > 20, true)?
+    std.check.equal(pointer.documentation[0..19], "A pointer to a `t`:")?
 }
 
 /** What a hover shows at a place in `figures`, with its documentation after a line of `--`. */

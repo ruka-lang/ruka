@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the native `ruka` into `bin/` at the top of the repository, beside `std/`
-# and `runtime/`, which is where the tool looks for them.
+# and `prelude/`, which is where the tool looks for them.
 #
 # The `ruka` already in `bin/` builds the tool's source, which gives a first
 # program: the new compiler, as the old one compiles it. That program builds the
@@ -137,6 +137,9 @@ build_stage() {
     ln -s "$repository/src" "$work/$stage/build/src"
     ln -s "$repository/package.ruka" "$work/$stage/build/package.ruka"
 
+    # The tool carries the prelude's source as it is here, for what it checks with no toolchain.
+    ln -s "$repository/prelude" "$work/$stage/build/prelude"
+
     if ! (cd "$work/$stage/build" && "$compiler" build src/main.ruka); then
         echo "$stage did not build, so bin/ruka is left as it was" >&2
 
@@ -145,7 +148,7 @@ build_stage() {
 
     cp "$work/$stage/build/$built_program" "$work/$stage/toolchain/bin/ruka"
     ln -s "$repository/std" "$work/$stage/toolchain/std"
-    ln -s "$repository/runtime" "$work/$stage/toolchain/runtime"
+    ln -s "$repository/prelude" "$work/$stage/toolchain/prelude"
 }
 
 build_stage "$starting" first

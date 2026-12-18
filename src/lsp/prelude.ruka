@@ -8,6 +8,7 @@
  */
 
 private std = $import("std")
+private check = $import("../compiler/check.ruka")
 
 /** What is shown for one name of the prelude: how it is written, and what it is. */
 const entry = record {
@@ -16,50 +17,12 @@ const entry = record {
     documentation: string
 }
 
-/** The prelude's functions, as the reference's Prelude reference lists them. */
+/**
+ * The functions of the prelude that its file does not declare yet, since each has the name of
+ * a type there or takes what no written function may. Every other one is described by its
+ * declaration and the comment above it.
+ */
 const functions = [_]entry [
-    { name = "$import", signature = "$import(path)", documentation = "Imports a file or package." },
-    {
-        name = "$print",
-        signature = "$print(value)",
-        documentation = "Writes a value to standard output."
-    },
-    {
-        name = "$println",
-        signature = "$println(value)",
-        documentation = "Writes a value to standard output, and ends the line."
-    },
-    {
-        name = "$all",
-        signature = "$all(tasks)",
-        documentation = "Waits for every task, and gives all the results."
-    },
-    {
-        name = "$first",
-        signature = "$first(tasks)",
-        documentation = "Waits for the first task to finish, and gives its result."
-    },
-    {
-        name = "$timeout",
-        signature = "$timeout(task, milliseconds)",
-        documentation = "Waits for a task for a limited time, and gives `?T`."
-    },
-    {
-        name = "$cast",
-        signature = "$cast(T, value)",
-        documentation = "Converts a value. `T` may come from where the result goes."
-    },
-    {
-        name = "$ref",
-        signature = "$ref(value), $ref(T, value)",
-        documentation = "A shared reference to a new copy of the value."
-    },
-    {
-        name = "$fill",
-        signature = "$fill(value)",
-        documentation = "A fixed array with every item equal to `value`. " +
-            "Its length comes from where it goes."
-    },
     { name = "$type_of", signature = "$type_of(e)", documentation = "The type of an expression." },
     {
         name = "$type_info",
@@ -67,55 +30,6 @@ const functions = [_]entry [
         documentation = "A description of a type, a `type_info`."
     },
     { name = "$type", signature = "$type(info)", documentation = "Builds a type from a description." },
-    {
-        name = "$field",
-        signature = "$field(value, name)",
-        documentation = "Reads or writes a field by a name known while the program is built. " +
-            "On a variant, gives `?` what a tag holds."
-    },
-    {
-        name = "$satisfies",
-        signature = "$satisfies(t, interface)",
-        documentation = "Whether a type satisfies an interface, a `bool` known while the program is built."
-    },
-    {
-        name = "$error",
-        signature = "$error(message)",
-        documentation = "Reports an error while the program is built."
-    },
-    { name = "$panic", signature = "$panic(message)", documentation = "Stops the program, saying why." },
-    {
-        name = "$embed",
-        signature = "$embed(path)",
-        documentation = "What a file holds, as a string known while the program is built."
-    },
-    {
-        name = "$read_file",
-        signature = "$read_file(path)",
-        documentation = "Reads a file while the program is built, and gives `string!file_error`."
-    },
-    {
-        name = "$list_dir",
-        signature = "$list_dir(path)",
-        documentation = "Lists a folder while the program is built, and gives `[]string!file_error`: " +
-            "the names in byte order, a folder's ending in `/`."
-    },
-    {
-        name = "$target",
-        signature = "$target()",
-        documentation = "The system and processor the program is built for, " +
-            "`record \{ os: os, arch: arch \}`."
-    },
-    {
-        name = "$size_of",
-        signature = "$size_of(t)",
-        documentation = "How many bytes a value of a type takes, as a `uint`."
-    },
-    {
-        name = "$align_of",
-        signature = "$align_of(t)",
-        documentation = "How many bytes a value of a type is aligned to, as a `uint`."
-    },
     {
         name = "$uint",
         signature = "$uint(width)",
@@ -125,45 +39,6 @@ const functions = [_]entry [
         name = "$int",
         signature = "$int(width)",
         documentation = "A signed integer type of a width known while the program is built."
-    },
-    { name = "$location", signature = "$location()", documentation = "The file and line it is written on." },
-    {
-        name = "$caller",
-        signature = "$caller()",
-        documentation = "The file and line the function it is written in was called from."
-    }
-]
-
-/** The prelude's types that are named, as the reference's Prelude types lists them. */
-const types = [_]entry [
-    { name = "int", signature = "int", documentation = "A signed integer as wide as a pointer: 64 bits." },
-    { name = "uint", signature = "uint", documentation = "An unsigned integer as wide as a pointer: 64 bits." },
-    { name = "float", signature = "float", documentation = "A number with a fraction. It is always an `f64`." },
-    { name = "f32", signature = "f32", documentation = "A number with a fraction, of 32 bits." },
-    { name = "f64", signature = "f64", documentation = "A number with a fraction, of 64 bits." },
-    { name = "bool", signature = "bool", documentation = "`true` or `false`." },
-    { name = "rune", signature = "rune", documentation = "One Unicode scalar value." },
-    { name = "string", signature = "string", documentation = "Text, in UTF-8." },
-    {
-        name = "strand",
-        signature = "strand",
-        documentation = "A read-only view of a string's bytes, which a part of a string is. " +
-            "It copies nothing."
-    },
-    {
-        name = "void",
-        signature = "void",
-        documentation = "No value: what a function that gives nothing gives."
-    },
-    {
-        name = "never",
-        signature = "never",
-        documentation = "What never gives a value, as a panic or a return does."
-    },
-    {
-        name = "type",
-        signature = "type",
-        documentation = "A type, as a value known while the program is built."
     }
 ]
 
@@ -267,10 +142,6 @@ const integer_width = (name: strand): ?string {
 /** What is shown for a name of the prelude, if it is one. */
 const entry_of = (name: strand): ?entry {
     for (found in functions) {
-        if (found.name == name) return #some(found)
-    }
-
-    for (found in types) {
         if (found.name == name) return #some(found)
     }
 
@@ -407,14 +278,20 @@ test "every function and named type of the reference's prelude is described" {
     let reference = std.files.read("docs/reference.md")!
     var missing = ""
 
+    // A function is described by its declaration in the prelude, and the comment above it.
+    let functions_declared = check.prelude_names(true)
+
     for (name in names_under(reference, "## Prelude reference", 0)) {
-        if (entry_of(name) == #none) {
+        if (entry_of(name) == #none and not functions_declared.has(name[1..name.len()])) {
             missing = missing + name + " "
         }
     }
 
+    // And so is a type.
+    let declared = check.prelude_names(false)
+
     for (name in names_under(reference, "## Prelude types", 1)) {
-        if (entry_of(name) == #none) {
+        if (entry_of(name) == #none and not declared.has(name)) {
             missing = missing + name + " "
         }
     }
@@ -422,13 +299,6 @@ test "every function and named type of the reference's prelude is described" {
     std.check.equal(missing, "")?
     std.check.equal(names_under(reference, "## Prelude types", 1).len() > 20, true)?
     std.check.equal(names_under(reference, "## Prelude reference", 0).len() > 20, true)?
-}
-
-test "a strand is described, though the reference has it only from 0.4.0" {
-    std.check.equal(
-        entry_of("strand")!.documentation,
-        "A read-only view of a string's bytes, which a part of a string is. It copies nothing."
-    )?
 }
 
 test "an integer type of any width is described" {

@@ -2705,7 +2705,7 @@ private worked_out = (source: string): string {
 private worked_out_with = (source: string, runtime: string): string {
     let files: []load.source_file = [
         { path = "main.ruka", tree = parse.file(source) },
-        { path = "runtime:root.ruka", tree = parse.file(runtime) }
+        { path = "runtime:support.ruka", tree = parse.file(runtime) }
     ]
 
     let checked = check.program(files)[0]
@@ -2789,14 +2789,15 @@ private helps = (source: string): string {
  * steps: its value, or the message it stopped with.
  */
 private limited = (source: string, name: string, limit: u64): string {
-    let checked = check.file(parse.file(source))
+    let every = check.alone(parse.file(source))
+    let checked = every[0]
 
     for (id in 0..checked.program.declarations.len()) {
         if (checked.types.tables.names.text(checked.program.declarations[id].name) != name) continue
 
-        var lowering = $ref(lower.new_lowerer([checked]))
+        var lowering = $ref(lower.new_lowerer(every))
 
-        return match (constant(var lowering, [checked], $cast(id), limit)) {
+        return match (constant(var lowering, every, $cast(id), limit)) {
             #worked_out(found) => print_value(checked.types, found),
             #failed(stopped) => stopped.message,
             outcome.left_out => "left out"

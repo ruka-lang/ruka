@@ -2,7 +2,7 @@
 # Packs what a release of Ruka holds into `dist/` at the top of the repository,
 # for each target there are releases for:
 #
-#     ruka-<version>-<target>.tar.gz          the toolchain: bin/ruka, std/, runtime/
+#     ruka-<version>-<target>.tar.gz          the toolchain: bin/ruka, std/, prelude/
 #     ruka-<version>-<target>.tar.gz.sha256   its SHA-256, as `shasum` writes one
 #
 # The targets are aarch64-macos, aarch64-linux and x86_64-linux. `bin/ruka` builds
@@ -74,8 +74,8 @@ for target in $targets; do
     # above them, so it unpacks straight into the folder a version is kept in. What
     # macOS keeps beside a file is left out, which Linux's `tar` warns of.
     cp -R "$repository/std" "$toolchain/std"
-    cp -R "$repository/runtime" "$toolchain/runtime"
-    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$distribution/$archive" -C "$toolchain" bin std runtime
+    cp -R "$repository/prelude" "$toolchain/prelude"
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$distribution/$archive" -C "$toolchain" bin std prelude
 
     (cd "$distribution" && $checksum "$archive" > "$archive.sha256")
 done

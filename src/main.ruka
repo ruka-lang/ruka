@@ -293,21 +293,17 @@ private write_manifest = (user: package.package, source: string) {
 
 /**
  * The source of a file of a program, where it really is and the name it is known
- * by, or `#none` if it cannot be read. The standard library and the runtime are read
- * from the `std` and `runtime` folders beside the `bin` folder this tool is in, and
- * a file in one of them is known by its name there, however it was reached.
+ * by, or `#none` if it cannot be read. The standard library, the prelude and the runtime
+ * are read from the `std` and `prelude` folders beside the `bin` folder this tool is in,
+ * and a file in one of them is known by its name there, however it was reached.
  */
 const read_source = (path: string): ?load.found_source {
     var real = path
     let bin = load.folder_of(std.process.path())
     let toolchain = load.folder_of(bin[0..bin.len() - 1])
 
-    if (path.len() > 4 and path[0..4] == "std:") {
-        real = toolchain + "std/" + path[4..path.len()]
-    }
-
-    if (path.len() > 8 and path[0..8] == "runtime:") {
-        real = toolchain + "runtime/" + path[8..path.len()]
+    if (#some(within) = load.in_toolchain(path)) {
+        real = toolchain + within
     }
 
     let source = std.files.read(real) catch (problem) {
@@ -320,19 +316,17 @@ const read_source = (path: string): ?load.found_source {
 }
 
 /**
- * The name a file of the toolchain's `std` or `runtime` folder is known by, as
+ * The name a file of the toolchain's `std` or `prelude` folder is known by, as
  * `std:files.ruka`, from where the file really is, or `#none` for any other file.
  */
 const toolchain_name = (toolchain: string, place: string): ?string {
-    let folders: []string = ["std", "runtime"]
-
-    for (folder in folders) {
+    for (folder in load.toolchain_folders) {
         let found = std.files.real_path(toolchain + folder) catch continue
 
         let start = found + "/"
 
         if (place.len() > start.len() and place[0..start.len()] == start) {
-            return #some(folder + ":" + place[start.len()..place.len()])
+            return #some(load.name_in_toolchain(folder, place[start.len()..place.len()]))
         }
     }
 
@@ -718,7 +712,7 @@ private chosen = (builds: [&]program_build, package_name: string, named: ?string
 private check_files = (path: ?string) {
     // The runtime is checked with the program, since compile-time code may run its
     // functions, as building the program would.
-    var also: []string = [load.runtime_root]
+    var also: []string = [load.runtime_root, load.prelude_root]
 
     if (#some(written) = path) {
         // A manifest is not a program, and what is wrong with it is found by reading it.
@@ -815,7 +809,7 @@ const build_program = (wanted: program_build): string!std.files.error {
     let path = wanted.path
 
     // A program that is built carries the runtime, which it does not import.
-    let checked = check_program(path, [load.runtime_root], wanted.built_for, wanted.set)
+    let checked = check_program(path, [load.runtime_root, load.prelude_root], wanted.built_for, wanted.set)
 
     progress.show("lowering")
 

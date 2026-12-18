@@ -1075,26 +1075,10 @@ const find_tag (self: t) = (id: type_id, name: name_id): ?tag {
 }
 
 /**
- * The prelude type with this name, if it is one: `int`, `bool`, `u8`, and an integer
- * of any width from 1 bit, such as `i17`.
+ * The integer a name is short for, if it is one: a width from 1 bit after `i` or `u`, as
+ * `i17` or `u8`. Every other type the prelude has is declared in its file.
  */
-const prelude (var self: t) = (name: strand): ?type_id {
-    match (name) {
-        "int" => return #some(int_type),
-        "uint" => return #some(uint_type),
-        "float" => return #some(float_type),
-        "f64" => return #some(float_type),
-        "f32" => return #some(self.add(kind.floating(32))),
-        "bool" => return #some(bool_type),
-        "rune" => return #some(rune_type),
-        "string" => return #some(string_type),
-        "strand" => return #some(strand_type),
-        "void" => return #some(void_type),
-        "never" => return #some(never_type),
-        "type" => return #some(type_type),
-        else => {}
-    }
-
+const sized_integer (var self: t) = (name: strand): ?type_id {
     if (name.len() < 2 or name.len() > 6) return #none
     if (name[0] != 'i' and name[0] != 'u') return #none
 
@@ -1115,14 +1099,13 @@ const prelude (var self: t) = (name: strand): ?type_id {
 /** Whether a name is reserved by the prelude, and so cannot be declared again. */
 const is_reserved (var self: t) = (name: strand): bool {
     match (name) {
-        "some" or "none" or "ok" or "err" or "type" => return true,
+        "some" or "none" or "ok" or "err" => return true,
+        "int" or "uint" or "float" or "f64" or "f32" or "bool" or "rune" => return true,
+        "string" or "strand" or "void" or "never" or "type" => return true,
         else => {}
     }
 
-    match (self.prelude(name)) {
-        #some(found) => true,
-        #none => false
-    }
+    self.sized_integer(name) != #none
 }
 
 /** A type as it is written in source. */
@@ -1485,14 +1468,12 @@ test "a type is searched through the parts it is made of, and no further than as
 test "the prelude's types are found by name" {
     var table = t.new()
 
-    std.check.equal(table.prelude("int"), #some(int_type))?
-    std.check.equal(table.prelude("float"), table.prelude("f64"))?
-    std.check.equal(table.print(table.prelude("u8")!), "u8")?
-    std.check.equal(table.print(table.prelude("i17")!), "i17")?
-    std.check.equal(table.prelude("u0"), #none)?
-    std.check.equal(table.prelude("u08"), #none)?
-    std.check.equal(table.prelude("index"), #none)?
-    std.check.equal(table.prelude("u"), #none)?
+    std.check.equal(table.print(table.sized_integer("u8")!), "u8")?
+    std.check.equal(table.print(table.sized_integer("i17")!), "i17")?
+    std.check.equal(table.sized_integer("u0"), #none)?
+    std.check.equal(table.sized_integer("u08"), #none)?
+    std.check.equal(table.sized_integer("index"), #none)?
+    std.check.equal(table.sized_integer("u"), #none)?
 }
 
 test "types print as they are written" {

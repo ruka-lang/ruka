@@ -29,12 +29,12 @@ toolchain=".ruka/toolchains/$target"
 
 bin/ruka build --target "$target" src/main.ruka
 
-# The tool looks for `std/` and `runtime/` beside its `bin/`. The links are to this
+# The tool looks for `std/` and `prelude/` beside its `bin/`. The links are to this
 # source's, so the tests are of what is here.
 mkdir -p "$toolchain/bin"
 cp ".ruka/build/$target/main" "$toolchain/bin/ruka"
 ln -sfn ../../../std "$toolchain/std"
-ln -sfn ../../../runtime "$toolchain/runtime"
+ln -sfn ../../../prelude "$toolchain/prelude"
 
 failed=0
 
@@ -63,7 +63,7 @@ self_build='
 
     work=$(mktemp -d)
 
-    cp -R package.ruka src std runtime scripts "$work"
+    cp -R package.ruka src std prelude scripts "$work"
     mkdir "$work/bin"
     cp "$1/bin/ruka" "$work/bin/ruka"
 
