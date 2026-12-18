@@ -41,6 +41,7 @@ const system_listen: (i32, i32) -> i32 = raw.extern("listen")
 const system_connect: (i32, raw.ptr(u8), u32) -> i32 = raw.extern("connect")
 const system_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32)) -> i32 = raw.extern("accept")
 const linux_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32), i32) -> i32 = raw.extern("accept4")
+const system_end_part: (i32, i32) -> i32 = raw.extern("shutdown")
 const system_send: (i32, raw.ptr(u8), uint, i32) -> int = raw.extern("send")
 const system_set_option: (i32, i32, i32, raw.ptr(i32), u32) -> i32 = raw.extern("setsockopt")
 const system_get_option: (i32, i32, i32, raw.ptr(i32), raw.ptr(u32)) -> i32 = raw.extern("getsockopt")
@@ -850,6 +851,37 @@ const bytes_at = (block: raw.ptr(u8), count: int): []u8 {
     found
 }
 
+/** Some runs of bytes one after another, as one array, with each byte copied once. */
+const join_bytes = (parts: [&][&]u8): []u8 {
+    var count = 0
+
+    for (part in parts) {
+        count = count + part.len()
+    }
+
+    var found: []u8 = []
+
+    if (count == 0) return found
+
+    let room = allocate($cast(count))
+    var length = 0
+
+    for (part in parts) {
+        if (part.is_empty()) continue
+
+        let _ = system_copy(room.offset(length), raw.items(part), $cast(part.len()))
+
+        length = length + part.len()
+    }
+
+    // The array is given the room, as `bytes_at` gives it.
+    let kept = raw.address_of(var found).cast(raw.ptr(raw.ptr(array))).value
+
+    kept.value = { items = #some(room), length = count, capacity = count }
+
+    found
+}
+
 /** Waits until a handle can be read. Other tasks run meanwhile. */
 const wait_to_read = (handle: int) {
     let _ = provided.wait_ready(handle, reading, no_limit)
@@ -1160,6 +1192,11 @@ const accept = (handle: int): accepted {
     }
 
     #nothing_yet
+}
+
+/** Sends no more over a connection, which the other end reads as its end. It can still be read. */
+const end_sending = (handle: int) {
+    let _ = system_end_part($cast(handle), 1)
 }
 
 /** What became of bytes that were to be sent. */

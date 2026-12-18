@@ -343,3 +343,19 @@ test "no handle is left open by what was closed, refused, cancelled or not there
     cancelled.cancel()
     std.check.equal(std.host.next_handles(), before)?
 }
+
+test "an end that writes no more is read to its end, and can still read" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let asking = network.connect("127.0.0.1", listener.port())!
+    let answering = listener.accept()!
+
+    asking.write("all I ask".bytes())!
+    asking.end_writing()
+    std.check.equal(read_all(answering).to_text(), #some("all I ask"))?
+    answering.write("the answer".bytes())!
+    answering.close()
+    std.check.equal(read_all(asking).to_text(), #some("the answer"))?
+    std.check.equal(asking.write("more".bytes()), #err(#closed))?
+    asking.close()
+    listener.close()
+}
