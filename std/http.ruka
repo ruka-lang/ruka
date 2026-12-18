@@ -132,8 +132,24 @@ const error = variant {
 /** How many times in a row a client goes where a response points. */
 const most_redirects = 10
 
-/** How long the first line and the headers of a request or a response may be together, in bytes. */
+/** How long the first line and the headers of a response may be together, in bytes. */
 const most_head = 65536
+
+/**
+ * What a server takes from a client before it refuses it. A field that is left out has what
+ * is written here, so `{}` is all of them.
+ */
+const limits = record {
+    /** How long the body of a request may be, in bytes, or 0 for any length. A longer one is answered 413. */
+    most_body: int = 1048576,
+    /** How long the first line and the headers of a request may be together, in bytes. Longer is answered 431. */
+    most_head: int = 65536,
+    /**
+     * How long a connection may send nothing while the server waits for it, in milliseconds, or
+     * 0 for any time. It is then closed, and told 408 when a request had begun.
+     */
+    silent_milliseconds: int = 60000
+}
 
 /** Why what came over a connection could not be read as it should be. */
 private problem = variant {
@@ -141,8 +157,12 @@ private problem = variant {
     nothing,
     /** It closed part of the way through. */
     cut_short,
-    /** The first line and the headers are longer than `most_head`. */
+    /** The first line and the headers are longer than they may be. */
     too_long,
+    /** The body is longer than it may be. */
+    too_large,
+    /** Nothing more came for as long as is waited. */
+    silent,
     /** It is not HTTP. */
     malformed,
     failed: network.error
@@ -153,16 +173,27 @@ private incoming = record {
     connection: network.connection,
     /** What was read and not given yet: the items of `kept` from `start` on. */
     kept: []u8,
-    start: int
+    start: int,
+    /** How long a head may be, and a body that is sent in parts, the second without end for 0. */
+    most_head: int,
+    most_body: int
 }
 
-private new_incoming = (connection: network.connection): incoming {
-    { connection, kept = [], start = 0 }
+private new_incoming = (connection: network.connection, most_head: int, most_body: int): incoming {
+    { connection, kept = [], start = 0, most_head, most_body }
+}
+
+/** What stopped a read, as a problem: the time, when the connection waited as long as it does. */
+private problem_of = (why: network.error): problem {
+    match (why) {
+        #timed_out => #silent,
+        else => #failed(why)
+    }
 }
 
 /** Reads more from the connection. Gives `false` when the other end has closed it. */
 private read_more (var self: incoming) = (): bool!problem {
-    let found = self.connection.read() catch (why) { return #err(#failed(why)) }
+    let found = self.connection.read() catch (why) { return #err(problem_of(why)) }
     let more = found or return #ok(false)
 
     if (self.start == self.kept.len()) {
@@ -201,7 +232,7 @@ private take (var self: incoming) = (wanted: int): []u8!problem {
     self.start = 0
 
     while (wanted < 0 or length < wanted) {
-        let found = self.connection.read() catch (why) { return #err(#failed(why)) }
+        let found = self.connection.read() catch (why) { return #err(problem_of(why)) }
 
         let more = match (found) {
             #some(bytes) => bytes,
@@ -237,7 +268,7 @@ private take_rest (var self: incoming) = (): []u8!problem {
 
 /**
  * The text up to the next `end`, which is taken too and not given. It is an error when it would
- * be longer than `most_head`.
+ * be longer than a head may be.
  */
 private take_until (var self: incoming) = (end: string): string!problem {
     var looked = self.start
@@ -245,6 +276,9 @@ private take_until (var self: incoming) = (end: string): string!problem {
     while (true) {
         while (looked + end.len() <= self.kept.len()) {
             if (self.is_at(looked, end)) {
+                // Also when it came all at once, and so was never waited for.
+                if (looked - self.start > self.most_head) return #err(#too_long)
+
                 let found = self.kept[self.start..looked].to_text() or return #err(#malformed)
 
                 self.start = looked + end.len()
@@ -255,11 +289,18 @@ private take_until (var self: incoming) = (end: string): string!problem {
             looked = looked + 1
         }
 
-        if (self.count() > most_head) return #err(#too_long)
+        if (self.count() > self.most_head) return #err(#too_long)
 
         let done = looked - self.start
 
-        if (not self.read_more()?) return #err(if (self.count() == 0) #nothing else #cut_short)
+        let has_come = self.read_more() catch (why) {
+            // One that waited too long before anything began has said nothing, as one that closed.
+            let is_before_any = self.count() == 0 and why == #silent
+
+            return #err(if (is_before_any) #nothing else why)
+        }
+
+        if (not has_come) return #err(if (self.count() == 0) #nothing else #cut_short)
 
         // What is kept may have moved to the front.
         looked = self.start + done
@@ -389,6 +430,7 @@ private take_body (var self: incoming) = (found: headers, ends_at_close: bool): 
  */
 private take_parts (var self: incoming) = (): []u8!problem {
     var parts: [][]u8 = []
+    var total = 0
 
     while (true) {
         let line = self.take_until("\r\n")?
@@ -396,6 +438,10 @@ private take_parts (var self: incoming) = (): []u8!problem {
         let length = number_of(line[0..end].trim(), 16) or return #err(#malformed)
 
         if (length == 0) break
+
+        total = total + length
+
+        if (self.most_body > 0 and total > self.most_body) return #err(#too_large)
 
         parts.push(self.take(length)?)
 
@@ -464,6 +510,7 @@ private reason_of = (status: int): string {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         410 => "Gone",
         413 => "Content Too Large",
@@ -488,21 +535,22 @@ private has_no_body = (status: int): bool {
 /**
  * Listens at a port of an address, and answers each request with what `handler` gives for it.
  * Each connection is answered in a task of its own, so a handler that waits holds up no other.
- * It goes on until its task is cancelled, which closes every connection.
+ * It goes on until its task is cancelled, which closes every connection. `within` is what it
+ * takes from a client before it refuses it, and `{}` is the usual.
  */
-const serve = (address: string, port: int, handler: (request) -> response): void!error {
+const serve = (address: string, port: int, within: limits, handler: (request) -> response): void!error {
     let listener = network.listen(address, port) catch (why) { return #err(#network(why)) }
 
     defer listener.close()
 
-    serve_on(listener, handler)
+    serve_on(listener, within, handler)
 }
 
 /**
  * Answers the requests that come to a listener, as `serve` does, until the listener is closed
  * or the task is cancelled.
  */
-const serve_on = (listener: network.listener, handler: (request) -> response): void!error {
+const serve_on = (listener: network.listener, within: limits, handler: (request) -> response): void!error {
     while (true) {
         let connection = listener.accept() catch (why) {
             match (why) {
@@ -514,15 +562,19 @@ const serve_on = (listener: network.listener, handler: (request) -> response): v
             continue
         }
 
-        let _ = async answer_all(connection, handler)
+        let _ = async answer_all(connection, within, handler)
     }
 }
 
 /** Answers the requests of one connection, one after another, until either end is done. */
-private answer_all = (connection: network.connection, handler: (request) -> response) {
+private answer_all = (accepted: network.connection, within: limits, handler: (request) -> response) {
+    var connection = accepted
+
     defer connection.close()
 
-    var from = new_incoming(connection)
+    connection.silent_milliseconds = within.silent_milliseconds
+
+    var from = new_incoming(connection, within.most_head, within.most_body)
 
     while (true) {
         let start = from.take_head() catch (why) {
@@ -538,6 +590,13 @@ private answer_all = (connection: network.connection, handler: (request) -> resp
 
                 return
             }
+        }
+
+        // One that asks before it sends a body is not told to send what would be refused.
+        if (is_too_large(start.headers, within.most_body)) {
+            refuse(connection, #too_large)
+
+            return
         }
 
         if (lists(start.headers, "Expect", "100-continue")) {
@@ -570,6 +629,14 @@ private answer_all = (connection: network.connection, handler: (request) -> resp
 
         if (not goes_on) return
     }
+}
+
+/** Whether headers say that a body follows that is longer than it may be. */
+private is_too_large = (found: headers, most_body: int): bool {
+    let written = found.get("Content-Length") or return false
+    let length = number_of(written.trim(), 10) or return false
+
+    most_body > 0 and length > most_body
 }
 
 /** A request as its first line says it, and whether its connection goes on after it. */
@@ -613,6 +680,8 @@ const longest_leaving = 1000
 private refuse = (connection: network.connection, why: problem) {
     let status = match (why) {
         problem.too_long => 431,
+        problem.too_large => 413,
+        problem.silent => 408,
         problem.malformed or problem.cut_short => 400,
         else => return
     }
@@ -892,13 +961,20 @@ private ask_over = (connection: network.connection, asked: request, to: place): 
     }
 
     lines.append("\r\n")
-    write_both(connection, lines, asked.body) catch (why) { return #unanswered(#failed(why)) }
+    // A server may refuse a request before all of it is sent, and its answer is read all the same.
+    var not_sent: ?network.error = #none
 
-    var from = new_incoming(connection)
+    write_both(connection, lines, asked.body) catch (why) {
+        not_sent = #some(why)
+    }
+
+    var from = new_incoming(connection, most_head, 0)
     var has_come = false
 
     while (true) {
         let start = from.take_head() catch (why) {
+            if (#some(first) = not_sent) return #unanswered(#failed(first))
+
             return if (has_come or from.count() > 0) #failed(why) else #unanswered(why)
         }
 
@@ -921,7 +997,7 @@ private ask_over = (connection: network.connection, asked: request, to: place): 
 
         let goes_on = begins_with(start.first, "HTTP/1.1") and not lists(start.headers, "Connection", "close")
 
-        if (says_its_end and goes_on and from.count() == 0) {
+        if (says_its_end and goes_on and from.count() == 0 and not_sent == #none) {
             is_kept = true
             keep_idle(to.host, to.port, connection)
         }

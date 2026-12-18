@@ -48,7 +48,12 @@ const listener = record {
 
 /** One end of a connection. Every copy is the same one. */
 const connection = record {
-    private handle: &open_handle.open_handle
+    private handle: &open_handle.open_handle,
+    /**
+     * How long a read through this copy waits for something to come, in milliseconds, before it
+     * gives `#err(#timed_out)`. It waits without end for 0, as it does until this is set.
+     */
+    silent_milliseconds: int = 0
 }
 
 /**
@@ -115,7 +120,17 @@ const read (self: connection) = (): ?[]u8!error {
         match (host.take(used.number)) {
             #bytes(found) => return #ok(#some(found)),
             #end => return #ok(#none),
-            #nothing_yet => host.wait_to_read(used.number),
+            #nothing_yet => {
+                if (self.silent_milliseconds <= 0) {
+                    host.wait_to_read(used.number)
+
+                    continue
+                }
+
+                let has_come = host.wait_to_read_for(used.number, self.silent_milliseconds)
+
+                if (not has_come and not used.is_over) return #err(#timed_out)
+            },
             #failed(code) => return #err(failure(host.network_reason_of(code)))
         }
     }

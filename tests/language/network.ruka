@@ -359,3 +359,36 @@ test "an end that writes no more is read to its end, and can still read" {
     asking.close()
     listener.close()
 }
+
+test "a read waits no longer than the connection is told to, and one that is not told waits on" {
+    let listener = network.listen("127.0.0.1", 0)!
+    let accepting = async listener.accept()
+    var near = network.connect("127.0.0.1", listener.port())!
+    let far = accepting.await!
+
+    near.silent_milliseconds = 20
+
+    let start = std.time.now()
+
+    std.check.equal(near.read(), #err(#timed_out))?
+    std.check.equal(start.elapsed().milliseconds() >= 15, true)?
+
+    // It is still good, and reads what comes in time.
+    far.write("late".bytes())!
+    std.check.equal((near.read()! or []).to_text(), #some("late"))?
+
+    // Another copy waits as long as it is told to itself, which is without end when it is not.
+    let patient = async far.read()
+
+    std.check.equal($timeout(patient, 40), #none)?
+    patient.cancel()
+
+    // Closing it ends the wait as it does any, with closed and not with the time.
+    let reading = async near.read()
+
+    std.time.sleep(2)
+    near.close()
+    std.check.equal(reading.await, #err(#closed))?
+    far.close()
+    listener.close()
+}
