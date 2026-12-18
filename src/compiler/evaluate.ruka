@@ -19,8 +19,8 @@ private float_bits = $import("float_bits.ruka")
 private layout = $import("layout.ruka")
 private linear = $import("linear.ruka")
 private lower = $import("lower.ruka")
-private compile_time_files = $import("compile_time_files.ruka")
 private load = $import("load.ruka")
+private targets = $import("target.ruka")
 private parse = $import("parse.ruka")
 private types = $import("types.ruka")
 
@@ -125,8 +125,40 @@ const machine = record {
      * The runtime's `allocate`, which a run does itself, since it keeps what it
      * knows of the heap in variables of its file, which a run cannot read.
      */
-    allocate_function: ?function_id
+    allocate_function: ?function_id,
+    /** Where the run is, which says what of the system it may reach. */
+    around: surroundings,
+    /** The files and folders the run has open, each at the place its handle says, less one. */
+    opened: []?opening = [],
+    /** Where in memory the number of the last failure of the system is, once one is asked for. */
+    failure_place: u64 = 0,
+    /** The number of the last failure of the system, as C numbers them. */
+    failure: u64 = 0
 }
+
+/**
+ * Where a run is: the folder it may read below, and what the program is built for, whose
+ * C library the run sees.
+ */
+const surroundings = record {
+    boundary: string,
+    built_for: targets.t
+}
+
+/** A file or a folder a run has open, with how far it has been read. */
+const opening = variant {
+    file: record { bytes: []u8, place: int },
+    folder: record { names: []string, place: int }
+}
+
+/** The variable of the environment that the tool sets itself, to what it builds for. */
+const target_variable = "RUKA_TARGET"
+
+/** The numbers C gives the failures a run meets when it opens a file. */
+private no_such_file: u64 = 2
+private input_failed: u64 = 5
+private no_access: u64 = 13
+private is_a_folder: u64 = 21
 
 /**
  * Works out the value of a constant at the top of a file, from what the checker has
@@ -138,7 +170,9 @@ const constant = (
     id: check.declaration_id,
     limit: u64
 ): outcome {
-    run(lowering.for_constant(checked, id), lowering, limit)
+    let home = checked[checked[0].program.declarations[id].file]
+
+    run(lowering.for_constant(checked, id), lowering, limit, { boundary = home.boundary, built_for = home.built_for })
 }
 
 /**
@@ -154,11 +188,13 @@ const expression = (
     result: type_id,
     limit: u64
 ): outcome {
-    run(lowering.for_expression(checked, file, value, result, "the value"), lowering, limit)
+    let around: surroundings = { boundary = checked[file].boundary, built_for = checked[file].built_for }
+
+    run(lowering.for_expression(checked, file, value, result, "the value"), lowering, limit, around)
 }
 
 /** Runs the last function of a program that was lowered to work out a value. */
-const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64): outcome {
+const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64, around: surroundings): outcome {
     if (lowered.errors.len() > 0) return outcome.left_out
 
     let functions = lowered.program.functions
@@ -167,7 +203,7 @@ const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64): outcome {
 
     if (not is_data(lowered.program.types, result)) return outcome.left_out
 
-    var running = new_machine(lowered.program, limit, lowering.runtime_functions)
+    var running = new_machine(lowered.program, limit, lowering.runtime_functions, around)
     let size = running.size_of(result)
     let target = running.allocate(size)
     let outside: frame = { function = entry, places = [] }
@@ -1148,7 +1184,8 @@ const decimal_bits = (written: string): u64 {
 const new_machine = (
     program: linear.program,
     limit: u64,
-    runtime_functions: std.map(string, function_id)
+    runtime_functions: std.map(string, function_id),
+    around: surroundings
 ): machine {
     let panic_function = runtime_functions.get("runtime.panic_text")
     let allocate_function = runtime_functions.get("runtime.allocate")
@@ -1170,7 +1207,8 @@ const new_machine = (
         stopped = #none,
         runtime_functions,
         panic_function,
-        allocate_function
+        allocate_function,
+        around
     }
 }
 
@@ -1699,9 +1737,238 @@ const call_outside (var self: machine) = (
         return exit.carry_on
     }
 
+    if (#some(word) = self.call_system(running, name, arguments)) {
+        self.give_word(running, target, word)
+
+        return if (self.is_stopped()) exit.finished else exit.carry_on
+    }
+
     self.fail("compile-time code cannot call {name}, a function from outside the program")
 
     exit.finished
+}
+
+/** The text that ends at the first zero byte from an address, as C keeps one. */
+const text_from_c (var self: machine) = (start: u64): string {
+    var bytes: []u8 = []
+    var place = start
+
+    while (self.owns(place, 1) and self.memory[place] != 0) {
+        bytes.push(self.memory[place])
+        place = place + 1
+    }
+
+    let text: strand = raw.text(raw.items(bytes), bytes.len())
+
+    text.to_string()
+}
+
+/** Puts a text in memory as C keeps one, with a zero byte after it, and gives its address. */
+const text_for_c (var self: machine) = (text: strand): u64 {
+    let size: u64 = $cast(text.len())
+    let address = self.allocate(size + 1)
+
+    for (place in 0..text.len()) {
+        self.memory[address + $cast(u64, place)] = text[place]
+    }
+
+    address
+}
+
+/**
+ * The path a run names, which is from the folder the tool runs in as a running program's is
+ * from its own, or none when it is outside the folder the run may read, which stops the run.
+ */
+const path_within (var self: machine) = (written: string): ?string {
+    let target = load.normalize(written)
+
+    // The folder itself is read as what is below it is.
+    let is_boundary = target == self.around.boundary or target + "/" == self.around.boundary
+
+    if (not is_boundary and not load.is_within(self.around.boundary, target)) {
+        self.fail("{written} is outside the folder of the program, which is all compile-time code may read")
+
+        return #none
+    }
+
+    // The folder the tool runs in has no name of its own in a path.
+    #some(if (target == "") "." else target)
+}
+
+/** Keeps what a run opened, and gives the handle it is known by, which is never zero. */
+const keep_open (var self: machine) = (made: opening): u64 {
+    self.opened.push(#some(made))
+
+    $cast(self.opened.len())
+}
+
+/** Notes why the system refused a run, as the number C gives it, and gives the zero C does. */
+const refuse (var self: machine) = (why: std.files.error): u64 {
+    self.failure = match (why) {
+        #not_found => no_such_file,
+        #permission_denied => no_access,
+        #is_directory => is_a_folder,
+        #other(text) => input_failed
+    }
+
+    if (self.failure_place != 0) self.write_word(self.failure_place, 4, self.failure)
+
+    0
+}
+
+/**
+ * Does one of the functions of C's library that reach the system, for a run: those that
+ * read a file or list a folder, below the folder the run may read, and the one that reads
+ * a variable of the environment. Gives what the function gives, or none for any other.
+ */
+const call_system (var self: machine) = (running: frame, name: string, arguments: [&]operand): ?u64 {
+    match (name) {
+        "fopen" => {
+            let written = self.text_from_c(self.word_of(running, arguments[0]))
+            let mode = self.text_from_c(self.word_of(running, arguments[1]))
+
+            if (mode != "r" and mode != "rb") {
+                self.fail("compile-time code may read a file, and not write one: {written} is opened with {mode}")
+
+                return #some(0)
+            }
+
+            let path = self.path_within(written) or return #some(0)
+
+            match (std.files.read_bytes(path)) {
+                #ok(bytes) => #some(self.keep_open(opening.file({ bytes, place = 0 }))),
+                #err(why) => #some(self.refuse(why))
+            }
+        },
+        "fread" => {
+            let to = self.word_of(running, arguments[0])
+            let size = self.word_of(running, arguments[1])
+            let count = self.word_of(running, arguments[2])
+            let handle = self.word_of(running, arguments[3])
+
+            #some(self.read_opened(handle, to, size, count))
+        },
+        "opendir" => {
+            let path = self.path_within(self.text_from_c(self.word_of(running, arguments[0]))) or return #some(0)
+
+            match (std.files.list(path)) {
+                #ok(entries) => {
+                    var names: []string = []
+
+                    for (entry in entries) names.push(if (entry.is_folder) entry.name + "/" else entry.name)
+
+                    #some(self.keep_open(opening.folder({ names, place = 0 })))
+                },
+                #err(why) => #some(self.refuse(why))
+            }
+        },
+        "readdir" => #some(self.next_entry(self.word_of(running, arguments[0]))),
+        "ferror" => #some(0),
+        "fclose" or "closedir" => {
+            let handle = self.word_of(running, arguments[0])
+
+            if (handle >= 1 and handle <= $cast(u64, self.opened.len())) {
+                self.opened[handle - 1] = #none
+            }
+
+            #some(0)
+        },
+        "__error" or "__errno_location" => {
+            if (self.failure_place == 0) {
+                self.failure_place = self.allocate(8)
+                self.write_word(self.failure_place, 4, self.failure)
+            }
+
+            #some(self.failure_place)
+        },
+        "strerror" => {
+            let code = self.word_of(running, arguments[0])
+
+            let text = match (code) {
+                2 => "No such file or directory",
+                5 => "Input/output error",
+                13 => "Permission denied",
+                21 => "Is a directory",
+                else => "Unknown error: {code}"
+            }
+
+            #some(self.text_for_c(text))
+        },
+        "getenv" => {
+            let wanted = self.text_from_c(self.word_of(running, arguments[0]))
+
+            // What the program is built for is the tool's to say, whatever the shell holds.
+            if (wanted == target_variable) return #some(self.text_for_c(self.around.built_for.name()))
+
+            match (std.process.variable(wanted)) {
+                #some(held) => #some(self.text_for_c(held)),
+                #none => #some(0)
+            }
+        },
+        else => #none
+    }
+}
+
+/** Copies the next items of a file a run has open to memory, and gives how many there were. */
+const read_opened (var self: machine) = (handle: u64, to: u64, size: u64, count: u64): u64 {
+    if (handle < 1 or handle > $cast(u64, self.opened.len()) or size == 0) return 0
+
+    let held = match (self.opened[handle - 1]) {
+        #some(found) => match (found) {
+            #file(parts) => parts,
+            else => return 0
+        },
+        #none => return 0
+    }
+
+    let left: u64 = $cast(held.bytes.len() - held.place)
+    let items = if (left / size < count) left / size else count
+    let taken = items * size
+
+    if (not self.owns(to, taken)) return 0
+
+    for (place in 0..taken) {
+        self.memory[to + place] = held.bytes[held.place + $cast(int, place)]
+    }
+
+    self.opened[handle - 1] = #some(opening.file({ bytes = held.bytes, place = held.place + $cast(int, taken) }))
+
+    items
+}
+
+/**
+ * The next entry of a folder a run has open, as the C library of what is built for lays
+ * one out, or zero after the last: its kind at one byte and its name from the next.
+ */
+const next_entry (var self: machine) = (handle: u64): u64 {
+    if (handle < 1 or handle > $cast(u64, self.opened.len())) return 0
+
+    let held = match (self.opened[handle - 1]) {
+        #some(found) => match (found) {
+            #folder(parts) => parts,
+            else => return 0
+        },
+        #none => return 0
+    }
+
+    if (held.place >= held.names.len()) return 0
+
+    let listed = held.names[held.place]
+    let is_folder = listed[listed.len() - 1] == '/'
+    let name = if (is_folder) listed[0..listed.len() - 1] else listed[0..listed.len()]
+
+    let kind_at: u64 = if (self.around.built_for.os == #linux) 18 else 20
+    let entry = self.allocate(kind_at + 2 + $cast(u64, name.len()))
+
+    self.memory[entry + kind_at] = if (is_folder) 4 else 8
+
+    for (place in 0..name.len()) {
+        self.memory[entry + kind_at + 1 + $cast(u64, place)] = name[place]
+    }
+
+    self.opened[handle - 1] = #some(opening.folder({ names = held.names, place = held.place + 1 }))
+
+    entry
 }
 
 /**
@@ -1820,31 +2087,6 @@ const runs_in_place (var self: machine) = (
     }
 
     let place = running.places[kept]
-
-    // `$read_file`, `$list_dir` and `$embed`, told the file they are in and the
-    // folder compile-time code may read below.
-    if ((name == "read_file" or name == "list_dir" or name == "embed") and arguments.len() == 3) {
-        let path = self.read_text(running, arguments[0])
-        let reader = self.read_text(running, arguments[1])
-        let boundary = self.read_text(running, arguments[2])
-
-        let read = match (name) {
-            "embed" => compile_time_files.embed(boundary, reader, path),
-            "read_file" => compile_time_files.read_file(boundary, reader, path),
-            else => compile_time_files.list_dir(boundary, reader, path)
-        }
-
-        match (read) {
-            #worked_out(found) => {
-                let made = encode(self.program.types, self.type_of(running, kept), found)
-
-                self.load_data(running, kept, { bytes = made.bytes, pointers = made.pointers })
-            },
-            #failed(message) => self.fail(message)
-        }
-
-        return true
-    }
 
     if (name == "fill" and arguments.len() == 1) {
         match (self.program.types.kind_of(self.type_of(running, kept))) {
@@ -2683,6 +2925,9 @@ private worked_out = (source: string): string {
     var printed = ""
 
     for (found in checked.program.declarations) {
+        // What the prelude worked out for itself is not the file's.
+        if (found.file != 0) continue
+
         let name = checked.types.tables.names.text(found.name)
 
         if (#some(known) = found.value) {
@@ -3297,6 +3542,180 @@ test "the functions of C's library the runtime uses are done by the interpreter"
         |"
 
     std.check.equal(worked_out(source), "four = 4\n")?
+}
+
+/** What the tests of the system declare of C's library, and a text as C takes one. */
+private system_source =
+    |"
+    | const raw = $import("raw")
+    |
+    | const system_allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
+    | const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+    | const system_length: (raw.ptr(u8)) -> uint = raw.extern("strlen")
+    | const system_open: (raw.ptr(u8), raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("fopen")
+    | const system_read: (raw.ptr(u8), uint, uint, raw.ptr(u8)) -> uint = raw.extern("fread")
+    | const system_failed: (raw.ptr(u8)) -> i32 = raw.extern("ferror")
+    | const system_close: (raw.ptr(u8)) -> i32 = raw.extern("fclose")
+    | const system_error: () -> raw.ptr(i32) = raw.extern("__error")
+    | const system_error_text: (i32) -> raw.ptr(u8) = raw.extern("strerror")
+    | const system_open_folder: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("opendir")
+    | const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
+    | const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
+    | const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
+    | const system_remove: (raw.ptr(u8)) -> i32 = raw.extern("remove")
+    |
+    | const c_text = (text: strand): raw.ptr(u8) \{
+    |     let block = system_allocate($cast(text.len() + 1))!
+    |     let _ = system_copy(block, raw.bytes(text), $cast(text.len()))
+    |
+    |     block.offset(text.len()).value = 0
+    |
+    |     block
+    | \}
+    |
+    | const text_from_c = (bytes: raw.ptr(u8)): string \{
+    |     let text: strand = raw.text(bytes, $cast(system_length(bytes)))
+    |
+    |     text.to_string()
+    | \}
+    |
+    | const read_all = (path: string): string \{
+    |     let file = system_open(c_text(path), c_text("r")) or return "failed"
+    |     let room = system_allocate(64)!
+    |     var length = 0
+    |
+    |     // Two bytes at a time, so that a read is carried on where the last one ended.
+    |     while (true) \{
+    |         let taken: int = $cast(system_read(room.offset(length), 1, 2, file))
+    |
+    |         length = length + taken
+    |
+    |         if (taken < 2) break
+    |     \}
+    |
+    |     if (system_failed(file) + system_close(file) != 0) return "not closed"
+    |
+    |     let text: strand = raw.text(room, length)
+    |
+    |     text.to_string()
+    | \}
+    |
+    | const failure_of = (path: string): i32 \{
+    |     let file = system_open(c_text(path), c_text("r")) or return system_error().value
+    |
+    |     0
+    | \}
+    |"
+
+/** The folder the tests of the system keep their files in, below the one the tool runs in. */
+private system_folder = ".ruka/test/compile_time"
+
+test "compile-time code reads a file below the folder of the program" {
+    std.check.equal(std.files.make_folder(system_folder), #ok(void))?
+    std.check.equal(std.files.write(system_folder + "/note.txt", "noted"), #ok(void))?
+
+    let source =
+        |"
+        | const held = read_all(".ruka/test/compile_time/note.txt")
+        | const missing = failure_of(".ruka/test/compile_time/none.txt")
+        | const why = text_from_c(system_error_text(missing))
+        |"
+
+    std.check.equal(
+        worked_out(system_source + "\n" + source),
+        "held = \"noted\"\nmissing = 2\nwhy = \"No such file or directory\"\n"
+    )?
+
+    std.check.equal(std.files.remove(system_folder + "/note.txt"), #ok(void))?
+}
+
+test "compile-time code reads nothing outside the folder of the program, and writes nothing" {
+    std.check.equal(
+        worked_out(system_source + "\n" + "const held = read_all(\"/etc/hosts\")\n"),
+        "error: /etc/hosts is outside the folder of the program, which is all compile-time code may read\n"
+    )?
+    std.check.equal(
+        worked_out(system_source + "\n" + "const held = read_all(\"../above.txt\")\n"),
+        "error: ../above.txt is outside the folder of the program, which is all compile-time code may read\n"
+    )?
+    std.check.equal(
+        worked_out(system_source + "\n" + "const made = system_open(c_text(\"made.txt\"), c_text(\"w\")) != #none\n"),
+        "error: compile-time code may read a file, and not write one: made.txt is opened with w\n"
+    )?
+    std.check.equal(
+        worked_out(system_source + "\n" + "const gone = system_remove(c_text(\"made.txt\"))\n"),
+        "error: compile-time code cannot call remove, a function from outside the program\n"
+    )?
+}
+
+test "compile-time code lists a folder below that of the program" {
+    std.check.equal(std.files.make_folder(system_folder + "/listed/inner"), #ok(void))?
+    std.check.equal(std.files.write(system_folder + "/listed/one.txt", "1"), #ok(void))?
+
+    let kind_at = if (targets.this_machine().os == #linux) 18 else 20
+
+    let source =
+        |"
+        | const kind_at = const if ($target().os == #linux) 18 else 20
+        | const name_at = const if ($target().os == #linux) 19 else 21
+        |
+        | // Ten for each folder and one for each file, or less than nothing where there is no folder.
+        | const counted = (path: string): int \{
+        |     let folder = system_open_folder(c_text(path)) or return 0 - 1
+        |     var found = 0
+        |
+        |     while (#some(entry) = system_next_entry(folder)) \{
+        |         found = found + (if (entry.offset(kind_at).value == 4) 10 else 1)
+        |     \}
+        |
+        |     let _ = system_close_folder(folder)
+        |
+        |     found
+        | \}
+        |
+        | const last_in = (path: string): string \{
+        |     let folder = system_open_folder(c_text(path)) or return "failed"
+        |     var last = ""
+        |
+        |     while (#some(entry) = system_next_entry(folder)) \{
+        |         last = text_from_c(entry.offset(name_at))
+        |     \}
+        |
+        |     let _ = system_close_folder(folder)
+        |
+        |     last
+        | \}
+        |
+        | const listed = counted(".ruka/test/compile_time/listed")
+        | const last = last_in(".ruka/test/compile_time/listed")
+        | const missing = counted(".ruka/test/compile_time/none")
+        |"
+
+    std.check.equal(
+        worked_out(system_source + "\n" + source),
+        "kind_at = {kind_at}\nname_at = {kind_at + 1}\nlisted = 11\nlast = \"one.txt\"\nmissing = -1\n"
+    )?
+
+    std.check.equal(std.files.remove_folder(system_folder + "/listed"), #ok(void))?
+}
+
+test "compile-time code reads the variables of the environment, and the tool's own of what it builds for" {
+    let source =
+        |"
+        | const variable = (name: string): string \{
+        |     let found = system_variable(c_text(name)) or return "not set"
+        |
+        |     text_from_c(found)
+        | \}
+        |
+        | const built_for = variable("RUKA_TARGET")
+        | const missing = variable("RUKA_NO_SUCH_VARIABLE")
+        | const is_set = system_variable(c_text("PATH")) != #none
+        |"
+
+    let expected = "built_for = \"{targets.this_machine().name()}\"\nmissing = \"not set\"\nis_set = true\n"
+
+    std.check.equal(worked_out(system_source + "\n" + source), expected)?
 }
 
 test "strings, records, fixed arrays and options are worked out with what they reach" {

@@ -429,40 +429,101 @@ test "$location gives where it is written" {
 /** A note, read from a file when the program is built. */
 const note = $embed("support/listed/note.txt")
 
-/** A file of the folder of notes, read by a function that runs as the program is built. */
-const read_listed = (name: string): string!file_error {
-    $read_file("support/listed/" + name)
+/** The folder of the file at a path, with the `/` that ends it. */
+const folder_of = (path: string): string {
+    var folder_end = 0
+
+    for (place in 0..path.len()) {
+        if (path[place] == '/') {
+            folder_end = place + 1
+        }
+    }
+
+    "{path[0..folder_end]}"
 }
 
-const listed_note = read_listed("note.txt")
-const listed_missing = read_listed("missing.txt")
+/** A file beside this one, read with `std` from the folder `$location` says this file is in. */
+const read_beside = std.files.read(folder_of($location().file) + "support/listed/note.txt")
 
-test "$embed, $read_file and $list_dir read files when the program is built" {
+/** A file that is not there, read the same way. */
+const missing_beside = std.files.read(folder_of($location().file) + "support/listed/missing.txt")
+
+test "$embed reads a file when the program is built, and std reads one beside the file that asks" {
     let kept = $embed("support/listed/inner/kept.txt")
 
     std.check.equal(note, "a note\n")?
     std.check.equal(kept, "kept\n")?
 
-    let found = match (listed_note) {
+    let found = match (read_beside) {
         #ok(text) => text,
         #err(why) => "failed"
     }
 
-    let is_missing = match (listed_missing) {
+    let is_missing = match (missing_beside) {
         #err(why) => why == #not_found,
         #ok(text) => false
     }
 
-    let names = match ($list_dir("support/listed")) {
-        #ok(each) => each,
-        #err(why) => []string []
-    }
-
     std.check.equal(found, "a note\n")?
     std.check.equal(is_missing, true)?
+}
+
+/** A note, read as a running program reads one, when the program is built. */
+const note_read = std.files.read("tests/language/support/listed/note.txt")
+
+/** What a folder holds, listed when the program is built. */
+const notes_listed = std.files.list("tests/language/support/listed")
+
+/** What the program is built for, as the tool says it to what runs while it builds. */
+const built_for = std.process.variable("RUKA_TARGET")
+
+/** The squares of the whole numbers below `count`. */
+const squares_below = (count: int): []int {
+    var squares: []int = []
+
+    for (number in 0..count) {
+        squares.push(number * number)
+    }
+
+    squares
+}
+
+/** The largest square of a whole number below `count`, from a table made when the program is built. */
+const largest_square_below = (const count: int): int {
+    const table = squares_below(count)
+
+    table[count - 1]
+}
+
+test "a const in a function is worked out when the program is built, as one of a file is" {
+    // The tool says what a program is built for only to what runs while it builds it.
+    const while_built = std.process.variable("RUKA_TARGET")
+    let while_running = std.process.variable("RUKA_TARGET")
+
+    std.check.equal(while_built, built_for)?
+    std.check.equal(while_running, #none)?
+    std.check.equal(largest_square_below(4), 9)?
+    std.check.equal(largest_square_below(6), 25)?
+}
+
+test "what runs when the program is built reads files and the environment as a running program does" {
+    std.check.equal(note_read, #ok("a note\n"))?
+
+    let names = match (notes_listed) {
+        #ok(each) => each,
+        #err(why) => []
+    }
+
     std.check.equal(names.len(), 2)?
-    std.check.equal(names[0], "inner/")?
-    std.check.equal(names[1], "note.txt")?
+    std.check.equal(names[0].name, "inner")?
+    std.check.equal(names[0].is_folder, true)?
+    std.check.equal(names[1].name, "note.txt")?
+
+    let target = $target()
+    let system = if (target.os == #linux) "linux" else "macos"
+    let processor = if (target.arch == #aarch64) "aarch64" else "x86_64"
+
+    std.check.equal(built_for, #some(processor + "-" + system))?
 }
 
 const mark = variant {

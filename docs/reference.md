@@ -1825,6 +1825,24 @@ A type is written where a value goes as it is written anywhere else: `$size_of(?
 
 A `const` initialiser runs at compile time, including the loops and function calls it reaches. Code that runs at compile time uses `let`, `var`, `if`, and `for` normally. A block is not an expression, so an initialiser that needs several statements calls a function.
 
+This holds for every `const`, one declared in a function as much as one at the top of a file. A `const` in a function is worked out once, while the program is built, from what is known then: other constants, `const` parameters, and what the functions it calls give. One whose value depends on what the function is given as it runs is a compile error, which says to declare it with `let`.
+
+```ruka
+const largest_square_below = (const count: int): int {
+    const table = squares_below(count)
+
+    table[count - 1]
+}
+
+const doubled = (given: int): int {
+    const twice = given * 2    // error: twice is a const, and its value is not known when the program is built
+
+    twice
+}
+```
+
+A function written as a `const` in a function is known as it is written, and may use the names around it.
+
 ```ruka
 const build_squares = () {
     var table = []
@@ -1839,7 +1857,7 @@ const build_squares = () {
 const squares = build_squares()
 ```
 
-Compile-time code may run any Ruka code, and may read files and list directories within the package (`$read_file`, `$list_dir`, `$embed`). A path is relative to the file that reads it, and a path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. A package sets a limit of its own with `step_limit` in its [manifest](#packages).
+Compile-time code may run any Ruka code, and may read files, list directories and read variables of the environment, within the package, with the functions of `std` a running program uses: `std.files.read`, `std.files.read_bytes`, `std.files.list` and `std.process.variable`. A path given to `std` is from the folder the tool is run in, as a running program's is from its own; `$location().file` is the path of the file it is written in, from that folder, for code that reads beside its own file. `$embed` takes a path relative to the file that embeds. A path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The variable `RUKA_TARGET` is always set, to what the program is built for, as `aarch64-macos`. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. A package sets a limit of its own with `step_limit` in its [manifest](#packages).
 
 ### Generics
 
@@ -2026,7 +2044,23 @@ const main = () {
 }
 ```
 
+A folder is imported by its name when it holds a file named `root.ruka`, which is the file the import gives: `$import("shapes")` is `$import("shapes/root.ruka")`. A folder's `root.ruka` holds what the files outside the folder need, and passes on what the other files of the folder declare for them.
+
+```ruka
+// shapes/root.ruka
+private circle = $import("circle.ruka")
+
+const circle_area = circle.area
+
+// main.ruka
+private shapes = $import("shapes")
+```
+
+Where a [package](#packages) the file may import has the same name as such a folder, the import is a compile error, which says to give one of the two another name or to write `shapes/root.ruka`.
+
 Files may import each other in cycles; only a definition that depends on itself is an error.
+
+A file is read when the compiler checks the import that names it. Every declaration of a file of the program is checked, used or not. Of the standard library, only what the program uses is checked and built into it.
 
 ### Packages
 
@@ -2099,15 +2133,13 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `$error(message)` | Report a compile error. |
 | `$panic(message)` | Panic at runtime. |
 | `$embed(path)` | A file's contents as a compile-time string. |
-| `$read_file(path)` | Read a file at compile time; gives `string!file_error`. |
-| `$list_dir(path)` | List a directory at compile time; gives `[]string!file_error`, the names in byte order, a folder's ending in `/`. |
 | `$target()` | The target's operating system and architecture, `record { os: os, arch: arch }`. |
 | `$size_of(t)`, `$align_of(t)` | Size and alignment of a type, in bytes, as a `uint`. |
 | `$uint(width)`, `$int(width)` | An unsigned or signed integer type with a compile-time width. |
 | `$location()` | The current file and line. |
 | `$caller()` | The file and line the function it is written in was called from. |
 
-`file_error` is a variant of the prelude, `variant { not_found, permission_denied, is_directory, other: string }`, with the tags of `std.files.error`. `type_info`, `field_info`, `tag_info` and `declaration_info` are described under [Reflection](#reflection), and `os` and `arch` with `$target()`.
+`type_info`, `field_info`, `tag_info` and `declaration_info` are described under [Reflection](#reflection), and `os` and `arch` with `$target()`.
 
 ## Prelude and std
 

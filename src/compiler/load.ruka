@@ -29,7 +29,14 @@ const source_file = record {
      * Every name the file was reached by, in the order they were met, `path` among
      * them. It is empty for a file that was given, not read, which has only `path`.
      */
-    names: []string = []
+    names: []string = [],
+    /** Where the file really is, which says whether two names are one file. It is empty for a file that was given. */
+    place: string = "",
+    /**
+     * Whether every declaration of the file is checked, as those of a program's own files
+     * are, or only what the program uses, as with a file of the toolchain's libraries.
+     */
+    is_whole: bool = true
 }
 
 /**
@@ -247,14 +254,55 @@ const is_package_name = (written: string): bool {
 }
 
 /** The path of the file that `written` names in an import in the file at `importer`. */
-const target_of (self: surroundings) = (importer: string, written: string): string!refusal {
-    if (not is_package_name(written)) return #ok(resolve(importer, written))
+/**
+ * The `root.ruka` of the folder that `written` would name in an import in the file at
+ * `importer`, or none where what is written names a file, with its `.ruka`, or what only
+ * the toolchain gives. Whether there is such a file is for whoever reads files to say.
+ */
+const folder_root_of = (importer: string, written: string): ?string {
+    if (written == "" or written == "std" or written == "raw" or written == "host") return #none
+    if (written.len() > 5 and written[written.len() - 5..written.len()] == ".ruka") return #none
 
+    let between = if (written[written.len() - 1] == '/') "" else "/"
+
+    #some(normalize(folder_of(importer) + written + between + "root.ruka"))
+}
+
+/**
+ * The path of the file that `written` names in an import in the file at `importer`.
+ * `has_folder` says that the folder it would name has a `root.ruka`, which is then the
+ * file, unless a package the importer may use has the same name.
+ */
+const target_of (self: surroundings) = (importer: string, written: string, has_folder: bool): string!refusal {
+    let folder_root = if (has_folder) folder_root_of(importer, written) else #none
+
+    if (not is_package_name(written)) {
+        return #ok(folder_root or resolve(importer, written))
+    }
+
+    let root = match (folder_root) {
+        #some(found) => found,
+        #none => return self.package_named(importer, written)
+    }
+
+    match (self.package_named(importer, written)) {
+        #ok(library) => #err({
+            message = "{written} is a package, and a folder beside {importer} as well",
+            help = #some("give one of them another name, or import the folder's file as \"{written}/root.ruka\"")
+        }),
+        #err(refused) => #ok(root)
+    }
+}
+
+/** The file that the package `written` names gives a file at `importer`, which must be one it may use. */
+private package_named (self: surroundings) = (importer: string, written: string): string!refusal {
     let home = match (self.package_of(importer)) {
         #some(found) => found,
         #none => return #err({
             message = "there is no package {written} for {importer} to import, since it is in no package itself",
-            help = #some("a file is imported by its path, as \"{written}.ruka\"")
+            help = #some(
+                "a file is imported by its path, as \"{written}.ruka\", and a folder by its name when it has a root.ruka"
+            )
         })
     }
 
@@ -464,7 +512,16 @@ const program = (
 ): []source_file {
     var kept = kept_trees.empty()
 
-    program_keeping(entry, also, around, read, var kept)
+    program_keeping(entry, also, around, read, var kept, false)
+}
+
+/**
+ * Whether a file is of the toolchain's libraries, by the name it is known by: one of `std`,
+ * or one of the two of the prelude that say what every file can name and what `raw` gives.
+ * Only what a program uses of a library is checked with the program.
+ */
+const is_library = (name: strand): bool {
+    (name.len() > 4 and name[0..4] == "std:") or name == prelude_root or name == raw_file
 }
 
 /** A file as it was read and parsed, kept so that it is parsed again only when its text changes. */
@@ -477,20 +534,31 @@ const kept_tree = record {
 const kept_trees = std.map(string, kept_tree)
 
 /**
- * The files of a program, as `program` gives them, where a file whose text is what
- * `kept` holds for it is not parsed again. `kept` is given each file read.
+ * The files a program starts with: the one at `entry` and those of `also`. The files they
+ * import are read by the checker, when it reaches each import, unless `follows_all` asks for
+ * them here, as what keeps a program between its edits does. A file whose text is what
+ * `kept` holds for it is not parsed again, and `kept` is given each file read.
  */
 const program_keeping = (
     entry: string,
     also: [&]string,
     around: surroundings,
     read: (string) -> ?found_source,
-    var kept: kept_trees
+    var kept: kept_trees,
+    follows_all: bool
 ): []source_file {
     var files: []source_file = []
     var paths: []string = [entry]
 
     for (extra in also) paths.push(extra)
+
+    // A file of the libraries is checked whole when it is asked for by where it is, as its
+    // own tests ask, and not when it is named as a library is.
+    var asked = std.set(string).empty()
+
+    for (path in paths) {
+        if (not is_library(path)) asked.add(path)
+    }
 
     // `paths` is also the files still to read, in order; `known` answers whether one is there.
     var known = std.set(string).empty()
@@ -530,11 +598,21 @@ const program_keeping = (
             known.add(found.name)
         }
 
+        let is_whole = follows_all or asked.has(path) or not is_library(found.name)
+
         by_place.set(found.place, files.len())
-        files.push({ path = found.name, tree = parsed, names })
+        files.push({ path = found.name, tree = parsed, names, place = found.place, is_whole })
+
+        if (not follows_all) continue
 
         for (written in imports_of(parsed)) {
-            let target = around.target_of(found.name, written) catch (refused) continue
+            // A folder is imported by its `root.ruka`, which is there when it can be read.
+            let has_folder = match (folder_root_of(found.name, written)) {
+                #some(root) => known.has(root) or read(root) != #none,
+                #none => false
+            }
+
+            let target = around.target_of(found.name, written, has_folder) catch (refused) continue
 
             if (not known.has(target)) {
                 known.add(target)
@@ -565,6 +643,18 @@ test "an import names a file from the folder of the file it is written in" {
     std.check.equal(resolve("src/main.ruka", "./a/../b.ruka"), "src/b.ruka")?
     std.check.equal(resolve("main.ruka", "../other/main.ruka"), "../other/main.ruka")?
     std.check.equal(resolve("/work/main.ruka", "lib/a.ruka"), "/work/lib/a.ruka")?
+}
+
+/** Every file of a program, read through its imports. */
+private followed = (
+    entry: string,
+    also: [&]string,
+    around: surroundings,
+    read: (string) -> ?found_source
+): []source_file {
+    var kept = kept_trees.empty()
+
+    program_keeping(entry, also, around, read, var kept, true)
 }
 
 /** A package `shapes` in the folder the tool runs in, which imports `units`, which imports `numbers`. */
@@ -616,6 +706,92 @@ test "a path is within a folder it does not climb out of" {
     std.check.equal(is_within("../", "/a.ruka"), false)?
 }
 
+test "a folder is imported by its root.ruka, and not where a package has its name" {
+    let around = three_packages()
+
+    let target = (importer: string, written: string): string {
+        match (around.target_of(importer, written, true)) {
+            #ok(path) => path,
+            #err(refused) => refused.message + (if (#some(help) = refused.help) "\n" + help else "")
+        }
+    }
+
+    std.check.equal(folder_root_of("src/main.ruka", "parts"), #some("src/parts/root.ruka"))?
+    std.check.equal(folder_root_of("src/main.ruka", "parts/inner/"), #some("src/parts/inner/root.ruka"))?
+    std.check.equal(folder_root_of("src/main.ruka", "../tools"), #some("tools/root.ruka"))?
+    std.check.equal(folder_root_of("src/main.ruka", "parts.ruka"), #none)?
+    std.check.equal(folder_root_of("src/main.ruka", "std"), #none)?
+    std.check.equal(folder_root_of("src/main.ruka", "raw"), #none)?
+
+    std.check.equal(target("src/main.ruka", "parts"), "src/parts/root.ruka")?
+    std.check.equal(target("src/main.ruka", "parts/inner"), "src/parts/inner/root.ruka")?
+    std.check.equal(target("../notes.ruka", "parts"), "../parts/root.ruka")?
+    std.check.equal(target("src/main.ruka", "parts.ruka"), "src/parts.ruka")?
+
+    std.check.equal(
+        target("src/main.ruka", "units"),
+        "units is a package, and a folder beside src/main.ruka as well\n" +
+            "give one of them another name, or import the folder's file as \"units/root.ruka\""
+    )?
+}
+
+test "a program's files are read through the folders it imports" {
+    let read = (path: string): ?found_source {
+        let source = match (path) {
+            "main.ruka" => "const parts = $import(\"parts\")\nconst deep = $import(\"parts/inner\")\n",
+            "parts/root.ruka" => "const one = 1",
+            "parts/inner/root.ruka" => "const two = 2",
+            else => return #none
+        }
+
+        #some({ source, place = path, name = path })
+    }
+
+    var paths = ""
+
+    for (found in followed("main.ruka", [], { boundary = "" }, read)) {
+        paths = paths + found.path + " "
+    }
+
+    std.check.equal(paths, "main.ruka parts/root.ruka parts/inner/root.ruka ")?
+}
+
+test "what a file imports is left for the checker to read, unless all of the program is asked for" {
+    let read = (path: string): ?found_source {
+        let source = match (path) {
+            "main.ruka" => "const std = $import(\"std\")\nconst a = $import(\"a.ruka\")\n",
+            "a.ruka" => "const one = 1",
+            "std:root.ruka" or "tools/std/root.ruka" => "const files = $import(\"files.ruka\")",
+            "std:files.ruka" or "tools/std/files.ruka" => "const two = 2",
+            else => return #none
+        }
+
+        let name = match (path) {
+            "tools/std/root.ruka" => "std:root.ruka",
+            "tools/std/files.ruka" => "std:files.ruka",
+            else => path
+        }
+
+        #some({ source, place = name, name })
+    }
+
+    let listed = (entry: string, follows_all: bool): string {
+        var kept = kept_trees.empty()
+        var paths = ""
+
+        for (found in program_keeping(entry, [], { boundary = "" }, read, var kept, follows_all)) {
+            paths = paths + found.path + (if (found.is_whole) " " else "? ")
+        }
+
+        paths
+    }
+
+    std.check.equal(listed("main.ruka", false), "main.ruka ")?
+    std.check.equal(listed("std:root.ruka", false), "std:root.ruka? ")?
+    std.check.equal(listed("main.ruka", true), "main.ruka std:root.ruka a.ruka std:files.ruka ")?
+    std.check.equal(listed("tools/std/root.ruka", false), "std:root.ruka ")?
+}
+
 test "surroundings are the same when each package is" {
     var changed = three_packages()
 
@@ -630,7 +806,7 @@ test "a package is imported by its name, by the files of a package that lists it
     let around = three_packages()
 
     let target = (importer: string, written: string): string {
-        match (around.target_of(importer, written)) {
+        match (around.target_of(importer, written, false)) {
             #ok(path) => path,
             #err(refused) => refused.message + (if (#some(help) = refused.help) "\n" + help else "")
         }
@@ -649,7 +825,8 @@ test "a package is imported by its name, by the files of a package that lists it
 
     std.check.equal(
         target("../notes.ruka", "units"),
-        "there is no package units for ../notes.ruka to import, since it is in no package itself\na file is imported by its path, as \"units.ruka\""
+        "there is no package units for ../notes.ruka to import, since it is in no package itself\n" +
+            "a file is imported by its path, as \"units.ruka\", and a folder by its name when it has a root.ruka"
     )?
 
     std.check.equal(
@@ -698,7 +875,7 @@ test "a program is every file its imports reach, each once" {
 
     var paths: []string = []
 
-    for (found in program("src/main.ruka", [], { boundary = "" }, read)) paths.push(found.path)
+    for (found in followed("src/main.ruka", [], { boundary = "" }, read)) paths.push(found.path)
 
     let expected: []string = ["src/main.ruka", "src/lib/a.ruka", "std:root.ruka"]
 
@@ -707,7 +884,7 @@ test "a program is every file its imports reach, each once" {
     // A file the program is given besides comes after the first, and is read once.
     var with_more: []string = []
 
-    for (found in program("src/main.ruka", ["std:root.ruka"], { boundary = "" }, read)) {
+    for (found in followed("src/main.ruka", ["std:root.ruka"], { boundary = "" }, read)) {
         with_more.push(found.path)
     }
 
@@ -731,7 +908,7 @@ test "a kept file is parsed again only when its text has changed" {
     }
 
     var kept = kept_trees.empty()
-    let first = program_keeping("main.ruka", [], { boundary = "" }, reads([main_source]), var kept)
+    let first = program_keeping("main.ruka", [], { boundary = "" }, reads([main_source]), var kept, true)
 
     std.check.equal(kept.len(), 2)?
     std.check.equal(first[0].tree.source, main_source)?
@@ -739,7 +916,7 @@ test "a kept file is parsed again only when its text has changed" {
     // The changed file is read anew, and the other is the tree kept for it.
     main_source = "const a = $import(\"a.ruka\")\nconst b = 3"
 
-    let second = program_keeping("main.ruka", [], { boundary = "" }, reads([main_source]), var kept)
+    let second = program_keeping("main.ruka", [], { boundary = "" }, reads([main_source]), var kept, true)
 
     std.check.equal(second[0].tree.source, main_source)?
     std.check.equal(second[0].tree.print(), "(const a (call $import \"a.ruka\"))\n(const b 3)")?
@@ -760,7 +937,7 @@ test "a file reached by two names is one file, known by the first name it was re
         #none
     }
 
-    let files = program("main.ruka", [], { boundary = "" }, read)
+    let files = followed("main.ruka", [], { boundary = "" }, read)
     let names: []string = ["main.ruka", "link.ruka"]
 
     std.check.equal(files.len(), 1)?
@@ -787,7 +964,7 @@ test "a file is known by the name read gives it, as the toolchain names its own 
 
     var paths: []string = []
 
-    for (found in program("lib/text.ruka", [], { boundary = "" }, read)) paths.push(found.path)
+    for (found in followed("lib/text.ruka", [], { boundary = "" }, read)) paths.push(found.path)
 
     let expected: []string = ["std:text.ruka", "std:root.ruka"]
 

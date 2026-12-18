@@ -316,6 +316,9 @@ const program = (checked: [&]check.t): t {
 
     // The tests of every file come after the functions, in the order written.
     for (file in 0..checked.len()) {
+        // The tests of a library are its own, and not those of a program that uses it.
+        if (not checked[file].unit.is_whole) continue
+
         state.enter($cast(file))
 
         let top = match (state.unit.tree.nodes[state.unit.tree.root]) {
@@ -388,6 +391,18 @@ const place_from (var self: lowerer) = (start: int) {
         // as it was, which the file may no longer have.
         if (self.program.is_removed($cast(id))) continue
 
+        // What a library declares and the program never used was never checked, and is no
+        // part of the program. An instance of a function is made only where it is used. A run
+        // is lowered while the checker goes on, and tries again what is not finished.
+        let declared = self.program.declarations[id]
+
+        let is_unused =
+            declared.state == check.progress.waiting and
+            declared.generic_of == #none and
+            not self.files[declared.file].unit.is_whole
+
+        if (is_unused and not self.is_for_runs) continue
+
         // A variable of a file is held by its address, as a `var` parameter is.
         if (self.is_variable($cast(id))) {
             self.variable_of[id] = #some($cast(self.variables.len()))
@@ -404,9 +419,10 @@ const place_from (var self: lowerer) = (start: int) {
 
         // A function of the prelude is what the compiler does where it is called: its body
         // names that, and is nothing to lower.
-        let home = self.files[self.program.declarations[id].file].path
+        let home = self.files[self.program.declarations[id].file]
+        let is_of_prelude = home.path == load.prelude_root or home.path == load.raw_file
 
-        if (home == load.prelude_root or home == load.raw_file) continue
+        if (is_of_prelude and check.is_provided(home.unit.tree, self.program.declarations[id].node)) continue
 
         let place = self.functions.len()
 
@@ -3277,31 +3293,6 @@ const lower_tag_by_name (var self: lowerer) = (id: node_id, target: node_id, own
 }
 
 /**
- * Lowers `$read_file`, `$list_dir` or `$embed`: what the checker read when the
- * program was built, or, in a run, a call the interpreter reads the file at, told
- * the file it is written in and the folder compile-time code may read below.
- */
-const lower_file_read (var self: lowerer) = (id: node_id, text: string, arguments: node_range): operand {
-    if (#some(found) = self.unit.worked_out.get(id)) return self.value_operand(id, found)
-
-    if (not self.is_for_runs) return self.not_handled(id)
-
-    let given = self.unit.tree.children(arguments)
-
-    if (given.len() != 1) return self.not_handled(id)
-
-    let path = match (self.unit.tree.nodes[given[0]]) {
-        #argument(parts) => self.lower(parts.value),
-        else => self.lower(given[0])
-    }
-
-    let reader = self.text_value(self.files[self.file].path)
-    let boundary = self.text_value(self.files[self.file].boundary)
-
-    self.call_runtime(text[1..text.len()].to_string(), [path, reader, boundary], self.unit.found_types[id])
-}
-
-/**
  * Lowers `$error(message)`, which a run stops at with the message as its error. The
  * program itself never holds one, as a function that may reach it is left out.
  */
@@ -5669,6 +5660,17 @@ const is_kept_in (var self: lowerer) = (
     false
 }
 
+/**
+ * Whether what a call written with a `$` calls is a function of the prelude that is written
+ * in Ruka, which is called as any function is, and not what the compiler does in place.
+ */
+const is_written_callee (self: lowerer) = (home: &check.unit, callee: node_id): bool {
+    let found = home.references[callee] or return false
+    let declared = self.program.declarations[found]
+
+    not check.is_provided(self.files[declared.file].unit.tree, declared.node)
+}
+
 /** Whether a call keeps a view of what a parameter holds, passed as one of its arguments. */
 const call_keeps (var self: lowerer) = (
     home: &check.unit,
@@ -5677,7 +5679,7 @@ const call_keeps (var self: lowerer) = (
     parameter: declaration_id
 ): bool {
     match (home.tree.nodes[callee]) {
-        #prelude_name(literal) => {
+        #prelude_name(literal) => if (not self.is_written_callee(home, callee)) {
             return home.tree.prelude_text(literal) == "$ref" and self.any_derives(home, arguments, parameter)
         },
         // A method of the prelude keeps only what `push` adds.
@@ -5741,7 +5743,9 @@ const derives (var self: lowerer) = (home: &check.unit, value: node_id, paramete
         #arm(parts) => self.derives(home, parts.body, parameter),
         #catch_expression(parts) => self.derives(home, parts.operand, parameter) or self.derives(home, parts.body, parameter),
         #call(parts) => match (home.tree.nodes[parts.callee]) {
-            #prelude_name(literal) => false,
+            #prelude_name(literal) =>
+                self.is_written_callee(home, parts.callee) and
+                self.call_keeps(home, parts.callee, parts.arguments, parameter),
             #field(found) => home.references[parts.callee] != #none and self.call_keeps(home, parts.callee, parts.arguments, parameter),
             else => self.call_keeps(home, parts.callee, parts.arguments, parameter)
         },
@@ -6945,7 +6949,10 @@ const lower_call (var self: lowerer) = (
     var receiver: ?node_id = #none
 
     match (self.unit.tree.nodes[callee]) {
-        #prelude_name(literal) => {
+        #prelude_name(literal) => if (self.is_written_callee(self.unit, callee)) {
+            // What the checker ran where the call is written is the value it gave.
+            if (#some(found) = self.unit.worked_out.get(id)) return self.value_operand(id, found)
+        } else {
             let text = self.unit.tree.prelude_text(literal)
 
             if (text == "$cast") return self.lower_cast(id, arguments)
@@ -6960,17 +6967,7 @@ const lower_call (var self: lowerer) = (
             if (text == "$panic") return self.lower_panic(id, arguments)
             if (text == "$error") return self.lower_error(id, arguments)
 
-            if (text == "$read_file" or text == "$list_dir" or text == "$embed") {
-                return self.lower_file_read(id, text, arguments)
-            }
-
-            // What the program is built for, and where code is written, are known as it is built.
-            if (text == "$target") {
-                let found = check.target_known(self.files[self.file].built_for)
-
-                return self.value_operand(id, evaluate.encode(self.store, self.unit.found_types[id], found))
-            }
-
+            // Where code is written is known as the program is built.
             if (text == "$caller") return self.lower_caller(id)
 
             if (text == "$location") {
@@ -8429,6 +8426,12 @@ const lower_local (var self: lowerer) = (id: node_id, pattern: node_id, value: n
     }
 
     if (not self.is_simple(held_type)) return self.not_handled(id)
+
+    // A constant worked out when the program was built is its value wherever it is named.
+    let is_worked_out =
+        self.program.declarations[declared].value != #none or self.program.declarations[declared].folded != #none
+
+    if (is_worked_out and not self.program.declarations[declared].is_mutable) return operand.nothing
 
     let given = self.lower_kept(value)
 

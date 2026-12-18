@@ -30,7 +30,6 @@ private escape = $import("escape.ruka")
 private moves = $import("moves.ruka")
 private circles = $import("circles.ruka")
 private load = $import("load.ruka")
-private compile_time_files = $import("compile_time_files.ruka")
 private names = $import("names.ruka")
 private parse = $import("parse.ruka")
 private targets = $import("target.ruka")
@@ -364,6 +363,11 @@ const unit = record {
     path: string,
     tree: tree.t,
     /**
+     * Whether every declaration of the file is checked, or only those the program uses, as
+     * with a file of the toolchain's libraries.
+     */
+    is_whole: bool = true,
+    /**
      * Where each line of the file starts, worked out once, as `$location()` and
      * `$caller()` give the line of a place at each call.
      */
@@ -525,8 +529,6 @@ const checker = record {
     reflection: ?reflection_types = #none,
     /** The types `$target` and `$location` give, made the first time they are needed. */
     platform: ?platform_types = #none,
-    /** Why a file cannot be read, as the prelude's `file_error`, made the first time it is needed. */
-    file_error: ?type_id = #none,
     /** The packages the files are in, and which folder compile-time code may read below. */
     around: load.surroundings = { boundary = "" },
     /** How many steps working out one value may take. */
@@ -557,6 +559,24 @@ const checker = record {
     prelude_place: ?file_id = #none,
     /** The prelude's file of raw memory, which `$import("raw")` gives, where a file imports it. */
     raw_place: ?file_id = #none,
+    /** Reads a file that an import names, when the checker reaches the import. */
+    read: (string) -> ?load.found_source = nothing_read,
+    /** What `read` gave for each path asked of it, and the paths it had nothing for. */
+    sources: std.map(string, load.found_source) = std.map(string, load.found_source).empty(),
+    missing: std.set(string) = std.set(string).empty(),
+    /**
+     * The type variables made as each file read for an import was declared, from the first to
+     * before the last, in the order made. They are the types of what the file declares, which
+     * are found when each is checked, and are not those of the declaration whose import read it.
+     */
+    read_variables: []variable_span = [],
+    /**
+     * The declarations left as if they had not been checked, to be checked when next asked
+     * for. One of a library is asked for again once every file is done, as nothing else does.
+     */
+    put_off: []declaration_id = [],
+    /** The file at each real place, as `read` gives the place of a file. */
+    unit_places: std.map(string, file_id) = std.map(string, file_id).empty(),
     capture_owners: []?node_place = [],
     error_owners: [][]?node_place = [],
     /** That an owner used what was found for another, once each. */
@@ -928,7 +948,8 @@ const attempt = record {
 
 /** How many errors a file had when the checking began. */
 const errors_in (self: attempt) = (file: file_id): int {
-    if (self.errors.len() == 0) 0 else self.errors[file]
+    // A file read since the attempt began had no errors then.
+    if (file >= self.errors.len()) 0 else self.errors[file]
 }
 
 /** The types in scope that have every field and method a parameter is used for. */
@@ -1075,7 +1096,7 @@ const with_prelude = (files: [&]load.source_file): []load.source_file {
             prelude_tree = #some(parse.file(prelude_text))
         }
 
-        every.push({ path = load.prelude_root, tree = prelude_tree! })
+        every.push({ path = load.prelude_root, tree = prelude_tree!, is_whole = false })
     }
 
     if (imports_raw and not has_raw) {
@@ -1083,7 +1104,7 @@ const with_prelude = (files: [&]load.source_file): []load.source_file {
             raw_tree = #some(parse.file(raw_text))
         }
 
-        every.push({ path = load.raw_file, tree = raw_tree! })
+        every.push({ path = load.raw_file, tree = raw_tree!, is_whole = false })
     }
 
     every
@@ -1098,13 +1119,14 @@ const program_within = (
     around: load.surroundings,
     built_for: targets.t
 ): []t {
-    program_reporting(files, around, built_for, evaluate.step_limit, (done: int, total: int) {})
+    program_reporting(files, around, built_for, evaluate.step_limit, nothing_read, (done: int, total: int) {})
 }
 
 /**
  * Checks the files of a program together, as `program_within` does, with the most steps
- * that working out one of its values may take, and calls
- * `report` as each file is checked, with how many are done and how many there are.
+ * that working out one of its values may take. `files` are those the program starts with,
+ * and `read` gives each file they import, as the checker reaches the import. Calls
+ * `report` as each file is checked, with how many are done and how many there are so far.
  * Only the last pass over the files is counted, since it takes nearly all the time.
  */
 const program_reporting = (
@@ -1112,11 +1134,12 @@ const program_reporting = (
     around: load.surroundings,
     built_for: targets.t,
     step_limit: u64,
+    read: (string) -> ?load.found_source,
     report: (int, int) -> void
 ): []t {
     if (files.len() == 0) return []
 
-    var state = checked_state(files, around, built_for, step_limit, false, report)
+    var state = checked_state(files, around, built_for, step_limit, false, read, report)
 
     state.finish()
 }
@@ -1141,6 +1164,7 @@ const kept_program_within = (
         targets.this_machine(),
         step_limit,
         true,
+        nothing_read,
         (done: int, total: int) {}
     )
 
@@ -1168,11 +1192,13 @@ private checked_state = (
     built_for: targets.t,
     step_limit: u64,
     is_kept: bool,
+    read: (string) -> ?load.found_source,
     report: (int, int) -> void
 ): checker {
     var state = new_checker(files)
 
     state.is_kept = is_kept
+    state.read = read
 
     state.around = around
     state.built_for = built_for
@@ -1190,31 +1216,27 @@ private checked_state = (
         state.attach_members()
     }
 
-    for (place in 0..files.len()) {
+    // The runtime asks the prelude what the program is built for, which is worked out by
+    // running code, and code runs once the runtime is checked. So the runtime goes first:
+    // were it first needed while the answer was being worked out, it would ask for the
+    // answer before there was one.
+    state.require_runtime()
+
+    // A file that an import names is read as the import is checked, and takes its turn
+    // after the files there are.
+    var place = 0
+
+    while (place < state.units.len()) {
         state.enter($cast(place))
+        place = place + 1
 
-        // What the prelude declares is checked as a program uses it, unless its file is the
-        // one asked about. A program that is kept has it checked whole, so that checking a
-        // part of the program again never finds a declaration of the prelude half made.
-        if (place > 0 and not is_kept and state.is_of_prelude($cast(place))) {
-            report(place + 1, files.len())
+        // What a library declares is checked as a program uses it.
+        if (state.unit.is_whole) state.check_whole()
 
-            continue
-        }
+        report(place, state.units.len())
 
-        for (index in 0..state.unit.file_level.len()) {
-            state.require(state.unit.file_level[index])
-        }
-
-        for (index in 0..state.unit.unattached.len()) {
-            state.require(state.unit.unattached[index])
-        }
-
-        for (index in 0..state.unit.tests.len()) {
-            state.check_test(state.unit.tests[index])
-        }
-
-        report(place + 1, files.len())
+        // Asking again may read a file, which then takes its turn.
+        if (place == state.units.len()) state.ask_again()
     }
 
     state
@@ -1563,6 +1585,7 @@ const value_text = (found: evaluate.value): string {
 const settle_rechecked (var self: checker) = () {
     for (id in 0..self.program.declarations.len()) {
         if (not self.rechecked.has(self.owner_of($cast(id)))) continue
+        if (self.is_unused($cast(id))) continue
 
         let held = self.program.declarations[id].declared_type
 
@@ -2793,37 +2816,53 @@ const enter (var self: checker) = (id: file_id) {
     self.unit = self.units[id]
 }
 
+/** Type variables that follow one another, from `first` to before `after`. */
+const variable_span = record {
+    first: int,
+    after: int
+}
+
+/** A file that an import names and nothing reads: what is checked from text alone has only the files given. */
+private nothing_read = (path: string): ?load.found_source {
+    #none
+}
+
+/** What the checker holds for a file, with nothing found in it yet. */
+private new_unit = (found: load.source_file): &unit {
+    var node_types: []type_id = []
+    var found_types: []type_id = []
+    var references: []?declaration_id = []
+
+    for (0..found.tree.nodes.len()) {
+        node_types.push(types.unknown_type)
+        found_types.push(types.unknown_type)
+        references.push(#none)
+    }
+
+    $ref(unit {
+        path = found.path,
+        tree = found.tree,
+        is_whole = found.is_whole,
+        lines = position.of(found.tree.source),
+        node_types,
+        found_types,
+        references,
+        file_level = [],
+        file_names = std.map(name_id, declaration_id).empty(),
+        tests = [],
+        unattached = [],
+        errors = []
+    })
+}
+
 /** A checker at the start of the first of `files`. */
 const new_checker = (files: [&]load.source_file): checker {
     var units: []&unit = []
 
-    for (found in files) {
-        var node_types: []type_id = []
-        var found_types: []type_id = []
-        var references: []?declaration_id = []
-
-        for (0..found.tree.nodes.len()) {
-            node_types.push(types.unknown_type)
-            found_types.push(types.unknown_type)
-            references.push(#none)
-        }
-
-        units.push($ref(unit {
-            path = found.path,
-            tree = found.tree,
-            lines = position.of(found.tree.source),
-            node_types,
-            found_types,
-            references,
-            file_level = [],
-            file_names = std.map(name_id, declaration_id).empty(),
-            tests = [],
-            unattached = [],
-            errors = []
-        }))
-    }
+    for (found in files) units.push(new_unit(found))
 
     var unit_paths = std.map(string, file_id).empty()
+    var unit_places = std.map(string, file_id).empty()
 
     for (place in 0..units.len()) {
         if (not unit_paths.has(units[place].path)) unit_paths.set(units[place].path, $cast(place))
@@ -2832,6 +2871,8 @@ const new_checker = (files: [&]load.source_file): checker {
         for (name in files[place].names) {
             if (not unit_paths.has(name)) unit_paths.set(name, $cast(place))
         }
+
+        if (files[place].place != "") unit_places.set(files[place].place, $cast(place))
     }
 
     let first = units[0]
@@ -2846,6 +2887,7 @@ const new_checker = (files: [&]load.source_file): checker {
         prelude_place = unit_paths.get(load.prelude_root),
         raw_place = unit_paths.get(load.raw_file),
         unit_paths,
+        unit_places,
         current = 0,
         homes = std.map(type_id, file_id).empty(),
         local_generics = std.map(declaration_id, local_generic).empty(),
@@ -2890,6 +2932,9 @@ const finish (var self: checker) = (): []t {
         self.settle_rechecked()
     } else {
         for (id in 0..self.program.declarations.len()) {
+            // One of a library that nothing has used yet has its type found when something does.
+            if (self.is_unused($cast(id))) continue
+
             let held = self.program.declarations[id].declared_type
 
             self.program.declarations[id].declared_type = self.settled(held)
@@ -3617,12 +3662,6 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
 
             let text = self.unit.tree.prelude_text(literal)
 
-            if (text == "$target") {
-                let found = target_known(self.built_for)
-
-                return #some(evaluate.encode(self.store, self.platform_types_of().target, found))
-            }
-
             if (text == "$location") {
                 let place: int = $cast(self.unit.tree.spans[id].start)
                 let found = location_known(self.units[self.current].path, self.unit.lines, place)
@@ -3667,18 +3706,17 @@ const reflection_types = record {
 const platform_types = record {
     os: type_id,
     arch: type_id,
-    target: type_id,
     location: type_id
 }
 
 /**
- * The types `$target` and `$location` give, made the first time they are needed:
+ * The types the prelude names `os` and `arch`, and the one `$location` gives, made the first
+ * time they are needed:
  *
  *     const os = variant \{ macos, linux \}
  *     const arch = variant \{ aarch64, x86_64 \}
  *
- * `$target()` gives `record \{ os: os, arch: arch \}`, and `$location()` gives
- * `record \{ file: string, line: u32 \}`.
+ * `$location()` gives `record \{ file: string, line: u32 \}`.
  */
 const platform_types_of (var self: checker) = (): platform_types {
     if (#some(made) = self.platform) return made
@@ -3697,11 +3735,9 @@ const platform_types_of (var self: checker) = (): platform_types {
         { name = self.store.tables.names.intern("x86_64"), payload = types.void_type }
     ], #none)
 
-    let target = self.store.inline_record([self.prelude_field("os", os), self.prelude_field("arch", arch)])
-
     let location = location_type(var self.store)
 
-    let found: platform_types = { os, arch, target, location }
+    let found: platform_types = { os, arch, location }
 
     self.platform = #some(found)
 
@@ -3709,35 +3745,37 @@ const platform_types_of (var self: checker) = (): platform_types {
 }
 
 /**
- * Why a file cannot be read, as `$read_file` and `$list_dir` say:
- * `variant \{ not_found, permission_denied, is_directory, other: string \}`.
+ * Whether a function of the prelude, declared at the node `declared` of the prelude's tree, is
+ * the compiler's own: its body is `$builtin`, so a call of it is what the compiler does where
+ * the call is written. Any other is written in Ruka, and is called and lowered as a function.
  */
-const file_error_type (var self: checker) = (): type_id {
-    if (#some(made) = self.file_error) return made
+const is_provided = (parsed: tree.t, declared: node_id): bool {
+    let value = match (parsed.nodes[declared]) {
+        #declaration(parts) => parts.value,
+        else => return false
+    }
 
-    let made = self.store.new_variant(self.store.tables.names.intern("file_error"))
+    let body = match (parsed.nodes[value]) {
+        #function_literal(parts) => parts.body,
+        else => return false
+    }
 
-    self.store.set_tags(made, [
-        { name = self.store.tables.names.intern("not_found"), payload = types.void_type },
-        { name = self.store.tables.names.intern("permission_denied"), payload = types.void_type },
-        { name = self.store.tables.names.intern("is_directory"), payload = types.void_type },
-        { name = self.store.tables.names.intern("other"), payload = types.string_type }
-    ], #none)
+    let statements = match (parsed.nodes[body]) {
+        #block(found) => parsed.children(found),
+        else => return false
+    }
 
-    self.file_error = #some(made)
+    if (statements.len() != 1) return false
 
-    made
-}
+    let callee = match (parsed.nodes[statements[0]]) {
+        #call(parts) => parts.callee,
+        else => return false
+    }
 
-/** What `$target()` gives, as its parts: the tags of `os` and `arch`, by their places. */
-const target_known = (built_for: targets.t): evaluate.known {
-    let system = if (built_for.os == #macos) 0 else 1
-    let processor = if (built_for.arch == #aarch64) 0 else 1
-
-    evaluate.known.parts([
-        evaluate.known.tagged({ tag = system, payload = #none }),
-        evaluate.known.tagged({ tag = processor, payload = #none })
-    ])
+    match (parsed.nodes[callee]) {
+        #prelude_name(literal) => parsed.prelude_text(literal) == "$builtin",
+        else => false
+    }
 }
 
 /** The type `$location()` and `$caller()` give: `record \{ file: string, line: u32 \}`. */
@@ -6322,6 +6360,7 @@ private put_back (var self: checker) = (
     }
 
     self.program.declarations[id].state = progress.waiting
+    self.put_off.push(id)
 
     // Code that ran was lowered from what was found, which may change.
     if (self.runs_made > checking.runs_made) {
@@ -6813,6 +6852,8 @@ const settle (var self: checker) = (variables_before: int, literals_before: int,
             #none => continue
         }
 
+        if (self.is_of_file_read(number)) continue
+
         let own_type = self.store.add(type_kind.variable($cast(number)))
 
         let is_decided = match (self.store.kind_of(self.resolve(own_type))) {
@@ -6875,7 +6916,9 @@ const settle (var self: checker) = (variables_before: int, literals_before: int,
     }
 
     for (number in variables_before..self.bindings.len()) {
-        if (self.bindings[number] == binding.free and not holds_number(shared, $cast(number))) {
+        let is_left_open = self.bindings[number] == binding.free and not holds_number(shared, $cast(number))
+
+        if (is_left_open and not self.is_of_file_read(number)) {
             self.bindings[number] = binding.bound(types.unknown_type)
         }
     }
@@ -10310,6 +10353,16 @@ const infer (var self: checker) = (id: node_id, wanted: expectation): type_id {
         #name(literal) => self.check_name(id, literal, wanted),
         #bare_tag(literal) => self.check_written_tag(id, literal, wanted),
         #prelude_name(literal) => {
+            // One written in Ruka is a function like any other where it is called.
+            if (self.called == #some(id)) {
+                if (#some(found) = self.written_function(literal)) {
+                    self.unit.references[id] = #some(found)
+                    self.note_named(id, found)
+
+                    return self.type_of_declaration(id, found)
+                }
+            }
+
             self.refuse_prelude_name(id, self.unit.tree.prelude_text(literal))
 
             types.unknown_type
@@ -11349,11 +11402,53 @@ const check_call (var self: checker) = (
     trailing: ?node_id,
     wanted: expectation
 ): type_id {
+    let given = self.unit.tree.children(arguments)
+
     match (self.unit.tree.nodes[callee]) {
-        #prelude_name(literal) => return self.check_prelude_call(id, callee, literal, arguments, wanted),
+        #prelude_name(literal) => {
+            if (self.written_function(literal) == #none) {
+                return self.check_prelude_call(id, callee, literal, arguments, wanted)
+            }
+
+            // A function of the prelude that is written in Ruka is called as any function is.
+            let errors_before = self.unit.errors.len()
+            let made = self.check_declared_call(id, callee, arguments, trailing, wanted)
+
+            // A call with a mistake in it is reported, and is nothing to run.
+            if (self.unit.errors.len() == errors_before) {
+                self.read_when_built(id, self.unit.tree.prelude_text(literal), given, made)
+            }
+
+            return made
+        },
         else => {}
     }
 
+    self.check_declared_call(id, callee, arguments, trailing, wanted)
+}
+
+/**
+ * A function of the prelude that is written in Ruka, by the name it is called with: one the
+ * prelude declares for every file whose body is not `$builtin`.
+ */
+const written_function (var self: checker) = (literal: token_id): ?declaration_id {
+    let name = self.unit.tree.prelude_text(literal)
+    let found = self.prelude_declared(self.store.tables.names.intern(name[1..name.len()]), true)?
+    let declared = self.program.declarations[found]
+
+    if (is_provided(self.units[declared.file].tree, declared.node)) return #none
+
+    #some(found)
+}
+
+/** Checks a call of something declared, a tag or a value that is a function, and gives the type of what it gives. */
+const check_declared_call (var self: checker) = (
+    id: node_id,
+    callee: node_id,
+    arguments: node_range,
+    trailing: ?node_id,
+    wanted: expectation
+): type_id {
     let given = self.unit.tree.children(arguments)
 
     match (self.unit.tree.nodes[callee]) {
@@ -11526,65 +11621,43 @@ const check_error (var self: checker) = (id: node_id, given: [&]node_id): type_i
 }
 
 /**
- * Checks `$read_file`, `$list_dir` or `$embed` of a path. A path known now is read
- * now, and what it gives is kept for Lower; a function with one that is not known
- * runs only while the program is built, and reads it as it runs.
+ * Runs a call of `$embed` where it is written, and keeps what it gives for Lower. `made` is
+ * the type of the call.
+ *
+ * This stands in for what `$embed` cannot say in Ruka yet: its path is from the folder of the
+ * file `$caller()` names, and where a call was made is not known to a `const` of its body.
  */
-const check_file_read (var self: checker) = (id: node_id, name: string, given: [&]node_id): type_id {
-    let made = match (name) {
-        "$embed" => types.string_type,
-        "$read_file" => self.store.add(type_kind.result({ value = types.string_type, error = self.file_error_type() })),
-        else => {
-            let names = self.store.add(type_kind.dynamic_array(types.string_type))
+const read_when_built (var self: checker) = (id: node_id, name: string, given: [&]node_id, made: type_id) {
+    if (name != "$embed") return
+    if (given.len() != 1 or self.rests_on_error(id)) return
 
-            self.store.add(type_kind.result({ value = names, error = self.file_error_type() }))
-        }
-    }
-
-    let value = self.one_value(id, name, given) or return made
+    let value = self.argument_value(given[0])
     let errors_before = self.unit.errors.len()
 
-    self.check(value, expectation.exactly(types.string_type))
-
-    if (self.unit.errors.len() > errors_before) return made
-
-    let known = match (self.known_value_of(value)) {
-        #some(found) => #some(found),
-        #none => self.run_value(value, types.string_type)
+    let is_known = match (self.known_value_of(value)) {
+        #some(found) => true,
+        #none => self.run_value(value, types.string_type) != #none
     }
 
-    let path = match (known) {
-        #some(found) => evaluate.text_of_value(self.store, found),
-        #none => {
-            if (self.unit.errors.len() > errors_before) return made
+    if (not is_known) {
+        if (self.unit.errors.len() > errors_before) return
 
-            if (self.kept_depth > 0) {
-                self.fail(value, "the path given to {name} must be known when the program is built")
-            } else {
-                self.mark_runs_when_built()
-            }
-
-            return made
+        if (self.kept_depth > 0) {
+            self.fail(value, "the path given to {name} must be known when the program is built")
+        } else {
+            self.mark_runs_when_built()
         }
+
+        return
     }
 
-    let reader = self.units[self.current].path
-    let boundary = self.around.boundary_of(reader)
+    if (self.unit.worked_out.has(id)) return
 
-    let read = match (name) {
-        "$embed" => compile_time_files.embed(boundary, reader, path),
-        "$read_file" => compile_time_files.read_file(boundary, reader, path),
-        else => compile_time_files.list_dir(boundary, reader, path)
-    }
+    // The call is run before what checked it has noted its type, which a run reads.
+    self.unit.node_types[id] = made
+    self.unit.found_types[id] = made
 
-    match (read) {
-        #worked_out(found) => {
-            if (not self.unit.worked_out.has(id)) self.unit.worked_out.set(id, evaluate.encode(self.store, made, found))
-        },
-        #failed(message) => self.fail(id, message)
-    }
-
-    made
+    if (#some(found) = self.run_value(id, made)) self.unit.worked_out.set(id, found)
 }
 
 /**
@@ -12009,22 +12082,16 @@ const check_prelude_call (var self: checker) = (
 
     if (name == "$error") return self.check_error(id, given)
 
-    if (name == "$read_file" or name == "$list_dir" or name == "$embed") {
-        return self.check_file_read(id, name, given)
-    }
-
     if (name == "$caller") return self.check_caller(id, given)
 
-    if (name == "$target" or name == "$location") {
+    if (name == "$location") {
         if (given.len() > 0) {
             let were = if (given.len() == 1) "was" else "were"
 
             self.fail(id, "{name} takes nothing, but {given.len()} {were} given")
         }
 
-        let made = self.platform_types_of()
-
-        return if (name == "$target") made.target else made.location
+        return self.platform_types_of().location
     }
     if (name == "$all" or name == "$first") return self.check_several_tasks(id, name, given)
     if (name == "$timeout") return self.check_timeout(id, given)
@@ -12149,7 +12216,6 @@ const builtin_type (var self: checker) = (id: node_id, text: string, given: [&]n
         "type" => #some(types.type_type),
         "os" => #some(self.platform_types_of().os),
         "arch" => #some(self.platform_types_of().arch),
-        "file_error" => #some(self.file_error_type()),
         "type_info" => #some(self.reflection_types_of().type_info),
         "field_info" => #some(self.reflection_types_of().field_info),
         "tag_info" => #some(self.reflection_types_of().tag_info),
@@ -13023,9 +13089,51 @@ const check_local_declaration (var self: checker) = (id: node_id): type_id {
         self.program.declarations[made].is_fraction = self.is_written_fraction(parts.value)
     }
 
+    if (keyword == "const" and not holds_type) self.work_out_local(made, parts.value, declared_type)
+
     self.visible.push(made)
 
     types.void_type
+}
+
+/**
+ * Works out the value of a `const` declared in a function, while the program is built, as
+ * that of one at the top of a file is. One whose value is not known then, as it reads what
+ * the function is given, is an error. A function is known as it is written.
+ */
+const work_out_local (var self: checker) = (made: declaration_id, value: node_id, held_as: type_id) {
+    if (self.program.declarations[made].folded != #none) return
+
+    match (self.store.kind_of(self.resolve(held_as))) {
+        #function(parts) => return,
+        #module(place) => return,
+        type_kind.raw_module or type_kind.host_module => return,
+        type_kind.unknown => return,
+        else => {}
+    }
+
+    let errors_before = self.unit.errors.len()
+
+    let known = match (self.known_value_of(value)) {
+        #some(found) => #some(found),
+        #none => self.run_value(value, held_as)
+    }
+
+    if (#some(found) = known) {
+        self.program.declarations[made].value = #some(found)
+
+        return
+    }
+
+    if (self.unit.errors.len() > errors_before) return
+
+    let name = self.store.tables.names.text(self.program.declarations[made].name)
+
+    self.fail_with_help(
+        value,
+        "{name} is a const, and its value is not known when the program is built",
+        "declare it with let, which is worked out as the program runs"
+    )
 }
 
 /**
@@ -13275,6 +13383,14 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
     match (self.unit.tree.nodes[callee]) {
         #name(literal) => {
             let found = self.lookup(self.store.tables.names.intern(self.text_of(literal)))?
+
+            self.require(found)
+            self.note_named(callee, found)
+
+            self.generic_named(found)
+        },
+        #prelude_name(literal) => {
+            let found = self.written_function(literal)?
 
             self.require(found)
             self.note_named(callee, found)
@@ -14259,7 +14375,12 @@ const argument_at_compile_time (var self: checker) = (
         }
     }
 
+    let errors_before_value = self.unit.errors.len()
+
     self.check(value, expectation.exactly(wanted))
+
+    // A value of another type is reported, and is nothing to run as one of this type.
+    if (self.unit.errors.len() > errors_before_value) return #none
 
     let held_as = self.settled(wanted)
 
@@ -20689,7 +20810,11 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
 
     let importer = self.units[self.current].path
 
-    if (written == "raw") return self.store.add(type_kind.raw_module)
+    if (written == "raw") {
+        self.find_raw()
+
+        return self.store.add(type_kind.raw_module)
+    }
 
     if (written == "host") {
         if (importer == "std:host.ruka") return self.store.add(type_kind.host_module)
@@ -20703,7 +20828,13 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
         return types.unknown_type
     }
 
-    let target = match (self.around.target_of(importer, written)) {
+    // A folder is imported by its `root.ruka`, which is there when it is a file of the program.
+    let has_folder = match (load.folder_root_of(importer, written)) {
+        #some(root) => self.file_at(root) != #none,
+        #none => false
+    }
+
+    let target = match (self.around.target_of(importer, written, has_folder)) {
         #ok(path) => path,
         #err(refused) => {
             match (refused.help) {
@@ -20715,11 +20846,168 @@ const check_import (var self: checker) = (id: node_id, arguments: node_range): t
         }
     }
 
-    if (#some(place) = self.unit_paths.get(target)) return self.store.add(type_kind.module(place))
+    if (#some(place) = self.file_at(target)) return self.store.add(type_kind.module(place))
 
     self.fail(id, "there is no file at {target}")
 
     types.unknown_type
+}
+
+/**
+ * Whether a declaration is one of a library that the program has not used, and so was never
+ * checked. An instance of a function is made only where it is used.
+ */
+const is_unused (self: checker) = (id: declaration_id): bool {
+    let declared = self.program.declarations[id]
+
+    declared.state == progress.waiting and declared.generic_of == #none and not self.units[declared.file].is_whole
+}
+
+/** Checks every declaration and test of the file being checked. */
+const check_whole (var self: checker) = () {
+    for (index in 0..self.unit.file_level.len()) {
+        self.require(self.unit.file_level[index])
+    }
+
+    for (index in 0..self.unit.unattached.len()) {
+        self.require(self.unit.unattached[index])
+    }
+
+    for (index in 0..self.unit.tests.len()) {
+        self.check_test(self.unit.tests[index])
+    }
+}
+
+/**
+ * Asks again for each declaration of a library that was left as if it had not been checked,
+ * which the program uses and nothing else would check.
+ */
+const ask_again (var self: checker) = () {
+    while (#some(id) = self.put_off.pop()) {
+        if (self.program.is_removed(id)) continue
+        if (self.units[self.program.declarations[id].file].is_whole) continue
+
+        self.require(id)
+    }
+}
+
+/**
+ * The file of the program at a path, which is read now if no import reached it before, and
+ * none if there is no such file.
+ */
+const file_at (var self: checker) = (path: string): ?file_id {
+    if (#some(place) = self.unit_paths.get(path)) return #some(place)
+    if (self.missing.has(path)) return #none
+
+    let found = match (self.read(path)) {
+        #some(read_file) => read_file,
+        #none => {
+            self.missing.add(path)
+
+            return #none
+        }
+    }
+
+    // A file reached by two names is one file, known by the first name it was read by.
+    let known = match (self.unit_places.get(found.place)) {
+        #some(place) => #some(place),
+        #none => self.unit_paths.get(found.name)
+    }
+
+    if (#some(place) = known) {
+        self.unit_paths.set(path, place)
+
+        return known
+    }
+
+    let place = self.add_file({
+        path = found.name,
+        tree = parse.file(found.source),
+        is_whole = not load.is_library(found.name)
+    })
+
+    self.unit_paths.set(path, place)
+    self.unit_places.set(found.place, place)
+
+    #some(place)
+}
+
+/**
+ * Adds a file to the program while it is checked, and declares what is at its top, as the
+ * files the program started with were declared before any was checked.
+ */
+const add_file (var self: checker) = (found: load.source_file): file_id {
+    let place: file_id = $cast(self.units.len())
+
+    self.units.push(new_unit(found))
+    self.error_owners.push([])
+    self.unit_paths.set(found.path, place)
+
+    if (found.path == load.raw_file) {
+        self.raw_place = #some(place)
+    }
+
+    let asking = self.current
+    let outer_owner = self.owner
+    let variables_before = self.bindings.len()
+
+    self.owner = #none
+    self.enter(place)
+    self.declare_file()
+
+    // Declaring checks nothing, so these are the types of what the file declares and no others.
+    let variables_declared = self.bindings.len()
+
+    if (variables_declared > variables_before) {
+        self.read_variables.push({ first = variables_before, after = variables_declared })
+    }
+
+    self.attach_members()
+    self.enter(asking)
+    self.owner = outer_owner
+
+    // A type that naming the receivers left open is of this file, and what is wrong with
+    // it is not reported in the file whose import read this one.
+    for (number in variables_declared..self.origins.len()) {
+        self.origins[number] = #none
+    }
+
+    place
+}
+
+/**
+ * Whether a type variable was made as a file read for an import was declared, so that it is
+ * no part of what the declaration with the import leaves decided.
+ */
+const is_of_file_read (self: checker) = (number: int): bool {
+    var low = 0
+    var high = self.read_variables.len()
+
+    while (low < high) {
+        let middle = (low + high) / 2
+
+        if (self.read_variables[middle].after <= number) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+
+    low < self.read_variables.len() and self.read_variables[low].first <= number
+}
+
+/**
+ * Has the prelude's file of raw memory among the files, for a file that imports `raw`:
+ * the toolchain's, or with no toolchain the one the tool was built with.
+ */
+const find_raw (var self: checker) = () {
+    if (self.raw_place != #none or self.file_at(load.raw_file) != #none) return
+
+    if (raw_tree == #none) {
+        raw_tree = #some(parse.file(raw_text))
+    }
+
+    let _ = self.add_file({ path = load.raw_file, tree = raw_tree!, is_whole = false })
 }
 
 /**
@@ -21278,6 +21566,53 @@ private messages = (source: string): string {
     var listed = ""
 
     for (found in file(parse.file(source)).unit.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    listed
+}
+
+/**
+ * Reads a file of the toolchain whose folders are in the folder the tests run in, by the name
+ * a toolchain's file is known by, for a test that uses what the prelude takes from `std`.
+ */
+private toolchain_read = (path: string): ?load.found_source {
+    let within = load.in_toolchain(path)?
+
+    let source = std.files.read(within) catch (problem) {
+        return #none
+    }
+
+    #some({ source, place = path, name = path })
+}
+
+/**
+ * The errors of a file checked as the tool checks a program, with the runtime and what it
+ * imports read from the toolchain in the folder the tests run in. It is for what runs code
+ * of `std` while it is checked, and costs what checking the runtime does.
+ */
+private messages_with_toolchain = (source: string): string {
+    let read = (path: string): ?load.found_source {
+        if (path == "main.ruka") return #some({ source, place = path, name = path })
+
+        toolchain_read(path)
+    }
+
+    let around: load.surroundings = { boundary = "" }
+    let files = load.program("main.ruka", [load.runtime_root, load.prelude_root], around, read)
+
+    let checked = program_reporting(
+        files,
+        around,
+        targets.this_machine(),
+        evaluate.step_limit,
+        read,
+        (done: int, total: int) {}
+    )
+
+    var listed = ""
+
+    for (found in checked[0].unit.errors) {
         listed = listed + found.message + "\n"
     }
 
@@ -22470,7 +22805,15 @@ test "functions that call each other in a large circle are checked a few times e
     }
 
     let files: []load.source_file = [{ path = "circle.ruka", tree = parse.file(source) }]
-    let state = checked_state(with_prelude(files), { boundary = "" }, targets.this_machine(), evaluate.step_limit, false, (done: int, total: int) {})
+    let state = checked_state(
+        with_prelude(files),
+        { boundary = "" },
+        targets.this_machine(),
+        evaluate.step_limit,
+        false,
+        nothing_read,
+        (done: int, total: int) {}
+    )
 
     std.check.equal(state.units[0].errors.len(), 0)?
     std.check.equal(state.passes_made < count * 10, true)?
@@ -23533,7 +23876,16 @@ test "$builtin is the prelude's own, and names only what the compiler provides" 
 test "the prelude the tool is built with checks, every declaration of it" {
     var listed = ""
 
-    for (found in program([{ path = load.prelude_root, tree = parse.file(prelude_text) }])[0].unit.errors) {
+    let checked = program_reporting(
+        [{ path = load.prelude_root, tree = parse.file(prelude_text) }],
+        { boundary = "" },
+        targets.this_machine(),
+        evaluate.step_limit,
+        toolchain_read,
+        (done: int, total: int) {}
+    )
+
+    for (found in checked[0].unit.errors) {
         listed = listed + found.message + "\n"
     }
 
@@ -23596,6 +23948,120 @@ test "the raw.ruka the tool is built with checks, every declaration of it" {
     }
 
     std.check.equal(listed, "")?
+}
+
+test "a file is read when its import is checked, and what a library declares is checked where it is used" {
+    var asked: []string = []
+
+    let read = (path: string): ?load.found_source {
+        asked.push(path)
+
+        let source = match (path) {
+            "a.ruka" => "const one = 1\nconst wrong: int = true\n",
+            "std:root.ruka" => "const files = $import(\"files.ruka\")\nconst one = 1\nconst wrong: int = true\n",
+            "std:files.ruka" => "const two = 2\n",
+            else => return #none
+        }
+
+        #some({ source, place = path, name = path })
+    }
+
+    let source =
+        "const std = $import(\"std\")\nconst a = $import(\"a.ruka\")\nconst b = $import(\"a.ruka\")\n" +
+        "const two = std.one + a.one + b.one\nconst three: string = a.one\nconst four: string = two\n"
+
+    let checked = program_reporting(
+        with_prelude([{ path = "main.ruka", tree = parse.file(source) }]),
+        { boundary = "" },
+        targets.this_machine(),
+        evaluate.step_limit,
+        read,
+        (done: int, total: int) {}
+    )
+
+    var listed = ""
+
+    for (one in checked) {
+        listed = listed + one.path + (if (one.unit.is_whole) "" else "?") + ":"
+
+        for (found in one.unit.errors) {
+            listed = listed + " " + found.message
+        }
+
+        listed = listed + "\n"
+    }
+
+    std.check.equal(
+        listed,
+        "main.ruka: expected a string, found an int expected a string, found an int\n" +
+            "prelude:root.ruka?:\nstd:root.ruka?:\na.ruka: expected an int, found a bool\n"
+    )?
+
+    var reads = ""
+
+    for (path in asked) {
+        reads = reads + path + " "
+    }
+
+    std.check.equal(reads, "std:root.ruka a.ruka ")?
+}
+
+test "a folder is imported by its root.ruka" {
+    let files: []load.source_file = [
+        { path = "main.ruka", tree = parse.file("const parts = $import(\"parts\")\nconst two = parts.one + 1\nconst gone = $import(\"missing\")\n") },
+        { path = "parts/root.ruka", tree = parse.file("const one = 1\n") }
+    ]
+
+    var listed = ""
+
+    for (found in program(files)[0].unit.errors) {
+        listed = listed + found.message + "\n"
+    }
+
+    std.check.equal(
+        listed,
+        "there is no package missing for main.ruka to import, since it is in no package itself\n"
+    )?
+}
+
+test "a const in a function is worked out when the program is built, and one that cannot be is an error" {
+    let source =
+        |"
+        | const limit = 4
+        |
+        | const double = (n: int): int \{ n * 2 \}
+        |
+        | const f = (given: int): int \{
+        |     const wide = double(limit) + 1
+        |     const same = wide
+        |     const helper = (n: int): int \{ n + given \}
+        |     const late = given * 2
+        |
+        |     const if (same == 9) \{
+        |         return helper(wide)
+        |     \}
+        |
+        |     late
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "late is a const, and its value is not known when the program is built\n"
+    )?
+}
+
+test "a const argument of another type than its parameter is an error, and is not run" {
+    let source =
+        |"
+        | const named = (const name: string): string \{ name \}
+        |
+        | const f = (): string \{
+        |     named(3)
+        | \}
+        |"
+
+    std.check.equal(messages(source), "expected a string, found a number\n")?
 }
 
 test "a name with a $ that the prelude does not have is an error that says so" {
@@ -25570,6 +26036,7 @@ test "checking a program reports each file as it is checked, and how many there 
         { boundary = "" },
         targets.this_machine(),
         evaluate.step_limit,
+        nothing_read,
         (done: int, total: int) {
             reported.push("{done} of {total}")
         }
@@ -28498,7 +28965,7 @@ test "$target gives what the program is built for, and $location where it is wri
     std.check.equal(
         messages_of(program_for(files, targets.named("aarch64-macos")!)[0]),
         "$location takes nothing, but 1 was given\n" +
-            "$target takes nothing, but 2 were given\n"
+            "this function takes 0 arguments, but 2 were given\n"
     )?
 }
 
@@ -28562,32 +29029,29 @@ test "$caller gives where the function it is written in was called from, and is 
     )?
 }
 
-test "$read_file, $list_dir and $embed read below the folder of the program's start file" {
+test "$embed reads below the folder of the program's start file, and the prelude has no other reader" {
     let source =
         |"
-        | const load = (name: string): string!file_error \{
-        |     $read_file(name)
-        | \}
-        |
-        | const loaded = load("../up.txt")
-        |
         | const f = (): string \{
         |     let note = $embed("../outside.txt")
         |     let missing = $embed("no_such_file_for_ruka_tests.txt")
         |     let wrong = $embed(3)
-        |     let listed: []string!file_error = $list_dir("no_such_folder_for_ruka_tests")
-        |     let read: string!file_error = $read_file("no_such_file_for_ruka_tests.txt")
+        |     let read = $read_file("no_such_file_for_ruka_tests.txt")
+        |     let listed = $list_dir("no_such_folder_for_ruka_tests")
+        |     let why: ?file_error = #none
         |
         |     note
         | \}
         |"
 
     std.check.equal(
-        messages(source),
-        "../up.txt is outside the folder of the program, which is all compile-time code may read\n" +
-            "../outside.txt is outside the folder of the program, which is all compile-time code may read\n" +
+        messages_with_toolchain(source),
+        "../outside.txt is outside the folder of the program, which is all compile-time code may read\n" +
             "no_such_file_for_ruka_tests.txt cannot be embedded: there is no file there\n" +
-            "expected a string, found a number\n"
+            "expected a string, found a number\n" +
+            "the prelude has nothing named $read_file\n" +
+            "the prelude has nothing named $list_dir\n" +
+            "there is no type named file_error\n"
     )?
 }
 

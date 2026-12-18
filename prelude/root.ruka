@@ -13,6 +13,9 @@
  * Created: 2026-12-18
  */
 
+private std = $import("std")
+private raw = $import("raw")
+
 /** A whole number as wide as a pointer, with a sign: 64 bits. */
 const int = $builtin("int")
 
@@ -74,9 +77,6 @@ const os = $builtin("os")
 
 /** The processors a program is built for, which `$target().arch` is one of. */
 const arch = $builtin("arch")
-
-/** Why a file could not be read while the program was built. */
-const file_error = $builtin("file_error")
 
 /** What `$type_info` gives: a description of a record, a variant or an interface. */
 const type_info = $builtin("type_info")
@@ -158,27 +158,79 @@ const panic = (message: string): never {
     $builtin("panic", message)
 }
 
-/** What a file holds, as a string known while the program is built. */
-const embed = (const path: string): string {
-    $builtin("embed", path)
-}
+/** The path that `path` names from the folder of the file at `reader`. */
+private beside = (reader: string, path: string): string {
+    var folder_end = 0
 
-/** Reads a file while the program is built. */
-const read_file = (path: string): string!file_error {
-    $builtin("read_file", path)
+    for (place in 0..reader.len()) {
+        if (reader[place] == '/') {
+            folder_end = place + 1
+        }
+    }
+
+    "{reader[0..folder_end]}{path}"
 }
 
 /**
- * Lists a folder while the program is built: the names in it in byte order, a folder's
- * ending in `/`.
+ * What a file holds, as a string known while the program is built. The path is from the
+ * folder of the file that embeds it, and a file that cannot be read is an error.
  */
-const list_dir = (path: string): []string!file_error {
-    $builtin("list_dir", path)
+const embed = (const path: string): string {
+    match (std.files.read(beside($caller().file, path))) {
+        #ok(text) => text,
+        #err(why) => {
+            let reason = match (why) {
+                #not_found => "there is no file there",
+                #permission_denied => "it may not be read",
+                #is_directory => "it is a folder",
+                #other(text) => text
+            }
+
+            $panic("{path} cannot be embedded: {reason}")
+        }
+    }
 }
+
+/** What a variable of the environment holds, by its name with a zero byte after it. */
+private system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
+
+/** Whether the bytes at a place are those of a word. */
+private holds_word = (bytes: raw.ptr(u8), word: string): bool {
+    for (place in 0..word.len()) {
+        if (bytes.offset(place).value != word[place]) return false
+    }
+
+    true
+}
+
+/**
+ * What the tool says the program is built for, in the variable `RUKA_TARGET` of the
+ * environment, which it sets itself: a processor, a `-` and a system, as `x86_64-linux`.
+ *
+ * The runtime asks what it is built for before it can give out memory, so the variable is
+ * read where it is, byte by byte, and not as the string `std.process.variable` would make.
+ */
+private target_read = (): record { os: os, arch: arch } {
+    let written = system_variable(raw.bytes("RUKA_TARGET\0")) or return { os = #macos, arch = #aarch64 }
+
+    var dash = 0
+
+    while (written.offset(dash).value != 0 and written.offset(dash).value != '-') {
+        dash = dash + 1
+    }
+
+    {
+        os = if (holds_word(written.offset(dash), "-linux")) #linux else #macos,
+        arch = if (holds_word(written, "x86_64")) #x86_64 else #aarch64
+    }
+}
+
+/** What the program is built for, worked out once as it is built. */
+private built_for = target_read()
 
 /** The system and the processor the program is built for. */
 const target = (): record { os: os, arch: arch } {
-    $builtin("target")
+    built_for
 }
 
 /** The size of a type, in bytes. */
