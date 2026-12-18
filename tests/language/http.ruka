@@ -1,0 +1,958 @@
+/*!
+ * HTTP, with the client and the server in one program. Where one side must be at fault, or
+ * must be seen as it is, it is a plain connection that says what the test wrote.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private http = std.http
+private network = std.network
+
+/** A server on a port the system picks, and the address of what it serves. */
+private served = record {
+    listener: network.listener,
+    address: string
+}
+
+private listen = (): served {
+    let listener = network.listen("127.0.0.1", 0)!
+
+    { listener, address = "http://127.0.0.1:{listener.port()}" }
+}
+
+/** Says back what it was asked, so that a test sees the request as the server did. */
+private echo = (asked: http.request): http.response {
+    var answer = http.respond(200, asked.body)
+
+    answer.headers.set("x-method", asked.method)
+    answer.headers.set("x-url", asked.url)
+    answer.headers.set("x-path", asked.path().to_string())
+    answer.headers.set("x-host", asked.headers.get("host") or "none")
+    answer.headers.set("x-kind", asked.headers.get("Content-Type") or "none")
+
+    answer
+}
+
+/** Everything that comes over a connection until the other end closes it, as text. */
+private read_all = (connection: network.connection): string {
+    var all: []u8 = []
+
+    while (#some(bytes) = connection.read() catch #none) {
+        for (byte in bytes) all.push(byte)
+    }
+
+    all.to_text() or "not text"
+}
+
+/** What a server says to exactly these bytes, on a connection of their own. */
+private said_to = (listener: network.listener, sent: string): string {
+    let connection = network.connect("127.0.0.1", listener.port())!
+
+    defer connection.close()
+    connection.write(sent.bytes()) catch {}
+    connection.end_writing()
+
+    read_all(connection)
+}
+
+/** Whether a text begins with another. */
+private begins = (text: string, start: string): bool {
+    text.len() >= start.len() and text[0..start.len()] == start
+}
+
+/** Whether a text ends with another. */
+private ends = (text: string, end: string): bool {
+    text.len() >= end.len() and text[text.len() - end.len()..] == end
+}
+
+/**
+ * Answers each connection once with exactly these bytes, whatever is asked, and closes it. It
+ * is a server that says what a test wrote, right or wrong.
+ */
+private say = (listener: network.listener, answer: string) {
+    while (#ok(connection) = listener.accept()) {
+        // The request is read first, or closing would tell the client that something was lost.
+        let _ = connection.read()
+
+        connection.write(answer.bytes()) catch {}
+        connection.close()
+    }
+}
+
+test "get gives the status, the headers and the body of what a server answers" {
+    let server = listen()
+
+    let answer = (asked: http.request): http.response {
+        var made = http.respond(200, "hello, {asked.url}".bytes())
+
+        made.headers.set("Content-Type", "text/plain")
+
+        made
+    }
+
+    let serving = async http.serve_on(server.listener, {}, answer)
+    let found = http.get(server.address + "/world?x=1")!
+
+    std.check.equal(found.status, 200)?
+    std.check.equal(found.text(), #some("hello, /world?x=1"))?
+    std.check.equal(found.body.len(), 17)?
+    std.check.equal(found.headers.get("content-type"), #some("text/plain"))?
+    std.check.equal(found.headers.get("CONTENT-LENGTH"), #some("17"))?
+    std.check.equal(found.headers.get("x-not-there"), #none)?
+
+    // An address with no path asks for the first page.
+    std.check.equal(http.get(server.address)!.text(), #some("hello, /"))?
+    server.listener.close()
+    serving.await!
+}
+
+test "a handler is given the method, the address, the headers and the body that were sent" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, {}, echo)
+
+    let posted = http.post(server.address + "/things?sort=up", "one thing".bytes())!
+
+    std.check.equal(posted.text(), #some("one thing"))?
+    std.check.equal(posted.headers.get("x-method"), #some("POST"))?
+    std.check.equal(posted.headers.get("x-url"), #some("/things?sort=up"))?
+    std.check.equal(posted.headers.get("x-path"), #some("/things"))?
+    std.check.equal(posted.headers.get("x-host"), #some("127.0.0.1:{server.listener.port()}"))?
+
+    // What follows a `#` is for whoever reads the page, and is not sent.
+    std.check.equal(http.get(server.address + "/page#part")!.headers.get("x-url"), #some("/page"))?
+
+    var wanted = http.headers {}
+
+    wanted.set("content-type", "application/json")
+
+    let put = http.send({ method = "PUT", url = server.address + "/a", headers = wanted, body = [123, 125] })!
+
+    std.check.equal(put.text(), #some("\{\}"))?
+    std.check.equal(put.headers.get("x-method"), #some("PUT"))?
+    std.check.equal(put.headers.get("x-kind"), #some("application/json"))?
+
+    let plain = http.send({ url = server.address + "/b" })!
+
+    std.check.equal(plain.headers.get("x-method"), #some("GET"))?
+    std.check.equal(plain.body.len(), 0)?
+    server.listener.close()
+    serving.await!
+}
+
+test "headers are found whatever the case of a name, and one name may be there several times" {
+    var all = http.headers {}
+
+    all.set("Accept", "text/html")
+    all.set("accept", "text/plain")
+    all.add("Set-Cookie", "a=1")
+    all.add("set-cookie", "b=2")
+
+    std.check.equal(all.get("ACCEPT"), #some("text/plain"))?
+    std.check.equal(all.get("set-cookie"), #some("a=1"))?
+    std.check.equal(all.all().len(), 3)?
+    std.check.equal(all.all()[2].name, "set-cookie")?
+    std.check.equal(all.all()[2].value, "b=2")?
+
+    let server = listen()
+
+    let answer = (asked: http.request): http.response {
+        var made = http.respond(200, [])
+
+        made.headers.add("Set-Cookie", "a=1")
+        made.headers.add("Set-Cookie", "b=2")
+
+        // A line end in a header would begin another one, so such a header is left out.
+        made.headers.add("X-Split", "a\r\nX-Made-Up: yes")
+
+        made
+    }
+
+    let serving = async http.serve_on(server.listener, {}, answer)
+    let found = http.get(server.address)!
+    var cookies: []string = []
+
+    for (one in found.headers.all()) {
+        if (one.name == "Set-Cookie") cookies.push(one.value)
+    }
+
+    std.check.equal(cookies, ["a=1", "b=2"])?
+    std.check.equal(found.headers.get("x-made-up"), #none)?
+    std.check.equal(found.headers.get("x-split"), #none)?
+    server.listener.close()
+    serving.await!
+}
+
+test "requests are answered at once, and a slow handler holds up no other" {
+    let server = listen()
+
+    let answer = (asked: http.request): http.response {
+        if (asked.url == "/slow") std.time.sleep(200)
+
+        http.respond(200, asked.url.bytes())
+    }
+
+    let serving = async http.serve_on(server.listener, {}, answer)
+    let slow = async http.get(server.address + "/slow")
+    let start = std.time.now()
+    let found = $all([async http.get("{server.address}/{n}") for (n in 0..40)])
+
+    for (n in 0..40) std.check.equal(found[n]!.text(), #some("/{n}"))?
+
+    std.check.equal(start.elapsed().milliseconds() < 150, true)?
+    std.check.equal(slow.await!.text(), #some("/slow"))?
+    server.listener.close()
+    serving.await!
+}
+
+test "a large body goes both ways whole" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, { most_body = 0 }, echo)
+    let sent = []u8 [$cast(n % 251) for (n in 0..3000000)]
+    let found = http.post(server.address, sent)!
+
+    std.check.equal(found.body.len(), sent.len())?
+    std.check.equal(found.body == sent, true)?
+    server.listener.close()
+    serving.await!
+}
+
+test "a server answers several requests on one connection, and closes it when asked to" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, {}, echo)
+
+    let both = said_to(
+        server.listener,
+        "POST /one HTTP/1.1\r\nHost: here\r\nContent-Length: 3\r\n\r\nabc" +
+            "GET /two HTTP/1.1\r\nHost: here\r\nConnection: close\r\n\r\n"
+    )
+
+    std.check.equal(begins(both, "HTTP/1.1 200 OK\r\n"), true)?
+    std.check.equal(ends(both, "\r\n\r\n"), true)?
+
+    var answers = 0
+
+    for (place in 0..both.len() - 7) {
+        if (both[place..place + 8] == "HTTP/1.1") {
+            answers = answers + 1
+        }
+    }
+
+    std.check.equal(answers, 2)?
+
+    // The older kind of request is answered once, as it does not say that it goes on.
+    let connection = network.connect("127.0.0.1", server.listener.port())!
+
+    connection.write("GET /old HTTP/1.0\r\n\r\n".bytes())!
+
+    let older = $timeout(async read_all(connection), 1000) or "it was not closed"
+
+    std.check.equal(begins(older, "HTTP/1.1 200 OK\r\n"), true)?
+    connection.close()
+    server.listener.close()
+    serving.await!
+}
+
+test "a body sent in parts is put together, by the server and by the client" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, {}, echo)
+
+    let answered = said_to(
+        server.listener,
+        "POST / HTTP/1.1\r\nHost: here\r\nTransfer-Encoding: chunked\r\n\r\n" +
+            "5\r\nhello\r\n7;note=1\r\n, world\r\n0\r\nTrailer: left out\r\n\r\n" +
+            "GET /next HTTP/1.1\r\nConnection: close\r\n\r\n"
+    )
+
+    // What follows the last part is not taken for the next request.
+    std.check.equal(begins(answered, "HTTP/1.1 200 OK\r\n"), true)?
+    std.check.equal(ends(answered, "x-url: /next\r\nx-path: /next\r\nx-host: none\r\nx-kind: none\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), true)?
+
+    var is_whole = false
+
+    for (place in 0..answered.len() - 11) {
+        if (answered[place..place + 12] == "hello, world") {
+            is_whole = true
+        }
+    }
+
+    std.check.equal(is_whole, true)?
+
+    let wrong = said_to(
+        server.listener,
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+    )
+
+    std.check.equal(begins(wrong, "HTTP/1.1 400 Bad Request\r\n"), true)?
+    server.listener.close()
+    serving.await!
+
+    let parts = listen()
+
+    let saying = async say(
+        parts.listener,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n3\r\nabc\r\n0\r\n\r\n"
+    )
+
+    std.check.equal(http.get(parts.address)!.text(), #some("0123456789abc"))?
+    parts.listener.close()
+    saying.await
+}
+
+test "a response that does not say how long it is goes on until the server closes" {
+    let server = listen()
+    let saying = async say(server.listener, "HTTP/1.0 200 OK\r\nServer: old\r\n\r\nall of this")
+    let found = http.get(server.address)!
+
+    std.check.equal(found.text(), #some("all of this"))?
+    std.check.equal(found.headers.get("server"), #some("old"))?
+    server.listener.close()
+    saying.await
+}
+
+test "a response to HEAD, and one that says it has none, has no body" {
+    let server = listen()
+
+    let answer = (asked: http.request): http.response {
+        if (asked.url == "/none") return http.respond(204, [])
+
+        http.respond(200, "not sent for HEAD".bytes())
+    }
+
+    let serving = async http.serve_on(server.listener, {}, answer)
+    let head = http.send({ method = "HEAD", url = server.address })!
+
+    std.check.equal(head.status, 200)?
+    std.check.equal(head.body.len(), 0)?
+    std.check.equal(head.headers.get("content-length"), #some("17"))?
+
+    // The connection is still good for the next request, so nothing of a body was sent.
+    let said = said_to(
+        server.listener,
+        "HEAD / HTTP/1.1\r\n\r\nGET /none HTTP/1.1\r\nConnection: close\r\n\r\n"
+    )
+
+    std.check.equal(ends(said, "\r\n\r\n"), true)?
+
+    for (place in 0..said.len() - 7) std.check.equal(said[place..place + 8] == "not sent", false)?
+
+    std.check.equal(http.get(server.address + "/none")!.status, 204)?
+    server.listener.close()
+    serving.await!
+}
+
+test "a redirect is followed to where it points, as the kind of redirect says" {
+    let server = listen()
+
+    let answer = (asked: http.request): http.response {
+        let to = match (asked.path()) {
+            "/relative" => "/end",
+            "/absolute" => "http://127.0.0.1:{asked.headers.get("x-port") or ""}/end",
+            "/beside/page" => "other",
+            "/see-other" => "/end",
+            "/same-again" => "/end",
+            "/around" => "/around",
+            "/secure" => "https://example.com/",
+            else => return echo(asked)
+        }
+
+        let status = if (asked.url == "/same-again") 307 else if (asked.url == "/see-other") 303 else 302
+        var made = http.respond(status, [])
+
+        made.headers.set("Location", to)
+
+        made
+    }
+
+    let serving = async http.serve_on(server.listener, {}, answer)
+
+    std.check.equal(http.get(server.address + "/relative")!.headers.get("x-url"), #some("/end"))?
+    std.check.equal(http.get(server.address + "/beside/page")!.headers.get("x-url"), #some("/beside/other"))?
+
+    var port = http.headers {}
+
+    port.set("x-port", "{server.listener.port()}")
+    std.check.equal(http.send({ url = server.address + "/absolute", headers = port })!.status, 200)?
+
+    // What was posted is asked for with GET after `303`, and posted again after `307`.
+    let seen = http.post(server.address + "/see-other", "sent".bytes())!
+
+    std.check.equal(seen.headers.get("x-method"), #some("GET"))?
+    std.check.equal(seen.body.len(), 0)?
+
+    let again = http.post(server.address + "/same-again", "sent".bytes())!
+
+    std.check.equal(again.headers.get("x-method"), #some("POST"))?
+    std.check.equal(again.text(), #some("sent"))?
+
+    match (http.get(server.address + "/around")) {
+        #ok(found) => return #err("it came to an end"),
+        #err(problem) => std.check.equal(problem, #too_many_redirects)?
+    }
+
+    match (http.get(server.address + "/secure")) {
+        #ok(found) => return #err("it was fetched"),
+        #err(problem) => std.check.equal(problem, #no_tls)?
+    }
+
+    server.listener.close()
+    serving.await!
+}
+
+test "an address that cannot be asked, and a server that is not there or not one, is an error" {
+    let problem_of = (url: string): ?http.error {
+        match (http.get(url)) {
+            #ok(found) => #none,
+            #err(problem) => #some(problem)
+        }
+    }
+
+    std.check.equal(problem_of("https://example.com/"), #some(#no_tls))?
+
+    for (url in [
+        "example.com",
+        "ftp://example.com/",
+        "http://",
+        "http://host:port/",
+        "http://host:99999/",
+        "http://someone@127.0.0.1/",
+        ""
+    ]) {
+        std.check.equal(problem_of(url), #some(#invalid_url))?
+    }
+
+    let closed = listen()
+
+    closed.listener.close()
+    std.check.equal(problem_of(closed.address), #some(#network(#refused)))?
+
+    for (answer in [
+        "not HTTP at all\r\n\r\n",
+        "HTTP/1.1 abc OK\r\n\r\n",
+        "HTTP/1.1 2000 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
+        ""
+    ]) {
+        let server = listen()
+        let saying = async say(server.listener, answer)
+
+        std.check.equal(problem_of(server.address), #some(#invalid_response))?
+        server.listener.close()
+        saying.await
+    }
+
+    // What only says to go on is not the answer, which follows it.
+    let patient = listen()
+
+    let going_on = async say(
+        patient.listener,
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
+    )
+
+    let made = http.get(patient.address)!
+
+    std.check.equal(made.status, 201)?
+    std.check.equal(made.text(), #some("ok"))?
+    patient.listener.close()
+    going_on.await
+
+    // One that ends before the body it said it had is not taken for the whole.
+    let short = listen()
+    let saying = async say(short.listener, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")
+
+    std.check.equal(problem_of(short.address), #some(#invalid_response))?
+    short.listener.close()
+    saying.await
+}
+
+test "a request that is not one is told so, and the server goes on" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, {}, echo)
+
+    for (wrong in ["not a request\r\n\r\n", "GET /\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n"]) {
+        std.check.equal(begins(said_to(server.listener, wrong), "HTTP/1.1 400 Bad Request\r\n"), true)?
+    }
+
+    // A client that says no more itself is still told at once, and not when the server gives up.
+    let waiting = network.connect("127.0.0.1", server.listener.port())!
+    let start = std.time.now()
+
+    waiting.write("not a request\r\n\r\n".bytes())!
+    std.check.equal(begins(read_all(waiting), "HTTP/1.1 400 Bad Request\r\n"), true)?
+    std.check.equal(start.elapsed().milliseconds() < 500, true)?
+    waiting.close()
+
+    let length = said_to(server.listener, "POST / HTTP/1.1\r\nContent-Length: many\r\n\r\n")
+
+    std.check.equal(begins(length, "HTTP/1.1 400 Bad Request\r\n"), true)?
+
+    var long = "GET / HTTP/1.1\r\n"
+
+    for (n in 0..3000) long.append("X-Header-{n}: a value that is fairly long\r\n")
+
+    std.check.equal(
+        begins(said_to(server.listener, long), "HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        true
+    )?
+
+    // One that leaves without a word, or part of the way through, is no trouble either.
+    network.connect("127.0.0.1", server.listener.port())!.close()
+    std.check.equal(begins(said_to(server.listener, "GET / HT"), "HTTP/1.1 400 Bad Request\r\n"), true)?
+    std.check.equal(http.get(server.address)!.status, 200)?
+    server.listener.close()
+    serving.await!
+}
+
+test "a client that waits to be told to send its body is told" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, {}, echo)
+    let connection = network.connect("127.0.0.1", server.listener.port())!
+
+    connection.write("POST / HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n".bytes())!
+    std.check.equal((connection.read()! or []).to_text(), #some("HTTP/1.1 100 Continue\r\n\r\n"))?
+    connection.write("body".bytes())!
+    std.check.equal(ends(read_all(connection), "\r\n\r\nbody"), true)?
+    connection.close()
+    server.listener.close()
+    serving.await!
+}
+
+test "serve listens until it is cancelled, and then closes what it had open" {
+    let free = network.listen("127.0.0.1", 0)!
+    let port = free.port()
+
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    let waiting = async free.accept()
+
+    std.time.sleep(1)
+    free.close()
+
+    let _ = waiting.await
+
+    let before = std.host.open_handles()
+    let serving = async http.serve("127.0.0.1", port, {}, echo)
+
+    std.time.sleep(1)
+
+    // One connection is open and has asked nothing yet when the server is stopped.
+    let idle = network.connect("127.0.0.1", port)!
+
+    std.check.equal(http.get("http://127.0.0.1:{port}/")!.status, 200)?
+    serving.cancel()
+    std.check.equal(read_all(idle), "")?
+    idle.close()
+    std.check.equal(http.get("http://127.0.0.1:{port}/"), #err(#network(#refused)))?
+    std.check.equal(std.host.open_handles(), before)?
+
+    // A port that is taken is an error at once.
+    let taken = network.listen("127.0.0.1", 0)!
+
+    std.check.equal(http.serve("127.0.0.1", taken.port(), {}, echo), #err(#network(#in_use)))?
+    taken.close()
+}
+
+test "a request that comes in pieces is put together, and what follows it is the next one" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, {}, echo)
+    let connection = network.connect("127.0.0.1", server.listener.port())!
+
+    let pieces = [
+        "POST /first HT",
+        "TP/1.1\r\nContent-Length: 10\r",
+        "\n\r\n0123",
+        "45",
+        "6789POST /second HTTP/1.1\r\nContent-Length: 3\r\nConnection: close",
+        "\r\n\r\n",
+        "ab",
+        "c"
+    ]
+
+    for (piece in pieces) {
+        connection.write(piece.bytes())!
+        std.time.sleep(2)
+    }
+
+    let said = read_all(connection)
+    var bodies: []string = []
+
+    for (place in 0..said.len() - 3) {
+        if (said[place..place + 4] != "\r\n\r\n") continue
+
+        bodies.push(said[place + 4..place + 7].to_string())
+    }
+
+    std.check.equal(bodies, ["012", "abc"])?
+
+    // The first body is the ten bytes it said, and the next answer follows it at once.
+    var is_exact = false
+
+    for (place in 0..said.len() - 25) {
+        if (said[place..place + 26] == "\r\n\r\n0123456789HTTP/1.1 200") {
+            is_exact = true
+        }
+    }
+
+    std.check.equal(is_exact, true)?
+    std.check.equal(ends(said, "\r\n\r\nabc"), true)?
+    connection.close()
+    server.listener.close()
+    serving.await!
+}
+
+/** How many connections a server was given. Every copy is the same count. */
+private counted = record {
+    connections: int,
+    /** How many times more was asked over a connection that was to be closed. */
+    asked_again: int = 0
+}
+
+/**
+ * A server that counts its connections. On each it answers so many requests, saying that the
+ * connection goes on, and then closes it: at once, or only when the next request has come,
+ * which is then never answered.
+ */
+private count_and_answer = (listener: network.listener, count: &counted, answers: int, waits_for_next: bool) {
+    let answer = (connection: network.connection) {
+        defer connection.close()
+
+        for (turn in 0..answers) {
+            let asked = connection.read() catch return
+
+            if (asked == #none) return
+
+            connection.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".bytes()) catch return
+        }
+
+        if (waits_for_next) {
+            let _ = connection.read()
+        }
+    }
+
+    var answering: []async void = []
+
+    while (#ok(connection) = listener.accept()) {
+        var found = count
+
+        found.connections = found.connections + 1
+        answering.push(async answer(connection))
+    }
+}
+
+test "requests to one server go over one connection, one after another" {
+    let server = listen()
+    let count = $ref(counted { connections = 0 })
+    let serving = async count_and_answer(server.listener, count, 100, false)
+
+    for (turn in 0..10) std.check.equal(http.get(server.address)!.text(), #some("ok"))?
+
+    std.check.equal(count.connections, 1)?
+
+    // Those that are asked at once each need one, and what follows uses those again.
+    let together = $all([async http.get(server.address) for (n in 0..5)])
+
+    for (found in together) std.check.equal(found!.status, 200)?
+
+    std.check.equal(count.connections, 5)?
+
+    for (turn in 0..10) std.check.equal(http.post(server.address, "more".bytes())!.status, 200)?
+
+    std.check.equal(count.connections, 5)?
+
+    // Another port is another server.
+    let other = listen()
+    let other_count = $ref(counted { connections = 0 })
+    let other_serving = async count_and_answer(other.listener, other_count, 100, false)
+
+    std.check.equal(http.get(other.address)!.status, 200)?
+    std.check.equal(other_count.connections, 1)?
+    std.check.equal(count.connections, 5)?
+    http.close_idle()
+    server.listener.close()
+    other.listener.close()
+    serving.await
+    other_serving.await
+}
+
+test "a connection the server has closed since is not used again, and nothing is lost" {
+    let closing = listen()
+    let closed_count = $ref(counted { connections = 0 })
+    let serving = async count_and_answer(closing.listener, closed_count, 1, false)
+
+    for (turn in 0..4) {
+        std.check.equal(http.get(closing.address)!.text(), #some("ok"))?
+
+        // The server closes once it has answered, which the client finds before it asks again.
+        std.time.sleep(2)
+    }
+
+    std.check.equal(closed_count.connections, 4)?
+
+    // One that closes just as the next request comes never answers it, and it is sent again.
+    let late = listen()
+    let late_count = $ref(counted { connections = 0 })
+    let late_serving = async count_and_answer(late.listener, late_count, 1, true)
+
+    for (turn in 0..4) std.check.equal(http.post(late.address, "kept".bytes())!.text(), #some("ok"))?
+
+    std.check.equal(late_count.connections, 4)?
+    http.close_idle()
+    closing.listener.close()
+    late.listener.close()
+    serving.await
+    late_serving.await
+}
+
+test "a connection is used again only when the response says where it ends and that it goes on" {
+    for (answer in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\n\r\nok"
+    ]) {
+        let server = listen()
+        let count = $ref(counted { connections = 0 })
+
+        let answers = () {
+            while (#ok(connection) = server.listener.accept()) {
+                var found = count
+
+                found.connections = found.connections + 1
+
+                let _ = connection.read()
+
+                connection.write(answer.bytes()) catch {}
+
+                // It is left open for a while, as a server that goes on would leave it.
+                match ($timeout(async connection.read(), 5)) {
+                    #some(#ok(#some(bytes))) => {
+                        found.asked_again = found.asked_again + 1
+                    },
+                    else => {}
+                }
+
+                connection.close()
+            }
+        }
+
+        let serving = async answers()
+
+        std.check.equal(http.get(server.address)!.text(), #some("ok"))?
+        std.check.equal(http.get(server.address)!.text(), #some("ok"))?
+        std.check.equal(count.connections, 2)?
+        std.check.equal(count.asked_again, 0)?
+        server.listener.close()
+        serving.await
+    }
+}
+
+test "only so many connections are kept, the newest, and close_idle closes them all" {
+    var servers: []served = []
+    var counts: []&counted = []
+    var serving: []async void = []
+
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    std.time.sleep(1)
+
+    let first = listen()
+    let waiting = async first.listener.accept()
+
+    std.time.sleep(1)
+    first.listener.close()
+
+    let _ = waiting.await
+    let before = std.host.open_handles()
+
+    for (n in 0..http.most_idle + 4) {
+        let server = listen()
+        let count = $ref(counted { connections = 0 })
+
+        servers.push(server)
+        counts.push(count)
+        serving.push(async count_and_answer(server.listener, count, 100, false))
+    }
+
+    for (server in servers) std.check.equal(http.get(server.address)!.status, 200)?
+
+    // The newest are asked first, so that each is asked before another takes its place.
+    for (back in 0..servers.len()) {
+        std.check.equal(http.get(servers[servers.len() - 1 - back].address)!.status, 200)?
+    }
+
+    // Each of the last was asked again over the connection it had, and the first four were not.
+    for (n in 0..servers.len()) std.check.equal(counts[n].connections, if (n < 4) 2 else 1)?
+
+    http.close_idle()
+
+    for (server in servers) server.listener.close()
+    for (one in serving) one.await
+
+    std.check.equal(std.host.open_handles(), before)?
+}
+
+test "a request whose answer began and was cut short is not sent again" {
+    let server = listen()
+    let count = $ref(counted { connections = 0 })
+
+    let answers = () {
+        while (#ok(connection) = server.listener.accept()) {
+            var found = count
+
+            found.connections = found.connections + 1
+
+            let _ = connection.read()
+
+            connection.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".bytes()) catch {}
+
+            let _ = connection.read()
+
+            connection.write("HTTP/1.1 200 OK\r\nConte".bytes()) catch {}
+            connection.close()
+        }
+    }
+
+    let serving = async answers()
+
+    std.check.equal(http.get(server.address)!.status, 200)?
+    std.check.equal(http.post(server.address, "once".bytes()), #err(#invalid_response))?
+    std.check.equal(count.connections, 1)?
+    server.listener.close()
+    serving.await
+}
+
+test "a connection that is not kept is closed, whether it was answered or not" {
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    let first = listen()
+    let waiting = async first.listener.accept()
+
+    std.time.sleep(1)
+    first.listener.close()
+
+    let _ = waiting.await
+    let before = std.host.open_handles()
+    let server = listen()
+
+    let saying = async say(
+        server.listener,
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    )
+
+    for (turn in 0..3) std.check.equal(http.get(server.address)!.status, 200)?
+
+    server.listener.close()
+    saying.await
+
+    let _ = http.get(server.address)
+
+    std.check.equal(std.host.open_handles(), before)?
+}
+
+test "a body longer than the server takes is refused, however it is sent" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, { most_body = 8 }, echo)
+
+    std.check.equal(http.post(server.address, "12345678".bytes().to_array())!.status, 200)?
+    std.check.equal(http.post(server.address, "123456789".bytes().to_array())!.status, 413)?
+
+    // A client that was still sending when it was refused reads the answer all the same.
+    let far_longer: []u8 = ['.' for (0..3000000)]
+
+    std.check.equal(http.post(server.address, far_longer)!.status, 413)?
+
+    // One that is sent in parts is refused once the parts are too long together.
+    let parts = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n4\r\n6789\r\n0\r\n\r\n"
+
+    std.check.equal(begins(said_to(server.listener, parts), "HTTP/1.1 413 Content Too Large\r\n"), true)?
+
+    // One that asks first is not told to send what would be refused.
+    let asking = "POST / HTTP/1.1\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n"
+
+    std.check.equal(begins(said_to(server.listener, asking), "HTTP/1.1 413 Content Too Large\r\n"), true)?
+
+    // No limit is a limit of 0, and what the server takes when nothing is said is a mebibyte.
+    server.listener.close()
+    serving.await!
+
+    let other = listen()
+    let unlimited = async http.serve_on(other.listener, { most_body = 0, most_head = 128 }, echo)
+
+    let large: []u8 = ['.' for (0..2000000)]
+
+    std.check.equal(http.post(other.address, large)!.body.len(), 2000000)?
+
+    // The head has its own limit.
+    var asked = http.request { url = other.address }
+
+    let long: []u8 = ['.' for (0..200)]
+
+    asked.headers.set("x-long", long.to_text() or "")
+    std.check.equal(http.send(asked)!.status, 431)?
+    other.listener.close()
+    unlimited.await!
+
+    let usual = http.limits {}
+
+    std.check.equal(usual.most_body, 1048576)?
+    std.check.equal(usual.most_head, 65536)?
+    std.check.equal(usual.silent_milliseconds, 60000)?
+}
+
+test "a connection that says nothing for too long is closed, and told so when a request had begun" {
+    let server = listen()
+    let serving = async http.serve_on(server.listener, { silent_milliseconds = 30 }, echo)
+    let start = std.time.now()
+
+    // One that never asks is closed with nothing said.
+    let silent = network.connect("127.0.0.1", server.listener.port())!
+
+    std.check.equal(read_all(silent), "")?
+    silent.close()
+
+    let took = start.elapsed().milliseconds()
+
+    std.check.equal(took >= 25 and took < 500, true)?
+
+    // One that began a request and stopped, in its head or in its body, is told that it took too long.
+    for (begun in ["GET / HT", "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nbo"]) {
+        let stopped = network.connect("127.0.0.1", server.listener.port())!
+
+        stopped.write(begun.bytes())!
+        std.check.equal(begins(read_all(stopped), "HTTP/1.1 408 Request Timeout\r\n"), true)?
+        stopped.close()
+    }
+
+    // So is a kept connection that asks nothing more, after its first request was answered.
+    let kept = network.connect("127.0.0.1", server.listener.port())!
+
+    kept.write("GET / HTTP/1.1\r\n\r\n".bytes())!
+    std.check.equal(begins(read_all(kept), "HTTP/1.1 200 OK\r\n"), true)?
+    kept.close()
+
+    // One that sends slowly, but never stops for as long as that, is answered.
+    let slow = network.connect("127.0.0.1", server.listener.port())!
+
+    for (piece in ["GET ", "/slow ", "HTTP/1.1\r\n", "Connection: close\r\n", "\r\n"]) {
+        slow.write(piece.bytes())!
+        std.time.sleep(15)
+    }
+
+    std.check.equal(begins(read_all(slow), "HTTP/1.1 200 OK\r\n"), true)?
+    slow.close()
+
+    // A handler may take longer than that, as it is not the client that is waited for.
+    server.listener.close()
+    serving.await!
+
+    let other = listen()
+
+    let late = (asked: http.request): http.response {
+        std.time.sleep(60)
+
+        http.respond(200, [])
+    }
+
+    let patient = async http.serve_on(other.listener, { silent_milliseconds = 30 }, late)
+
+    std.check.equal(http.get(other.address)!.status, 200)?
+    other.listener.close()
+    patient.await!
+}

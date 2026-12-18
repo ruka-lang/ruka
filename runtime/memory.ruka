@@ -20,7 +20,7 @@
  * says it, and the mark that says it is shared.
  *
  * The collector, which never moves a block, marks the blocks the program can still
- * reach: from the words of each frame that the map of its call names, which the
+ * reach: from the words of each frame, of every stack, that the map of its call names, which the
  * compiler writes in a table after the code, and from the variables of the
  * program's files, then through each block by its shape. Each region has a bitmap
  * of the blocks marked beside the one of those in use, and a sweep makes the marks
@@ -39,7 +39,8 @@
  * Created: 2026-12-12
  */
 
-const raw = $import("raw")
+private raw = $import("raw")
+private stack = $import("stack.ruka")
 
 const system_map: (?raw.ptr(u8), uint, i32, i32, i32, int) -> uint = raw.extern("mmap")
 const system_unmap: (uint, uint) -> i32 = raw.extern("munmap")
@@ -178,6 +179,9 @@ private var heap_bytes: uint = 0
  */
 private var taken_since: uint = 0
 private var alive_after: uint = 0
+
+/** How many bytes of frames the last collection walked, on every stack. */
+private var stacks_alive: uint = 0
 
 /** How far the heap may grow past what was alive before a collection, as a percentage, and whether it collects at all. */
 private var growth_percent: uint = 100
@@ -729,15 +733,6 @@ private stack_maps = (): uint {
 }
 
 /**
- * Where the frame of the function that called this one starts: the frame pointer
- * it holds. The compiler gives this function's body, and the one written here is
- * never run.
- */
-const frame_start = (): uint {
-    0
-}
-
-/**
  * Where the program's variables are, or zero when it has none. The compiler gives
  * this function's body, and the one written here is never run.
  */
@@ -784,6 +779,36 @@ private number_at = (place: uint): read_number {
     }
 
     { number, next }
+}
+
+/** How many calls have their maps remembered, a power of two. */
+private kept_maps: uint = 1024
+
+/** Where the remembered maps are, or zero before any: for each, the place and then its map. */
+private var maps_kept_at: uint = 0
+
+/**
+ * Where the map of the call that returns to `place` is, as `map_of` finds it, remembered from
+ * the last time it was asked for. Tasks that wait have mostly stopped in the same few calls,
+ * and searching the table for each frame of each took most of a collection.
+ */
+private kept_map_of = (table: uint, place: uint): ?uint {
+    if (maps_kept_at == 0) {
+        maps_kept_at = map_aligned(kept_maps * 16, 16)
+    }
+
+    // Calls are four bytes apart at least on one processor, and any number on the other.
+    let number = ((place >> 2) ^ (place >> 12)) & (kept_maps - 1)
+    let kept = words_at(maps_kept_at + number * 16)
+
+    if (kept.value == place) return #some(kept.offset(1).value)
+
+    let found = map_of(table, place) or return #none
+
+    kept.value = place
+    kept.offset(1).value = found
+
+    #some(found)
 }
 
 /**
@@ -874,22 +899,55 @@ private mark_map = (map: uint, frame: uint) {
 }
 
 /**
- * Marks what the frames of the program's functions hold, from the caller of this
- * one up: each frame's start holds the start of its caller's, and the place its
- * call returns to is just above it. The walk stops at the first call with no map,
- * which is the C library's call of the program's start.
+ * Marks what the frames of the stack that runs hold, from the caller of this function
+ * up, then those of each stack that does not, from where it stopped. A stack that has not
+ * started has no frames yet, and holds only what it is to run.
  */
-private mark_stack = () {
+private mark_stacks = () {
+    stacks_alive = 0
+    mark_frames(stack.frame_start())
+
+    if (stack.running != stack.program_stack) mark_frames(stack.program_frame)
+
+    var found = stack.all_stacks
+
+    while (found != 0) {
+        let known: raw.ptr(stack.task_stack) = raw.from_address(found)
+
+        if (known.value.state == #waiting and found != stack.running) mark_frames(known.value.frame)
+
+        if (known.value.state == #new) {
+            // A function is where its code is and what it captured, a word each.
+            mark(word_at(found))
+            mark(word_at(found + 8))
+        }
+
+        found = known.value.next
+    }
+}
+
+/**
+ * Marks what a frame's caller holds, and each caller above it: each frame's start holds
+ * the start of its caller's, and the place its call returns to is just above it. The walk
+ * stops at a frame with no caller, which is the first of a task's stack, and at the first
+ * call with no map, which is the C library's call of the program's start.
+ */
+private mark_frames = (start: uint) {
     let table = stack_maps()
-    var frame = frame_start()
+    var frame = start
 
     while (frame != 0) {
         let caller = word_at(frame)
-        let map = map_of(table, word_at(frame + 8)) or return
+
+        if (caller == 0) break
+
+        let map = kept_map_of(table, word_at(frame + 8)) or break
 
         mark_map(map, caller)
         frame = caller
     }
+
+    stacks_alive = stacks_alive + (frame - start)
 }
 
 /** Marks what the variables of the program's files hold, in the words the table of maps names. */
@@ -1019,9 +1077,9 @@ private look_through = (header: uint) {
     }
 }
 
-/** Marks every block the program can reach, from its frames and its variables. */
+/** Marks every block the program can reach, from its stacks and its variables. */
 private mark_all = () {
-    mark_stack()
+    mark_stacks()
     mark_variables()
 
     while (gray_count > 0) {
@@ -1053,6 +1111,7 @@ const collect = () {
 
     taken_since = 0
     give_back()
+    stack.give_back_stacks()
 }
 
 /**
@@ -1178,9 +1237,19 @@ private give_back = () {
 
 /** How many bytes the heap may be given out past what was alive before the next collection. */
 private growth_allowed = (): uint {
-    let base = if (alive_after > least_growth) alive_after else least_growth
+    growth_base(alive_after, stacks_alive) / 100 * growth_percent
+}
 
-    base / 100 * growth_percent
+/**
+ * What the growth of the heap is a share of: what is alive, in the heap and in frames, or the
+ * least it grows by. Frames count as a collection walks them as it does blocks, so a program
+ * with many tasks that wait would otherwise collect as often as one with none, and each
+ * collection take as long as there are tasks.
+ */
+private growth_base = (in_heap: uint, in_frames: uint): uint {
+    let alive = in_heap + in_frames
+
+    if (alive > least_growth) alive else least_growth
 }
 
 /** Whether the heap has grown enough since the last collection for another. */
@@ -1403,7 +1472,7 @@ private marked_two_calls_down = (): bool {
 
 /** Whether a block that only a frame above holds is marked from the stack. */
 private marked_one_call_down = (address: uint): bool {
-    mark_stack()
+    mark_stacks()
 
     is_marked(address)
 }
@@ -1412,11 +1481,135 @@ test "a block held through a call is marked from the stack, and one kept only as
     let kept = allocate(24, 0)
     let dropped = made_at(24)
 
-    mark_stack()
+    mark_stacks()
 
     expect_that(is_marked(kept.address()), "the block held through the call")?
     expect_that(not is_marked(dropped), "the block kept only as a number")?
     expect_that(marked_two_calls_down(), "a block held by a frame further up")?
+}
+
+test "the map of a call is the same when it is remembered as when it is searched for" {
+    let table = stack_maps()
+    var frame = stack.frame_start()
+    var count = 0
+
+    // The calls this test is in, each asked for twice: the second is remembered.
+    while (frame != 0 and word_at(frame) != 0) {
+        let place = word_at(frame + 8)
+        let searched = map_of(table, place) or break
+
+        expect_that(kept_map_of(table, place) == #some(searched), "the map of a call asked for first")?
+        expect_that(kept_map_of(table, place) == #some(searched), "the map of a call asked for again")?
+
+        // A place that is kept where this one is, and is no call, is not taken for it.
+        expect_that(kept_map_of(table, place + kept_maps * 4) == map_of(table, place + kept_maps * 4), "another place")?
+        expect_that(kept_map_of(table, place) == #some(searched), "the map of a call after another place")?
+        expect_that(kept_map_of(table, place + 1) == #none, "a place that no call returns to")?
+
+        count = count + 1
+        frame = word_at(frame)
+    }
+
+    expect_that(count > 0, "a call to look for")?
+}
+
+/** Holds a new block through a stop of the stack it runs on, with its address kept in `held_below` as a number. */
+private hold_through_stop = () {
+    let held = allocate(24, 0)
+
+    held_below = held.address()
+    stack.go_to(stack.program_stack)
+    held.value = 1
+}
+
+/** The address of the block `hold_through_stop` holds. */
+private var held_below: uint = 0
+
+test "a block held by a stack that does not run is marked, until that stack is done with" {
+    let holder = stack.new_stack(() {
+        hold_through_stop()
+        stack.leave_for(stack.program_stack)
+    })
+
+    stack.go_to(holder)
+    collect()
+    expect_that(block_of(held_below) != #none, "the block the stopped stack holds")?
+
+    stack.go_to(holder)
+    collect()
+    expect_that(block_of(held_below) == #none, "the block nothing holds any more")?
+}
+
+test "the frames of the stacks that wait count as alive, for how far the heap may grow" {
+    collect()
+
+    let alone = stacks_alive
+
+    let holder = stack.new_stack(() {
+        hold_through_stop()
+        stack.leave_for(stack.program_stack)
+    })
+
+    stack.go_to(holder)
+    collect()
+    expect_that(stacks_alive > alone, "the frames of a stack that waits")?
+    expect(growth_base(least_growth, 4096), least_growth + 4096, "what is alive in the heap and in frames")?
+    expect(growth_base(1024, 4096), least_growth, "the least a heap grows by")?
+
+    stack.go_to(holder)
+    collect()
+    expect(stacks_alive, alone, "the frames once the stack is done with")?
+}
+
+test "what a stack that has not started is to run holds is marked" {
+    let holder = new_holder()
+
+    collect()
+    expect_that(block_of(held_below) != #none, "the block the function captured")?
+
+    stack.go_to(holder)
+    collect()
+    expect_that(block_of(held_below) == #none, "the block once the function is done")?
+}
+
+/** A new stack whose function captured a block that nothing else holds. */
+private new_holder = (): uint {
+    let held = allocate(24, 0)
+
+    held_below = held.address()
+
+    stack.new_stack(() {
+        held.value = 1
+        stack.leave_for(stack.program_stack)
+    })
+}
+
+test "the program's own stack is marked while another runs" {
+    let held = allocate(24, 0)
+    let address = held.address()
+    var is_kept = false
+
+    let collecting = stack.new_stack(() {
+        collect()
+        is_kept = block_of(address) != #none
+        stack.leave_for(stack.program_stack)
+    })
+
+    stack.go_to(collecting)
+    expect_that(is_kept, "the block the program's stack holds")?
+    held.value = 1
+}
+
+test "a stack that no task used between two collections is given back" {
+    stack.go_to(stack.new_stack(() { stack.leave_for(stack.program_stack) }))
+
+    let before = stack.stack_count
+
+    collect()
+    expect_that(stack.stack_count == before, "the stack after one collection")?
+
+    collect()
+    expect_that(stack.stack_count == before - 1, "the stack gone after two")?
 }
 
 test "a block is marked through the words its shape says may be pointers, and no others" {

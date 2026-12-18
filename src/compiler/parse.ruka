@@ -11,12 +11,12 @@
  * Created: 2026-12-07
  */
 
-const std = $import("std")
-const braces = $import("braces.ruka")
-const error = $import("error.ruka")
-const scan = $import("scan.ruka")
-const token = $import("token.ruka")
-const tree = $import("tree.ruka")
+private std = $import("std")
+private braces = $import("braces.ruka")
+private error = $import("error.ruka")
+private scan = $import("scan.ruka")
+private token = $import("token.ruka")
+private tree = $import("tree.ruka")
 
 const kind = token.kind
 const node = tree.node
@@ -494,11 +494,17 @@ const skip_to_closing (var self: parser) = (closing: kind) {
     }
 }
 
-/** Skips to the next line that starts a declaration or a test of a file. */
+/**
+ * Skips to the next line that starts a declaration or a test of a file. A `var` that is
+ * indented is a local one, of a function whose first line was not read.
+ */
 const skip_to_file_declaration (var self: parser) = () {
     while (not self.at(kind.end)) {
         let found = self.current()
+        let start: int = found.start
+
         if (found.starts_line and starts_file_declaration(found.kind)) return
+        if (found.kind == kind.keyword_var and (start == 0 or self.source[start - 1] == '\n')) return
 
         self.index = self.index + 1
     }
@@ -892,7 +898,7 @@ const parse_unary (var self: parser) = (): node_id {
         let start = self.token_start(self.advance())
         let operand = self.parse_unary()
 
-        return self.add(node.task_type(operand), start, self.end_of(operand))
+        return self.add(node.task(operand), start, self.end_of(operand))
     }
 
     self.parse_postfix()
@@ -989,11 +995,8 @@ const parse_postfix (var self: parser) = (): node_id {
 
 /** Parses the name after a dot. */
 const parse_field (var self: parser) = (target: node_id): node_id {
-    if (self.at(kind.keyword_await)) {
-        self.add_error("await is not built yet")
-        self.index = self.index + 1
-
-        return target
+    if (self.accept(kind.keyword_await)) {
+        return self.add(node.await_expression(target), self.start_of(target), self.previous_end())
     }
 
     if (not self.at(kind.name)) return self.fail("expected a name after .")
@@ -1670,7 +1673,7 @@ const parse_type_prefix (var self: parser) = (): node_id {
     if (self.accept(kind.keyword_async)) {
         let inner = self.parse_type_prefix()
 
-        return self.add(node.task_type(inner), start, self.previous_end())
+        return self.add(node.task(inner), start, self.previous_end())
     }
 
     if (not self.accept(kind.left_bracket)) return self.parse_type_primary()
@@ -3759,6 +3762,14 @@ test "the top of a file holds declarations" {
     std.check.equal(printed_file("let a = 1\nconst b = 2"), "<error>\n(const b 2)")?
 }
 
+test "a variable after a line that is no declaration is read" {
+    std.check.equal(printed_file("foo\nvar a = 1\nconst b = 2"), "<error>\n(var a 1)\n(const b 2)")?
+    std.check.equal(file("foo\nvar a = 1").errors.len(), 1)?
+
+    // One that is indented is taken to be of the function whose lines these are.
+    std.check.equal(printed_file("foo\n    var a = 1\nconst b = 2"), "<error>\n(const b 2)")?
+}
+
 test "a variable of a file is var or private var, and one name" {
     std.check.equal(printed_file("var hits = 0"), "(var hits 0)")?
 
@@ -4172,6 +4183,10 @@ test "a type is written where a value goes" {
     std.check.equal(printed("size(?int, &point)"), "(call size ?int &point)")?
     std.check.equal(printed("async int"), "async int")?
     std.check.equal(printed("async list(int)"), "async (call list int)")?
+    std.check.equal(printed("async page.load(1)"), "async (call (. page load) 1)")?
+    std.check.equal(printed("first.await"), "(await first)")?
+    std.check.equal(printed("tasks[0].await?.size"), "(. (? (await (index tasks 0))) size)")?
+    std.check.equal(printed("(async f(x)).await"), "(await async (call f x))")?
 }
 
 test "after !, what only a type can be makes a result type, and what only a value can follow unwraps" {

@@ -9,7 +9,7 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 ## How a release is made
 
 - **Each milestone is a minor release.** 0.2.0, 0.3.0 and so on, each named for the one thing it adds. Fixes between them are patch releases, as is a release that brings the tool's own source up to date with the one before it, as 0.2.1 does.
-- **A milestone is planned on its own branch before work starts.** The plan says what the milestone changes in the reference and the toolchain, and the order of its steps. The branch is merged, and the work is done on a branch of its own.
+- **A milestone is planned before work starts,** on the branch the work is done on. The plan says what the milestone changes in the reference and the toolchain, and the order of its steps.
 - **Tests come first.** A feature starts as language tests in `tests/language/` that fail, and is done when they pass.
 - **A milestone is done when its tests pass and its documents say so:** the "built so far" notes in the toolchain, and the site's reference and tools page.
 - **The seed is raised after each release.** A feature the compiler has just learned cannot be used in the tool's own source until a release that has it is the seed (see [Building the tool](./toolchain.md#building-the-tool)). So the first work after a release is to raise the seed in `scripts/build.sh`, and then to use what the release added in the tool's own source. A change that breaks the tool's own source does not wait for a release: the compiler first accepts the old form and the new, that build is published as a seed between releases, `seed-N`, and once the seed is raised to it, the source moves to the new form and the old one goes.
@@ -30,7 +30,8 @@ This document plans the releases from 0.1.0 to 1.0.0: what each one holds, and t
 | 0.6.0 | Packages, type inference, and the rest of the language server |
 | 0.7.0 | Asynchronous code |
 | 0.8.0 | The remaining gaps |
-| 0.9.0 | A release to check that everything is there |
+| 0.9.0 | Optimisations: of the tool, its language server and the programs it builds |
+| 0.10.0 | A release to check that everything is there |
 | 1.0.0 | Every feature of the reference, on both targets |
 
 ### 0.1.0: the first release
@@ -126,12 +127,13 @@ The [packages](./toolchain.md#packages) of the toolchain, the server working on 
 
 ### 0.7.0: asynchronous code
 
-The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
+The reference's [Asynchronous code](./reference.md#asynchronous-code) section. The [plan](./plans/0.7.0.md) has the details.
 
-- **`async`, `task(t)` and `.await`.**
+- **`async`, `async T` and `.await`.**
 - **The scheduler** in the runtime, with `main` as the first task.
 - **Lifetime and cancellation,** and awaiting several tasks.
-- **Waiting without blocking:** file and other waiting operations hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux).
+- **Waiting without blocking:** connections, pipes, the terminal and timers hand the thread to another task, through each system's own way of waiting (`kqueue` on macOS, `epoll` on Linux). Files on a disk block.
+- **`std.network`, `std.http` and `std.terminal`,** and programs read while they run. There is no TLS.
 - **Emit does not load a value again just after it stored it** in its slot.
 - **Temporaries share slots** when they are not needed at the same time, so that frames are smaller: that of the tool's `check_binary` is 20 KB at 0.6.0. It comes with tasks, each of which needs a stack.
 
@@ -139,24 +141,38 @@ The reference's [Asynchronous code](./reference.md#asynchronous-code) section.
 
 What is left between the reference and the compiler once the large parts are in. Any of these may land earlier in a patch release.
 
+- **Everything declared in Ruka source,** first, as the gaps below are then written once. Decided on 2026-12-17:
+  - **The types of the prelude are records and variants,** declared in a prelude file by functions that give a type, and their syntax is short for those: `?T` for a variant with `some` and `none`, `T!E`, `[]T`, `[n]T`, `[&]T`, `string`, `strand`, the ranges, `&T` and `async T`. Their methods are declared there with their doc comments, so the checker has no list of them and the language server no tables of its own. Integers, floats, `bool`, `rune`, raw pointers and functions stay built in. The tool's build of itself is timed before and after each type.
+  - **No function has its body from the compiler.** `raw` gets the address of a function, the address of a table the tool lays out, and machine instructions written in place, for each processor. With them the seven functions of the runtime that Emit fills in are written out.
+  - **`host` goes.** `std` imports the runtime as source, and no other package may. `raw` stays, as what is not safe in the language, with only its innermost operations the compiler's.
 - **The language:** the pipe `|>`, a `break` with a value, a function written where a value goes that uses a local around it, a method value with `var self`, integers wider than 64 bits, comparing records and variants in every place, and a function called straight out of an array literal, as `[f, g][1](5)`.
 - **The prelude:** the methods of floats and the remaining methods of its types, and `$fill` of an array that grows.
 - **Errors and panics:** the notes and the trail of an error, the warning for a private declaration nothing uses, and the stack trace of a panic, with functions and source lines in debug builds and releases alike.
 - **A file of symbols beside a stripped program,** in the system's own format and matched by an ID of the build, with which `ruka` reads the addresses of its panics back.
-- **A faster language server.** At 0.6.0, in the tool's own source, an edit is checked in 0.12 to 0.32 seconds, the longest in its largest file, and about one in fifty takes a second. That is likely the whole program being checked again, once what earlier edits left behind has grown as large as the program. An edit should take less, and none should stop for a whole check.
 - **Tests:** a limit on a test's steps and time, and what a test prints shown after its line.
 - **`ruka coverage`,** which runs the tests and reports how much of the package's own source they ran. What it counts is every function and branch of the package's files as they were checked, whether a test reaches it or not, and not what was built into the program of tests, which holds only what the tests reach: a function no test calls is counted as not run, where counting the program would leave it out and report too much. It reports a share for each file and the whole; fuller reports come after 1.0.0.
+
+### 0.9.0: optimisations
+
+The tool made faster, and the programs it builds, once every part that has to be fast is there. What is done is chosen by measuring what it gains, when the milestone is planned.
+
+- **The tool's build of itself.** It took 1.6 s at 0.2.1 and takes 3.8 s at 0.7.0's step 3, for twice the source: 98,000 lines from 49,000. About 30 percent of it is the collector, and about as much is working out how types are laid out, which is done again for types already worked out.
+- **A faster language server.** At 0.6.0, in the tool's own source, an edit is checked in 0.12 to 0.32 seconds, the longest in its largest file, and about one in fifty takes a second. That is likely the whole program being checked again, once what earlier edits left behind has grown as large as the program. An edit should take less, and none should stop for a whole check.
+- **A collection that does not take as long as there are tasks.** Every collection walks the stack of every task, 0.6 µs each at 0.7.0, and nothing else runs meanwhile: 6 ms with 10,000 tasks that wait, and 57 ms with 100,000. A stack that has not run since the last collection holds what it held then.
+- **A task that gives way without the clock being read.** Of the 74 ns that `std.time.sleep(0)` takes at 0.7.0, two fifths are reading the clock, twice.
+- **The search for tasks only where there are tasks.** One `async` anywhere in a program, also in a part of `std` it does not use, has every method of every type that may hold a function looked through. Since `std.http` that is every program that imports `std`, and 8% of checking the tool.
+- **The tests of `std` left out of other programs.** Whatever imports `std` has the `test` blocks of its files checked too. At 0.7.0 that is about a tenth of checking a small program, and a single test that used `async` made checking the tool 7% slower, as the whole program is then looked through for tasks.
+- **Simpler optimisations for releases,** such as putting a small function's code where it is called, and leaving out work whose result nothing uses. Only a release runs those that make building slower or code harder to debug.
 - **A function that calls nothing keeps its values in registers a call does not keep,** and so saves none.
+- **Whether a pointer may stay in a register through a call,** with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
 
-### 0.9.0: checking that everything is there
+### 0.10.0: checking that everything is there
 
-No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.9 patch releases.
-
-One choice is made here: whether a pointer may stay in a register through a call, with stack maps that name registers, measured again against the code Emit makes by then. At 0.4.0 it would have saved at most 6 percent of the tool's build.
+No new parts. Every section of the reference is checked against the language tests, a test is added for whatever has none, and every test passes on both targets. The site, the tree-sitter grammar and the editor plugins are brought up to date. What this finds is fixed in 0.10 patch releases.
 
 ### 1.0.0
 
-The release after 0.9.0 has nothing left to fix. From then on the language follows semantic versioning: a change that breaks a program waits for 2.0.0.
+The release after 0.10.0 has nothing left to fix. From then on the language follows semantic versioning: a change that breaks a program waits for 2.0.0.
 
 ## Backlog
 
@@ -168,8 +184,6 @@ Work set aside, to be thought about and given a milestone once settled. What the
 - **Operators other than indexing and comparing through interfaces,** `+` and the rest, which the reference has but are not wanted for now.
 - **Scanning exactly the words that are pointers under some tags only,** which the collector checks against the heap, so that a number that happens to equal a heap address keeps a block alive.
 - **Reading one item of an array that is a variable of a file** where it is, rather than copying the whole array to the stack first.
-
-- **Simpler optimisations for releases,** such as putting a small function's code where it is called, and leaving out work whose result nothing uses. They may land in 0.7.0 or 0.8.0, each chosen by measuring what it gains and given its place when that milestone is planned. Only a release runs those that make building slower or code harder to debug.
 
 ## After 1.0.0
 

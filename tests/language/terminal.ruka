@@ -1,0 +1,322 @@
+/*!
+ * A terminal, on a pair the system makes for the test: what is written to one end is what a
+ * person types, and what is read from it is what they would see.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private terminal = std.terminal
+
+/** A terminal of the test's own, and the end that stands for the keyboard and the screen. */
+private desk = record {
+    keyboard: int,
+    opened: terminal.terminal
+}
+
+private new_desk = (): desk {
+    let pair = std.host.new_terminal_pair()!
+
+    std.host.do_not_block(pair.controller)
+
+    { keyboard = pair.controller, opened = terminal.open_at(pair.terminal, pair.terminal)! }
+}
+
+/** Types bytes as a keyboard sends them. */
+private type_bytes = (keyboard: int, bytes: [&]u8) {
+    std.host.write_all(keyboard, bytes)!
+}
+
+private type_text = (keyboard: int, text: string) {
+    type_bytes(keyboard, text.bytes())
+}
+
+/** What was printed to the screen since it was last looked at. */
+private shown = (keyboard: int): string {
+    var all = ""
+
+    // What is printed takes a moment to come through.
+    std.time.sleep(2)
+
+    while (true) {
+        match (std.host.take(keyboard)) {
+            #bytes(found) => all.append(found.to_text() or "?"),
+            else => break
+        }
+    }
+
+    all
+}
+
+/** The keys that typing a text gives, one after another. */
+private keys_for = (at: desk, typed: string, count: int): []terminal.key {
+    type_text(at.keyboard, typed)
+
+    [at.opened.read_key() or #escape for (0..count)]
+}
+
+test "what is typed is given a character at a time, in any script" {
+    let at = new_desk()
+
+    std.check.equal(
+        keys_for(at, "aZ9 é€😀", 7),
+        [#character('a'), #character('Z'), #character('9'), #character(' '), #character('é'), #character('€'), #character('😀')]
+    )?
+
+    at.opened.close()
+}
+
+test "the keys that are not characters have names" {
+    let at = new_desk()
+
+    std.check.equal(keys_for(at, "\r\t\u{7F}", 3), [#enter, #tab, #backspace])?
+    std.check.equal(keys_for(at, "\u{1B}[A\u{1B}[B\u{1B}[C\u{1B}[D", 4), [#up, #down, #right, #left])?
+    std.check.equal(keys_for(at, "\u{1B}[H\u{1B}[F\u{1B}[1~\u{1B}[4~\u{1B}[7~\u{1B}[8~", 6), [#home, #end, #home, #end, #home, #end])?
+    std.check.equal(keys_for(at, "\u{1B}[2~\u{1B}[3~\u{1B}[5~\u{1B}[6~", 4), [#insert, #delete, #page_up, #page_down])?
+
+    // Some terminals send the arrows and the first function keys another way.
+    std.check.equal(keys_for(at, "\u{1B}OA\u{1B}OB\u{1B}OC\u{1B}OD\u{1B}OH\u{1B}OF", 6), [#up, #down, #right, #left, #home, #end])?
+    std.check.equal(keys_for(at, "\u{1B}OP\u{1B}OQ\u{1B}OR\u{1B}OS", 4), [#function(1), #function(2), #function(3), #function(4)])?
+    std.check.equal(keys_for(at, "\u{1B}[11~\u{1B}[15~\u{1B}[17~\u{1B}[21~\u{1B}[23~\u{1B}[24~", 6), [#function(1), #function(5), #function(6), #function(10), #function(11), #function(12)])?
+    at.opened.close()
+}
+
+test "a key held with Ctrl or Alt says so, and Ctrl+C is a key as any other" {
+    let at = new_desk()
+
+    type_bytes(at.keyboard, [1, 3, 17, 26, 10, 0, 28])
+
+    std.check.equal(
+        [at.opened.read_key() or #escape for (0..7)],
+        [#control('a'), #control('c'), #control('q'), #control('z'), #control('j'), #control('@'), #control('\\')]
+    )?
+
+    std.check.equal(keys_for(at, "\u{1B}x\u{1B}é", 2), [#alt('x'), #alt('é')])?
+
+    // What else is held with a named key is left out, and the key is still found.
+    std.check.equal(keys_for(at, "\u{1B}[1;5A\u{1B}[3;2~\u{1B}[1;2P", 3), [#up, #delete, #function(1)])?
+    at.opened.close()
+}
+
+test "Escape alone is a key, though other keys begin with what it sends" {
+    let at = new_desk()
+
+    std.check.equal(keys_for(at, "\u{1B}", 1), [#escape])?
+    std.check.equal(keys_for(at, "\u{1B}\u{1B}", 2), [#escape, #escape])?
+
+    // A key that comes in pieces is still one key.
+    let reading = async at.opened.read_key()
+
+    type_text(at.keyboard, "\u{1B}")
+    std.time.sleep(2)
+    type_text(at.keyboard, "[")
+    std.time.sleep(2)
+    type_text(at.keyboard, "A")
+    std.check.equal(reading.await, #some(#up))?
+
+    // What is not known is passed over, and what follows it is read.
+    std.check.equal(keys_for(at, "\u{1B}[99~\u{1B}[?1;2cz", 1), [#character('z')])?
+
+    // Bytes that are no character are given as the character that stands for one.
+    type_bytes(at.keyboard, [0xFF, 'a'])
+    std.check.equal([at.opened.read_key() or #escape for (0..2)], [#character('\u{FFFD}'), #character('a')])?
+
+    // So is a character that is cut short, by another or by nothing more coming.
+    type_bytes(at.keyboard, [0xC3, 'b', 0xE2, 0x82])
+
+    std.check.equal(
+        [at.opened.read_key() or #escape for (0..4)],
+        [#character('\u{FFFD}'), #character('b'), #character('\u{FFFD}'), #character('\u{FFFD}')]
+    )?
+    at.opened.close()
+}
+
+test "other tasks run while a key is waited for" {
+    let at = new_desk()
+    var turns = 0
+
+    let count = () {
+        while (true) {
+            std.time.sleep(1)
+            turns = turns + 1
+        }
+    }
+
+    let counting = async count()
+    let reading = async at.opened.read_key()
+
+    std.time.sleep(20)
+    std.check.equal(turns > 5, true)?
+    type_text(at.keyboard, "k")
+    std.check.equal(reading.await, #some(#character('k')))?
+    counting.cancel()
+
+    // Cancelling one that waits leaves the terminal as it is.
+    let cancelled = async at.opened.read_key()
+
+    std.time.sleep(2)
+    cancelled.cancel()
+    std.check.equal(keys_for(at, "n", 1), [#character('n')])?
+    at.opened.close()
+}
+
+test "an open terminal gives keys as they are typed and shows none, and closing puts it back" {
+    let pair = std.host.new_terminal_pair()!
+
+    std.host.do_not_block(pair.controller)
+    std.check.equal(std.host.terminal_echoes(pair.terminal), true)?
+
+    let opened = terminal.open_at(pair.terminal, pair.terminal)!
+
+    std.check.equal(std.host.terminal_echoes(pair.terminal), false)?
+
+    // No line has to be ended for a key to come, and nothing typed is shown.
+    type_text(pair.controller, "q")
+    std.check.equal(opened.read_key(), #some(#character('q')))?
+    std.check.equal(shown(pair.controller), "")?
+
+    // What the program prints still has its lines ended as a terminal wants them.
+    std.host.write_all(pair.terminal, "one\n".bytes())!
+    std.check.equal(shown(pair.controller), "one\r\n")?
+
+    match (terminal.open_at(pair.terminal, pair.terminal)) {
+        #ok(second) => return #err("it was opened twice"),
+        #err(problem) => std.check.equal(problem, #already_open)?
+    }
+
+    let waiting = async opened.read_key()
+
+    std.time.sleep(2)
+    opened.close()
+    std.check.equal(std.host.terminal_echoes(pair.terminal), true)?
+    std.check.equal(waiting.await, #none)?
+    std.check.equal(opened.read_key(), #none)?
+
+    // Closing twice does nothing, and it can be opened again.
+    opened.close()
+
+    let again = terminal.open_at(pair.terminal, pair.terminal)!
+
+    std.check.equal(std.host.terminal_echoes(pair.terminal), false)?
+
+    // A terminal that was closed does not read the keys of the one that is open.
+    type_text(pair.controller, "x")
+    std.check.equal(opened.read_key(), #none)?
+    std.check.equal(again.read_key(), #some(#character('x')))?
+    again.close()
+}
+
+test "what is not a terminal cannot be opened as one" {
+    let pipe = std.host.new_pipe()!
+
+    match (terminal.open_at(pipe.read, pipe.written)) {
+        #ok(opened) => return #err("a pipe was opened"),
+        #err(problem) => std.check.equal(problem, #not_a_terminal)?
+    }
+}
+
+test "a terminal says its size, and that it was resized" {
+    let at = new_desk()
+
+    std.host.set_terminal_size(at.keyboard, 100, 30)
+    std.check.equal(at.opened.size(), { columns = 100, rows = 30 })?
+
+    let reading = async at.opened.read_key()
+
+    std.time.sleep(2)
+    std.host.set_terminal_size(at.keyboard, 64, 20)
+
+    // The system tells the program in front of a terminal, which a test is not.
+    std.host.signal_self(28)
+    std.check.equal($timeout(reading, 500), #some(#some(#resized)))?
+    std.check.equal(at.opened.size(), { columns = 64, rows = 20 })?
+
+    // Several changes before the next key is read are one, and keys still come after.
+    std.host.signal_self(28)
+    std.host.signal_self(28)
+    type_text(at.keyboard, "a")
+    std.check.equal([at.opened.read_key() or #escape for (0..2)], [#resized, #character('a')])?
+    at.opened.close()
+}
+
+test "a terminal is drawn on, and closing it undoes what was changed" {
+    let at = new_desk()
+
+    at.opened.clear()
+    std.check.equal(shown(at.keyboard), "\u{1B}[2J\u{1B}[H")?
+    at.opened.move_to(0, 0)
+    at.opened.move_to(9, 4)
+    std.check.equal(shown(at.keyboard), "\u{1B}[1;1H\u{1B}[5;10H")?
+    at.opened.hide_cursor()
+    at.opened.show_cursor()
+    std.check.equal(shown(at.keyboard), "\u{1B}[?25l\u{1B}[?25h")?
+    at.opened.enter_screen()
+    at.opened.leave_screen()
+    std.check.equal(shown(at.keyboard), "\u{1B}[?1049h\u{1B}[?1049l")?
+
+    // Nothing is undone that was not done, or that was undone already.
+    at.opened.close()
+    std.check.equal(shown(at.keyboard), "")?
+
+    let second = new_desk()
+
+    second.opened.hide_cursor()
+    second.opened.enter_screen()
+
+    let _ = shown(second.keyboard)
+
+    second.opened.close()
+    std.check.equal(shown(second.keyboard), "\u{1B}[?1049l\u{1B}[?25h")?
+}
+
+/** Runs `end` in a copy of the test with a terminal open and drawn on, and gives what the copy's end left. */
+private left_by = (end: () -> void): string!string {
+    let pair = std.host.new_terminal_pair()!
+
+    std.host.do_not_block(pair.controller)
+
+    let code = std.host.in_copy(() {
+        // What a panic says is not the test's to say.
+        std.host.close(2)
+
+        let opened = terminal.open_at(pair.terminal, pair.terminal)!
+
+        opened.hide_cursor()
+        opened.enter_screen()
+        end()
+    })?
+
+    let said = shown(pair.controller)
+
+    if (not std.host.terminal_echoes(pair.terminal)) return #err("it was not put back, with {code}")
+
+    #ok("{code}: {said[14..].bytes().to_array()}")
+}
+
+/** A function that calls itself until the stack runs out. */
+private fall = (depth: int): int {
+    if (depth < 0) return 0
+
+    fall(depth + 1) + 1
+}
+
+test "the terminal is put back however the program ends" {
+    let put_back = "\u{1B}[?1049l\u{1B}[?25h".bytes().to_array()
+
+    std.check.equal(left_by(() {}), #ok("0: {put_back}"))?
+    std.check.equal(left_by(() { std.process.exit(7) }), #ok("7: {put_back}"))?
+
+    let panics = () {
+        let nothing: ?int = #none
+        let _ = nothing!
+    }
+
+    std.check.equal(left_by(panics), #ok("1: {put_back}"))?
+    std.check.equal(left_by(() { let _ = fall(0) }), #ok("1: {put_back}"))?
+
+    // A program that is told to end by another ends as it would have, by that signal.
+    for (signal in [1, 2, 15]) {
+        std.check.equal(left_by(() { std.host.signal_self(signal) }), #ok("{128 + signal}: {put_back}"))?
+    }
+}

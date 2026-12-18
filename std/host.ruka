@@ -11,9 +11,9 @@
  * Created: 2026-12-08
  */
 
-const raw = $import("raw")
-const provided = $import("host")
-const check = $import("check.ruka")
+private raw = $import("raw")
+private provided = $import("host")
+private check = $import("check.ruka")
 
 const system_exit: (i32) -> never = raw.extern("exit")
 const system_copy: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
@@ -35,11 +35,52 @@ const macos_arguments: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetA
 const macos_program_path: (raw.ptr(u8), raw.ptr(u32)) -> i32 = raw.extern("_NSGetExecutablePath")
 const macos_environment: () -> raw.ptr(raw.ptr(raw.ptr(u8))) = raw.extern("_NSGetEnviron")
 const linux_read_link: (raw.ptr(u8), raw.ptr(u8), uint) -> int = raw.extern("readlink")
+const system_socket: (i32, i32, i32) -> i32 = raw.extern("socket")
+const system_bind: (i32, raw.ptr(u8), u32) -> i32 = raw.extern("bind")
+const system_listen: (i32, i32) -> i32 = raw.extern("listen")
+const system_connect: (i32, raw.ptr(u8), u32) -> i32 = raw.extern("connect")
+const system_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32)) -> i32 = raw.extern("accept")
+const linux_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32), i32) -> i32 = raw.extern("accept4")
+const system_end_part: (i32, i32) -> i32 = raw.extern("shutdown")
+const system_receive: (i32, raw.ptr(u8), uint, i32) -> int = raw.extern("recv")
+const system_send: (i32, raw.ptr(u8), uint, i32) -> int = raw.extern("send")
+const system_set_option: (i32, i32, i32, raw.ptr(i32), u32) -> i32 = raw.extern("setsockopt")
+const system_get_option: (i32, i32, i32, raw.ptr(i32), raw.ptr(u32)) -> i32 = raw.extern("getsockopt")
+const system_own_address: (i32, raw.ptr(u8), raw.ptr(u32)) -> i32 = raw.extern("getsockname")
+/** Looks up a name: the name, a service, which is not used, what is wanted, and where to put a list. */
+const system_look_up: (
+    raw.ptr(u8),
+    ?raw.ptr(u8),
+    raw.ptr(i32),
+    raw.ptr(?raw.ptr(u8))
+) -> i32 = raw.extern("getaddrinfo")
+const system_free_found: (raw.ptr(u8)) -> void = raw.extern("freeaddrinfo")
+const system_look_up_text: (i32) -> raw.ptr(u8) = raw.extern("gai_strerror")
 const system_open_folder: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("opendir")
 const system_next_entry: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("readdir")
 const system_close_folder: (raw.ptr(u8)) -> i32 = raw.extern("closedir")
 const system_wait: (i32, raw.ptr(i32), i32) -> i32 = raw.extern("waitpid")
+const system_stop: (i32, i32) -> i32 = raw.extern("kill")
+const system_set_signal: (i32, uint) -> uint = raw.extern("signal")
+const system_set_handle: (i32, i32, i32) -> i32 = raw.extern_varying("fcntl", 2)
+const macos_queue: () -> i32 = raw.extern("kqueue")
+const macos_events: (i32, ?raw.ptr(i64), i32, ?raw.ptr(i64), i32, ?raw.ptr(i64)) -> i32 = raw.extern("kevent")
+const linux_call: (int, int, int) -> int = raw.extern("syscall")
 const system_fork: () -> i32 = raw.extern("fork")
+const system_is_terminal: (i32) -> i32 = raw.extern("isatty")
+const system_terminal_get: (i32, raw.ptr(u8)) -> i32 = raw.extern("tcgetattr")
+const system_terminal_set: (i32, i32, raw.ptr(u8)) -> i32 = raw.extern("tcsetattr")
+const system_control: (i32, uint, raw.ptr(u16)) -> i32 = raw.extern_varying("ioctl", 2)
+const macos_at_exit: (uint) -> i32 = raw.extern("atexit")
+const linux_at_exit: (uint, uint, uint) -> i32 = raw.extern("__cxa_atexit")
+const system_own_number: () -> i32 = raw.extern("getpid")
+const system_new_terminal: (
+    raw.ptr(i32),
+    raw.ptr(i32),
+    ?raw.ptr(u8),
+    ?raw.ptr(u8),
+    ?raw.ptr(u8)
+) -> i32 = raw.extern("openpty")
 const system_signal_stack: (?raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaltstack")
 const system_link: (raw.ptr(u8), raw.ptr(u8)) -> i32 = raw.extern("symlink")
 const system_variable: (raw.ptr(u8)) -> ?raw.ptr(u8) = raw.extern("getenv")
@@ -438,6 +479,11 @@ const collect = () {
     provided.collect()
 }
 
+/** Lets other tasks run until so many milliseconds have gone by, as the runtime's scheduler does. */
+const sleep = (milliseconds: int) {
+    provided.sleep(milliseconds)
+}
+
 /** How many bytes the program's blocks take, as the runtime's heap counts them. */
 const in_use = (): int {
     provided.in_use()
@@ -491,28 +537,895 @@ const start_program = (path: string, arguments: [&]string, handles: ?raw.ptr(u8)
     #ok(started)
 }
 
-/** Waits for the program of this number to end, and gives its exit code. */
-const wait_for = (started: i32): int!string {
+/**
+ * How many handles the program has open, of the first few thousand, for a test that none is
+ * left open.
+ */
+const open_handles = (): int {
+    var count = 0
+
+    for (handle in 0..4096) {
+        // Asking for a handle's flag fails only when there is no such handle.
+        if (system_set_handle($cast(handle), 1, 0) >= 0) {
+            count = count + 1
+        }
+    }
+
+    count
+}
+
+/** A program that was started. Every copy of what `start` gives has this one. */
+const program = record {
+    number: i32,
+    /** Its exit code, once it has ended and was waited for. The system then forgets its number. */
+    code: ?int
+}
+
+/** What `wait_ready` waits for of a handle. */
+const reading = 1
+const writing = 2
+
+/** Waiting with no end. */
+const no_limit = -1
+
+/** How long a program that is asked to end has before it is made to, in milliseconds. */
+const most_patience = 5000
+
+/** The signals that ask a program to end, and that make it. */
+const ask_to_end: i32 = 15
+const make_end: i32 = 9
+
+/** The numbers of the failures that only say to try again, when a signal came or nothing is ready. */
+const was_interrupted: i32 = 4
+const is_not_ready: i32 = const if ($target().os == #linux) 11 else 35
+
+/** Closes a handle. */
+const close = (handle: int) {
+    let _ = system_close_handle($cast(handle))
+}
+
+/**
+ * A handle that can be read once a program of this number ends, or `#none` when the system
+ * gives none, as when it has ended already.
+ */
+const end_handle = (number: i32): ?int {
+    const if ($target().os == #linux) {
+        // Its number among the system's calls is the same on every processor.
+        let handle = linux_call(434, $cast(number), 0)
+
+        if (handle < 0) #none else #some(handle)
+    } else {
+        // A queue is a handle that can be read when something is in it. The words are the
+        // number, then what is asked, once and of a process's end, and two not used.
+        let queue = macos_queue()
+
+        if (queue < 0) return #none
+
+        let process_filter: i64 = 0xFFFB
+        let ask_once: i64 = 0x11 << 16
+        let on_its_end: i64 = 0x8000_0000 << 32
+        var event: [4]i64 = [$cast(number), process_filter | ask_once | on_its_end, 0, 0]
+
+        if (macos_events(queue, #some(raw.items(event)), 1, #none, 0, #none) < 0) {
+            close($cast(queue))
+
+            return #none
+        }
+
+        #some($cast(queue))
+    }
+}
+
+/**
+ * Looks whether a program has ended, or with `waits` waits for it and holds up every task,
+ * and keeps its exit code when it has.
+ */
+const look_for_end = (found: &program, waits: bool): void!string {
+    var ended = found
     var status: i32 = 0
 
-    if (system_wait(started, raw.address_of(var status), 0) < 0) return #err(reason())
+    // Not waiting is the same bit on both systems.
+    let given = system_wait(ended.number, raw.address_of(var status), if (waits) 0 else 1)
+
+    if (given < 0) {
+        if (failure_code() == was_interrupted) return
+
+        return #err(reason())
+    }
+
+    if (given == 0) return
 
     // The low seven bits say which signal ended the program, and are zero when it
     // ended itself; its exit code is the byte above them.
     let signal: int = status & 127
-
-    if (signal != 0) return #ok(ended_by_signal + signal)
-
     let code: int = (status >> 8) & 255
 
-    #ok(code)
+    ended.code = #some(if (signal != 0) ended_by_signal + signal else code)
+}
+
+/**
+ * Waits for a program to end, for so many milliseconds or with no end for `no_limit`, and
+ * gives its exit code, or `#none` when it still runs. Other tasks run meanwhile.
+ */
+const wait_for_end = (found: &program, milliseconds: int): ?int!string {
+    if (found.code == #none) look_for_end(found, false)?
+
+    if (found.code == #none) {
+        if (#some(handle) = end_handle(found.number)) {
+            defer close(handle)
+
+            if (not provided.wait_ready(handle, reading, milliseconds)) return #ok(#none)
+        }
+    }
+
+    // It has ended, though the system may take a moment more to say how. Another task that
+    // waited for it may have been told.
+    while (found.code == #none) look_for_end(found, true)?
+
+    #ok(found.code)
+}
+
+/** Waits for a program to end, and gives its exit code. Other tasks run meanwhile. */
+const exit_code = (found: &program): int!string {
+    #ok(wait_for_end(found, no_limit)? or 0)
+}
+
+/**
+ * Ends a program, if it still runs: asks it to, so that it can clean up, makes it when it
+ * still runs so many milliseconds after, and waits until it has ended.
+ */
+const stop_program = (found: &program, patience: int) {
+    if (found.code != #none) return
+
+    let _ = system_stop(found.number, ask_to_end)
+    let ended = wait_for_end(found, patience) catch return
+
+    if (ended != #none) return
+
+    let _ = system_stop(found.number, make_end)
+    let _ = wait_for_end(found, no_limit)
+}
+
+/** Waits for a program as the one that runs it, which stops it when the wait is cancelled. */
+const wait_or_stop = (found: &program): int!string {
+    var is_over = false
+
+    defer {
+        if (not is_over) stop_program(found, most_patience)
+    }
+
+    let code = exit_code(found)
+
+    is_over = true
+
+    code
 }
 
 /** Runs a program with arguments, waits for it to end, and gives its exit code. */
 const run_program = (path: string, arguments: [&]string): int!string {
-    let started = start_program(path, arguments, #none)?
+    wait_or_stop($ref(program { number = start_program(path, arguments, #none)?, code = #none }))
+}
 
-    wait_for(started)
+/** Room for what the system keeps of a program's handles, which is 80 bytes at most. */
+const handles_room: uint = 128
+
+/** A pipe: the handle it is read by, and the one it is written by. */
+const pipe = record {
+    read: int,
+    written: int
+}
+
+/**
+ * A new pipe. Neither end is given to the programs this one starts, as a program that held
+ * one would keep the pipe from ending.
+ */
+const new_pipe = (): pipe!string {
+    var ends: [2]i32 = [0, 0]
+
+    if (system_pipe(raw.items(ends)) != 0) return #err(reason())
+
+    for (handle in ends) {
+        // What is set is the handle's one flag, that it is closed in other programs.
+        let _ = system_set_handle(handle, 2, 1)
+    }
+
+    #ok({ read = $cast(ends[0]), written = $cast(ends[1]) })
+}
+
+/** Has the system never hold up the program for a handle, which says it is not ready. */
+const do_not_block = (handle: int) {
+    let flag: i32 = const if ($target().os == #linux) 0x800 else 4
+    let _ = system_set_handle($cast(handle), 4, flag)
+}
+
+/** A program that was started, and the ends of the pipes to its input and from its output. */
+const piped_program = record {
+    running: &program,
+    input: ?int,
+    output: int
+}
+
+/**
+ * Starts a program whose output goes to a pipe, and whose input comes from one when
+ * `has_input` says so and is this program's otherwise.
+ */
+const start_piped = (path: string, arguments: [&]string, has_input: bool): piped_program!string {
+    let output = new_pipe()?
+
+    var input: ?pipe = #none
+
+    if (has_input) {
+        let made = new_pipe() catch (why) {
+            close(output.read)
+            close(output.written)
+
+            return #err(why)
+        }
+
+        input = #some(made)
+    }
+
+    // The copies the program is given are open in it, though what they are copied from is not.
+    let handles = allocate(handles_room)
+    let _ = system_handles_begin(handles)
+    let _ = system_handles_copy(handles, $cast(output.written), 1)
+
+    if (#some(made) = input) {
+        let _ = system_handles_copy(handles, $cast(made.read), 0)
+    }
+
+    let outcome = start_program(path, arguments, #some(handles))
+
+    let _ = system_handles_end(handles)
+
+    close(output.written)
+
+    if (#some(made) = input) close(made.read)
+
+    let number = outcome catch (why) {
+        close(output.read)
+
+        if (#some(made) = input) close(made.written)
+
+        return #err(why)
+    }
+
+    do_not_block(output.read)
+
+    if (#some(made) = input) do_not_block(made.written)
+
+    #ok({
+        running = $ref(program { number, code = #none }),
+        input = if (#some(made) = input) #some(made.written) else #none,
+        output = output.read
+    })
+}
+
+/** How many bytes are read from a pipe at most at once. */
+const most_read: uint = 65536
+
+/**
+ * What is read is put here first, and copied from here once it is known how much there was. One
+ * block does for every task, as nothing waits between the two.
+ */
+private var read_room: ?raw.ptr(u8) = #none
+
+/** The block that what is read is put in, made the first time it is asked for. */
+private room_to_read = (): raw.ptr(u8) {
+    if (#some(made) = read_room) return made
+
+    let made = allocate(most_read)
+
+    read_room = #some(made)
+
+    made
+}
+
+/** What there is to read from a handle now. */
+const taken = variant {
+    /** Some bytes, in the first of the room they were read into. */
+    bytes: []u8,
+    /** Nothing more will come. */
+    end,
+    /** Nothing has come yet. */
+    nothing_yet,
+    /** It cannot be read, and the number of the failure. */
+    failed: i32
+}
+
+/** Takes what there is from a handle that does not block. */
+const take = (handle: int): taken {
+    let block = room_to_read()
+
+    while (true) {
+        let count = system_read_handle($cast(handle), block, most_read)
+
+        if (count > 0) return #bytes(bytes_at(block, count))
+        if (count == 0) return #end
+
+        let code = failure_code()
+
+        if (code == is_not_ready) return #nothing_yet
+        if (code != was_interrupted) return #failed(code)
+    }
+
+    #end
+}
+
+/** Some bytes of a block as an array of their own. */
+const bytes_at = (block: raw.ptr(u8), count: int): []u8 {
+    let room = allocate($cast(count))
+    let _ = system_copy(room, block, $cast(count))
+    var found: []u8 = []
+
+    // The array is given the room, with no copy of each byte.
+    let kept = raw.address_of(var found).cast(raw.ptr(raw.ptr(array))).value
+
+    kept.value = { items = #some(room), length = count, capacity = count }
+
+    found
+}
+
+/** Some runs of bytes one after another, as one array, with each byte copied once. */
+const join_bytes = (parts: [&][&]u8): []u8 {
+    var count = 0
+
+    for (part in parts) {
+        count = count + part.len()
+    }
+
+    var found: []u8 = []
+
+    if (count == 0) return found
+
+    let room = allocate($cast(count))
+    var length = 0
+
+    for (part in parts) {
+        if (part.is_empty()) continue
+
+        let _ = system_copy(room.offset(length), raw.items(part), $cast(part.len()))
+
+        length = length + part.len()
+    }
+
+    // The array is given the room, as `bytes_at` gives it.
+    let kept = raw.address_of(var found).cast(raw.ptr(raw.ptr(array))).value
+
+    kept.value = { items = #some(room), length = count, capacity = count }
+
+    found
+}
+
+/** Waits until a handle can be read. Other tasks run meanwhile. */
+const wait_to_read = (handle: int) {
+    let _ = provided.wait_ready(handle, reading, no_limit)
+}
+
+/** Waits until a handle can be written to. Other tasks run meanwhile. */
+const wait_to_write = (handle: int) {
+    let _ = provided.wait_ready(handle, writing, no_limit)
+}
+
+/** Ends the waits for a handle, as it is about to be closed. */
+const end_waits = (handle: int) {
+    provided.end_waits(handle)
+}
+
+/**
+ * Writes bytes to a handle that does not block, and waits whenever it takes no more. Other
+ * tasks run meanwhile. It is an error when nothing reads the other end any more.
+ */
+const write_all = (handle: int, text: [&]u8): void!string {
+    let bytes = raw.items(text)
+    let count = text.len()
+    var length = 0
+
+    while (length < count) {
+        // Writing where nothing reads sends a signal that ends the program, unless it is set
+        // aside. It is put back at once, as it is meant to end one whose own output is gone.
+        let before = system_set_signal(13, 1)
+        let given = system_write_handle($cast(handle), bytes.offset(length), $cast(count - length))
+        let code = if (given < 0) failure_code() else 0
+        let _ = system_set_signal(13, before)
+
+        if (given >= 0) {
+            length = length + given
+
+            continue
+        }
+
+        if (code == is_not_ready) {
+            wait_to_write(handle)
+        } else if (code != was_interrupted) {
+            return #err(reason_of(code))
+        }
+    }
+}
+
+/** The numbers macOS and Linux give the failures that `std.network` names. */
+const is_linux = $target().os == #linux
+const is_refused: i32 = const if (is_linux) 111 else 61
+const is_in_use: i32 = const if (is_linux) 98 else 48
+const has_timed_out: i32 = const if (is_linux) 110 else 60
+const is_reset: i32 = const if (is_linux) 104 else 54
+const is_aborted: i32 = const if (is_linux) 103 else 53
+const is_not_connected: i32 = const if (is_linux) 107 else 57
+const is_under_way: i32 = const if (is_linux) 115 else 36
+const is_broken_pipe: i32 = 32
+const has_no_room: i32 = const if (is_linux) 105 else 55
+
+/** The settings of a socket, and which of them are for a socket of any kind. */
+const any_socket: i32 = const if (is_linux) 1 else 0xFFFF
+const use_again: i32 = const if (is_linux) 2 else 4
+const socket_failure: i32 = const if (is_linux) 4 else 0x1007
+const macos_no_signal: i32 = 0x1022
+const for_tcp: i32 = 6
+const send_at_once: i32 = 1
+
+/** Why a call for the network failed: a name `std.network` knows, or what the system says. */
+const network_reason_of = (code: i32): string {
+    if (code == is_refused) return "refused"
+    if (code == is_in_use) return "in_use"
+    if (code == has_timed_out) return "timed_out"
+    if (code == is_broken_pipe or code == is_reset or code == is_not_connected) return "closed"
+    if (code == not_permitted or code == no_access) return "permission_denied"
+
+    text_from_c(system_error_text(code))
+}
+
+/** An address of the network with its port, as the system takes one. */
+const network_address = record {
+    family: i32,
+    bytes: raw.ptr(u8),
+    length: u32
+}
+
+/** Whether an address is one of the older kind, of four numbers. */
+const is_older_address = (address: network_address): bool {
+    // Both systems number the kind so.
+    address.family == 2
+}
+
+/**
+ * The addresses of a name, or the one that is written as numbers, each with a port. The
+ * system is asked, and holds up the program until it has the answer.
+ */
+const look_up = (name: string, port: int): []network_address!string {
+    if (port < 0 or port > 65535) return #err("a port is a number from 0 to 65535")
+
+    // What is wanted: a connection of bytes, over any kind of address.
+    var wanted: [12]i32 = $fill(0)
+
+    wanted[2] = 1
+
+    var first: ?raw.ptr(u8) = #none
+    let code = system_look_up(c_text(name), #none, raw.items(wanted), raw.address_of(var first))
+
+    if (code != 0) {
+        let is_unknown = const if (is_linux) code == -2 or code == -5 else code == 8 or code == 7
+
+        return #err(if (is_unknown) "not_found" else text_from_c(system_look_up_text(code)))
+    }
+
+    let start = first or return #err("not_found")
+
+    defer system_free_found(start)
+
+    var all: []network_address = []
+    var next = first
+
+    // Each is a record of C's: its kind at 4, its length at 16, and the next one at 40. The
+    // address is at 24 on Linux, and at 32 on macOS, which has the name before it.
+    while (#some(one) = next) {
+        let at: int = const if (is_linux) 24 else 32
+        let length = one.offset(16).cast(raw.ptr(u32)).value
+        let bytes = allocate($cast(length))
+        let _ = system_copy(bytes, one.offset(at).cast(raw.ptr(raw.ptr(u8))).value, $cast(length))
+
+        // Both kinds of address have the port at 2, its higher byte first.
+        bytes.offset(2).value = $cast(port / 256)
+        bytes.offset(3).value = $cast(port % 256)
+
+        all.push({ family = one.offset(4).cast(raw.ptr(i32)).value, bytes, length })
+        next = one.offset(40).cast(raw.ptr(?raw.ptr(u8))).value
+    }
+
+    #ok(all)
+}
+
+/** Turns a setting of a socket on. */
+const set_option = (handle: int, level: i32, option: i32) {
+    var on: i32 = 1
+    let _ = system_set_option($cast(handle), level, option, raw.address_of(var on), 4)
+}
+
+/** Sets a socket up as each connection is: kept from other programs, and never holding up this one. */
+const set_up_connection = (handle: int) {
+    let _ = system_set_handle($cast(handle), 2, 1)
+
+    do_not_block(handle)
+    send_small_parts(handle)
+}
+
+/**
+ * Has the system send each write when it is made, and not wait for more to send with it: a
+ * write is a whole message more often than not. macOS is also told to give a failure, and not a
+ * signal that ends the program, where nothing reads. Linux is told so with each write.
+ */
+const send_small_parts = (handle: int) {
+    set_option(handle, for_tcp, send_at_once)
+
+    const if (not is_linux) set_option(handle, any_socket, macos_no_signal)
+}
+
+/** Makes a socket for an address. */
+const new_socket = (address: network_address): int!string {
+    let made = system_socket(address.family, 1, 0)
+
+    if (made < 0) return #err(network_reason_of(failure_code()))
+
+    let handle: int = $cast(made)
+
+    set_up_connection(handle)
+
+    #ok(handle)
+}
+
+/** How many connections the system keeps that were not accepted yet. It may keep fewer. */
+const most_waiting: i32 = 1024
+
+/** Listens at a port of an address, and gives the handle to accept connections from. */
+const listen = (name: string, port: int): int!string {
+    let found = look_up(name, port)?
+    var chosen = found[0]
+
+    // A name as `localhost` may have addresses of both kinds, and most programs that connect
+    // try the older kind whatever else they try.
+    for (address in found) {
+        if (is_older_address(address)) {
+            chosen = address
+
+            break
+        }
+    }
+
+    let handle = new_socket(chosen)?
+
+    // Or the port would be held for a while after a program that listened to it has ended.
+    set_option(handle, any_socket, use_again)
+
+    let is_bound = system_bind($cast(handle), chosen.bytes, chosen.length) == 0
+
+    if (not is_bound or system_listen($cast(handle), most_waiting) != 0) {
+        let code = failure_code()
+
+        close(handle)
+
+        return #err(network_reason_of(code))
+    }
+
+    #ok(handle)
+}
+
+/** The port a socket has. */
+const port_of = (handle: int): int {
+    var length: u32 = 128
+    let block = allocate(128)
+
+    if (system_own_address($cast(handle), block, raw.address_of(var length)) != 0) return 0
+
+    let high: int = block.offset(2).value
+    let low: int = block.offset(3).value
+
+    high * 256 + low
+}
+
+/** Connects to a port of the first of a name's addresses that answers. */
+const connect = (name: string, port: int): int!string {
+    var why = "not_found"
+
+    for (address in look_up(name, port)?) {
+        match (connect_to(address)) {
+            #ok(handle) => return #ok(handle),
+            #err(reason) => {
+                why = reason
+            }
+        }
+    }
+
+    #err(why)
+}
+
+/** Connects to an address, and lets other tasks run until it has answered. */
+const connect_to = (address: network_address): int!string {
+    let handle = new_socket(address)?
+    var is_connected = false
+
+    defer {
+        if (not is_connected) close(handle)
+    }
+
+    if (system_connect($cast(handle), address.bytes, address.length) != 0) {
+        let code = failure_code()
+
+        // One that was interrupted goes on all the same.
+        if (code != is_under_way and code != was_interrupted) return #err(network_reason_of(code))
+
+        wait_to_write(handle)
+
+        var outcome: i32 = 0
+        var size: u32 = 4
+
+        let _ = system_get_option(
+            $cast(handle),
+            any_socket,
+            socket_failure,
+            raw.address_of(var outcome),
+            raw.address_of(var size)
+        )
+
+        if (outcome != 0) return #err(network_reason_of(outcome))
+    }
+
+    is_connected = true
+
+    #ok(handle)
+}
+
+/** What there is to accept from a socket that listens. */
+const accepted = variant {
+    handle: int,
+    nothing_yet,
+    failed: string
+}
+
+/** Accepts a connection, if one waits for it. */
+const accept = (handle: int): accepted {
+    while (true) {
+        // Linux sets up the new socket in the same call.
+        let made = const if (is_linux) {
+            linux_accept($cast(handle), #none, #none, 0x80800)
+        } else {
+            system_accept($cast(handle), #none, #none)
+        }
+
+        if (made >= 0) {
+            let found: int = $cast(made)
+
+            const if (is_linux) send_small_parts(found) else set_up_connection(found)
+
+            return #handle(found)
+        }
+
+        let code = failure_code()
+
+        if (code == is_not_ready) return #nothing_yet
+
+        // One that has left again before it was accepted is passed over.
+        if (code != was_interrupted and code != is_aborted) return #failed(network_reason_of(code))
+    }
+
+    #nothing_yet
+}
+
+/** Sends no more over a connection, which the other end reads as its end. It can still be read. */
+const end_sending = (handle: int) {
+    let _ = system_end_part($cast(handle), 1)
+}
+
+/**
+ * Whether a read of a connection would give something at once: bytes, its end or a failure. It
+ * looks at the next byte and leaves it where it is.
+ */
+const has_more = (handle: int): bool {
+    var byte: u8 = 0
+
+    // The 2 is for looking without taking.
+    if (system_receive($cast(handle), raw.address_of(var byte), 1, 2) >= 0) return true
+
+    let code = failure_code()
+
+    code != is_not_ready and code != was_interrupted
+}
+
+/** What became of bytes that were to be sent. */
+const sent = variant {
+    /** So many of them were. */
+    sent: int,
+    /** There is no room for any yet. */
+    nothing_yet,
+    failed: string
+}
+
+/** Sends as many of some bytes as there is room for now. */
+const send = (handle: int, bytes: [&]u8): sent {
+    let flags: i32 = const if (is_linux) 0x4000 else 0
+
+    while (true) {
+        let count = system_send($cast(handle), raw.items(bytes), $cast(bytes.len()), flags)
+
+        if (count >= 0) return #sent(count)
+
+        let code = failure_code()
+
+        if (code == is_not_ready) return #nothing_yet
+
+        // The system is short of room itself, for a moment, and does not say when it has some.
+        if (code == has_no_room) {
+            provided.sleep(1)
+
+            return #nothing_yet
+        }
+
+        if (code != was_interrupted) return #failed(network_reason_of(code))
+    }
+
+    #nothing_yet
+}
+
+/** Room for what the system keeps of how a terminal behaves, which is 72 bytes at most. */
+const terminal_room: uint = 128
+
+/**
+ * A change to a terminal is made at once. Waiting until what was printed is out would stop the
+ * whole program for as long as nobody reads it.
+ */
+const change_now: i32 = 0
+
+/** How a terminal behaves now, in a block of its own, or `#none` for what is no terminal. */
+const terminal_settings = (handle: int): ?raw.ptr(u8) {
+    let block = allocate(terminal_room)
+
+    if (system_terminal_get($cast(handle), block) != 0) return #none
+
+    #some(block)
+}
+
+/**
+ * The settings of a terminal that gives each key as it is typed: nothing typed is shown, no
+ * line has to be ended, and no key is the system's own, to end the program or to stop it. What
+ * is printed is left as it was, so a line that is ended still starts the next at the left.
+ *
+ * Each system lays the settings out its own way: four words of flags, of which the first is for
+ * what comes in and the last for how it is handled, and then the keys with a meaning.
+ */
+const key_settings = (settings: raw.ptr(u8)): raw.ptr(u8) {
+    let block = allocate(terminal_room)
+    let _ = system_copy(block, settings, terminal_room)
+
+    const if (is_linux) {
+        let flags = block.cast(raw.ptr(u32))
+
+        // No turning of what Enter sends into a line end, nor stopping what is printed for a key.
+        flags.value = flags.value & not 0x532
+        // No showing, no lines, no keys of the system's own.
+        flags.offset(3).value = flags.offset(3).value & not 0x800B
+        // A read gives as soon as there is one byte, and waits for it without end.
+        block.offset(17 + 6).value = 1
+        block.offset(17 + 5).value = 0
+    } else {
+        let flags = block.cast(raw.ptr(u64))
+
+        flags.value = flags.value & not 0x332
+        flags.offset(3).value = flags.offset(3).value & not 0x588
+        block.offset(32 + 16).value = 1
+        block.offset(32 + 17).value = 0
+    }
+
+    block
+}
+
+/** Whether a terminal shows what is typed, as one does until it is told not to. */
+const terminal_echoes = (handle: int): bool {
+    let settings = terminal_settings(handle) or return false
+
+    const if (is_linux) {
+        settings.cast(raw.ptr(u32)).offset(3).value & 0x8 != 0
+    } else {
+        settings.cast(raw.ptr(u64)).offset(3).value & 0x8 != 0
+    }
+}
+
+/** How many columns and rows a terminal has. */
+const terminal_extent = record {
+    columns: int,
+    rows: int
+}
+
+/** What asks a terminal its size, and what tells it one. */
+const ask_size: uint = const if (is_linux) 0x5413 else 0x40087468
+const tell_size: uint = const if (is_linux) 0x5414 else 0x80087467
+
+/** The size of a terminal, or nothing by nothing when the system does not say. */
+const terminal_size = (handle: int): terminal_extent {
+    // The rows, then the columns, and its size in dots, which is not used.
+    var words: [4]u16 = $fill(0)
+
+    if (system_control($cast(handle), ask_size, raw.items(words)) != 0) return { columns = 0, rows = 0 }
+
+    { columns = words[1], rows = words[0] }
+}
+
+/** Tells a terminal its size, as the window it is shown in does. */
+const set_terminal_size = (handle: int, columns: int, rows: int) {
+    var words: [4]u16 = [$cast(rows), $cast(columns), 0, 0]
+    let _ = system_control($cast(handle), tell_size, raw.items(words))
+}
+
+/** A terminal the system makes, and the end that stands for its keyboard and its screen. */
+const terminal_pair = record {
+    controller: int,
+    terminal: int
+}
+
+/** A new terminal with nobody at it, for a program that is to be one's keyboard and screen. */
+const new_terminal_pair = (): terminal_pair!string {
+    var controller: i32 = 0
+    var terminal: i32 = 0
+
+    let outcome = system_new_terminal(
+        raw.address_of(var controller),
+        raw.address_of(var terminal),
+        #none,
+        #none,
+        #none
+    )
+
+    if (outcome != 0) return #err(reason())
+
+    #ok({ controller = $cast(controller), terminal = $cast(terminal) })
+}
+
+/**
+ * Has the function at an address called as the program ends, by returning or by `exit`. The
+ * C library of Linux gives programs no `atexit` to call, only what that is written over.
+ */
+const call_at_exit = (place: uint) {
+    const if (is_linux) {
+        let _ = linux_at_exit(place, 0, 0)
+    } else {
+        let _ = macos_at_exit(place)
+    }
+}
+
+/** Sends the program itself a signal. */
+const signal_self = (signal: int) {
+    let _ = system_stop(system_own_number(), $cast(signal))
+}
+
+/** Waits until a handle can be read, for so many milliseconds at most, and says whether it can. */
+const wait_to_read_for = (handle: int, milliseconds: int): bool {
+    provided.wait_ready(handle, reading, milliseconds)
+}
+
+/** Has a function at an address called before a program that ran out of stack is ended. */
+const before_fault = (place: uint) {
+    provided.before_fault(place)
+}
+
+/** Whether a handle has something to read now. */
+const is_readable = (handle: int): bool {
+    provided.wait_ready(handle, reading, 0)
+}
+
+/**
+ * Where the code of a function is, for the system to call: a function as a value is that
+ * address and then what it captured, which must be nothing.
+ */
+const place_of_function = (const t: type, called: t): uint {
+    var held = called
+
+    raw.address_of(var held).cast(raw.ptr(uint)).value
+}
+
+/** The number of the last failure, which what the system calls at any time must leave as it found it. */
+const set_failure_code = (code: i32) {
+    const if (is_linux) {
+        linux_error().value = code
+    } else {
+        macos_error().value = code
+    }
 }
 
 /** How a program ended, and what it printed to standard output. */
@@ -521,49 +1434,52 @@ const program_end = record {
     text: string
 }
 
-/** Room for what the system keeps of a program's handles, which is 80 bytes at most. */
-const handles_room: uint = 128
-
 /** Runs a program as `run_program` does, and gives what it prints to standard output too. */
 const program_output = (path: string, arguments: [&]string): program_end!string {
-    var ends: [2]i32 = [0, 0]
+    let started = start_piped(path, arguments, false)?
+    var is_over = false
 
-    if (system_pipe(raw.items(ends)) != 0) return #err(reason())
-
-    // The program writes to the pipe where it would to its output. It has no other hold on
-    // the pipe, so that its end is the end of what is read.
-    let handles = allocate(handles_room)
-    let _ = system_handles_begin(handles)
-    let _ = system_handles_copy(handles, ends[1], 1)
-    let _ = system_handles_close(handles, ends[0])
-    let _ = system_handles_close(handles, ends[1])
-
-    let outcome = start_program(path, arguments, #some(handles))
-
-    let _ = system_handles_end(handles)
-    let _ = system_close_handle(ends[1])
-
-    let started = outcome catch (why) {
-        let _ = system_close_handle(ends[0])
-
-        return #err(why)
+    defer {
+        if (not is_over) stop_program(started.running, most_patience)
     }
 
-    var printed: []u8 = []
+    defer close(started.output)
+
+    var printed = ""
 
     while (true) {
-        let taken = read(ends[0], 65536)
+        match (take(started.output)) {
+            #bytes(part) => {
+                let text: strand = raw.text(raw.items(part), part.len())
 
-        if (taken.len() == 0) break
-
-        for (byte in taken) printed.push(byte)
+                printed.append(text)
+            },
+            #nothing_yet => wait_to_read(started.output),
+            #end or #failed => break
+        }
     }
 
-    let _ = system_close_handle(ends[0])
-    let code = wait_for(started)?
-    let text: strand = raw.text(raw.items(printed), printed.len())
+    let code = exit_code(started.running)
 
-    #ok({ code, text = text.to_string() })
+    is_over = true
+
+    #ok({ code = code?, text = printed })
+}
+
+/** Waits until there is something to read where a read would wait, when others could run meanwhile. */
+const wait_for_input = (handle: int) {
+    // It is looked at first, as macOS says nothing of some handles that never wait, as that of
+    // `/dev/null`.
+    if (provided.is_alone() or provided.wait_ready(handle, reading, 0)) return
+
+    wait_to_read(handle)
+}
+
+/** Some bytes as a text, which they must be in UTF-8. */
+const text_of = (bytes: [&]u8): string {
+    let text: strand = raw.text(raw.items(bytes), bytes.len())
+
+    text.to_string()
 }
 
 /**
@@ -580,6 +1496,8 @@ const read = (handle: int, count: int): []u8 {
     var length = 0
 
     while (length < count) {
+        wait_for_input(handle)
+
         let wanted: uint = $cast(count - length)
         let taken = system_read_handle($cast(handle), block.offset(length), wanted)
 
@@ -614,6 +1532,8 @@ const read_line = (handle: int): ?string {
 
     while (true) {
         let place: int = $cast(length)
+
+        wait_for_input(handle)
 
         if (system_read_handle($cast(handle), block.offset(place), 1) <= 0) {
             has_ended = true

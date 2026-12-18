@@ -5,7 +5,8 @@
  * Created: 2026-12-11
  */
 
-const std = $import("std")
+private std = $import("std")
+private raw = $import("raw")
 
 const block = record {
     bytes: [5000]u8
@@ -56,4 +57,221 @@ const depth_of = (count: int): int { if (count == 0) 0 else depth_of(count - 1) 
 
 test "functions may call one another a million deep" {
     std.check.equal(depth_of(1_000_000), 1_000_000)?
+}
+
+/** More than registers hold, so that it is kept in the frame and passed by its address. */
+const wide = record { first: int, second: int, third: int, name: string }
+
+const wide_of = (n: int): wide { { first = n, second = n * 2, third = n * 3, name = "n{n}" } }
+const added (self: wide) = (): int { self.first + self.second + self.third + self.name.len() }
+
+const put_next (var self: wide) = (from: wide) {
+    let next = wide_of(from.first + 1)
+
+    self.first = next.first
+    self.second = next.second
+    self.third = next.third
+    self.name = next.name
+}
+
+test "values that are needed one after another keep what they hold" {
+    let first = wide_of(1).added()
+    let second = wide_of(2).added()
+    let third = wide_of(first).added()
+
+    std.check.equal([first, second, third], [8, 14, 50])?
+}
+
+test "a value changed through its address is kept for as long as it is read" {
+    var held = wide_of(1)
+    let before = wide_of(100).added()
+
+    held.put_next(wide_of(5))
+
+    let after = wide_of(200).added()
+
+    held.put_next(held)
+
+    std.check.equal(held, wide { first = 7, second = 14, third = 21, name = "n7" })?
+    std.check.equal([before, after], [604, 1204])?
+}
+
+test "a value made before a loop is kept through every turn of it" {
+    let kept = wide_of(3)
+    var changed = wide_of(0)
+    var sum = 0
+
+    for (turn in 0..4) {
+        let here = wide_of(turn * 10)
+
+        sum = sum + here.added() + kept.added()
+        changed.put_next(changed)
+
+        let other = wide_of(turn)
+
+        sum = sum + other.second
+    }
+
+    std.check.equal(sum, 463)?
+    std.check.equal(changed.first, 4)?
+    std.check.equal(kept, wide_of(3))?
+}
+
+const seen_by = (look: () -> int, other: wide): int { other.added() + look() }
+
+test "what a function in the frame captured is kept for as long as the function is" {
+    let one = wide_of(4)
+    var two = wide_of(5)
+
+    let look = (): int {
+        two.first = two.first + 1
+
+        one.added() + two.first
+    }
+
+    let during = seen_by(look, wide_of(6))
+    let between = wide_of(7)
+    let again = seen_by(look, between)
+
+    std.check.equal([during, again], [26 + 6 + 38, 26 + 7 + 44])?
+}
+
+const part_of = (from: [&]int): [&]int { from[1..3] }
+
+test "a fixed array is kept for as long as a view of it, through calls and arrays" {
+    var views: [][&]int = []
+    let numbers = [_]int [1, 2, 3, 4]
+
+    views.push(part_of(numbers[0..4]))
+
+    let filler: [4]int = $fill(9)
+
+    views.push(filler[0..2])
+
+    let later: [4]int = $fill(8)
+
+    std.check.equal(later[0], 8)?
+    std.check.equal(views[0][0] + views[0][1], 5)?
+    std.check.equal(views[1][1], 9)?
+}
+
+const choice = variant { many: wide, one: int, none_of_it }
+
+const chosen = (n: int): choice {
+    match (n) {
+        0 => #many(wide_of(n + 1)),
+        1 => #one(n),
+        else => #none_of_it
+    }
+}
+
+test "a value made of another that is needed no more does not write over it" {
+    for (turn in 0..3) {
+        let found = chosen(turn)
+
+        let shown = match (found) {
+            #many(held) => {
+                let copied = wide {
+                    first = held.third,
+                    second = held.second,
+                    third = held.first,
+                    name = held.name
+                }
+
+                copied.first * 100 + copied.second * 10 + copied.third
+            },
+            #one(n) => n,
+            #none_of_it => -1
+        }
+
+        std.check.equal(shown, [321, 1, -1][turn])?
+    }
+}
+
+test "a value whose address the program takes itself keeps its place throughout" {
+    var held = wide_of(1)
+    let numbers = [_]int [1, 2, 3]
+    let address = raw.address_of(var held)
+    let items = raw.items(numbers)
+
+    let first = wide_of(50).added()
+    let second = wide_of(60).added()
+    let others: [3]int = $fill(first + second)
+
+    std.check.equal(address.value.added(), 8)?
+    std.check.equal(items.value, 1)?
+    std.check.equal(others[2], 303 + 363)?
+}
+
+const place_of = (var value: wide): raw.ptr(wide) { raw.address_of(var value) }
+
+test "a value is kept for as long as an address that a function gave back of it" {
+    var held = wide_of(1)
+    let address = place_of(var held)
+
+    let first = wide_of(50).added()
+    let second = wide_of(60)
+
+    std.check.equal(address.value, wide { first = 1, second = 2, third = 3, name = "n1" })?
+    std.check.equal(first + second.added(), 303 + 363)?
+}
+
+const text_in = (bytes: [&]u8): strand { raw.text(raw.items(bytes), bytes.len()) }
+const alone_in = (var value: int): [&]int { raw.view(raw.address_of(var value), 1) }
+
+const reader_of = (var value: int): () -> int {
+    let place = raw.address_of(var value)
+
+    (): int { place.value }
+}
+
+test "a value is kept for as long as a strand, a view or a function that leads to it" {
+    let bytes = [_]u8 [104, 101, 108, 108, 111]
+    let text = text_in(bytes)
+    var number = 5
+    let seen = alone_in(var number)
+    var other = 6
+    let read = reader_of(var other)
+
+    let filler: [5]u8 = $fill(120)
+    let filled = text_in(filler)
+    var next = 70
+    let next_seen = alone_in(var next)
+    var last = 80
+    let last_read = reader_of(var last)
+
+    std.check.equal(filled.to_string() + text.to_string(), "xxxxxhello")?
+    std.check.equal([next_seen[0], seen[0]], [70, 5])?
+    std.check.equal([last_read(), read()], [80, 6])?
+}
+
+test "a value is kept where an address that a function gave back of it is made a number" {
+    var held = wide_of(1)
+    let address = place_of(var held).address()
+
+    let first = wide_of(50).added()
+    let second = wide_of(60)
+    let found: raw.ptr(wide) = raw.from_address(address)
+
+    std.check.equal(found.value.added(), 8)?
+    std.check.equal(first + second.added(), 303 + 363)?
+}
+
+const some_of = (n: int): ?[&]int {
+    let held = [_]int [n, n + 1, n + 2]
+
+    #some(held[0..2])
+}
+
+const over_the_stack = (n: int): int {
+    let other: [64]int = $fill(n)
+
+    other[3] + other[40]
+}
+
+test "a view given back in a tag is of an array that outlives its function" {
+    let found = some_of(5) or []
+    let noise = over_the_stack(99)
+
+    std.check.equal([found[0], found[1], noise], [5, 6, 198])?
 }

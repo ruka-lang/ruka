@@ -1,8 +1,10 @@
 /*!
- * The stack a program runs on: the one the system gives it, or one it reserves for itself
- * as it starts, when its package's manifest asks for more.
+ * The stacks a program runs on. Its own is the one the system gives it, or one it reserves
+ * for itself as it starts, when its package's manifest asks for more. Each task has another,
+ * since a call that runs as a task may have to stop partway, with its frames kept as they
+ * are while other code runs.
  *
- * The system gives neither any memory until the stack first grows into it. Below each is a
+ * The system gives none of them any memory until it first grows into it. Below each is a
  * guard that nothing may read or write: a stack that grows into that stops the program
  * there, and the system calls `stack_fault`, on a small stack of its own, which says what
  * happened.
@@ -11,13 +13,13 @@
  * Created: 2026-12-16
  */
 
-const raw = $import("raw")
-const { frame_start } = $import("memory.ruka")
+private raw = $import("raw")
 
 const system_map: (?raw.ptr(u8), uint, i32, i32, i32, int) -> uint = raw.extern("mmap")
 const system_unmap: (uint, uint) -> i32 = raw.extern("munmap")
 const system_protect: (uint, uint, i32) -> i32 = raw.extern("mprotect")
 const system_advise: (uint, uint, i32) -> i32 = raw.extern("madvise")
+const system_limit: (i32, raw.ptr(uint)) -> i32 = raw.extern("getrlimit")
 const system_write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 const system_signal_stack: (?raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaltstack")
 const system_signal_action: (i32, raw.ptr(uint), ?raw.ptr(uint)) -> i32 = raw.extern("sigaction")
@@ -39,6 +41,14 @@ const heap_room: uint = 67108864
  * none steps over the guard.
  */
 const guard_size: uint = 1048576
+
+const megabyte: uint = 1048576
+
+/** How much stack a task has when neither the package nor the system says: 8 MB, which is what most systems give. */
+const usual_stack: uint = 8388608
+
+/** The most stack a task is given for what the system says, which may be that there is no limit: 1 GB. */
+const most_stack: uint = 1073741824
 
 /** How much room `stack_fault` has to run in. */
 const signal_stack_size: uint = 65536
@@ -69,6 +79,15 @@ private stack_fault_place = (): uint {
 }
 
 /**
+ * Where the frame of the function that called this one starts: the frame pointer
+ * it holds. The compiler gives this function's body, and the one written here is
+ * never run.
+ */
+const frame_start = (): uint {
+    0
+}
+
+/**
  * Readies the stack the program runs on, and gives the address it grows down from. The
  * compiler calls this first when a program starts, with how many megabytes the program asks
  * for in its package's manifest, and then moves to that stack. When it asks for none, or the
@@ -78,26 +97,29 @@ private stack_fault_place = (): uint {
  * their first values, the heap's own among them, which would start the heap again.
  */
 const start_stack = (megabytes: uint): uint {
-    let reserved = if (megabytes == 0) 0 else reserve(megabytes * 1048576)
+    let reserved = if (megabytes == 0) 0 else reserve(megabytes * megabyte, heap_room)
     let top = if (reserved == 0) frame_start() else reserved
 
-    watch_stack(top)
+    watch_stack(top, megabytes)
 
     top
 }
 
 /**
  * Reserves a stack of `room` bytes and its guard, and gives the address it grows down from,
- * or zero when the system does not give it with room for the heap beside it.
+ * or zero when the system does not give it with `beside` bytes left for something else.
  */
-private reserve = (room: uint): uint {
+private reserve = (room: uint, beside: uint): uint {
     let flags: i32 = const if ($target().os == #linux) 0x24022 else 0x1042
     let size = guard_size + room
-    let found = system_map(#none, size + heap_room, read_and_write, flags, -1, 0)
+    let found = system_map(#none, size + beside, read_and_write, flags, -1, 0)
 
     if (found == no_memory) return 0
 
-    let _ = system_unmap(found + size, heap_room)
+    if (beside > 0) {
+        let _ = system_unmap(found + size, beside)
+    }
+
     let _ = system_protect(found, guard_size, 0)
 
     // Linux may otherwise give the first bytes the stack uses 2 MB of memory at once.
@@ -110,19 +132,22 @@ private reserve = (room: uint): uint {
 
 /**
  * Says what to call when the program reads or writes where it may not, which a stack that
- * grows past its end does. `top` is the address the stack grows down from.
+ * grows past its end does. `top` is the address the stack grows down from, and `megabytes`
+ * what the package asks for, which the program's tasks are given too.
  */
-private watch_stack = (top: uint) {
+private watch_stack = (top: uint, megabytes: uint) {
     let flags: i32 = const if ($target().os == #linux) 0x22 else 0x1002
     let start = system_map(#none, signal_stack_size, read_and_write, flags, -1, 0)
 
     if (start == no_memory) return
 
-    // The farthest word from where `stack_fault` starts holds the top of the program's
-    // stack. A variable would not: this runs before they have their first values.
-    let kept_top: raw.ptr(uint) = raw.from_address(start)
+    // The two farthest words from where `stack_fault` starts hold the top of the program's
+    // stack and what its package asks for. A variable would not: this runs before they have
+    // their first values.
+    let kept: raw.ptr(uint) = raw.from_address(start)
 
-    kept_top.value = top
+    kept.value = top
+    kept.offset(1).value = megabytes
 
     // The place of the stack, its size, and flags, in the order each system has them.
     var signal_stack: [3]uint = [start, 0, 0]
@@ -181,9 +206,8 @@ private stack_pointer_of = (context: uint): uint {
 private stack_fault = (signal: i32, information: uint, context: uint) {
     let address_place: uint = const if ($target().os == #linux) 16 else 24
     let stopped_at = word_at(information + address_place)
-    var signal_stack: [3]uint = $fill(0)
-    let _ = system_signal_stack(#none, #some(raw.items(signal_stack)))
-    let top = word_at(signal_stack[0])
+    let is_task = running != program_stack
+    let top = if (is_task) running else word_at(kept_at_start())
     let lowest = stack_pointer_of(context) - near_stack
 
     if (stopped_at < lowest or stopped_at >= top) {
@@ -192,10 +216,342 @@ private stack_fault = (signal: i32, information: uint, context: uint) {
         return
     }
 
-    let message = "panic: the program ran out of stack, most often since a function calls itself without end\n"
+    let message =
+        if (is_task) "panic: a task ran out of stack, most often since a function calls itself without end\n"
+        else "panic: the program ran out of stack, most often since a function calls itself without end\n"
+
     let _ = system_write(2, raw.bytes(message), $cast(message.len()))
 
+    // The program ends here without what it was to do as it ends, so what must be is done first.
+    if (before_fault_end != 0) {
+        var held: [2]uint = [before_fault_end, 0]
+        let call = raw.address_of(var held).cast(raw.ptr(() -> void)).value
+
+        call()
+    }
+
     system_leave(1)
+}
+
+/**
+ * Where a function is that is called before a program that ran out of stack is ended, or zero.
+ * `std.terminal` has one, which puts the terminal back as it was.
+ */
+private var before_fault_end: uint = 0
+
+/** Has the function at an address called before a program that ran out of stack is ended. */
+const call_before_fault = (place: uint) {
+    before_fault_end = place
+}
+
+/**
+ * Where what `watch_stack` kept is: the start of the stack that signals are handled on, or
+ * zero when there is none.
+ */
+private kept_at_start = (): uint {
+    var signal_stack: [3]uint = $fill(0)
+    let _ = system_signal_stack(#none, #some(raw.items(signal_stack)))
+
+    signal_stack[0]
+}
+
+/** Where a task's stack is in its life. */
+const stack_state = variant {
+    /** It has a function to run, which has not started. */
+    new,
+    /** Its function has started, and runs, or stopped where `frame` says. */
+    waiting,
+    /** Its function is done, and no task has used the stack since. */
+    free,
+    /** It was free at the last collection too. */
+    idle
+}
+
+/**
+ * What is known of a task's stack. It is at the top of the stack itself, outside the heap,
+ * and its address is the one the stack grows down from.
+ */
+const task_stack = record {
+    /** What the stack is to run. It comes first, where the collector reads its two words. */
+    run: () -> never,
+    /** Where the frame of `switch_stack` starts that the stack stopped in. */
+    frame: uint,
+    /** The next of all the stacks made, or zero. */
+    next: uint,
+    /** The next of those that are free, or zero. */
+    next_free: uint,
+    state: stack_state
+}
+
+/** How many bytes at the top of a stack are for its `task_stack`. */
+private record_room: uint = 64
+
+/** How many bytes below that a new stack has for the frame it is first gone to by. */
+private first_room: uint = 32
+
+/** What stands for the program's own stack, where a task's is the address of its `task_stack`. */
+const program_stack: uint = 0
+
+/** The stack that runs. */
+var running: uint = program_stack
+
+/** Where the program's own stack stopped, while a task's runs. */
+var program_frame: uint = 0
+
+/** The first of all the stacks made for tasks, or zero, and how many there are. */
+var all_stacks: uint = 0
+var stack_count = 0
+
+/** The first of those that are free, or zero. */
+private var free_stacks: uint = 0
+
+/** How many bytes each task's stack has, or zero before the first is made. */
+private var task_room: uint = 0
+
+/** Where a stack that is done with keeps the place it stopped at, which nothing reads. */
+private var left_frame: uint = 0
+
+/**
+ * Goes from the stack that runs to another: keeps where this one stops at the address
+ * `kept_at`, and goes on from where the other did, at `frame`. The compiler gives this
+ * function's body, and the one written here is never run.
+ */
+private switch_stack = (kept_at: uint, frame: uint) {}
+
+/**
+ * Where `run_first` is. The compiler gives this function's body, and the one written here
+ * is never run.
+ */
+private first_place = (): uint {
+    0
+}
+
+/** What a new stack starts in. No frame is above its own, so nothing is there to return to. */
+private run_first = () {
+    let known = known_of(running)
+
+    known.value.state = #waiting
+    known.value.run()
+}
+
+/** What is known of a task's stack, from the address that stands for it. */
+private known_of = (found: uint): raw.ptr(task_stack) {
+    raw.from_address(found)
+}
+
+/**
+ * How many bytes a task's stack has: as many as the program's own, as any function may run
+ * as a task. They are what the package asks for, or what the system gives a program.
+ */
+private room_for_task = (): uint {
+    let kept = kept_at_start()
+    let asked = if (kept == 0) 0 else word_at(kept + 8)
+
+    if (asked != 0) return asked * megabyte
+
+    // What the limit is now, and what it may be raised to.
+    var limits: [2]uint = $fill(0)
+
+    if (system_limit(3, raw.items(limits)) != 0 or limits[0] < megabyte) return usual_stack
+    if (limits[0] > most_stack) return usual_stack
+
+    limits[0] / 65536 * 65536
+}
+
+/**
+ * A stack that runs `run` once it is gone to: one a task is done with, or else a new one.
+ * `run` ends by leaving the stack, and does not return.
+ */
+const new_stack = (run: () -> never): uint {
+    let found = if (free_stacks != 0) free_stacks else add_stack()
+    let known = known_of(found)
+
+    free_stacks = known.value.next_free
+    known.value.next_free = 0
+    known.value.run = run
+    known.value.state = #new
+
+    // `switch_stack` goes on from a frame it made, so this is one: it has no caller, and the
+    // place it returns to is where the stack starts. x86-64 has a function's caller leave
+    // the stack a word off a multiple of 16, with the place to return to there.
+    let off: uint = const if ($target().arch == #x86_64) 8 else 0
+    let frame = found - first_room + off
+    let words: raw.ptr(uint) = raw.from_address(frame)
+
+    words.value = 0
+    words.offset(1).value = first_place()
+    words.offset(2).value = 0
+    known.value.frame = frame
+
+    found
+}
+
+/** Reserves another stack, which is the only one that is free. */
+private add_stack = (): uint {
+    if (task_room == 0) {
+        task_room = room_for_task()
+    }
+
+    let top = reserve(task_room, 0)
+
+    if (top == 0) {
+        let message = "panic: the system has no room for another task's stack\n"
+        let _ = system_write(2, raw.bytes(message), $cast(message.len()))
+
+        system_leave(1)
+    }
+
+    let found = top - record_room
+    let known = known_of(found)
+
+    known.value.next = all_stacks
+    all_stacks = found
+    stack_count = stack_count + 1
+
+    found
+}
+
+/**
+ * Goes to another stack: starts what it is to run, or goes on from where it stopped. This
+ * returns when something goes to the stack that called it again.
+ */
+const go_to = (other: uint) {
+    if (other == running) return
+
+    let kept_at = if (running == program_stack) raw.address_of(var program_frame).address() else frame_place(running)
+
+    move_to(other, kept_at)
+}
+
+/** Goes to another stack from a task's that is done with, which may then be used again. */
+const leave_for = (other: uint): never {
+    let known = known_of(running)
+
+    known.value.state = #free
+    known.value.next_free = free_stacks
+    free_stacks = running
+
+    move_to(other, raw.address_of(var left_frame).address())
+    system_leave(1)
+}
+
+/** Goes to another stack, with where this one stops kept at an address. */
+private move_to = (other: uint, kept_at: uint) {
+    running = other
+    switch_stack(kept_at, if (other == program_stack) program_frame else known_of(other).value.frame)
+}
+
+/**
+ * Where the table of where cancelled calls go on is, which the compiler's `cleanup_table` in
+ * `image.ruka` lays out. The compiler gives this function's body, and the one written here is
+ * never run.
+ */
+private cleanup_places = (): uint {
+    0
+}
+
+/** A number of four bytes in the table. */
+private number_at = (address: uint): uint {
+    let place: raw.ptr(u32) = raw.from_address(address)
+
+    $cast(place.value)
+}
+
+/**
+ * Where a call that returns to `place` goes on when it is cancelled. The table has an entry
+ * where that changes from one call to the next, so it is the last that is not after the place.
+ */
+private cleanup_of = (place: uint): uint {
+    let table = cleanup_places()
+    let before = table - place
+    var low: uint = 0
+    var high = number_at(table) - 1
+
+    while (low < high) {
+        let middle = (low + high + 1) / 2
+
+        if (number_at(table + 4 + middle * 8) >= before) {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+
+    table - number_at(table + 8 + low * 8)
+}
+
+/**
+ * Has every call made below the frame that starts at `last`, down to the function whose frame
+ * starts at `first`, go on at its cleanup in place of where it returns to. Each function then
+ * returns as any does, and so puts back what its caller keeps in registers, until the one that
+ * the frame at `last` called has.
+ */
+const cancel_calls = (first: uint, last: uint) {
+    var frame = first
+
+    while (word_at(frame) != last) {
+        let returns_to: raw.ptr(uint) = raw.from_address(frame + 8)
+
+        returns_to.value = cleanup_of(returns_to.value)
+        frame = word_at(frame)
+    }
+}
+
+/** Where the frame starts that a task's stack stopped in. */
+const stopped_at = (found: uint): uint {
+    known_of(found).value.frame
+}
+
+/** The address of the word that says where a task's stack stopped, which is after the two of its function. */
+private frame_place = (found: uint): uint {
+    found + 16
+}
+
+/**
+ * Gives back to the system each stack that no task has used since the collection before
+ * this one, with the memory it grew into.
+ */
+const give_back_stacks = () {
+    var kept: uint = 0
+    var found = all_stacks
+
+    all_stacks = 0
+    free_stacks = 0
+
+    while (found != 0) {
+        let known = known_of(found)
+        let next = known.value.next
+
+        if (known.value.state == #idle) {
+            let size = guard_size + task_room
+            let _ = system_unmap(found + record_room - size, size)
+
+            stack_count = stack_count - 1
+            found = next
+
+            continue
+        }
+
+        if (known.value.state == #free) {
+            known.value.state = #idle
+            known.value.next_free = free_stacks
+            free_stacks = found
+        }
+
+        // The stacks stay in the order they were made in.
+        if (kept == 0) {
+            all_stacks = found
+        } else {
+            known_of(kept).value.next = found
+        }
+
+        kept = found
+        found = next
+    }
+
+    if (kept != 0) {
+        known_of(kept).value.next = 0
+    }
 }
 
 /**
@@ -232,6 +588,120 @@ test "a program that runs out of stack ends with the code of a panic, and not by
         let _ = endless(0)
 
         system_leave(0)
+    }
+
+    var status: i32 = 0
+    let _ = system_wait(copy, raw.address_of(var status), 0)
+
+    if (status != 256) return #err("it ended with the status {status}")
+}
+
+/** What the functions of the tests below did, a digit each, in the order they did it. */
+private var trail = 0
+
+/** Adds a digit to the trail. */
+private note = (digit: int) {
+    trail = trail * 10 + digit
+}
+
+/** Checks a number a test found. */
+private expect = (found: int, wanted: int): !void {
+    if (found != wanted) return #err("expected {wanted}, found {found}")
+}
+
+test "stacks take turns, each going on from where it stopped" {
+    trail = 0
+
+    let first = new_stack(() {
+        for (digit in 1..4) {
+            note(digit)
+            go_to(program_stack)
+        }
+
+        leave_for(program_stack)
+    })
+
+    let second = new_stack(() {
+        note(7)
+        go_to(first)
+        note(8)
+        leave_for(program_stack)
+    })
+
+    expect(trail, 0)?
+
+    go_to(first)
+    note(0)
+    go_to(second)
+    note(0)
+    go_to(second)
+    note(0)
+    go_to(first)
+    note(0)
+
+    expect(trail, 107208030)?
+
+    // The first goes round its loop no more, and is done.
+    go_to(first)
+}
+
+/** Goes down so many calls, with a little of each frame used, and to the program's stack at the bottom. */
+private sum_down = (count: int): int {
+    if (count == 0) {
+        go_to(program_stack)
+
+        return 0
+    }
+
+    sum_down(count - 1) + count
+}
+
+test "a stack stopped far down its calls comes back up them" {
+    var found = 0
+
+    let deep = new_stack(() {
+        found = sum_down(10000)
+        leave_for(program_stack)
+    })
+
+    go_to(deep)
+    expect(found, 0)?
+    expect(sum_down(100), 5050)?
+
+    go_to(deep)
+    expect(found, 50005000)?
+}
+
+test "a stack that is done with is used again" {
+    trail = 0
+
+    let first = new_stack(() { leave_for(program_stack) })
+
+    go_to(first)
+
+    let again = new_stack(() {
+        note(5)
+        leave_for(program_stack)
+    })
+
+    if (again != first) return #err("another stack was made")
+
+    go_to(again)
+    expect(trail, 5)?
+}
+
+test "a task that runs out of its stack ends the program with the code of a panic, and not by a signal" {
+    let copy = copy_program()
+
+    if (copy == 0) {
+        // What it says is not part of the report.
+        let _ = system_close(2)
+
+        go_to(new_stack(() {
+            let _ = endless(0)
+
+            system_leave(0)
+        }))
     }
 
     var status: i32 = 0

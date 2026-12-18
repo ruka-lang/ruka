@@ -1,0 +1,1027 @@
+/*!
+ * HTTP over `std.network`: a client that asks a server for what is at an address, and a server
+ * that hands each request to a function and sends back what the function gives.
+ *
+ * It is HTTP/1.1 as plain text. There is no TLS, so an `https` address is an error. A body is
+ * held whole, as bytes, and is never compressed.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private network = $import("network.ruka")
+private time = $import("time.ruka")
+private host = $import("host.ruka")
+
+/** One header: a name, whose case does not matter, and its value. */
+const header = record {
+    name: string,
+    value: string
+}
+
+/** The headers of a request or a response, in their order. */
+const headers = record {
+    private entries: []header = []
+}
+
+/** Whether two names of headers are the same, whatever the case of their letters. */
+private same_name = (left: strand, right: strand): bool {
+    if (left.len() != right.len()) return false
+
+    for (place in 0..left.len()) {
+        if (lower(left[place]) != lower(right[place])) return false
+    }
+
+    true
+}
+
+/** A byte as its lower-case letter, if it is a letter of ASCII. */
+private lower = (byte: u8): u8 {
+    if (byte >= 'A' and byte <= 'Z') byte + 32 else byte
+}
+
+/** The value of the first header of a name, whatever the case of its letters. */
+const get (self: headers) = (name: strand): ?string {
+    for (one in self.entries) {
+        if (same_name(one.name, name)) return #some(one.value)
+    }
+
+    #none
+}
+
+/** Gives a header a value, in place of every one of its name that is there. */
+const set (var self: headers) = (name: string, value: string) {
+    var kept: []header = []
+    var is_set = false
+
+    for (one in self.entries) {
+        if (not same_name(one.name, name)) {
+            kept.push(one)
+        } else if (not is_set) {
+            kept.push({ name, value })
+            is_set = true
+        }
+    }
+
+    if (not is_set) kept.push({ name, value })
+
+    self.entries = kept
+}
+
+/** Adds a header after those that are there, also when one of its name is. */
+const add (var self: headers) = (name: string, value: string) {
+    self.entries.push({ name, value })
+}
+
+/** Every header, in order. */
+const all (self: headers) = (): [&]header {
+    self.entries
+}
+
+/**
+ * What is asked of a server. A client gives the whole address as `url`, as
+ * `http://example.com/page`. A server is given what follows the name of the machine, as
+ * `/page?sort=up`.
+ */
+const request = record {
+    method: string = "GET",
+    url: string,
+    headers: headers = headers {},
+    body: []u8 = []
+}
+
+/** The address a server was asked for without what follows a `?`. */
+const path (self: request) = (): strand {
+    for (place in 0..self.url.len()) {
+        if (self.url[place] == '?') return self.url[0..place]
+    }
+
+    self.url
+}
+
+/** What a server answers. */
+const response = record {
+    status: int,
+    headers: headers = headers {},
+    body: []u8 = []
+}
+
+/** The body as text, or `#none` when it is not UTF-8. */
+const text (self: response) = (): ?string {
+    self.body.to_text()
+}
+
+/** A response with a status and a body, to which headers may be added. */
+const respond = (status: int, body: [&]u8): response {
+    { status, body = body.to_array() }
+}
+
+/** Why a request failed. */
+const error = variant {
+    /** The address is not one of `http://`. */
+    invalid_url,
+    /** The address is one of `https://`, which needs TLS, and `std` has none. */
+    no_tls,
+    /** One address pointed to another more than ten times. */
+    too_many_redirects,
+    /** What the server sent is not HTTP, or ended before it was whole. */
+    invalid_response,
+    network: network.error
+}
+
+/** How many times in a row a client goes where a response points. */
+const most_redirects = 10
+
+/** How long the first line and the headers of a response may be together, in bytes. */
+const most_head = 65536
+
+/**
+ * What a server takes from a client before it refuses it. A field that is left out has what
+ * is written here, so `{}` is all of them.
+ */
+const limits = record {
+    /** How long the body of a request may be, in bytes, or 0 for any length. A longer one is answered 413. */
+    most_body: int = 1048576,
+    /** How long the first line and the headers of a request may be together, in bytes. Longer is answered 431. */
+    most_head: int = 65536,
+    /**
+     * How long a connection may send nothing while the server waits for it, in milliseconds, or
+     * 0 for any time. It is then closed, and told 408 when a request had begun.
+     */
+    silent_milliseconds: int = 60000
+}
+
+/** Why what came over a connection could not be read as it should be. */
+private problem = variant {
+    /** The other end closed before anything came. */
+    nothing,
+    /** It closed part of the way through. */
+    cut_short,
+    /** The first line and the headers are longer than they may be. */
+    too_long,
+    /** The body is longer than it may be. */
+    too_large,
+    /** Nothing more came for as long as is waited. */
+    silent,
+    /** It is not HTTP. */
+    malformed,
+    failed: network.error
+}
+
+/** What comes over a connection, kept until it is asked for. */
+private incoming = record {
+    connection: network.connection,
+    /** What was read and not given yet: the items of `kept` from `start` on. */
+    kept: []u8,
+    start: int,
+    /** How long a head may be, and a body that is sent in parts, the second without end for 0. */
+    most_head: int,
+    most_body: int
+}
+
+private new_incoming = (connection: network.connection, most_head: int, most_body: int): incoming {
+    { connection, kept = [], start = 0, most_head, most_body }
+}
+
+/** What stopped a read, as a problem: the time, when the connection waited as long as it does. */
+private problem_of = (why: network.error): problem {
+    match (why) {
+        #timed_out => #silent,
+        else => #failed(why)
+    }
+}
+
+/** Reads more from the connection. Gives `false` when the other end has closed it. */
+private read_more (var self: incoming) = (): bool!problem {
+    let found = self.connection.read() catch (why) { return #err(problem_of(why)) }
+    let more = found or return #ok(false)
+
+    if (self.start == self.kept.len()) {
+        self.kept = more
+    } else {
+        self.kept = host.join_bytes([self.kept[self.start..], more])
+    }
+
+    self.start = 0
+
+    #ok(true)
+}
+
+/** How many bytes are kept. */
+private count (self: incoming) = (): int {
+    self.kept.len() - self.start
+}
+
+/**
+ * The next `wanted` bytes, or all there are until the other end closes when `wanted` is
+ * negative. What is read is put together once, at the end, however many parts it comes in.
+ */
+private take (var self: incoming) = (wanted: int): []u8!problem {
+    if (wanted >= 0 and self.count() >= wanted) {
+        let found = self.kept[self.start..self.start + wanted].to_array()
+
+        self.start = self.start + wanted
+
+        return #ok(found)
+    }
+
+    var parts: [][]u8 = [self.kept[self.start..].to_array()]
+    var length = self.count()
+
+    self.kept = []
+    self.start = 0
+
+    while (wanted < 0 or length < wanted) {
+        let found = self.connection.read() catch (why) { return #err(problem_of(why)) }
+
+        let more = match (found) {
+            #some(bytes) => bytes,
+            #none => {
+                if (wanted < 0) break
+
+                return #err(#cut_short)
+            }
+        }
+
+        length = length + more.len()
+        parts.push(more)
+    }
+
+    if (wanted < 0 or length == wanted) return #ok(host.join_bytes([part[0..] for (part in parts)]))
+
+    // The last part goes on past what was wanted, and the rest of it is kept.
+    let last = parts[parts.len() - 1]
+    let used = last.len() - (length - wanted)
+    var views = [part[0..] for (part in parts)]
+
+    views[views.len() - 1] = last[0..used]
+    self.kept = last
+    self.start = used
+
+    #ok(host.join_bytes(views))
+}
+
+/** Everything until the other end closes. */
+private take_rest (var self: incoming) = (): []u8!problem {
+    self.take(-1)
+}
+
+/**
+ * The text up to the next `end`, which is taken too and not given. It is an error when it would
+ * be longer than a head may be.
+ */
+private take_until (var self: incoming) = (end: string): string!problem {
+    var looked = self.start
+
+    while (true) {
+        while (looked + end.len() <= self.kept.len()) {
+            if (self.is_at(looked, end)) {
+                // Also when it came all at once, and so was never waited for.
+                if (looked - self.start > self.most_head) return #err(#too_long)
+
+                let found = self.kept[self.start..looked].to_text() or return #err(#malformed)
+
+                self.start = looked + end.len()
+
+                return #ok(found)
+            }
+
+            looked = looked + 1
+        }
+
+        if (self.count() > self.most_head) return #err(#too_long)
+
+        let done = looked - self.start
+
+        let has_come = self.read_more() catch (why) {
+            // One that waited too long before anything began has said nothing, as one that closed.
+            let is_before_any = self.count() == 0 and why == #silent
+
+            return #err(if (is_before_any) #nothing else why)
+        }
+
+        if (not has_come) return #err(if (self.count() == 0) #nothing else #cut_short)
+
+        // What is kept may have moved to the front.
+        looked = self.start + done
+    }
+
+    #err(#malformed)
+}
+
+/** Whether the bytes kept from `place` on are those of a text. */
+private is_at (self: incoming) = (place: int, wanted: string): bool {
+    for (step in 0..wanted.len()) {
+        if (self.kept[place + step] != wanted[step]) return false
+    }
+
+    true
+}
+
+/** The number a text is, in digits of the base given, 10 or 16. */
+private number_of = (text: strand, base: int): ?int {
+    if (text.is_empty() or text.len() > 15) return #none
+
+    var number = 0
+
+    for (place in 0..text.len()) {
+        let byte = lower(text[place])
+        var digit = base
+
+        if (byte >= '0' and byte <= '9') {
+            digit = byte - '0'
+        } else if (byte >= 'a' and byte <= 'f') {
+            digit = byte - 'a' + 10
+        }
+
+        if (digit >= base) return #none
+
+        number = number * base + digit
+    }
+
+    #some(number)
+}
+
+/** Where a byte first is in a text, from `from` on. */
+private place_of = (text: strand, byte: u8, from: int): ?int {
+    for (place in from..text.len()) {
+        if (text[place] == byte) return #some(place)
+    }
+
+    #none
+}
+
+/** The first line of a head, and its headers. */
+private head = record {
+    first: string,
+    headers: headers
+}
+
+/** Reads the first line and the headers of a request or a response. */
+private take_head (var self: incoming) = (): head!problem {
+    let text = self.take_until("\r\n\r\n")?
+    var found = headers {}
+    var first: ?string = #none
+    var start = 0
+
+    while (start <= text.len()) {
+        let end = place_of(text, '\n', start) or text.len()
+        let line = text[start..end].trim()
+
+        start = end + 1
+
+        if (first == #none) {
+            first = #some(line.to_string())
+
+            continue
+        }
+
+        let colon = place_of(line, ':', 0) or return #err(#malformed)
+
+        if (colon == 0) return #err(#malformed)
+
+        found.add(line[0..colon].trim().to_string(), line[colon + 1..].trim().to_string())
+    }
+
+    #ok({ first = first or return #err(#malformed), headers = found })
+}
+
+/** Whether a header that lists words, as `Connection` does, has a word, whatever its case. */
+private lists = (found: headers, name: string, word: string): bool {
+    for (one in found.entries) {
+        if (not same_name(one.name, name)) continue
+
+        var start = 0
+
+        while (start <= one.value.len()) {
+            let end = place_of(one.value, ',', start) or one.value.len()
+
+            if (same_name(one.value[start..end].trim(), word)) return true
+
+            start = end + 1
+        }
+    }
+
+    false
+}
+
+/**
+ * Reads the body that headers say follows them: in parts, each after its length, or of the
+ * length they give. When they say neither it goes on until the other end closes, if
+ * `ends_at_close`, and else there is none.
+ */
+private take_body (var self: incoming) = (found: headers, ends_at_close: bool): []u8!problem {
+    if (lists(found, "Transfer-Encoding", "chunked")) return self.take_parts()
+
+    if (#some(written) = found.get("Content-Length")) {
+        let length = number_of(written.trim(), 10) or return #err(#malformed)
+
+        return self.take(length)
+    }
+
+    if (ends_at_close) return self.take_rest()
+
+    #ok([])
+}
+
+/**
+ * Reads a body sent in parts. What may follow a length, and the headers after the last part,
+ * are left out.
+ */
+private take_parts (var self: incoming) = (): []u8!problem {
+    var parts: [][]u8 = []
+    var total = 0
+
+    while (true) {
+        let line = self.take_until("\r\n")?
+        let end = place_of(line, ';', 0) or line.len()
+        let length = number_of(line[0..end].trim(), 16) or return #err(#malformed)
+
+        if (length == 0) break
+
+        total = total + length
+
+        if (self.most_body > 0 and total > self.most_body) return #err(#too_large)
+
+        parts.push(self.take(length)?)
+
+        if (self.take(2)?.to_text() != #some("\r\n")) return #err(#malformed)
+    }
+
+    while (not self.take_until("\r\n")?.is_empty()) {}
+
+    #ok(host.join_bytes([part[0..] for (part in parts)]))
+}
+
+/** Sends a head and the body after it, in one write when the body is small. */
+private write_both = (connection: network.connection, head: string, body: [&]u8): void!network.error {
+    if (body.len() > most_head) {
+        connection.write(head.bytes())?
+
+        return connection.write(body)
+    }
+
+    connection.write(host.join_bytes([head.bytes(), body]))
+}
+
+/** The lines of some headers as they are sent, without those whose names are in `left_out`. */
+private lines_of = (found: headers, left_out: [&]string): string {
+    var lines = ""
+
+    for (one in found.entries) {
+        var is_left_out = false
+
+        for (name in left_out) {
+            if (same_name(one.name, name)) {
+                is_left_out = true
+            }
+        }
+
+        // A line end in a header would begin another, which whoever wrote it did not mean.
+        if (is_left_out or has_line_end(one.name) or has_line_end(one.value)) continue
+
+        lines.append("{one.name}: {one.value}\r\n")
+    }
+
+    lines
+}
+
+private has_line_end = (text: strand): bool {
+    place_of(text, '\r', 0) != #none or place_of(text, '\n', 0) != #none
+}
+
+/** The words a server says after a status. */
+private reason_of = (status: int): string {
+    match (status) {
+        100 => "Continue",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        else => "Status"
+    }
+}
+
+/** Whether a response of a status never has a body. */
+private has_no_body = (status: int): bool {
+    status < 200 or status == 204 or status == 304
+}
+
+/**
+ * Listens at a port of an address, and answers each request with what `handler` gives for it.
+ * Each connection is answered in a task of its own, so a handler that waits holds up no other.
+ * It goes on until its task is cancelled, which closes every connection. `within` is what it
+ * takes from a client before it refuses it, and `{}` is the usual.
+ */
+const serve = (address: string, port: int, within: limits, handler: (request) -> response): void!error {
+    let listener = network.listen(address, port) catch (why) { return #err(#network(why)) }
+
+    defer listener.close()
+
+    serve_on(listener, within, handler)
+}
+
+/**
+ * Answers the requests that come to a listener, as `serve` does, until the listener is closed
+ * or the task is cancelled.
+ */
+const serve_on = (listener: network.listener, within: limits, handler: (request) -> response): void!error {
+    while (true) {
+        let connection = listener.accept() catch (why) {
+            match (why) {
+                #closed => return,
+                // The system has no room for another just now, and has once some are closed.
+                else => time.sleep(50)
+            }
+
+            continue
+        }
+
+        let _ = async answer_all(connection, within, handler)
+    }
+}
+
+/** Answers the requests of one connection, one after another, until either end is done. */
+private answer_all = (accepted: network.connection, within: limits, handler: (request) -> response) {
+    var connection = accepted
+
+    defer connection.close()
+
+    connection.silent_milliseconds = within.silent_milliseconds
+
+    var from = new_incoming(connection, within.most_head, within.most_body)
+
+    while (true) {
+        let start = from.take_head() catch (why) {
+            refuse(connection, why)
+
+            return
+        }
+
+        let asked = match (request_of(start)) {
+            #some(found) => found,
+            #none => {
+                refuse(connection, #malformed)
+
+                return
+            }
+        }
+
+        // One that asks before it sends a body is not told to send what would be refused.
+        if (is_too_large(start.headers, within.most_body)) {
+            refuse(connection, #too_large)
+
+            return
+        }
+
+        if (lists(start.headers, "Expect", "100-continue")) {
+            connection.write("HTTP/1.1 100 Continue\r\n\r\n".bytes()) catch return
+        }
+
+        var whole = asked.request
+
+        whole.body = from.take_body(start.headers, false) catch (why) {
+            refuse(connection, why)
+
+            return
+        }
+
+        let made = handler(whole)
+        let goes_on = asked.goes_on and not lists(start.headers, "Connection", "close")
+
+        var lines = "HTTP/1.1 {made.status} {reason_of(made.status)}\r\n"
+
+        lines.append(lines_of(made.headers, ["Content-Length", "Transfer-Encoding", "Connection"]))
+
+        if (not has_no_body(made.status)) lines.append("Content-Length: {made.body.len()}\r\n")
+        if (not goes_on) lines.append("Connection: close\r\n")
+
+        lines.append("\r\n")
+
+        let is_sent = whole.method != "HEAD" and not has_no_body(made.status)
+
+        write_both(connection, lines, if (is_sent) made.body else []) catch return
+
+        if (not goes_on) return
+    }
+}
+
+/** Whether headers say that a body follows that is longer than it may be. */
+private is_too_large = (found: headers, most_body: int): bool {
+    let written = found.get("Content-Length") or return false
+    let length = number_of(written.trim(), 10) or return false
+
+    most_body > 0 and length > most_body
+}
+
+/** A request as its first line says it, and whether its connection goes on after it. */
+private asked_for = record {
+    request: request,
+    goes_on: bool
+}
+
+/**
+ * The request a head begins, if its first line is one: a method, an address and `HTTP/1.` with
+ * 0 or 1.
+ */
+private request_of = (start: head): ?asked_for {
+    let line = start.first
+    let first = place_of(line, ' ', 0)?
+    let second = place_of(line, ' ', first + 1)?
+    let version = line[second + 1..]
+
+    if (first == 0 or second == first + 1) return #none
+    if (version != "HTTP/1.1" and version != "HTTP/1.0") return #none
+
+    #some({
+        request = {
+            method = line[0..first].to_string(),
+            url = line[first + 1..second].to_string(),
+            headers = start.headers
+        },
+        goes_on = version == "HTTP/1.1"
+    })
+}
+
+/** How long a server goes on reading from a client it has refused, in bytes and in milliseconds. */
+const most_left_unread = 1048576
+const longest_leaving = 1000
+
+/**
+ * Tells a client that its request was not one, if anything came. What it still sends is then
+ * read for a while and dropped: closing with some of it unread would have the system drop the
+ * answer too, before the client has read it.
+ */
+private refuse = (connection: network.connection, why: problem) {
+    let status = match (why) {
+        problem.too_long => 431,
+        problem.too_large => 413,
+        problem.silent => 408,
+        problem.malformed or problem.cut_short => 400,
+        else => return
+    }
+
+    let lines = "HTTP/1.1 {status} {reason_of(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+    connection.write(lines.bytes()) catch return
+    connection.end_writing()
+
+    let leaving = async drop_rest(connection)
+    let _ = $timeout(leaving, longest_leaving)
+}
+
+/** Reads and drops what a client still sends, until it closes or has sent too much. */
+private drop_rest = (connection: network.connection) {
+    var length = 0
+
+    while (length < most_left_unread) {
+        let found = connection.read() catch return
+        let more = found or return
+
+        length = length + more.len()
+    }
+}
+
+/** Where an address leads: a machine, a port, and what is asked of the server there. */
+private place = record {
+    host: string,
+    port: int,
+    /** The machine as a `Host` header names it, with the port when it is not 80. */
+    named: string,
+    asked: string
+}
+
+/** Whether a text begins with another, whatever the case of its letters. */
+private begins_with = (text: strand, start: string): bool {
+    text.len() >= start.len() and same_name(text[0..start.len()], start)
+}
+
+/** Takes an address of `http://` apart. */
+private place_of_url = (url: strand): place!error {
+    if (begins_with(url, "https://")) return #err(#no_tls)
+    if (not begins_with(url, "http://")) return #err(#invalid_url)
+
+    let rest = url[7..]
+    var end = rest.len()
+
+    for (mark in [_]u8 ['/', '?', '#']) {
+        if (#some(found) = place_of(rest, mark, 0)) {
+            if (found < end) {
+                end = found
+            }
+        }
+    }
+
+    let machine = rest[0..end]
+    var host = machine
+    var port = 80
+
+    // An address of the newer kind is in brackets, as it has colons of its own.
+    var after_host = 0
+
+    if (begins_with(machine, "[")) {
+        after_host = place_of(machine, ']', 0) or return #err(#invalid_url)
+    }
+
+    if (#some(colon) = place_of(machine, ':', after_host)) {
+        host = machine[0..colon]
+        port = number_of(machine[colon + 1..], 10) or return #err(#invalid_url)
+    }
+
+    if (begins_with(host, "[")) {
+        if (host.len() != after_host + 1) return #err(#invalid_url)
+
+        host = host[1..after_host]
+    }
+
+    if (host.is_empty() or port > 65535 or place_of(machine, '@', 0) != #none) return #err(#invalid_url)
+
+    // What follows a `#` is for whoever reads the page, and is not sent.
+    let asked_end = place_of(rest, '#', end) or rest.len()
+    let asked = rest[end..asked_end]
+
+    #ok({
+        host = host.to_string(),
+        port,
+        named = machine.to_string(),
+        asked = if (begins_with(asked, "/")) asked.to_string() else "/" + asked
+    })
+}
+
+/** Asks for what is at an address of `http://`, and gives what the server answers. */
+const get = (url: string): response!error {
+    send({ url })
+}
+
+/** Sends a body to an address of `http://` with `POST`, and gives what the server answers. */
+const post = (url: string, body: [&]u8): response!error {
+    send({ method = "POST", url, body = body.to_array() })
+}
+
+/**
+ * Sends a request to the address that is its `url`, and gives what the server answers. An
+ * answer that points to another address is followed there, ten times at most: with the same
+ * method and body after `307` and `308`, and with `GET` and no body after the others unless the
+ * method was `GET` or `HEAD`.
+ */
+const send = (asked: request): response!error {
+    var next = asked
+
+    for (turn in 0..=most_redirects) {
+        let to = place_of_url(next.url)?
+        let found = send_once(next, to)?
+        let is_redirect = found.status == 301 or found.status == 302 or found.status == 303 or
+            found.status == 307 or found.status == 308
+
+        let pointed = found.headers.get("Location")
+
+        if (not is_redirect or pointed == #none) return #ok(found)
+
+        next.url = url_beside(next.url, to, pointed or "")
+
+        let is_same_again = found.status == 307 or found.status == 308
+        let is_kept = is_same_again or next.method == "GET" or next.method == "HEAD"
+
+        if (not is_kept) {
+            next.method = "GET"
+            next.body = []
+        }
+    }
+
+    #err(#too_many_redirects)
+}
+
+/** The whole address that a response from `from` points to, which may be given as a part of one. */
+private url_beside = (url: string, from: place, pointed: string): string {
+    if (begins_with(pointed, "http://") or begins_with(pointed, "https://")) return pointed
+    if (begins_with(pointed, "//")) return "http:" + pointed
+
+    let origin = "http://{from.named}"
+
+    if (begins_with(pointed, "/")) return origin + pointed
+
+    // Beside the page that pointed: in the place of what follows its last `/`.
+    let page_end = place_of(from.asked, '?', 0) or from.asked.len()
+    let page = from.asked[0..page_end]
+    var folder_end = 0
+
+    for (at in 0..page.len()) {
+        if (page[at] == '/') {
+            folder_end = at + 1
+        }
+    }
+
+    origin + page[0..folder_end] + pointed
+}
+
+/** A connection to a server that has answered, and may be asked again. */
+private idle_connection = record {
+    host: string,
+    port: int,
+    connection: network.connection
+}
+
+/** How many connections are kept for the requests that follow, to all servers together. */
+const most_idle = 32
+
+/** The connections that are kept, the one used last at the end. */
+private var idle: []idle_connection = []
+
+/** Takes the kept connection at a place out of those that are kept. */
+private take_idle_at = (place: int): network.connection {
+    let found = idle[place].connection
+    var left: []idle_connection = []
+
+    for (at in 0..idle.len()) {
+        if (at != place) left.push(idle[at])
+    }
+
+    idle = left
+
+    found
+}
+
+/**
+ * Takes a kept connection to a server, the one used last, if there is one. One that has
+ * something to read was closed by the server since, or is not as it should be, and is closed.
+ */
+private take_idle = (host: strand, port: int): ?network.connection {
+    var place = idle.len()
+
+    while (place > 0) {
+        place = place - 1
+
+        if (idle[place].port != port or idle[place].host != host) continue
+
+        let found = take_idle_at(place)
+
+        if (not found.has_more()) return #some(found)
+
+        found.close()
+    }
+
+    #none
+}
+
+/** Keeps a connection for the requests that follow, in place of the one unused longest when there are many. */
+private keep_idle = (host: string, port: int, connection: network.connection) {
+    if (idle.len() >= most_idle) take_idle_at(0).close()
+
+    idle.push({ host, port, connection })
+}
+
+/**
+ * Closes the connections that are kept for the requests that follow. A client keeps the
+ * connection of a request that was answered, and asks the same server over it again.
+ */
+const close_idle = () {
+    let kept = idle
+
+    idle = []
+
+    for (one in kept) one.connection.close()
+}
+
+/** What became of a request that was sent over a connection. */
+private asking = variant {
+    answered: response,
+    /** Nothing of an answer came, so the server may never have seen the request. */
+    unanswered: problem,
+    failed: problem
+}
+
+/**
+ * Sends a request to one place and reads the response: over a connection that is kept, if
+ * there is one, and else over a new one. A kept one that the server closed, as one may at any
+ * time, gives no answer at all, and the request is then sent again over another.
+ */
+private send_once = (asked: request, to: place): response!error {
+    while (#some(kept) = take_idle(to.host, to.port)) {
+        match (ask_over(kept, asked, to)) {
+            #answered(found) => return #ok(found),
+            #unanswered(why) => continue,
+            #failed(why) => return #err(error_of(why))
+        }
+    }
+
+    let connection = network.connect(to.host, to.port) catch (why) { return #err(#network(why)) }
+
+    match (ask_over(connection, asked, to)) {
+        #answered(found) => #ok(found),
+        #unanswered(why) => #err(error_of(why)),
+        #failed(why) => #err(error_of(why))
+    }
+}
+
+/**
+ * Sends a request over a connection and reads the response. The connection is kept for the
+ * next request when the response says that it goes on and where its body ends, and is closed
+ * otherwise.
+ */
+private ask_over = (connection: network.connection, asked: request, to: place): asking {
+    var is_kept = false
+
+    defer {
+        if (not is_kept) connection.close()
+    }
+
+    var lines = "{asked.method} {to.asked} HTTP/1.1\r\n"
+
+    if (asked.headers.get("Host") == #none) lines.append("Host: {to.named}\r\n")
+
+    lines.append(lines_of(asked.headers, ["Content-Length", "Transfer-Encoding", "Connection"]))
+
+    if (asked.body.len() > 0 or asked.method == "POST" or asked.method == "PUT" or asked.method == "PATCH") {
+        lines.append("Content-Length: {asked.body.len()}\r\n")
+    }
+
+    lines.append("\r\n")
+    // A server may refuse a request before all of it is sent, and its answer is read all the same.
+    var not_sent: ?network.error = #none
+
+    write_both(connection, lines, asked.body) catch (why) {
+        not_sent = #some(why)
+    }
+
+    var from = new_incoming(connection, most_head, 0)
+    var has_come = false
+
+    while (true) {
+        let start = from.take_head() catch (why) {
+            if (#some(first) = not_sent) return #unanswered(#failed(first))
+
+            return if (has_come or from.count() > 0) #failed(why) else #unanswered(why)
+        }
+
+        has_come = true
+
+        let status = status_of(start.first) or return #failed(#malformed)
+
+        // One that only says to go on is followed by the answer itself.
+        if (status < 200) continue
+
+        let has_body = asked.method != "HEAD" and not has_no_body(status)
+        var body: []u8 = []
+
+        if (has_body) {
+            body = from.take_body(start.headers, true) catch (why) { return #failed(why) }
+        }
+
+        let says_its_end = not has_body or lists(start.headers, "Transfer-Encoding", "chunked") or
+            start.headers.get("Content-Length") != #none
+
+        let goes_on = begins_with(start.first, "HTTP/1.1") and not lists(start.headers, "Connection", "close")
+
+        if (says_its_end and goes_on and from.count() == 0 and not_sent == #none) {
+            is_kept = true
+            keep_idle(to.host, to.port, connection)
+        }
+
+        return #answered({ status, headers = start.headers, body })
+    }
+
+    #failed(#malformed)
+}
+
+/** The status a response's first line gives: `HTTP/1.` with 0 or 1, and three digits. */
+private status_of = (line: strand): ?int {
+    if (not begins_with(line, "HTTP/1.") or line.len() < 12 or line[8] != ' ') return #none
+    if (line.len() > 12 and line[12] != ' ') return #none
+
+    let status = number_of(line[9..12], 10)?
+
+    if (status < 100) #none else #some(status)
+}
+
+/** The error a client gives for what it could not read. */
+private error_of = (why: problem): error {
+    match (why) {
+        #failed(found) => #network(found),
+        else => #invalid_response
+    }
+}

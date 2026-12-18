@@ -10,14 +10,14 @@
  * Created: 2026-12-08
  */
 
-const std = $import("std")
-const check = $import("../compiler/check.ruka")
-const error = $import("../compiler/error.ruka")
-const load = $import("../compiler/load.ruka")
-const package = $import("../package/find.ruka")
-const prelude = $import("prelude.ruka")
-const tree = $import("../compiler/tree.ruka")
-const types = $import("../compiler/types.ruka")
+private std = $import("std")
+private check = $import("../compiler/check.ruka")
+private error = $import("../compiler/error.ruka")
+private load = $import("../compiler/load.ruka")
+private package = $import("../package/find.ruka")
+private prelude = $import("prelude.ruka")
+private tree = $import("../compiler/tree.ruka")
+private types = $import("../compiler/types.ruka")
 
 /** A file of a program, and the errors found in it. */
 const file_errors = record {
@@ -681,6 +681,7 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
                 #integer(found) => prelude.integer_methods,
                 #dynamic_array(found) or #view(found) => prelude.array_methods,
                 #fixed_array(found) => prelude.array_methods,
+                #task(found) => prelude.task_methods,
                 else => return #some({ signature = typed, documentation = "" })
             }
 
@@ -1231,6 +1232,13 @@ const figures =
     |
     |     found.size() + $cast(int, 1.5) + at.x
     | \}
+    |
+    | const waited = (): ?[]int \{
+    |     let counting = async pieces("ab")
+    |
+    |     counting.cancel()
+    |     counting.outcome()
+    | \}
     |"
 
 /** What a hover shows at the first place a text is found in `figures`, so many bytes into it. */
@@ -1331,6 +1339,16 @@ test "a method of a string, an array or an integer is described with its type wh
 
     std.check.equal(described_at("len() +", 1), "len: () -> int\n--\nHow many items the array holds.")?
     std.check.equal(described_at("abs()", 1), "abs: () -> int\n--\nThe number without its sign.")?
+
+    std.check.equal(
+        described_at("cancel()", 1),
+        "cancel: () -> void\n--\nStops the task where it waits, and waits until it has ended."
+    )?
+
+    std.check.equal(
+        described_at("outcome()", 1),
+        "outcome: () -> ?[]int\n--\nWaits for the task, and gives its value, or `none` when it was cancelled."
+    )?
 
     std.check.equal(
         described_at("to_string()", 1),

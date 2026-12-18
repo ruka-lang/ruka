@@ -1,0 +1,205 @@
+/*!
+ * Waits: which functions of a program may have a task waiting inside them, and so may be
+ * left by cancelling it.
+ *
+ * A task stops running only in the runtime's `switch_stack`, so a function may wait when it
+ * calls that, or another that may wait. A call through a value may be of any function, and
+ * so may wait. Any other function is never left partway, and what Lower wrote for its calls
+ * to go on at when they are cancelled is taken away here.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private linear = $import("linear.ruka")
+private types = $import("types.ruka")
+
+const function_id = linear.function_id
+const instruction = linear.instruction
+const operand = linear.operand
+
+/** The runtime's function that goes from one task's stack to another's. */
+private switch_name = "runtime.switch_stack"
+
+/** What is known of the calls of a program. */
+private calls = record {
+    /** The functions that call each function. */
+    callers: [][]function_id,
+    /** Those that are known to wait, whose callers are still to be looked at. */
+    waiting: []function_id,
+    may_wait: []bool
+}
+
+/** Notes that a function may wait. */
+private note_wait (var self: calls) = (found: function_id) {
+    if (self.may_wait[found]) return
+
+    self.may_wait[found] = true
+    self.waiting.push(found)
+}
+
+/** The functions of a program, each with whether it may wait, and with no cleanup where it may not. */
+const marked = (functions: []linear.function): []linear.function {
+    var known = std.map(string, function_id).empty()
+
+    var found: calls = {
+        callers = [],
+        waiting = [],
+        may_wait = [false for (0..functions.len())]
+    }
+
+    for (place in 0..functions.len()) {
+        found.callers.push([])
+
+        if (not known.has(functions[place].name)) known.set(functions[place].name, $cast(place))
+    }
+
+    let switch_place = known.get(switch_name)
+
+    if (#some(place) = switch_place) found.note_wait(place)
+
+    for (place in 0..functions.len()) {
+        let caller: function_id = $cast(place)
+
+        for (block in functions[place].blocks) {
+            for (one in block.instructions) {
+                match (one) {
+                    #call(parts) => found.callers[parts.callee].push(caller),
+                    #call_value(parts) => found.note_wait(caller),
+                    #call_runtime(parts) => {
+                        // What the runtime declares no function for, Emit writes in place, or with
+                        // calls that never wait. With no runtime at all, nothing is known of it.
+                        if (#some(callee) = known.get("runtime." + linear.declared_name(parts.name))) {
+                            found.callers[callee].push(caller)
+                        } else if (switch_place == #none) {
+                            found.note_wait(caller)
+                        }
+                    },
+                    else => {}
+                }
+            }
+        }
+    }
+
+    while (#some(next) = found.waiting.pop()) {
+        for (caller in found.callers[next]) found.note_wait(caller)
+    }
+
+    [marked_function(functions[place], found.may_wait[place]) for (place in 0..functions.len())]
+}
+
+/** One function with whether it may wait. */
+private marked_function = (written: linear.function, may_wait: bool): linear.function {
+    var made = written
+
+    made.may_wait = may_wait
+
+    if (may_wait) return made
+
+    var has_cleanup = false
+
+    for (place in 0..made.blocks.len()) {
+        if (made.blocks[place].cleanup == #none) continue
+
+        has_cleanup = true
+        made.blocks[place].cleanup = #none
+    }
+
+    // With no call that goes on there, nothing reaches the blocks of cleanup.
+    if (has_cleanup) {
+        made.blocks = reached(made.blocks)
+    }
+
+    made
+}
+
+/** The blocks of a function, with nothing in those that cannot be reached from its start. */
+private reached = (blocks: []linear.block): []linear.block {
+    var is_reached = [false for (0..blocks.len())]
+    var open: []linear.block_id = [0]
+
+    is_reached[0] = true
+
+    while (#some(next) = open.pop()) {
+        for (target in linear.next_blocks(blocks[next])) {
+            if (is_reached[target]) continue
+
+            is_reached[target] = true
+            open.push(target)
+        }
+    }
+
+    var made = blocks
+
+    for (place in 0..made.len()) {
+        if (not is_reached[place]) {
+            made[place].instructions = []
+        }
+    }
+
+    made
+}
+
+/** A function of these blocks, for the test below. */
+private function_of = (name: string, blocks: []linear.block): linear.function {
+    {
+        name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = [],
+        result = types.void_type,
+        blocks
+    }
+}
+
+/** A call of the function at a place, with nothing given or given back. */
+private call_of = (callee: function_id): instruction {
+    instruction.call({ target = #none, callee, arguments = [] })
+}
+
+test "a function may wait when it calls one that does, and no other keeps its cleanup" {
+    let nothing = operand.nothing
+
+    let cleaned = (callee: function_id): []linear.block {
+        [
+            { instructions = [call_of(callee), instruction.give(nothing)], cleanup = #some(1) },
+            { instructions = [instruction.cleanup, instruction.end_cleanup] }
+        ]
+    }
+
+    let given: linear.block = { instructions = [instruction.give(nothing)] }
+
+    let value_call: linear.block = {
+        instructions = [
+            instruction.call_value({ target = #none, callee = nothing, arguments = [] }),
+            instruction.give(nothing)
+        ]
+    }
+
+    let found = marked([
+        function_of("runtime.switch_stack", [given]),
+        function_of("stops", cleaned(0)),
+        function_of("calls it", cleaned(1)),
+        function_of("plain", [given]),
+        function_of("calls plain", cleaned(3)),
+        function_of("calls a value", [value_call])
+    ])
+
+    // How many instructions are left in the last block of each says whether its cleanup is.
+    let told = [
+        "{one.name}: {one.may_wait}, {one.blocks[one.blocks.len() - 1].instructions.len()}"
+        for (one in found)
+    ]
+
+    std.check.equal(told, [
+        "runtime.switch_stack: true, 1",
+        "stops: true, 2",
+        "calls it: true, 2",
+        "plain: false, 1",
+        "calls plain: false, 0",
+        "calls a value: true, 2"
+    ])?
+
+    std.check.equal(found[4].blocks[0].cleanup == #none, true)?
+}

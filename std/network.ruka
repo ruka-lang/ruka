@@ -1,0 +1,187 @@
+/*!
+ * Connections over TCP: listening for them, making them, and the bytes that go over them.
+ * Other tasks run while one waits for a connection, for bytes, or for room to send more.
+ *
+ * Looking up a name is the exception, which holds up the program until the system has
+ * answered. An address that is written as numbers is not looked up.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private host = $import("host.ruka")
+private open_handle = $import("open_handle.ruka")
+
+/** Why something over the network failed. `other` holds what the system said. */
+const error = variant {
+    /** Nothing listens there. */
+    refused,
+    /** Something listens there already. */
+    in_use,
+    /** No address has that name. */
+    not_found,
+    permission_denied,
+    /** The other end did not answer. */
+    timed_out,
+    /** It was closed here, or the other end is gone. */
+    closed,
+    other: string
+}
+
+/** The error that the host's `code` for a failure stands for. */
+private failure = (code: string): error {
+    match (code) {
+        "refused" => #refused,
+        "in_use" => #in_use,
+        "not_found" => #not_found,
+        "permission_denied" => #permission_denied,
+        "timed_out" => #timed_out,
+        "closed" => #closed,
+        else => #other(code)
+    }
+}
+
+/** What waits for others to connect to a port. Every copy is the same one. */
+const listener = record {
+    private handle: &open_handle.open_handle
+}
+
+/** One end of a connection. Every copy is the same one. */
+const connection = record {
+    private handle: &open_handle.open_handle,
+    /**
+     * How long a read through this copy waits for something to come, in milliseconds, before it
+     * gives `#err(#timed_out)`. It waits without end for 0, as it does until this is set.
+     */
+    silent_milliseconds: int = 0
+}
+
+/**
+ * Listens for connections to a port of one of this machine's addresses, as `"127.0.0.1"` for
+ * this machine alone or `"0.0.0.0"` for all of its addresses. For port 0 the system picks one
+ * that is free, which `port()` gives.
+ */
+const listen = (address: string, port: int): listener!error {
+    let handle = host.listen(address, port) catch (code) { return #err(failure(code)) }
+
+    #ok(listener { handle = open_handle.new(handle) })
+}
+
+/** Connects to a port of an address, or of the first address of a name that answers. */
+const connect = (address: string, port: int): connection!error {
+    let handle = host.connect(address, port) catch (code) { return #err(failure(code)) }
+
+    #ok(connection { handle = open_handle.new(handle) })
+}
+
+/** The port that is listened to. */
+const port (self: listener) = (): int {
+    if (self.handle.is_over) 0 else host.port_of(self.handle.number)
+}
+
+/** Waits until another program connects, and gives this end of the connection. */
+const accept (self: listener) = (): connection!error {
+    let used = self.handle
+
+    if (used.is_over) return #err(#closed)
+
+    open_handle.enter(used)
+    defer open_handle.leave(used)
+
+    while (not used.is_over) {
+        match (host.accept(used.number)) {
+            #handle(made) => return #ok(connection { handle = open_handle.new(made) }),
+            #nothing_yet => host.wait_to_read(used.number),
+            #failed(code) => return #err(failure(code))
+        }
+    }
+
+    #err(#closed)
+}
+
+/** Listens no more. A task that waits for a connection is given `#err(#closed)`. */
+const close (self: listener) = () {
+    open_handle.finish_now(self.handle)
+}
+
+/**
+ * The bytes that have come since the last read, once there are any, or `#none` when the other
+ * end has been closed and all it sent was read. What is written at once may come in parts.
+ */
+const read (self: connection) = (): ?[]u8!error {
+    let used = self.handle
+
+    if (used.is_over) return #err(#closed)
+
+    open_handle.enter(used)
+    defer open_handle.leave(used)
+
+    while (not used.is_over) {
+        match (host.take(used.number)) {
+            #bytes(found) => return #ok(#some(found)),
+            #end => return #ok(#none),
+            #nothing_yet => {
+                if (self.silent_milliseconds <= 0) {
+                    host.wait_to_read(used.number)
+
+                    continue
+                }
+
+                let has_come = host.wait_to_read_for(used.number, self.silent_milliseconds)
+
+                if (not has_come and not used.is_over) return #err(#timed_out)
+            },
+            #failed(code) => return #err(failure(host.network_reason_of(code)))
+        }
+    }
+
+    #err(#closed)
+}
+
+/** Whether a read would give something at once: bytes, the end, or an error. Nothing is read. */
+const has_more (self: connection) = (): bool {
+    self.handle.is_over or host.has_more(self.handle.number)
+}
+
+/**
+ * Sends bytes, and waits while the system has no room for more of them. That they were sent
+ * does not say that the other end has read them.
+ */
+const write (self: connection) = (bytes: [&]u8): void!error {
+    let used = self.handle
+
+    if (used.is_over) return #err(#closed)
+
+    open_handle.enter(used)
+    defer open_handle.leave(used)
+
+    var length = 0
+
+    while (length < bytes.len()) {
+        if (used.is_over) return #err(#closed)
+
+        match (host.send(used.number, bytes[length..])) {
+            #sent(count) => {
+                length = length + count
+            },
+            #nothing_yet => host.wait_to_write(used.number),
+            #failed(code) => return #err(failure(code))
+        }
+    }
+}
+
+/**
+ * Says that no more will be written: the other end reads its end once it has read what was
+ * sent, and what it still sends can be read here. Writing after it is an error.
+ */
+const end_writing (self: connection) = () {
+    if (not self.handle.is_over) host.end_sending(self.handle.number)
+}
+
+/**
+ * Closes the connection, and the other end reads its end once it has read what was sent. A
+ * task that reads from it or writes to it is given `#err(#closed)`.
+ */
+const close (self: connection) = () {
+    open_handle.finish_now(self.handle)
+}

@@ -1,0 +1,60 @@
+/*!
+ * A handle of the system that several tasks may use at once, as one end of a pipe or a
+ * connection is. Every copy of what has one holds the same one.
+ *
+ * It is closed only once no task uses it. A task that waited for a closed handle would never be
+ * told, and its number may be another's by then.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private host = $import("host.ruka")
+
+const open_handle = record {
+    number: int,
+    /** How many tasks use it now. */
+    users: int,
+    /** Whether it is done with, and closed when its last user leaves. */
+    is_over: bool
+}
+
+const new = (number: int): &open_handle {
+    $ref(open_handle { number, users = 0, is_over = false })
+}
+
+/** Notes that a task uses the handle. */
+const enter = (used: &open_handle) {
+    var found = used
+
+    found.users = found.users + 1
+}
+
+/** Notes that a task uses the handle no more. */
+const leave = (used: &open_handle) {
+    var found = used
+
+    found.users = found.users - 1
+
+    if (found.is_over and found.users == 0) host.close(found.number)
+}
+
+/** Is done with the handle, which closes it unless a task still uses it. */
+const finish = (used: &open_handle) {
+    var found = used
+
+    if (found.is_over) return
+
+    found.is_over = true
+
+    if (found.users == 0) host.close(found.number)
+}
+
+/** Is done with the handle, and ends the waits of the tasks that use it, which then leave it. */
+const finish_now = (used: &open_handle) {
+    if (used.is_over) return
+
+    finish(used)
+
+    if (used.users > 0) host.end_waits(used.number)
+}

@@ -1,0 +1,304 @@
+/*!
+ * What an editor offers to write in a package's manifest: the fields its records do not give
+ * yet, the two tags that say which versions of Ruka build it, and the two that say where a
+ * dependency lives.
+ *
+ * A manifest is read and not checked as a program is, so this goes by its syntax tree alone,
+ * with the same stand-in for the word being written as `complete.ruka` uses.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private std = $import("std")
+private complete = $import("complete.ruka")
+private manifest = $import("../package/manifest.ruka")
+private parse = $import("../compiler/parse.ruka")
+private tree = $import("../compiler/tree.ruka")
+private version = $import("../version.ruka")
+
+/** What is said of a field: the type it is written with, and what it is for. */
+private note = record {
+    held_as: string,
+    meaning: string
+}
+
+/** What is said of the field with a name, which means the same in each record that has it. */
+private described = (name: string): note {
+    match (name) {
+        "name" => { held_as = "string", meaning = "The name the package is imported by, or a program is built as." },
+        "version" => { held_as = "string", meaning = "Three numbers, `major.minor.patch`." },
+        "ruka" => {
+            held_as = "#min(string) or #exact(string)",
+            meaning = "The versions of Ruka that build the package: one and any newer, or one alone."
+        },
+        "program" => { held_as = "string", meaning = "The file the program starts in, which declares `main`." },
+        "programs" => {
+            held_as = "[]\{ name: string, file: string \}",
+            meaning = "The programs of a package that has more than one."
+        },
+        "library" => {
+            held_as = "string",
+            meaning = "The file whose public declarations other packages get from `$import`."
+        },
+        "targets" => {
+            held_as = "[]string",
+            meaning = "The machines `ruka build` builds for. Without it, the one it runs on."
+        },
+        "step_limit" => {
+            held_as = "int",
+            meaning = "How many steps compile-time code may take, in place of the tool's own limit."
+        },
+        "strip" => { held_as = "bool", meaning = "Whether a release leaves out the names of its functions." },
+        "stack_megabytes" => {
+            held_as = "int",
+            meaning = "How many megabytes of stack the programs reserve. Without it, they use what the system gives."
+        },
+        "file" => { held_as = "string", meaning = "The file the program starts in, which declares `main`." },
+        "url" => { held_as = "string", meaning = "The address of the package's git repository." },
+        "folder" => { held_as = "string", meaning = "The way to the package from this manifest's own folder." },
+        else => { held_as = "", meaning = "" }
+    }
+}
+
+/** What gathers the entries for a word. */
+private lister = record {
+    reading: manifest.reader,
+    at: complete.word,
+    found: []complete.entry = []
+}
+
+/** What is offered for a word of the manifest whose text is `source`. */
+const offered = (source: string, at: complete.word): []complete.entry {
+    let parsed = parse.file(complete.with_stand_in(source, at))
+
+    if (not complete.is_name_there(parsed, at)) return []
+
+    var reading: manifest.reader = { tree = parsed }
+    let declared = reading.declarations()
+    var listing: lister = { reading, at }
+
+    if (#some(package) = manifest.value_of(declared, "package")) listing.look_in_package(package)
+    if (#some(build) = manifest.value_of(declared, "build")) listing.look_in_build(build)
+    if (#some(every) = manifest.value_of(declared, "dependencies")) listing.look_in_dependencies(every)
+
+    listing.found
+}
+
+/** Looks for the word in the record `package`. */
+private look_in_package (var self: lister) = (id: tree.node_id) {
+    let given = self.look_in_fields(id, manifest.package_fields)
+    let needed = manifest.value_of(given, "ruka") or return
+
+    if (not self.is_tag(needed)) return
+
+    let stop = "(\"$\{1:{version.number}\}\")"
+
+    self.add_tag("#min", stop, "That version of Ruka and any newer one.")
+    self.add_tag("#exact", stop, "That version of Ruka alone.")
+}
+
+/** Looks for the word in the record `build`, and in the programs it lists. */
+private look_in_build (var self: lister) = (id: tree.node_id) {
+    let given = self.look_in_fields(id, manifest.build_fields)
+    let programs = manifest.value_of(given, "programs") or return
+
+    for (one in self.reading.list_of(programs, "programs", "")) {
+        let _ = self.look_in_fields(one, manifest.program_fields)
+    }
+}
+
+/** Looks for the word among the dependencies. */
+private look_in_dependencies (var self: lister) = (id: tree.node_id) {
+    for (one in self.reading.list_of(id, "dependencies", "")) {
+        if (self.is_tag(one)) {
+            self.add_tag(
+                "#git",
+                "(\{ name = \"$\{1:name\}\", url = \"$\{2:url\}\", version = \"$\{3:version\}\" \})",
+                "A package in a git repository, at one version."
+            )
+            self.add_tag(
+                "#path",
+                "(\{ name = \"$\{1:name\}\", folder = \"$\{2:folder\}\" \})",
+                "A package in a folder on this machine."
+            )
+
+            return
+        }
+
+        let home = self.reading.tagged_value(one) or continue
+
+        let _ = match (home.tag) {
+            "git" => self.look_in_fields(home.value, manifest.git_fields),
+            "path" => self.look_in_fields(home.value, manifest.path_fields),
+            else => continue
+        }
+    }
+}
+
+/** Whether a value is a tag whose name is the word, whether it is given something or not. */
+private is_tag (self: lister) = (id: tree.node_id): bool {
+    let parsed = self.reading.tree
+
+    match (parsed.nodes[id]) {
+        #bare_tag(token) => parsed.token_text(token) == complete.stand_in,
+        #call(parts) => self.is_tag(parts.callee),
+        else => false
+    }
+}
+
+/**
+ * Looks for the word among the names of a record's fields, and offers those of `allowed` that
+ * are not given when it is one. Gives the fields that have a value.
+ */
+private look_in_fields (var self: lister) = (id: tree.node_id, allowed: [&]string): []manifest.setting {
+    let parsed = self.reading.tree
+    var given: []manifest.setting = []
+    var is_asked = false
+
+    for (one in self.reading.items_of(id, false) or []) {
+        if (#some(field) = self.reading.named_item(one)) {
+            if (field.name == complete.stand_in) {
+                is_asked = true
+            } else {
+                given.push(field)
+            }
+
+            continue
+        }
+
+        // A name with no value yet is read as a value that is a name.
+        let value = match (parsed.nodes[one]) {
+            #item(parts) => parts.value,
+            else => one
+        }
+
+        match (parsed.nodes[value]) {
+            #name(token) => if (parsed.token_text(token) == complete.stand_in) {
+                is_asked = true
+            },
+            else => {}
+        }
+    }
+
+    if (is_asked) {
+        for (name in allowed) {
+            if (not is_ruled_out(given, name)) self.add_field(name)
+        }
+    }
+
+    given
+}
+
+/** Whether a field may not be given beside those that are: it is one of them, or stands in for one. */
+private is_ruled_out = (given: [&]manifest.setting, name: string): bool {
+    for (one in given) {
+        if (one.name == name) return true
+        if (one.name == "program" and name == "programs") return true
+        if (one.name == "programs" and name == "program") return true
+    }
+
+    false
+}
+
+/** Adds a field, which is written up to its value. */
+private add_field (var self: lister) = (name: string) {
+    let known = described(name)
+
+    self.found.push({
+        label = name,
+        kind = #field,
+        detail = "{name}: {known.held_as}",
+        documentation = known.meaning,
+        plain = if (self.at.is_given) name else name + " = "
+    })
+}
+
+/** Adds a tag, with what it is given unless that is written already. */
+private add_tag (var self: lister) = (tag: string, given: string, documentation: string) {
+    self.found.push({
+        label = tag,
+        kind = #tag,
+        detail = "",
+        documentation,
+        plain = tag,
+        with_stops = if (self.at.is_called) #none else #some(tag + given)
+    })
+}
+
+/** What is offered at the `|` in a manifest, one entry a line, as it is written with its stops. */
+private offered_at = (marked: string): string {
+    var byte = 0
+
+    while (marked[byte] != '|') {
+        byte = byte + 1
+    }
+
+    let source = marked[0..byte] + marked[byte + 1..marked.len()]
+    let at = complete.word_at(source, byte) or return "nothing can be written here"
+    var shown = ""
+
+    for (one in offered(source, at)) {
+        shown = shown + (one.with_stops or one.plain) + "\n"
+    }
+
+    shown
+}
+
+test "the records of a manifest are offered the fields they do not give yet" {
+    std.check.equal(offered_at("const package = \{ | \}"), "name = \nversion = \nruka = \n")?
+    std.check.equal(offered_at("const package = \{ name = \"a\", ve|, ruka = #min(\"0.6.0\") \}"), "version = \n")?
+    std.check.equal(offered_at("const package = \{\n    name = \"a\",\n    |\n\n\nconst build = \{\}"), "version = \nruka = \n")?
+    std.check.equal(offered_at("const package = \{ na| = \"a\" \}"), "name\nversion\nruka\n")?
+    std.check.equal(
+        offered_at("const build = \{ strip = true, | \}"),
+        "program = \nprograms = \nlibrary = \ntargets = \nstep_limit = \nstack_megabytes = \n"
+    )?
+
+    // A package has the one program or several, and not both.
+    std.check.equal(
+        offered_at("const build = \{ program = \"src/main.ruka\", targets = [], strip = true, | \}"),
+        "library = \nstep_limit = \nstack_megabytes = \n"
+    )?
+    std.check.equal(offered_at("const build = \{ programs = [\{ name = \"a\", | \}] \}"), "file = \n")?
+    std.check.equal(offered_at("const dependencies = [#git(\{ | \})]"), "name = \nurl = \nversion = \n")?
+    std.check.equal(offered_at("const dependencies = [#path(\{ name = \"b\", | \})]"), "folder = \n")?
+}
+
+test "a manifest is offered the tags that may be there" {
+    std.check.equal(
+        offered_at("const package = \{ name = \"a\", ruka = #| \}"),
+        "#min(\"$\{1:{version.number}\}\")\n#exact(\"$\{1:{version.number}\}\")\n"
+    )?
+    std.check.equal(offered_at("const package = \{ ruka = #mi|(\"0.6.0\") \}"), "#min\n#exact\n")?
+    std.check.equal(
+        offered_at("const dependencies = [#|]"),
+        "#git(\{ name = \"$\{1:name\}\", url = \"$\{2:url\}\", version = \"$\{3:version\}\" \})\n" +
+            "#path(\{ name = \"$\{1:name\}\", folder = \"$\{2:folder\}\" \})\n"
+    )?
+
+    // Tags are offered once their hash is written, as they are in a program.
+    std.check.equal(offered_at("const package = \{ ruka = | \}"), "")?
+}
+
+test "nothing is offered where a manifest has nothing to name" {
+    std.check.equal(offered_at("const package = \{ name = | \}"), "")?
+    std.check.equal(offered_at("const package = \{ name = \"|\" \}"), "")?
+    std.check.equal(offered_at("// |\nconst package = \{\}"), "")?
+    std.check.equal(offered_at("const other = \{ | \}"), "")?
+    std.check.equal(offered_at("const package = \{ name = #| \}"), "")?
+}
+
+test "every field of a manifest is said something of" {
+    let every = [_][&]string [
+        manifest.package_fields,
+        manifest.build_fields,
+        manifest.program_fields,
+        manifest.git_fields,
+        manifest.path_fields
+    ]
+
+    for (fields in every) {
+        for (one in fields) std.check.equal(described(one).meaning.len() > 0, true)?
+    }
+}

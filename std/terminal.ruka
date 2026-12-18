@@ -1,0 +1,520 @@
+/*!
+ * The terminal a program runs in, for programs that take each key as it is typed and draw on
+ * the whole screen. Other tasks run while a key is waited for.
+ *
+ * While a terminal is open nothing typed is shown and no key is the system's own, so Ctrl+C
+ * is a key as any other. It is put back as it was when it is closed and when the program ends:
+ * by returning, by `exit`, by a panic, or by a signal that asks it to end.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-17
+ */
+
+private raw = $import("raw")
+private host = $import("host.ruka")
+
+/** A key as it was typed, or the news that the terminal was resized. */
+const key = variant {
+    /** What a key types, in any script. */
+    character: rune,
+    enter,
+    tab,
+    backspace,
+    escape,
+    up,
+    down,
+    left,
+    right,
+    home,
+    end,
+    page_up,
+    page_down,
+    insert,
+    delete,
+    /** A function key, by its number: `#function(5)` is F5. */
+    function: int,
+    /** A key held with Ctrl: `#control('c')`. A letter is given in lower case. */
+    control: rune,
+    /** A key held with Alt: `#alt('x')`. */
+    alt: rune,
+    /** The terminal has another size than it had, which `size()` gives. */
+    resized
+}
+
+/** Why a terminal could not be opened. */
+const error = variant {
+    /** The program's input is not a terminal, as when it is a file or comes from another program. */
+    not_a_terminal,
+    /** One is open already. It is closed before another is opened. */
+    already_open,
+    other: string
+}
+
+/** How many columns and rows a terminal has. */
+const size = record {
+    columns: int,
+    rows: int
+}
+
+/** An open terminal. Every copy is the same one. */
+const terminal = record {
+    /** Which opening it is of, as one that was closed is not the one opened after it. */
+    private opening: int
+}
+
+/** How many terminals were opened, and which of those openings is open now, or 0. */
+private var openings = 0
+private var open_now = 0
+
+/** The handles keys are read from and the screen is written to. */
+private var input = 0
+private var output = 1
+
+/** How the terminal behaved before it was opened, while that is still to be put back. */
+private var settings_before: ?raw.ptr(u8) = #none
+
+/** What was changed of the screen and is to be undone. */
+private var is_cursor_hidden = false
+private var is_on_other_screen = false
+
+/** A pipe that a byte is put in when the terminal is resized, for what waits for a key to find. */
+private var resize_read = -1
+private var resize_written = -1
+
+/** What was typed and not given as a key yet: the items of `typed` from `typed_start` on. */
+private var typed: []u8 = []
+private var typed_start = 0
+
+/** The signals that ask a program to end, and the one that says the terminal was resized. */
+private ending_signals = [_]i32 [1, 2, 3, 15]
+private resize_signal: i32 = 28
+
+/** How long is waited for the rest of a key that began, in milliseconds. Escape alone sends what others begin with. */
+const longest_key = 25
+
+/** Writes a text to the screen. It may be called at any time, so it uses nothing of the heap. */
+private put = (text: strand) {
+    let _ = host.system_write_handle($cast(output), raw.bytes(text), $cast(text.len()))
+}
+
+/**
+ * Puts the terminal back as it was before it was opened, and undoes what was changed of the
+ * screen. The system may call this at any time, between any two steps of the program, so it
+ * uses nothing of the heap and leaves the number of the last failure as it found it.
+ */
+private put_back = () {
+    let before = settings_before or return
+    let code = host.failure_code()
+
+    settings_before = #none
+
+    if (is_on_other_screen) put("\u{1B}[?1049l")
+    if (is_cursor_hidden) put("\u{1B}[?25h")
+
+    is_on_other_screen = false
+    is_cursor_hidden = false
+
+    let _ = host.system_terminal_set($cast(input), host.change_now, before)
+
+    host.set_failure_code(code)
+}
+
+/** What the system calls as the program ends. */
+private at_end = () {
+    put_back()
+}
+
+/**
+ * What the system calls for a signal that asks the program to end. The terminal is put back,
+ * and the signal is sent again with nothing to call, so that the program ends by it as it
+ * would have.
+ */
+private at_ending_signal = (signal: i32) {
+    put_back()
+
+    let _ = host.system_set_signal(signal, 0)
+    let _ = host.system_stop(host.system_own_number(), signal)
+}
+
+/** What the system calls when the terminal is resized: a byte is put where a task that waits finds it. */
+private at_resize = (signal: i32) {
+    let code = host.failure_code()
+    var byte: u8 = 1
+    let _ = host.system_write_handle($cast(resize_written), raw.address_of(var byte), 1)
+
+    host.set_failure_code(code)
+}
+
+/** Has the system call the functions above, the first time a terminal is opened. */
+private set_up = (): void!string {
+    if (resize_read >= 0) return
+
+    let pipe = host.new_pipe()?
+
+    // Neither end may wait: a pipe that is full has said that it was resized already.
+    host.do_not_block(pipe.read)
+    host.do_not_block(pipe.written)
+    resize_read = pipe.read
+    resize_written = pipe.written
+
+    host.call_at_exit(host.place_of_function(() -> void, at_end))
+    host.before_fault(host.place_of_function(() -> void, at_end))
+
+    for (signal in ending_signals) {
+        let before = host.system_set_signal(signal, host.place_of_function((i32) -> void, at_ending_signal))
+
+        // One that the program was started to pay no heed to is left so.
+        if (before == 1) {
+            let _ = host.system_set_signal(signal, 1)
+        }
+    }
+
+    let _ = host.system_set_signal(resize_signal, host.place_of_function((i32) -> void, at_resize))
+}
+
+/**
+ * Opens the terminal the program runs in. From here on each key is given as it is typed, by
+ * `read_key`, and nothing typed is shown. It is an error when the program's input is not a
+ * terminal.
+ */
+const open = (): terminal!error {
+    open_at(0, 1)
+}
+
+/**
+ * Opens a terminal that is at other handles than the program's own input and output, as the
+ * layer under `std` gives them.
+ */
+const open_at = (read_from: int, written_to: int): terminal!error {
+    if (open_now != 0) return #err(#already_open)
+
+    let before = host.terminal_settings(read_from) or return #err(#not_a_terminal)
+
+    set_up() catch (why) { return #err(#other(why)) }
+
+    input = read_from
+    output = written_to
+    typed = []
+    typed_start = 0
+
+    // Whatever lies in the pipe is of a terminal that was open before.
+    while (host.is_readable(resize_read)) {
+        let _ = host.take(resize_read)
+    }
+
+    let changed = host.key_settings(before)
+
+    if (host.system_terminal_set($cast(input), host.change_now, changed) != 0) {
+        return #err(#other(host.reason()))
+    }
+
+    settings_before = #some(before)
+    openings = openings + 1
+    open_now = openings
+
+    #ok({ opening = openings })
+}
+
+/** Whether this is the terminal that is open. */
+private is_open (self: terminal) = (): bool {
+    self.opening == open_now
+}
+
+/**
+ * Closes the terminal: it is put back as it was, the cursor is shown if it was hidden, and
+ * the screen that was there before is shown if another was entered. A task that waits for a
+ * key is given `#none`.
+ */
+const close (self: terminal) = () {
+    if (not self.is_open()) return
+
+    put_back()
+    open_now = 0
+    host.end_waits(input)
+    host.end_waits(resize_read)
+}
+
+/** How many columns and rows the terminal has. */
+const size (self: terminal) = (): size {
+    let found = host.terminal_size(input)
+
+    { columns = found.columns, rows = found.rows }
+}
+
+/** Empties the screen, and puts the cursor at its top left. */
+const clear (self: terminal) = () {
+    if (self.is_open()) put("\u{1B}[2J\u{1B}[H")
+}
+
+/** Puts the cursor at a column and a row, each counted from 0 at the top left. */
+const move_to (self: terminal) = (column: int, row: int) {
+    if (self.is_open()) put("\u{1B}[{row + 1};{column + 1}H")
+}
+
+/** Hides the cursor, until `show_cursor` or the terminal is closed. */
+const hide_cursor (self: terminal) = () {
+    if (not self.is_open()) return
+
+    is_cursor_hidden = true
+    put("\u{1B}[?25l")
+}
+
+/** Shows the cursor again. */
+const show_cursor (self: terminal) = () {
+    if (not self.is_open()) return
+
+    put("\u{1B}[?25h")
+    is_cursor_hidden = false
+}
+
+/**
+ * Goes to another screen, empty, and leaves what was on the terminal as it was, to be shown
+ * again by `leave_screen` or when the terminal is closed.
+ */
+const enter_screen (self: terminal) = () {
+    if (not self.is_open()) return
+
+    is_on_other_screen = true
+    put("\u{1B}[?1049h")
+}
+
+/** Goes back to the screen that was there before `enter_screen`. */
+const leave_screen (self: terminal) = () {
+    if (not self.is_open()) return
+
+    put("\u{1B}[?1049l")
+    is_on_other_screen = false
+}
+
+/** What the bytes that were typed begin with. */
+private found_key = variant {
+    /** A key, written in so many bytes. */
+    key: record { pressed: key, length: int },
+    /** So many bytes that are no key this knows, which are passed over. */
+    unknown: int,
+    /** The beginning of a key, whose rest has not come. */
+    part
+}
+
+/**
+ * Waits for the next key and gives it, or `#resized` when the terminal was resized meanwhile.
+ * Other tasks run until then. It gives `#none` once the terminal is closed, or is gone.
+ */
+const read_key (self: terminal) = (): ?key {
+    while (self.is_open()) {
+        if (host.is_readable(resize_read)) {
+            // However many times it was resized since, it is said once.
+            while (host.is_readable(resize_read)) {
+                let _ = host.take(resize_read)
+            }
+
+            return #some(#resized)
+        }
+
+        if (typed_start == typed.len()) {
+            wait_for_any()
+
+            if (self.is_open() and host.is_readable(input) and not take_typed()) return #none
+
+            continue
+        }
+
+        match (key_in(typed[typed_start..])) {
+            #key(found) => {
+                typed_start = typed_start + found.length
+
+                return #some(found.pressed)
+            },
+            #unknown(length) => {
+                typed_start = typed_start + length
+            },
+            found_key.part => {
+                // The rest comes at once when a key sent it, and never when this is all of one.
+                if (host.wait_to_read_for(input, longest_key)) {
+                    if (self.is_open() and host.is_readable(input) and not take_typed()) return #none
+
+                    continue
+                }
+
+                if (not self.is_open()) return #none
+
+                let is_escape = typed[typed_start] == 27
+
+                typed_start = typed_start + 1
+
+                return #some(if (is_escape) #escape else #character('\u{FFFD}'))
+            }
+        }
+    }
+
+    #none
+}
+
+/** Waits until something was typed or the terminal was resized. */
+private wait_for_any = () {
+    let _ = $first([async host.wait_to_read(input), async host.wait_to_read(resize_read)])
+}
+
+/** Takes what was typed since the last time. Gives `false` when the terminal is gone. */
+private take_typed = (): bool {
+    match (host.take(input)) {
+        #bytes(more) => {
+            typed = if (typed_start == typed.len()) more else host.join_bytes([typed[typed_start..], more])
+            typed_start = 0
+
+            true
+        },
+        #nothing_yet => true,
+        else => false
+    }
+}
+
+/** The key that bytes begin with. */
+private key_in = (bytes: [&]u8): found_key {
+    let first = bytes[0]
+
+    if (first == 27) return key_after_escape(bytes)
+    if (first == 13) return one(#enter)
+    if (first == 9) return one(#tab)
+    if (first == 127) return one(#backspace)
+
+    // A key held with Ctrl sends the place of its letter in the alphabet, and a few others theirs.
+    if (first < 32) {
+        let named: u32 = if (first >= 1 and first <= 26) first + 96 else first + 64
+
+        return one(#control($cast(named)))
+    }
+
+    match (rune_in(bytes)) {
+        #one(found) => #key({ pressed = #character(found.written), length = found.length }),
+        #not_one => one(#character('\u{FFFD}')),
+        #cut_short => found_key.part
+    }
+}
+
+/** A key that is one byte. */
+private one = (pressed: key): found_key {
+    #key({ pressed, length = 1 })
+}
+
+/** What bytes begin with, read as UTF-8. */
+private found_rune = variant {
+    one: record { written: rune, length: int },
+    not_one,
+    cut_short
+}
+
+/** The rune that bytes begin with. */
+private rune_in = (bytes: [&]u8): found_rune {
+    let first = bytes[0]
+
+    if (first < 0x80) return #one({ written = $cast(first), length = 1 })
+    if (first < 0xC2 or first > 0xF4) return #not_one
+
+    let length = if (first >= 0xF0) 4 else if (first >= 0xE0) 3 else 2
+    var code: u32 = first & (0xFF >> (length + 1))
+
+    for (place in 1..length) {
+        if (place >= bytes.len()) return #cut_short
+        if (bytes[place] & 0xC0 != 0x80) return #not_one
+
+        code = (code << 6) | (bytes[place] & 0x3F)
+    }
+
+    #one({ written = $cast(code), length })
+}
+
+/** The key that bytes begin with, the first of which is the one Escape sends. */
+private key_after_escape = (bytes: [&]u8): found_key {
+    if (bytes.len() == 1) return found_key.part
+
+    let second = bytes[1]
+
+    if (second == '[') return key_in_sequence(bytes)
+
+    if (second == 'O') {
+        if (bytes.len() == 2) return found_key.part
+
+        return match (named_by(bytes[2])) {
+            #some(pressed) => #key({ pressed, length = 3 }),
+            #none => #unknown(3)
+        }
+    }
+
+    // Escape, and then whatever follows as a key of its own.
+    if (second < 32 or second == 127) return one(#escape)
+
+    match (rune_in(bytes[1..])) {
+        #one(found) => #key({ pressed = #alt(found.written), length = found.length + 1 }),
+        #not_one => one(#escape),
+        #cut_short => found_key.part
+    }
+}
+
+/** The key that a letter names, at the end of what the arrows and their neighbours send. */
+private named_by = (letter: u8): ?key {
+    match (letter) {
+        'A' => #some(#up),
+        'B' => #some(#down),
+        'C' => #some(#right),
+        'D' => #some(#left),
+        'H' => #some(#home),
+        'F' => #some(#end),
+        'P' => #some(#function(1)),
+        'Q' => #some(#function(2)),
+        'R' => #some(#function(3)),
+        'S' => #some(#function(4)),
+        'Z' => #some(#tab),
+        else => #none
+    }
+}
+
+/** The key that a number names, before the `~` that ends what the other named keys send. */
+private numbered = (number: int): ?key {
+    match (number) {
+        1 or 7 => #some(#home),
+        2 => #some(#insert),
+        3 => #some(#delete),
+        4 or 8 => #some(#end),
+        5 => #some(#page_up),
+        6 => #some(#page_down),
+        11 or 12 or 13 or 14 or 15 => #some(#function(number - 10)),
+        17 or 18 or 19 or 20 or 21 => #some(#function(number - 11)),
+        23 or 24 => #some(#function(number - 12)),
+        else => #none
+    }
+}
+
+/** How long what a key sends may be, in bytes. Longer is not a key. */
+const longest_sequence = 32
+
+/**
+ * The key in what begins with Escape and `[`: numbers between `;`, and a letter or a `~` at the
+ * end. The first number names the key when a `~` ends it, and the letter does otherwise. A
+ * second number says what else was held, which is left out.
+ */
+private key_in_sequence = (bytes: [&]u8): found_key {
+    var end = 2
+
+    while (end < bytes.len() and (bytes[end] < 0x40 or bytes[end] > 0x7E)) {
+        end = end + 1
+    }
+
+    if (end == bytes.len()) return if (end > longest_sequence) #unknown(end) else found_key.part
+
+    var number = 0
+    var place = 2
+
+    while (place < end and bytes[place] >= '0' and bytes[place] <= '9') {
+        number = number * 10 + (bytes[place] - '0')
+        place = place + 1
+    }
+
+    let is_plain = place == end or bytes[place] == ';'
+    let pressed = if (not is_plain) #none else if (bytes[end] == '~') numbered(number) else named_by(bytes[end])
+
+    match (pressed) {
+        #some(found) => #key({ pressed = found, length = end + 1 }),
+        #none => #unknown(end + 1)
+    }
+}
