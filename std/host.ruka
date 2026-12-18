@@ -42,6 +42,7 @@ const system_connect: (i32, raw.ptr(u8), u32) -> i32 = raw.extern("connect")
 const system_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32)) -> i32 = raw.extern("accept")
 const linux_accept: (i32, ?raw.ptr(u8), ?raw.ptr(u32), i32) -> i32 = raw.extern("accept4")
 const system_end_part: (i32, i32) -> i32 = raw.extern("shutdown")
+const system_receive: (i32, raw.ptr(u8), uint, i32) -> int = raw.extern("recv")
 const system_send: (i32, raw.ptr(u8), uint, i32) -> int = raw.extern("send")
 const system_set_option: (i32, i32, i32, raw.ptr(i32), u32) -> i32 = raw.extern("setsockopt")
 const system_get_option: (i32, i32, i32, raw.ptr(i32), raw.ptr(u32)) -> i32 = raw.extern("getsockopt")
@@ -523,20 +524,20 @@ const start_program = (path: string, arguments: [&]string, handles: ?raw.ptr(u8)
 }
 
 /**
- * The sum of the numbers the next handles get, for a test that none is left open: they are the
- * lowest that are free, so one that is kept changes it.
+ * How many handles the program has open, of the first few thousand, for a test that none is
+ * left open.
  */
-const next_handles = (): int {
-    let pipes = [new_pipe()! for (0..6)]
-    var sum = 0
+const open_handles = (): int {
+    var count = 0
 
-    for (pipe in pipes) {
-        sum = sum + pipe.read + pipe.written
-        close(pipe.read)
-        close(pipe.written)
+    for (handle in 0..4096) {
+        // Asking for a handle's flag fails only when there is no such handle.
+        if (system_set_handle($cast(handle), 1, 0) >= 0) {
+            count = count + 1
+        }
     }
 
-    sum
+    count
 }
 
 /** A program that was started. Every copy of what `start` gives has this one. */
@@ -1197,6 +1198,21 @@ const accept = (handle: int): accepted {
 /** Sends no more over a connection, which the other end reads as its end. It can still be read. */
 const end_sending = (handle: int) {
     let _ = system_end_part($cast(handle), 1)
+}
+
+/**
+ * Whether a read of a connection would give something at once: bytes, its end or a failure. It
+ * looks at the next byte and leaves it where it is.
+ */
+const has_more = (handle: int): bool {
+    var byte: u8 = 0
+
+    // The 2 is for looking without taking.
+    if (system_receive($cast(handle), raw.address_of(var byte), 1, 2) >= 0) return true
+
+    let code = failure_code()
+
+    code != is_not_ready and code != was_interrupted
 }
 
 /** What became of bytes that were to be sent. */

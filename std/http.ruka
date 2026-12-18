@@ -770,11 +770,116 @@ private url_beside = (url: string, from: place, pointed: string): string {
     origin + page[0..folder_end] + pointed
 }
 
-/** Sends a request to one place over a connection of its own, and reads the response. */
+/** A connection to a server that has answered, and may be asked again. */
+private idle_connection = record {
+    host: string,
+    port: int,
+    connection: network.connection
+}
+
+/** How many connections are kept for the requests that follow, to all servers together. */
+const most_idle = 32
+
+/** The connections that are kept, the one used last at the end. */
+private var idle: []idle_connection = []
+
+/** Takes the kept connection at a place out of those that are kept. */
+private take_idle_at = (place: int): network.connection {
+    let found = idle[place].connection
+    var left: []idle_connection = []
+
+    for (at in 0..idle.len()) {
+        if (at != place) left.push(idle[at])
+    }
+
+    idle = left
+
+    found
+}
+
+/**
+ * Takes a kept connection to a server, the one used last, if there is one. One that has
+ * something to read was closed by the server since, or is not as it should be, and is closed.
+ */
+private take_idle = (host: strand, port: int): ?network.connection {
+    var place = idle.len()
+
+    while (place > 0) {
+        place = place - 1
+
+        if (idle[place].port != port or idle[place].host != host) continue
+
+        let found = take_idle_at(place)
+
+        if (not found.has_more()) return #some(found)
+
+        found.close()
+    }
+
+    #none
+}
+
+/** Keeps a connection for the requests that follow, in place of the one unused longest when there are many. */
+private keep_idle = (host: string, port: int, connection: network.connection) {
+    if (idle.len() >= most_idle) take_idle_at(0).close()
+
+    idle.push({ host, port, connection })
+}
+
+/**
+ * Closes the connections that are kept for the requests that follow. A client keeps the
+ * connection of a request that was answered, and asks the same server over it again.
+ */
+const close_idle = () {
+    let kept = idle
+
+    idle = []
+
+    for (one in kept) one.connection.close()
+}
+
+/** What became of a request that was sent over a connection. */
+private asking = variant {
+    answered: response,
+    /** Nothing of an answer came, so the server may never have seen the request. */
+    unanswered: problem,
+    failed: problem
+}
+
+/**
+ * Sends a request to one place and reads the response: over a connection that is kept, if
+ * there is one, and else over a new one. A kept one that the server closed, as one may at any
+ * time, gives no answer at all, and the request is then sent again over another.
+ */
 private send_once = (asked: request, to: place): response!error {
+    while (#some(kept) = take_idle(to.host, to.port)) {
+        match (ask_over(kept, asked, to)) {
+            #answered(found) => return #ok(found),
+            #unanswered(why) => continue,
+            #failed(why) => return #err(error_of(why))
+        }
+    }
+
     let connection = network.connect(to.host, to.port) catch (why) { return #err(#network(why)) }
 
-    defer connection.close()
+    match (ask_over(connection, asked, to)) {
+        #answered(found) => #ok(found),
+        #unanswered(why) => #err(error_of(why)),
+        #failed(why) => #err(error_of(why))
+    }
+}
+
+/**
+ * Sends a request over a connection and reads the response. The connection is kept for the
+ * next request when the response says that it goes on and where its body ends, and is closed
+ * otherwise.
+ */
+private ask_over = (connection: network.connection, asked: request, to: place): asking {
+    var is_kept = false
+
+    defer {
+        if (not is_kept) connection.close()
+    }
 
     var lines = "{asked.method} {to.asked} HTTP/1.1\r\n"
 
@@ -786,26 +891,45 @@ private send_once = (asked: request, to: place): response!error {
         lines.append("Content-Length: {asked.body.len()}\r\n")
     }
 
-    lines.append("Connection: close\r\n\r\n")
-    write_both(connection, lines, asked.body) catch (why) { return #err(#network(why)) }
+    lines.append("\r\n")
+    write_both(connection, lines, asked.body) catch (why) { return #unanswered(#failed(why)) }
 
     var from = new_incoming(connection)
+    var has_come = false
 
     while (true) {
-        let start = from.take_head() catch (why) { return #err(error_of(why)) }
-        let status = status_of(start.first) or return #err(#invalid_response)
+        let start = from.take_head() catch (why) {
+            return if (has_come or from.count() > 0) #failed(why) else #unanswered(why)
+        }
+
+        has_come = true
+
+        let status = status_of(start.first) or return #failed(#malformed)
 
         // One that only says to go on is followed by the answer itself.
         if (status < 200) continue
 
-        if (asked.method == "HEAD" or has_no_body(status)) return #ok({ status, headers = start.headers })
+        let has_body = asked.method != "HEAD" and not has_no_body(status)
+        var body: []u8 = []
 
-        let body = from.take_body(start.headers, true) catch (why) { return #err(error_of(why)) }
+        if (has_body) {
+            body = from.take_body(start.headers, true) catch (why) { return #failed(why) }
+        }
 
-        return #ok({ status, headers = start.headers, body })
+        let says_its_end = not has_body or lists(start.headers, "Transfer-Encoding", "chunked") or
+            start.headers.get("Content-Length") != #none
+
+        let goes_on = begins_with(start.first, "HTTP/1.1") and not lists(start.headers, "Connection", "close")
+
+        if (says_its_end and goes_on and from.count() == 0) {
+            is_kept = true
+            keep_idle(to.host, to.port, connection)
+        }
+
+        return #answered({ status, headers = start.headers, body })
     }
 
-    #err(#invalid_response)
+    #failed(#malformed)
 }
 
 /** The status a response's first line gives: `HTTP/1.` with 0 or 1, and three digits. */

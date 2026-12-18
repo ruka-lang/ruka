@@ -530,7 +530,7 @@ test "serve listens until it is cancelled, and then closes what it had open" {
 
     let _ = waiting.await
 
-    let before = std.host.next_handles()
+    let before = std.host.open_handles()
     let serving = async http.serve("127.0.0.1", port, echo)
 
     std.time.sleep(1)
@@ -543,7 +543,7 @@ test "serve listens until it is cancelled, and then closes what it had open" {
     std.check.equal(read_all(idle), "")?
     idle.close()
     std.check.equal(http.get("http://127.0.0.1:{port}/"), #err(#network(#refused)))?
-    std.check.equal(std.host.next_handles(), before)?
+    std.check.equal(std.host.open_handles(), before)?
 
     // A port that is taken is an error at once.
     let taken = network.listen("127.0.0.1", 0)!
@@ -598,4 +598,250 @@ test "a request that comes in pieces is put together, and what follows it is the
     connection.close()
     server.listener.close()
     serving.await!
+}
+
+/** How many connections a server was given. Every copy is the same count. */
+private counted = record {
+    connections: int,
+    /** How many times more was asked over a connection that was to be closed. */
+    asked_again: int = 0
+}
+
+/**
+ * A server that counts its connections. On each it answers so many requests, saying that the
+ * connection goes on, and then closes it: at once, or only when the next request has come,
+ * which is then never answered.
+ */
+private count_and_answer = (listener: network.listener, count: &counted, answers: int, waits_for_next: bool) {
+    let answer = (connection: network.connection) {
+        defer connection.close()
+
+        for (turn in 0..answers) {
+            let asked = connection.read() catch return
+
+            if (asked == #none) return
+
+            connection.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".bytes()) catch return
+        }
+
+        if (waits_for_next) {
+            let _ = connection.read()
+        }
+    }
+
+    var answering: []async void = []
+
+    while (#ok(connection) = listener.accept()) {
+        var found = count
+
+        found.connections = found.connections + 1
+        answering.push(async answer(connection))
+    }
+}
+
+test "requests to one server go over one connection, one after another" {
+    let server = listen()
+    let count = $ref(counted { connections = 0 })
+    let serving = async count_and_answer(server.listener, count, 100, false)
+
+    for (turn in 0..10) std.check.equal(http.get(server.address)!.text(), #some("ok"))?
+
+    std.check.equal(count.connections, 1)?
+
+    // Those that are asked at once each need one, and what follows uses those again.
+    let together = $all([async http.get(server.address) for (n in 0..5)])
+
+    for (found in together) std.check.equal(found!.status, 200)?
+
+    std.check.equal(count.connections, 5)?
+
+    for (turn in 0..10) std.check.equal(http.post(server.address, "more".bytes())!.status, 200)?
+
+    std.check.equal(count.connections, 5)?
+
+    // Another port is another server.
+    let other = listen()
+    let other_count = $ref(counted { connections = 0 })
+    let other_serving = async count_and_answer(other.listener, other_count, 100, false)
+
+    std.check.equal(http.get(other.address)!.status, 200)?
+    std.check.equal(other_count.connections, 1)?
+    std.check.equal(count.connections, 5)?
+    http.close_idle()
+    server.listener.close()
+    other.listener.close()
+    serving.await
+    other_serving.await
+}
+
+test "a connection the server has closed since is not used again, and nothing is lost" {
+    let closing = listen()
+    let closed_count = $ref(counted { connections = 0 })
+    let serving = async count_and_answer(closing.listener, closed_count, 1, false)
+
+    for (turn in 0..4) {
+        std.check.equal(http.get(closing.address)!.text(), #some("ok"))?
+
+        // The server closes once it has answered, which the client finds before it asks again.
+        std.time.sleep(2)
+    }
+
+    std.check.equal(closed_count.connections, 4)?
+
+    // One that closes just as the next request comes never answers it, and it is sent again.
+    let late = listen()
+    let late_count = $ref(counted { connections = 0 })
+    let late_serving = async count_and_answer(late.listener, late_count, 1, true)
+
+    for (turn in 0..4) std.check.equal(http.post(late.address, "kept".bytes())!.text(), #some("ok"))?
+
+    std.check.equal(late_count.connections, 4)?
+    http.close_idle()
+    closing.listener.close()
+    late.listener.close()
+    serving.await
+    late_serving.await
+}
+
+test "a connection is used again only when the response says where it ends and that it goes on" {
+    for (answer in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\n\r\nok"
+    ]) {
+        let server = listen()
+        let count = $ref(counted { connections = 0 })
+
+        let answers = () {
+            while (#ok(connection) = server.listener.accept()) {
+                var found = count
+
+                found.connections = found.connections + 1
+
+                let _ = connection.read()
+
+                connection.write(answer.bytes()) catch {}
+
+                // It is left open for a while, as a server that goes on would leave it.
+                match ($timeout(async connection.read(), 5)) {
+                    #some(#ok(#some(bytes))) => {
+                        found.asked_again = found.asked_again + 1
+                    },
+                    else => {}
+                }
+
+                connection.close()
+            }
+        }
+
+        let serving = async answers()
+
+        std.check.equal(http.get(server.address)!.text(), #some("ok"))?
+        std.check.equal(http.get(server.address)!.text(), #some("ok"))?
+        std.check.equal(count.connections, 2)?
+        std.check.equal(count.asked_again, 0)?
+        server.listener.close()
+        serving.await
+    }
+}
+
+test "only so many connections are kept, the newest, and close_idle closes them all" {
+    var servers: []served = []
+    var counts: []&counted = []
+    var serving: []async void = []
+
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    std.time.sleep(1)
+
+    let first = listen()
+    let waiting = async first.listener.accept()
+
+    std.time.sleep(1)
+    first.listener.close()
+
+    let _ = waiting.await
+    let before = std.host.open_handles()
+
+    for (n in 0..http.most_idle + 4) {
+        let server = listen()
+        let count = $ref(counted { connections = 0 })
+
+        servers.push(server)
+        counts.push(count)
+        serving.push(async count_and_answer(server.listener, count, 100, false))
+    }
+
+    for (server in servers) std.check.equal(http.get(server.address)!.status, 200)?
+
+    // The newest are asked first, so that each is asked before another takes its place.
+    for (back in 0..servers.len()) {
+        std.check.equal(http.get(servers[servers.len() - 1 - back].address)!.status, 200)?
+    }
+
+    // Each of the last was asked again over the connection it had, and the first four were not.
+    for (n in 0..servers.len()) std.check.equal(counts[n].connections, if (n < 4) 2 else 1)?
+
+    http.close_idle()
+
+    for (server in servers) server.listener.close()
+    for (one in serving) one.await
+
+    std.check.equal(std.host.open_handles(), before)?
+}
+
+test "a request whose answer began and was cut short is not sent again" {
+    let server = listen()
+    let count = $ref(counted { connections = 0 })
+
+    let answers = () {
+        while (#ok(connection) = server.listener.accept()) {
+            var found = count
+
+            found.connections = found.connections + 1
+
+            let _ = connection.read()
+
+            connection.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".bytes()) catch {}
+
+            let _ = connection.read()
+
+            connection.write("HTTP/1.1 200 OK\r\nConte".bytes()) catch {}
+            connection.close()
+        }
+    }
+
+    let serving = async answers()
+
+    std.check.equal(http.get(server.address)!.status, 200)?
+    std.check.equal(http.post(server.address, "once".bytes()), #err(#invalid_response))?
+    std.check.equal(count.connections, 1)?
+    server.listener.close()
+    serving.await
+}
+
+test "a connection that is not kept is closed, whether it was answered or not" {
+    // The first wait makes the queue the system puts what it finds in, which is kept.
+    let first = listen()
+    let waiting = async first.listener.accept()
+
+    std.time.sleep(1)
+    first.listener.close()
+
+    let _ = waiting.await
+    let before = std.host.open_handles()
+    let server = listen()
+
+    let saying = async say(
+        server.listener,
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    )
+
+    for (turn in 0..3) std.check.equal(http.get(server.address)!.status, 200)?
+
+    server.listener.close()
+    saying.await
+
+    let _ = http.get(server.address)
+
+    std.check.equal(std.host.open_handles(), before)?
 }
