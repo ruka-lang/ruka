@@ -17,6 +17,8 @@
 private std = $import("std")
 private raw = $import("raw")
 
+private copy_bytes: (raw.ptr(u8), raw.ptr(u8), uint) -> raw.ptr(u8) = raw.extern("memcpy")
+
 /** A whole number as wide as a pointer, with a sign: 64 bits. */
 const int = raw.storage("int")
 
@@ -41,8 +43,292 @@ const rune = raw.storage("rune")
 /** Text, in UTF-8. */
 const string = raw.storage("string")
 
+/** How many bytes the string holds. */
+const len (self: string) = (): int {
+    raw.provided("length", self)
+}
+
+/** Whether the string holds nothing. */
+const is_empty (self: string) = (): bool {
+    self.len() == 0
+}
+
+/** How many runes the string holds. */
+const rune_count (self: string) = (): int {
+    strand.rune_count(self)
+}
+
+/** The string without the blank runes at its two ends. */
+const trim (self: string) = (): strand {
+    strand.trim(self)
+}
+
+/** The bytes of the string, as a view that copies nothing. */
+const bytes (self: string) = (): [&]u8 {
+    strand.bytes(self)
+}
+
+/** The runes of the string, one after another. */
+const runes (self: string) = (): []rune {
+    strand.runes(self)
+}
+
+/** Adds text at the end. The string must be one that can be changed. */
+const append (var self: string) = (text: strand): void {
+    let held: raw.ptr(block(u8)) = raw.provided("own", self)
+    let length = held.value.length
+    let needed = length + text.len()
+
+    if (needed > held.value.capacity) {
+        var capacity = if (held.value.capacity == 0) first_room else held.value.capacity * 2
+
+        while (capacity < needed) {
+            capacity = capacity * 2
+        }
+
+        let shape: uint = raw.provided("shape", u8)
+
+        raw.provided("grow", held, capacity, $size_of(u8), shape)
+    }
+
+    // The text may be a part of the string itself, whose old bytes are still there.
+    let _ = copy_bytes(held.value.items.offset(length), raw.bytes(text), $cast(text.len()))
+
+    held.value.length = needed
+}
+
+/** Adds a rune at the end. The string must be one that can be changed. */
+const push (var self: string) = (item: rune): void {
+    var written: [4]u8 = $fill(0)
+    let count = write_rune($cast(item), var written)
+
+    self.append(raw.text(raw.items(written), count))
+}
+
+/** Takes every byte out. The string must be one that can be changed. */
+const clear (var self: string) = (): void {
+    let shape: uint = raw.provided("shape", u8)
+
+    raw.provided("clear_at", raw.address_of(var self), $size_of(u8), shape)
+}
+
 /** A read-only view of a string's bytes, which a part of a string is. It copies nothing. */
 const strand = raw.storage("strand")
+
+/** How many bytes the strand shows. */
+const len (self: strand) = (): int {
+    raw.provided("length", self)
+}
+
+/** Whether the strand shows nothing. */
+const is_empty (self: strand) = (): bool {
+    self.len() == 0
+}
+
+/** How many runes the strand shows. */
+const rune_count (self: strand) = (): int {
+    var count = 0
+
+    // Every byte but those that carry a rune on starts one.
+    for (place in 0..self.len()) {
+        if (self[place] & 0xC0 != 0x80) {
+            count = count + 1
+        }
+    }
+
+    count
+}
+
+/** The strand without the blank runes at its two ends. */
+const trim (self: strand) = (): strand {
+    var from = 0
+    var to = self.len()
+
+    while (from < to) {
+        let count = blank_size(self, from, to)
+
+        if (count == 0) break
+
+        from = from + count
+    }
+
+    while (to > from) {
+        var start = to - 1
+
+        // The last rune starts at the last byte that is not one of a rune's later bytes.
+        while (start > from and self[start] & 0xC0 == 0x80) {
+            start = start - 1
+        }
+
+        // A stray later byte reads as a short rune of its own, and so is not the last one.
+        if (blank_size(self, start, to) != to - start) break
+
+        to = start
+    }
+
+    self[from..to]
+}
+
+/** The bytes of the strand, as a view that copies nothing. */
+const bytes (self: strand) = (): [&]u8 {
+    raw.provided("as_bytes", self)
+}
+
+/** The runes of the strand, one after another. */
+const runes (self: strand) = (): []rune {
+    var made: []rune = []
+    var place = 0
+
+    while (place < self.len()) {
+        var count = rune_size(self[place])
+
+        // A strand that ends part of the way through a rune gives what it has.
+        if (place + count > self.len()) {
+            count = self.len() - place
+        }
+
+        let found: rune = $cast(rune_code(self, place, count))
+
+        made.push(found)
+        place = place + count
+    }
+
+    made
+}
+
+/** A copy of the strand's bytes, as a string. */
+const to_string (self: strand) = (): string {
+    raw.provided("string_of", self)
+}
+
+/** The room a string takes the first time it grows. */
+private first_room = 64
+
+/** The room an array takes the first time it grows. */
+private first_capacity = 4
+
+/** How many bytes a rune takes, which its first byte says. */
+private rune_size = (lead: u8): int {
+    if (lead >= 0xF0) return 4
+    if (lead >= 0xE0) return 3
+    if (lead >= 0xC0) return 2
+
+    1
+}
+
+/** The number of the rune that is written in `count` bytes from `place`. */
+private rune_code = (text: strand, place: int, count: int): u32 {
+    let lead: u32 = text[place]
+
+    // The first byte of a longer rune gives fewer of its bits to the number.
+    let kept: u32 = match (count) {
+        4 => 0x07,
+        3 => 0x0F,
+        2 => 0x1F,
+        else => 0xFF
+    }
+
+    var code = lead & kept
+
+    for (step in 1..count) {
+        let next: u32 = text[place + step]
+
+        code = (code << 6) | (next & 0x3F)
+    }
+
+    code
+}
+
+/** Writes a rune as the bytes UTF-8 writes it with, and gives how many there are. */
+private write_rune = (code: u32, var written: [4]u8): int {
+    if (code < 0x80) {
+        written[0] = $cast(code)
+
+        return 1
+    }
+
+    if (code < 0x800) {
+        written[0] = $cast(0xC0 | (code >> 6))
+        written[1] = $cast(0x80 | (code & 0x3F))
+
+        return 2
+    }
+
+    if (code < 0x10000) {
+        written[0] = $cast(0xE0 | (code >> 12))
+        written[1] = $cast(0x80 | ((code >> 6) & 0x3F))
+        written[2] = $cast(0x80 | (code & 0x3F))
+
+        return 3
+    }
+
+    written[0] = $cast(0xF0 | (code >> 18))
+    written[1] = $cast(0x80 | ((code >> 12) & 0x3F))
+    written[2] = $cast(0x80 | ((code >> 6) & 0x3F))
+    written[3] = $cast(0x80 | (code & 0x3F))
+
+    4
+}
+
+/** Whether a rune is blank: one of those Unicode gives the White_Space property. */
+private is_blank = (code: u32): bool {
+    if (code >= 0x09 and code <= 0x0D) return true
+    if (code >= 0x2000 and code <= 0x200A) return true
+    if (code == 0x20 or code == 0x85 or code == 0xA0 or code == 0x1680) return true
+    if (code == 0x2028 or code == 0x2029 or code == 0x202F or code == 0x205F) return true
+
+    code == 0x3000
+}
+
+/**
+ * How many bytes the blank rune that starts at `place` takes, or 0 when the rune
+ * there is not blank or does not end before `limit`.
+ */
+private blank_size = (text: strand, place: int, limit: int): int {
+    let count = rune_size(text[place])
+
+    if (place + count > limit) return 0
+    if (not is_blank(rune_code(text, place, count))) return 0
+
+    count
+}
+
+/** A copy of some bytes as a string, or `#none` when they are not UTF-8. */
+private text_in = (bytes: [&]u8): ?string {
+    let text = raw.text(raw.items(bytes), bytes.len())
+    var place = 0
+
+    while (place < text.len()) {
+        let lead = text[place]
+
+        if (lead < 0x80) {
+            place = place + 1
+
+            continue
+        }
+
+        // No rune starts with a byte that carries one on, or with one that is never used.
+        if (lead < 0xC2 or lead > 0xF4) return #none
+
+        let count = rune_size(lead)
+
+        if (place + count > text.len()) return #none
+
+        for (step in 1..count) {
+            if (text[place + step] & 0xC0 != 0x80) return #none
+        }
+
+        let code = rune_code(text, place, count)
+
+        // Each rune is written with as few bytes as it takes, and no half of a pair is one.
+        if (count == 3 and (code < 0x800 or (code >= 0xD800 and code < 0xE000))) return #none
+        if (count == 4 and (code < 0x10000 or code > 0x10FFFF)) return #none
+
+        place = place + count
+    }
+
+    #some(text.to_string())
+}
 
 /** No value: what a function that gives nothing gives. */
 const void = raw.storage("void")
@@ -90,9 +376,7 @@ private fixed = (const count: int, const t: type): type {
     const if (t == u8) {
         /** The bytes as a string of their own, or `#none` when they are not UTF-8. */
         const to_text (self: items) = (): ?string {
-            let bytes: [&]u8 = self
-
-            raw.provided("text_in", bytes)
+            text_in(self)
         }
     }
 
@@ -100,7 +384,7 @@ private fixed = (const count: int, const t: type): type {
 }
 
 /**
- * What an array that grows is, behind the one pointer a value of it holds: where its items are,
+ * What an array that grows is, and a string as one of bytes, behind the one pointer a value of it holds: where its items are,
  * how many there are, and how many there is room for.
  */
 private block = (const t: type): type {
@@ -136,9 +420,10 @@ private array = (const t: type): type {
         let length = held.value.length
 
         if (length == held.value.capacity) {
+            let capacity = if (length == 0) first_capacity else length * 2
             let shape: uint = raw.provided("shape", t)
 
-            raw.provided("grow", held, $size_of(t), shape)
+            raw.provided("grow", held, capacity, $size_of(t), shape)
         }
 
         held.value.items.offset(length).value = item
@@ -172,9 +457,7 @@ private array = (const t: type): type {
     const if (t == u8) {
         /** The bytes as a string of their own, or `#none` when they are not UTF-8. */
         const to_text (self: items) = (): ?string {
-            let bytes: [&]u8 = self
-
-            raw.provided("text_in", bytes)
+            text_in(self)
         }
     }
 
@@ -211,9 +494,7 @@ private view = (const t: type): type {
     const if (t == u8) {
         /** The bytes as a string of their own, or `#none` when they are not UTF-8. */
         const to_text (self: items) = (): ?string {
-            let bytes: [&]u8 = self
-
-            raw.provided("text_in", bytes)
+            text_in(self)
         }
     }
 

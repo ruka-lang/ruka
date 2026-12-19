@@ -2063,34 +2063,13 @@ const runs_in_place (var self: machine) = (
         return true
     }
 
-    // The `_at` changes are given where the array or the string is held, which is
-    // made its own first, as the runtime makes it.
+    // A clear is given where the array or the string is held, which is made its own
+    // first, as the runtime makes it.
     if (name == "clear_at" and arguments.len() == 3) {
         let item_size = self.word_of(running, arguments[1])
         let header = self.owned_at(running, arguments[0], item_size, self.word_of(running, arguments[2]))
 
         self.write_word(header + array_length, 8, 0)
-
-        return true
-    }
-
-    if ((name == "append_at" or name == "push_rune_at") and arguments.len() == 2) {
-        let header = self.owned_at(running, arguments[0], 1, 0)
-        var bytes: []u8 = []
-
-        if (name == "append_at") {
-            let from = self.start_of(running, arguments[1])
-
-            for (place in 0..self.length_of(running, arguments[1])) {
-                bytes.push(self.memory[from + place])
-            }
-        } else {
-            let code: u32 = $cast(self.word_of(running, arguments[1]))
-
-            bytes = rune_bytes(code)
-        }
-
-        self.append_bytes(header, bytes)
 
         return true
     }
@@ -2292,59 +2271,6 @@ const copied_array (var self: machine) = (header: u64, item_size: u64, shape: u6
     }
 
     made
-}
-
-/** Adds bytes to the end of a string's block, which is its own, with room that doubles. */
-const append_bytes (var self: machine) = (header: u64, bytes: []u8) {
-    let length = self.read_word(header + array_length, 8)
-    let capacity = self.read_word(header + array_capacity, 8)
-    let count: u64 = $cast(bytes.len())
-
-    if (length + count > capacity) {
-        var room = if (capacity == 0) first_capacity else capacity * 2
-
-        while (room < length + count) {
-            room = room * 2
-        }
-
-        let block = self.allocate_block(room, 0)
-
-        self.copy_bytes(self.read_word(header + array_items, 8), block, length)
-        self.write_word(header + array_items, 8, block)
-        self.write_word(header + array_capacity, 8, room)
-    }
-
-    let items = self.read_word(header + array_items, 8)
-
-    for (place in 0..count) {
-        self.memory[items + length + place] = bytes[place]
-    }
-
-    self.write_word(header + array_length, 8, length + count)
-}
-
-/** A rune as the one to four bytes UTF-8 writes it with. */
-const rune_bytes = (code: u32): []u8 {
-    if (code < 0x80) return [code.truncate(u8)]
-
-    if (code < 0x800) {
-        return [(0xC0 | (code >> 6)).truncate(u8), (0x80 | (code & 0x3F)).truncate(u8)]
-    }
-
-    if (code < 0x10000) {
-        return [
-            (0xE0 | (code >> 12)).truncate(u8),
-            (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
-            (0x80 | (code & 0x3F)).truncate(u8)
-        ]
-    }
-
-    [
-        (0xF0 | (code >> 18)).truncate(u8),
-        (0x80 | ((code >> 12) & 0x3F)).truncate(u8),
-        (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
-        (0x80 | (code & 0x3F)).truncate(u8)
-    ]
 }
 
 /** Stops the run, which needs something the interpreter does not do yet, and goes no further. */
@@ -2961,14 +2887,14 @@ test "the runtime's allocate and panic_text are done by the run itself" {
         |     $panic("the runtime's panic_text was run")
         | \}
         |
-        | const rune_count = (text: strand): int \{
-        |     if (text.len() == 0) panic_text("nothing to count")
+        | const text_equal = (left: strand, right: strand): bool \{
+        |     if (right.len() == 0) panic_text("nothing to compare")
         |
         |     let block = allocate(16, 0)
         |
         |     block.offset(3).value = 7
         |
-        |     text.len() + $cast(int, block.offset(3).value)
+        |     left.len() + $cast(int, block.offset(3).value) == 10
         | \}
         |"
 
@@ -2977,11 +2903,11 @@ test "the runtime's allocate and panic_text are done by the run itself" {
         | const word: strand = "abc"
         | const nothing: strand = ""
         |
-        | const counted = word.rune_count()
-        | const stopped = nothing.rune_count()
+        | const compared = word == "other"
+        | const stopped = word == nothing
         |"
 
-    std.check.equal(worked_out_with(source, runtime), "counted = 10\nerror: nothing to count\n")?
+    std.check.equal(worked_out_with(source, runtime), "compared = true\nerror: nothing to compare\n")?
 }
 
 /** The help of each error of a file, one to a line. */

@@ -121,6 +121,8 @@ const emitter = record {
     /** The symbol each function is called by, at the function's own number. */
     symbols: []string,
     layouts: layout.t,
+    /** Whether each type asked about is one that emitting handles. */
+    handled: std.map(type_id, bool) = std.map(type_id, bool).empty(),
     /** The texts written out so far. A text's number is the one this table gives it. */
     texts: names.t,
     /** The function being emitted. */
@@ -844,6 +846,17 @@ const is_scalar (self: emitter) = (found: type_id): bool {
  * a record, variant, option or result whose parts are all handled.
  */
 const is_handled (var self: emitter) = (found: type_id): bool {
+    if (#some(known) = self.handled.get(found)) return known
+
+    let answer = self.finds_handled(found)
+
+    self.handled.set(found, answer)
+
+    answer
+}
+
+/** Finds whether a type is one emitting handles, from what it is made of. */
+private finds_handled (var self: emitter) = (found: type_id): bool {
     match (self.program.types.kind_of(found)) {
         #integer(parts) => parts.bits <= 64,
         #floating(bits) => true,

@@ -595,6 +595,8 @@ const checker = record {
      * for. One of a library is asked for again once every file is done, as nothing else does.
      */
     put_off: []declaration_id = [],
+    /** The files the program started with whose members are not given to their types yet. */
+    to_attach: std.set(file_id) = std.set(file_id).empty(),
     /** The file at each real place, as `read` gives the place of a file. */
     unit_places: std.map(string, file_id) = std.map(string, file_id).empty(),
     capture_owners: []?node_place = [],
@@ -1251,10 +1253,13 @@ private checked_state = (
 
     state.read_builders()
 
-    for (place in 0..files.len()) {
-        state.enter($cast(place))
-        state.attach_members()
-    }
+    // Naming a type may run code, which may call a method of the prelude or of another file.
+    // So the prelude's are attached first, and another file's when an import of it is reached.
+    for (place in 0..files.len()) state.to_attach.add($cast(place))
+
+    if (#some(home) = state.prelude_place) state.attach_file(home)
+
+    for (place in 0..files.len()) state.attach_file($cast(place))
 
     // The runtime asks the prelude what the program is built for, which is worked out by
     // running code, and code runs once the runtime is checked. So the runtime goes first:
@@ -19783,6 +19788,18 @@ const attach_members (var self: checker) = () {
     }
 }
 
+/** Attaches the members of a file that the program started with, if that is still to be done. */
+private attach_file (var self: checker) = (place: file_id) {
+    if (not self.to_attach.has(place)) return
+
+    let asking = self.current
+
+    let _ = self.to_attach.remove(place)
+    self.enter(place)
+    self.attach_members()
+    self.enter(asking)
+}
+
 /** Adds a declaration with a receiver to the members of its type. */
 const attach_member (var self: checker) = (id: declaration_id) {
     let parts = match (self.unit.tree.nodes[self.program.declarations[id].node]) {
@@ -19828,18 +19845,18 @@ const attach_member (var self: checker) = (id: declaration_id) {
         let shown = self.store.print(owner)
         let text = self.store.tables.names.text(name)
 
-        if (self.own_member(owner, name) != #none) {
-            self.fail(parts.pattern, "{shown} already has something named {text}")
-
-            return
-        }
+        let has_it = self.own_member(owner, name) != #none
 
         // Only a type's own file attaches to it; another makes a copy of it to attach to.
         if (self.homes.get(owner) != #some(self.current)) {
             let help = "a member is attached to an alias of it, which makes a copy"
 
             self.fail(parts.pattern, "{shown} is not declared in this file, so {help}")
+        } else if (has_it) {
+            self.fail(parts.pattern, "{shown} already has something named {text}")
         }
+
+        if (has_it) return
 
         let is_override = self.text_of(parts.keyword) == "override"
 
@@ -20145,51 +20162,6 @@ const place_root (self: checker) = (target: node_id): ?node_id {
             },
             else => return #none
         }
-    }
-
-    #none
-}
-
-/**
- * The method the prelude gives a string or a strand, `own`, by this name, if it gives
- * one. `trim` gives a part of what it is called on, so a strand, and `bytes` a view of
- * the bytes of all of it. `append` adds the
- * bytes of a strand, and `push` those of a rune.
- */
-const text_member (var self: checker) = (own: type_id, text: strand): ?prelude_found {
-    if (text == "len" or text == "rune_count") {
-        return #some(reads(self.store.function([], types.int_type)))
-    }
-
-    if (text == "is_empty") return #some(reads(self.store.function([], types.bool_type)))
-    if (text == "trim") return #some(reads(self.store.function([], types.strand_type)))
-
-    if (text == "bytes") {
-        let seen = self.store.add(type_kind.view(self.store.integer(8, false)))
-
-        return #some(reads(self.store.function([], seen)))
-    }
-
-    if (text == "to_string" and own == types.strand_type) {
-        return #some(reads(self.store.function([], types.string_type)))
-    }
-
-    // Only a string grows, and only one that can be changed.
-    if (own == types.string_type) {
-        let changing = match (text) {
-            "append" => #some(self.store.function([types.strand_type], types.void_type)),
-            "push" => #some(self.store.function([types.rune_type], types.void_type)),
-            "clear" => #some(self.store.function([], types.void_type)),
-            else => #none
-        }
-
-        if (#some(found) = changing) return #some({ signature = found, changes_self = true })
-    }
-
-    if (text == "runes") {
-        let runes = self.store.add(type_kind.dynamic_array(types.rune_type))
-
-        return #some(reads(self.store.function([], runes)))
     }
 
     #none
@@ -20504,10 +20476,9 @@ const reads = (signature: type_id): prelude_found {
     { signature, changes_self = false }
 }
 
-/** The method the prelude gives a type by this name, if it gives one. */
+/** The method the compiler gives a type by this name, if it gives one. */
 const prelude_member (var self: checker) = (target_type: type_id, text: strand): ?prelude_found {
     match (self.store.kind_of(target_type)) {
-        type_kind.text or type_kind.text_view => self.text_member(target_type, text),
         #integer(parts) => #some(reads(self.integer_method(target_type, text)?)),
         else => #none
     }
@@ -21513,7 +21484,12 @@ const ask_again (var self: checker) = () {
  * none if there is no such file.
  */
 const file_at (var self: checker) = (path: string): ?file_id {
-    if (#some(place) = self.unit_paths.get(path)) return #some(place)
+    if (#some(place) = self.unit_paths.get(path)) {
+        self.attach_file(place)
+
+        return #some(place)
+    }
+
     if (self.missing.has(path)) return #none
 
     let found = match (self.read(path)) {
@@ -26727,6 +26703,45 @@ private counter_source =
     | \}
     |"
 
+test "a method is not declared again on a type of the prelude, whether it has one of that name or not" {
+    let message = "string is not declared in this file, so a member is attached to an alias of it, which makes a copy\n"
+
+    std.check.equal(messages("const len (self: string) = (): int \{ 1 \}\n"), message)?
+    std.check.equal(messages("const shout (self: string) = (): int \{ 1 \}\n"), message)?
+}
+
+test "what is run to find the type a method is declared on may call the methods of the prelude and of other files" {
+    let main =
+        |"
+        | const shapes = $import("shapes.ruka")
+        |
+        | private sized = (const t: type): type \{
+        |     const if ("ab".len() == shapes.corner.count()) record \{first: t, second: t\} else record \{only: t\}
+        | \}
+        |
+        | const pair = sized(int)
+        |
+        | const total (self: pair) = (): int \{
+        |     self.first + self.second
+        | \}
+        |"
+
+    let shapes =
+        |"
+        | const point = record \{x: int, y: int\}
+        |
+        | const corner: point = \{x = 0, y = 0\}
+        |
+        | const count (self: point) = (): int \{
+        |     2
+        | \}
+        |"
+
+    let checked = check_sources(["main.ruka", main, "shapes.ruka", shapes])
+
+    std.check.equal(messages_of(checked[0]) + messages_of(checked[1]), "")?
+}
+
 test "a file is imported whole, or for some of its names" {
     let main =
         |"
@@ -31193,7 +31208,7 @@ test "a checker checked again many times is worn, and one checked whole is not" 
 
     std.check.equal(kept.is_worn(), false)?
 
-    for (0..10) {
+    for (0..40) {
         let _ = kept.check_again(kept.units[0].file_level)
     }
 

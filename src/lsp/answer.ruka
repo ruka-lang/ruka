@@ -692,7 +692,6 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
 
                     return #some({ signature = held, documentation = "" })
                 },
-                #text or #text_view => prelude.string_methods,
                 #integer(found) => prelude.integer_methods,
                 else => return #some({ signature = typed, documentation = "" })
             }
@@ -1130,6 +1129,25 @@ test "a file that does not parse gives the errors of reading it" {
 
     std.check.equal(found.len(), 3)?
     std.check.equal(found[0].errors.len() > 0, true)?
+}
+
+test "an imported file that does not parse gives the errors of reading it" {
+    let broken = (path: string): ?string {
+        if (path == "main.ruka") return #some("private shapes = $import(\"shapes.ruka\")\n\nconst one = shapes.one\n")
+        if (path == "shapes.ruka") return #some("const one = (\n")
+
+        #none
+    }
+
+    var count = 0
+
+    for (found in errors_of(checked_by("main.ruka", broken))) {
+        if (found.path == "shapes.ruka") {
+            count = count + found.errors.len()
+        }
+    }
+
+    std.check.equal(count > 0, true)?
 }
 
 test "a name leads to where it is declared, in its own file or another" {

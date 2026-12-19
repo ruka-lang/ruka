@@ -251,3 +251,253 @@ test "an array taken out of a record by a pattern and kept is its own" {
     std.check.equal(first.items, [1])?
     std.check.equal(second.items, [1, 2])?
 }
+
+const seen_part = record {
+    items: [&]int
+}
+
+/** Five numbers made while the program runs, with nothing else that holds them. */
+private numbers = (): []int {
+    [number for (number in 1..6)]
+}
+
+/** A string made while the program runs, with blank ends. */
+private padded = (): string {
+    " {1}bcdef "
+}
+
+const part_text (self: label_holder) = (): strand {
+    self.text[0..2]
+}
+
+const label_holder = record {
+    text: string
+}
+
+private start_of_text = (text: string): strand {
+    text[0..2]
+}
+
+private start_of_strand = (text: strand): strand {
+    text[0..2]
+}
+
+private start_of_array = (items: []int): [&]int {
+    items[0..2]
+}
+
+private same_view = (items: [&]int): [&]int {
+    items
+}
+
+private start_through = (items: [&]int): [&]int {
+    same_view(items)[0..2]
+}
+
+private start_early = (items: [&]int, is_early: bool): [&]int {
+    if (is_early) return items[0..2]
+
+    items[1..3]
+}
+
+private start_if_any = (items: []int): ?[&]int {
+    if (items.len() > 2) #some(items[0..2]) else #none
+}
+
+private part_of = (items: []int): seen_part {
+    { items = items[0..2] }
+}
+
+private start_of_any = (const t: type, items: [&]t): [&]t {
+    items[0..2]
+}
+
+/** Empties a string and writes over the room it has. */
+private write_over = (var text: string) {
+    text.clear()
+    text.append("xxxx")
+}
+
+test "a strand that is kept sees the bytes as they were, however it was made" {
+    var trimmed_text = padded()
+    let trimmed = trimmed_text.trim()
+
+    write_over(var trimmed_text)
+    std.check.equal(trimmed, "1bcdef")?
+
+    var bytes_text = padded()
+    let bytes = bytes_text.bytes()
+
+    write_over(var bytes_text)
+    std.check.equal(bytes[0..3], [32, 49, 98])?
+
+    var called_text = padded()
+    let called = start_of_text(called_text)
+
+    write_over(var called_text)
+    std.check.equal(called, " 1")?
+
+    var passed_text = padded()
+    let passed = start_of_strand(passed_text)
+
+    write_over(var passed_text)
+    std.check.equal(passed, " 1")?
+
+    var holder: label_holder = { text = padded() }
+    let of_method = holder.part_text()
+
+    write_over(var holder.text)
+    std.check.equal(of_method, " 1")?
+}
+
+test "a view that a branch, an arm or a tag gives sees the items as they were" {
+    let is_first = numbers().len() > 2
+
+    var first = numbers()
+    let of_branch = if (is_first) first[0..2] else first[2..4]
+
+    first[0] = 9
+    std.check.equal(of_branch, [1, 2])?
+
+    var second = numbers()
+
+    let of_arm = match (is_first) {
+        true => second[0..2],
+        false => second[2..4]
+    }
+
+    second[0] = 9
+    std.check.equal(of_arm, [1, 2])?
+
+    var third = numbers()
+    let of_tag: ?[&]int = #some(third[0..2])
+
+    third[0] = 9
+    std.check.equal(of_tag!, [1, 2])?
+
+    var fourth = numbers()
+    let of_part = fourth[0..3][0..2]
+
+    fourth[0] = 9
+    std.check.equal(of_part, [1, 2])?
+
+    var fifth = [numbers()]
+    let place = 0
+    let of_item = fifth[place + 0][0..2]
+
+    fifth[0][0] = 9
+    std.check.equal(of_item, [1, 2])?
+}
+
+test "a view that a function gives back sees the items as they were" {
+    var first = numbers()
+    let of_array = start_of_array(first)
+
+    first[0] = 9
+    std.check.equal(of_array, [1, 2])?
+
+    var second = numbers()
+    let through = start_through(second)
+
+    second[0] = 9
+    std.check.equal(through, [1, 2])?
+
+    var third = numbers()
+    let early = start_early(third, true)
+
+    third[0] = 9
+    std.check.equal(early, [1, 2])?
+
+    var fourth = numbers()
+    let if_any = start_if_any(fourth) or fourth[0..1]
+
+    fourth[0] = 9
+    std.check.equal(if_any, [1, 2])?
+
+    var fifth = numbers()
+    let part = part_of(fifth)
+
+    fifth[0] = 9
+    std.check.equal(part.items, [1, 2])?
+
+    var sixth = numbers()
+    let of_any = start_of_any(sixth)
+
+    sixth[0] = 9
+    std.check.equal(of_any, [1, 2])?
+
+    var seventh = numbers()
+    let held = start_of_array
+    let of_value = held(seventh)
+
+    seventh[0] = 9
+    std.check.equal(of_value, [1, 2])?
+}
+
+private line_holder = record {
+    items: []int
+}
+
+const start_of_items (self: line_holder) = (): [&]int {
+    self.items[0..2]
+}
+
+const same_items (self: line_holder) = (): [&]int {
+    self.start_of_items()
+}
+
+test "a view that is kept of a part of what a method is called on sees the items as they were" {
+    var holder: line_holder = { items = numbers() }
+    let size = holder.same_items().len()
+    let kept = holder.same_items()
+
+    holder.items[0] = 9
+
+    let through_type = line_holder.start_of_items(holder)
+
+    holder.items[0] = 7
+
+    std.check.equal(size, 2)?
+    std.check.equal(kept, [1, 2])?
+    std.check.equal(through_type, [9, 2])?
+}
+
+private first_later = (items: [&]int): () -> int {
+    () { items[0] }
+}
+
+private own_first_later = (items: []int): () -> int {
+    () { items[0] }
+}
+
+test "what a function that is kept captured of its parameters stays as it was given" {
+    var items = [1, 2, 3]
+    let through_view = first_later(items)
+
+    items[0] = 5
+
+    let through_array = own_first_later(items)
+
+    items[0] = 9
+
+    std.check.equal(through_view(), 1)?
+    std.check.equal(through_array(), 5)?
+}
+
+test "a loop over a part of an array or a string reads the items as they were when it was cut" {
+    var items = [1, 2, 3]
+    var seen: []int = []
+
+    for (item in items[0..3]) {
+        items[2] = 70
+        seen.push(item)
+    }
+
+    for (item in items[0..2]) {
+        items.clear()
+        items.push(8)
+        seen.push(item)
+    }
+
+    std.check.equal(seen, [1, 2, 3, 1, 2])?
+}

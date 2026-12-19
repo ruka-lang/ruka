@@ -170,3 +170,107 @@ test "strings are in the order of their bytes, and a shorter one comes first" {
     std.check.equal("z" < "é", true)?
     std.check.equal(is_first, true)?
 }
+
+private measured = interface {
+    len: (self) () -> int,
+    is_empty: (self) () -> bool
+}
+
+private size_in_words = (const t: measured, value: t): string {
+    if (value.is_empty()) "nothing" else "{value.len()} long"
+}
+
+private joined_while_built = (): string {
+    var all = "  "
+
+    for (place in 0..40) {
+        all.append("ab")
+    }
+
+    all.push('é')
+    all.append(all)
+
+    let kept = all.trim().to_string()
+
+    all.clear()
+    all.append(kept[0..4])
+    all.push('🦀')
+
+    all
+}
+
+private changed_while_built = joined_while_built()
+
+test "a method of a string or a strand is a function that is named through its type" {
+    let length = string.len
+    let trimmed = strand.trim
+
+    std.check.equal(length("four"), 4)?
+    std.check.equal(trimmed("  in  "), "in")?
+    std.check.equal(string.rune_count("né"), 2)?
+}
+
+test "a string and a strand satisfy an interface by their methods" {
+    let word = "word"
+
+    std.check.equal(size_in_words(word), "4 long")?
+    std.check.equal(size_in_words(word[0..0]), "nothing")?
+}
+
+test "a string grows by text and by runes of every size, and may be given a part of itself" {
+    var text = "ab"
+
+    text.append(text)
+    text.append(text[1..3])
+    text.push('c')
+    text.push('é')
+    text.push('€')
+    text.push('🦀')
+
+    std.check.equal(text, "ababbacé€🦀")?
+    std.check.equal(text.len(), 16)?
+    std.check.equal(text.rune_count(), 10)?
+    std.check.equal(text.runes()[9], '🦀')?
+
+    for (place in 0..200) {
+        text.append("0123456789")
+    }
+
+    std.check.equal(text.len(), 2016)?
+    std.check.equal(text[2006..2016], "0123456789")?
+}
+
+test "a string that was copied stays as it was when the other is added to or cleared" {
+    var text = "one"
+    let before = text
+
+    text.append(" two")
+    std.check.equal(before, "one")?
+
+    let longer = text
+
+    text.clear()
+    text.push('x')
+    std.check.equal(longer, "one two")?
+    std.check.equal(text, "x")?
+}
+
+test "trim takes the blank runes of Unicode off, and leaves those inside" {
+    let wide = "\u{3000}\u{A0} a \u{2003}b\t\n"
+
+    std.check.equal(wide.trim(), "a \u{2003}b")?
+    std.check.equal(" \t ".trim().is_empty(), true)?
+    std.check.equal("".trim().len(), 0)?
+}
+
+test "bytes are text when they are UTF-8, and are none when they are not" {
+    let whole = "é€🦀"
+
+    std.check.equal(whole.bytes().to_text(), #some(whole))?
+    std.check.equal(whole.bytes()[0..1].to_text(), #none)?
+    std.check.equal(whole[0..2].bytes().to_array().to_text(), #some("é"))?
+}
+
+test "a string is built by the same methods while the program is" {
+    std.check.equal(changed_while_built, "abab🦀")?
+}

@@ -277,24 +277,84 @@ const lowerer = record {
     runtime_functions: std.map(string, function_id),
     /** The data block of each string written out, by its text. */
     literals: std.map(string, u32) = std.map(string, u32).empty(),
-    /**
-     * Which view parameters each function keeps, by its declaration: bit `n` for
-     * the parameter at place `n`.
-     */
-    kept_parameters: std.map(declaration_id, u64) = std.map(declaration_id, u64).empty(),
+    /** What becomes of the views in the value of each node, by its file, for the functions looked through. */
+    view_uses: [][]view_use = [],
+    /** What each function looked through does with the views it is given, by its literal. */
+    handed: std.map(check.node_place, views_handed) = std.map(check.node_place, views_handed).empty(),
+    /** Whether a value of each type asked about may hold a view. */
+    view_holders: std.map(type_id, bool) = std.map(type_id, bool).empty(),
     /** The function that the run being lowered starts at. */
     entry: function_id = 0,
     /** The members of types that were still being built when a run looked at them. */
     passed_over: []declaration_id = [],
-    /** The version of a function that owns what it is given, by the function, where a call asked for one. */
-    owning_versions: std.map(function_id, function_id) = std.map(function_id, function_id).empty(),
-    owning: std.set(function_id) = std.set(function_id).empty(),
-    /** Whether the function being lowered is such a version. */
+    /** The other versions of functions that calls asked for, and what each is. */
+    versions: std.map(version, function_id) = std.map(version, function_id).empty(),
+    version_kinds: std.map(function_id, version_kind) = std.map(function_id, version_kind).empty(),
+    /** Which version the function being lowered is, if it is not the one that any call may use. */
     owns_given: bool = false,
+    result_is_read: bool = false,
     /** The values worked out while the program was built that its functions read. */
     data: []linear.data_block = [],
     /** The block of data each constant's value is, at the constant's own place, once it has one. */
     data_of: []?u32 = []
+}
+
+/** A version of a function that does less than the one any call may use. */
+private version_kind = variant {
+    /**
+     * It owns what it is given, as nothing else holds that: what it keeps of it has no mark,
+     * as the value of a local that is not read again has none.
+     */
+    owns_given,
+    /** What it gives back is only read, so a view in that marks nothing. */
+    result_is_read
+}
+
+/** The version of one kind of a function. */
+private version = record {
+    written: function_id,
+    kind: version_kind
+}
+
+/** What becomes of the value of a node, as far as a view in it goes. */
+private view_use = variant {
+    /** It is held on to, or may be: a view in it sees the items as they were when it was made. */
+    kept,
+    /** It is only read, before anything else runs that could change what a view in it sees. */
+    read,
+    /** The function gives it back, so that what becomes of it is the caller's to say. */
+    given_back,
+    /** It is the method or the function of a call, which is no value of its own. */
+    called
+}
+
+/** What a function does with the views in what it is given, one bit for each parameter. */
+private views_handed = record {
+    /** Those it holds on to, or may. */
+    stored: u64 = 0,
+    /** Those it gives back. */
+    given_back: u64 = 0,
+    self_stored: bool = false,
+    self_given_back: bool = false,
+    /**
+     * Whether it gives back a view that it makes. What that is of is marked in the function,
+     * unless the call only reads what it is given back, and so calls the version that does not.
+     */
+    gives_made: bool = false
+}
+
+/** What a function does that is not known: it may hold on to everything. */
+private everything_stored = views_handed {
+    stored = 0xffffffffffffffff,
+    self_stored = true
+}
+
+/** A function whose nodes are being looked through, and what was found of it so far. */
+private open_function = record {
+    literal: node_id,
+    /** Its parameters, as the declarations they are, or `#none` for one written `var`. */
+    parameters: []?declaration_id,
+    handed: views_handed
 }
 
 /** Lowers every function of the files that were checked together. */
@@ -457,7 +517,8 @@ private place_declaration (var self: lowerer) = (id: declaration_id) {
     let home = self.files[self.program.declarations[id].file]
     let is_of_prelude = home.path == load.prelude_root or home.path == load.raw_file
 
-    let is_called_by_name = is_of_prelude and self.program.declarations[id].is_file_level
+    // A method can be a value, which is a function like any other.
+    let is_called_by_name = is_of_prelude and declared.is_file_level and self.member_of[id] == #none
 
     if (is_called_by_name and check.is_provided(home.unit.tree, self.program.declarations[id].node)) return
 
@@ -1974,6 +2035,9 @@ const lower_test_block (var self: lowerer) = (id: node_id, description: node_id,
 
     let result = self.unit.node_types[body]
 
+    self.owns_given = false
+    self.result_is_read = false
+    self.find_view_uses(self.file, id)
     self.begin(result)
 
     if (self.is_simple(result)) {
@@ -2217,10 +2281,8 @@ const copy_of (var self: lowerer) = (value: operand, held_type: type_id): tempor
  * such a value. Gives the block's address, as a value of type `own`.
  */
 const allocate_for (var self: lowerer) = (held_type: type_id, own: type_id): operand {
-    var layouts = layout.new(self.store)
-
-    let size = operand.whole({ magnitude = layouts.of(held_type).size, is_negative = false })
-    let shape = operand.whole({ magnitude = layouts.shape_of(held_type), is_negative = false })
+    let size = operand.whole({ magnitude = self.layouts.of(held_type).size, is_negative = false })
+    let shape = operand.whole({ magnitude = self.layouts.shape_of(held_type), is_negative = false })
 
     self.call_runtime("allocate", [size, shape], own)
 }
@@ -2275,6 +2337,8 @@ const environment_of (var self: lowerer) = (id: node_id, carried: [&]declaration
             let held_type = self.program.declarations[declared].declared_type
             let value = self.read_held(holder, held_type, self.by_address[declared])
 
+            // A parameter holds what its caller holds too, and the function may outlive the call.
+            self.share_value(self.typed(value, held_type), held_type)
             address = self.cell_of(self.typed(value, held_type), held_type)
         }
 
@@ -2434,9 +2498,14 @@ const lower_inner_function (var self: lowerer) = (
     let outer_self_is_address = self.self_is_address
     var outer_read_only = self.read_only_holders
     let outer_result = self.result_type
+    let outer_owns_given = self.owns_given
+    let outer_result_is_read = self.result_is_read
     let outer_current = self.current
     let outer_is_reachable = self.is_reachable
     var outer_temporary_of = self.temporary_of
+
+    self.owns_given = false
+    self.result_is_read = false
 
     // Its locals are hidden, so that a use of one is found and reported.
     var hidden: []?temporary = []
@@ -2546,6 +2615,8 @@ const lower_inner_function (var self: lowerer) = (
     self.self_is_address = outer_self_is_address
     self.read_only_holders = outer_read_only
     self.result_type = outer_result
+    self.owns_given = outer_owns_given
+    self.result_is_read = outer_result_is_read
     self.current = outer_current
     self.is_reachable = outer_is_reachable
     self.temporary_of = outer_temporary_of
@@ -2592,8 +2663,10 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
         else => types.unknown_type
     }
 
+    self.find_view_uses(declared.file, written.value)
     self.begin(result)
-    self.owns_given = self.owning.has(id)
+    self.owns_given = self.version_kinds.get(id) == #some(version_kind.owns_given)
+    self.result_is_read = self.version_kinds.get(id) == #some(version_kind.result_is_read)
 
     var parameter_count: u32 = 0
     var is_handled = self.is_simple(result)
@@ -2697,8 +2770,12 @@ const lower (var self: lowerer) = (id: node_id): operand {
     }
 
     let value = self.lower_node(id)
+    let own = self.unit.found_types[id]
 
-    self.fit(id, value, self.unit.found_types[id], wanted)
+    // An array or a string given where a view of it is wanted.
+    if (own != wanted and self.is_viewed(own) and self.may_hold_view(wanted)) self.mark_viewed(id, id, value)
+
+    self.fit(id, value, own, wanted)
 }
 
 /** Lowers a node by its kind, and gives its value as the type it has of itself. */
@@ -2921,6 +2998,8 @@ const lower_index (var self: lowerer) = (id: node_id, target: node_id, index: no
 
             self.add(instruction.check_range({ from, to, length }))
 
+            if (self.is_viewed(self.unit.found_types[target])) self.mark_viewed(id, target, source)
+
             return self.call_runtime("slice", [source, from, to], self.unit.found_types[id])
         },
         else => {}
@@ -3044,17 +3123,19 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
 }
 
 /**
- * The name of what the compiler provides as the body of a method of an array, where the method
- * is called on a value.
+ * The name of what the compiler provides as the whole body of a method of an array, a string
+ * or a view of one, where the method is called on a value.
  */
 private provided_for_items (var self: lowerer) = (declared: declaration_id, target: node_id): ?string {
     if (self.element_of(self.unit.node_types[target]) == #none) return #none
 
     let found = self.program.declarations[declared]
 
-    if (not found.is_built_member) return #none
+    if (self.files[found.file].path != load.prelude_root) return #none
 
-    check.provided_name(self.files[found.file].unit.tree, found.node)
+    let name = check.provided_name(self.files[found.file].unit.tree, found.node) or return #none
+
+    if (is_array_part(name)) #some(name) else #none
 }
 
 /** The nodes of the values a call is given. */
@@ -3071,10 +3152,15 @@ private argument_values (self: lowerer) = (arguments: node_range): []node_id {
     values
 }
 
+/** Whether a name is that of something the compiler provides for what has items. */
+private is_array_part = (name: strand): bool {
+    name == "length" or name == "own" or name == "to_array" or name == "as_bytes"
+}
+
 /**
- * Lowers what the compiler provides for an array, a fixed array or a view, under the name the
- * prelude gives it: how many items it has, its block once no other value shares it, and a copy
- * of a view's items.
+ * Lowers what the compiler provides for an array, a string or a view of one, under the name the
+ * prelude gives it: how many items it has, its block once no other value shares it, a copy of a
+ * view's items, and a strand as the view of bytes it is laid out as.
  */
 private lower_array_part (var self: lowerer) = (id: node_id, name: string, target: node_id): operand {
     if (name == "own") return self.copied(self.owned(target), self.unit.found_types[id])
@@ -3082,98 +3168,10 @@ private lower_array_part (var self: lowerer) = (id: node_id, name: string, targe
     let source = self.lower(target)
 
     if (name == "length") return self.length_of(source)
+    if (name == "as_bytes") return self.copied(source, self.unit.found_types[id])
     if (name == "to_array") return self.lower_to_array(id, source, self.unit.node_types[target])
 
     self.not_handled(id)
-}
-
-/** Lowers a method of the prelude, called on a string or a strand. */
-private lower_text_method (var self: lowerer) = (
-    id: node_id,
-    target: node_id,
-    name: strand,
-    arguments: node_range
-): operand {
-    let own = self.unit.node_types[target]
-    let changes = name == "push" or name == "clear" or name == "append"
-
-    if (changes and self.store.kind_of(own) == type_kind.text) {
-        return self.change_in_place(id, target, name, arguments, self.store.integer(8, false))
-    }
-
-    let source = self.lower(target)
-
-    if (name == "len") return self.length_of(source)
-
-    if (name == "is_empty") {
-        let answer = self.new_temporary(types.bool_type)
-
-        self.add(instruction.binary({
-            target = answer,
-            operation = binary_operation.equal,
-            mode = overflow.checked,
-            left = self.length_of(source),
-            right = operand.whole({ magnitude = 0, is_negative = false })
-        }))
-
-        return operand.held(answer)
-    }
-
-    // The runtime reads a string to count its runes, list them, or find its ends,
-    // and copies a strand's bytes into a string of their own.
-    let seen = self.as_strand(source, own)
-
-    if (name == "rune_count" or name == "runes" or name == "trim") {
-        return self.call_runtime(name.to_string(), [seen], self.unit.found_types[id])
-    }
-
-    if (name == "to_string") return self.call_runtime("string_of", [seen], types.string_type)
-
-    // A strand and a view of bytes are the same two words.
-    if (name == "bytes") return self.copied(self.typed(seen, types.strand_type), self.unit.found_types[id])
-
-    self.not_handled(id)
-}
-
-/**
- * Lowers a change to a string as a call of the
- * runtime given the address of the place that holds it. The runtime copies a block
- * that is shared before it writes, and puts the copy in the place, so the check and
- * the copy are written once, in the runtime, and not at each change. A clear keeps
- * none of the items, so none of them needs a mark.
- */
-const change_in_place (var self: lowerer) = (
-    id: node_id,
-    target: node_id,
-    name: strand,
-    arguments: node_range,
-    element: type_id
-): operand {
-    var layouts = layout.new(self.store)
-
-    let size = operand.whole({ magnitude = layouts.of(element).size, is_negative = false })
-    let shape = operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
-
-    // What is added is worked out first, so a change it makes to the place is not
-    // made to an address taken before it.
-    var added = operand.nothing
-
-    if (name == "append") {
-        added = self.lower_strand(self.only_argument(arguments) or return self.not_handled(id))
-    }
-
-    if (name == "push") {
-        let value = self.only_argument(arguments) or return self.not_handled(id)
-
-        added = self.typed(self.lower(value), types.rune_type)
-    }
-
-    let holder = self.write_address(target)
-
-    if (name == "clear") return self.call_runtime("clear_at", [holder, size, shape], types.void_type)
-    if (name == "append") return self.call_runtime("append_at", [holder, added], types.void_type)
-
-    self.call_runtime("push_rune_at", [holder, added], types.void_type)
 }
 
 /** Lowers `$fill(value)`: a fixed array with the value in every place. */
@@ -3685,10 +3683,8 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
         #dynamic_array(element) => {
             let seen = self.call_runtime("view", [source], self.store.add(type_kind.view(element)))
 
-            var layouts = layout.new(self.store)
-
-            let size = operand.whole({ magnitude = layouts.of(element).size, is_negative = false })
-            let shape = operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
+            let size = operand.whole({ magnitude = self.layouts.of(element).size, is_negative = false })
+            let shape = operand.whole({ magnitude = self.layouts.shape_of(element), is_negative = false })
 
             self.call_runtime("clone", [seen, size, shape], own)
         },
@@ -3869,6 +3865,9 @@ const cell_parameters (var self: lowerer) = (parameters: node_range, literal: no
         let held_type = self.program.declarations[found].declared_type
         let value = self.read_held(holder, held_type, self.by_address[found])
 
+        // Its caller holds what it holds, and may change that once the call has ended.
+        self.share_value(self.typed(value, held_type), held_type)
+
         match (self.cell_of(self.typed(value, held_type), held_type)) {
             #held(cell) => {
                 self.temporary_of[found] = #some(cell)
@@ -3890,6 +3889,8 @@ const cell_parameters (var self: lowerer) = (parameters: node_range, literal: no
     let own = self.temporaries[holder]
     let held_type = if (self.self_is_address) self.behind(own) else own
     let value = self.read_held(holder, held_type, self.self_is_address)
+
+    self.share_value(self.typed(value, held_type), held_type)
 
     match (self.cell_of(self.typed(value, held_type), held_type)) {
         #held(cell) => {
@@ -4035,22 +4036,20 @@ const take_payload (var self: lowerer) = (subject: operand, owner: type_id, plac
 const is_boxed (var self: lowerer) = (owner: type_id, part: type_id): bool {
     var known = self.owners_box.get(owner)
 
-    var layouts = layout.new(self.store)
-
     if (known == #none) {
         var any = false
 
         match (self.store.kind_of(owner)) {
             #record_of(place) => {
                 for (one in self.store.fields_of(owner)) {
-                    if (layouts.part_of(owner, one.field_type).is_boxed) {
+                    if (self.layouts.part_of(owner, one.field_type).is_boxed) {
                         any = true
                     }
                 }
             },
             else => {
-                for (one in layouts.payloads_of(owner)) {
-                    if (layouts.part_of(owner, one).is_boxed) {
+                for (one in self.layouts.payloads_of(owner)) {
+                    if (self.layouts.part_of(owner, one).is_boxed) {
                         any = true
                     }
                 }
@@ -4063,7 +4062,7 @@ const is_boxed (var self: lowerer) = (owner: type_id, part: type_id): bool {
 
     if (not (known or false)) return false
 
-    layouts.part_of(owner, part).is_boxed
+    self.layouts.part_of(owner, part).is_boxed
 }
 
 /** Reads a field of a record into a temporary of the field's type. */
@@ -5107,8 +5106,7 @@ const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
             self.share_each(operand.held(address), count, shape.element)
         },
         #variant_of => {
-            let layouts = layout.new(self.store)
-            let tags = layouts.payloads_of(held_type).len()
+            let tags = self.layouts.payloads_of(held_type).len()
 
             for (place in 0..tags) {
                 let payload = self.payload_type(held_type, $cast(place))
@@ -5140,7 +5138,7 @@ const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
  * each is known now. There is none when an option or a variant says whether a
  * word is one, or when one is past the bits.
  */
-const marks_of (var self: lowerer) = (var layouts: layout.t, found: type_id): ?u64 {
+const marks_of (var self: lowerer) = (found: type_id): ?u64 {
     if (not self.holds_array(found)) return #some(0)
 
     match (self.store.kind_of(found)) {
@@ -5156,8 +5154,8 @@ const marks_of (var self: lowerer) = (var layouts: layout.t, found: type_id): ?u
                 // A field kept in a heap block is shared by every copy of its record already.
                 if (not self.holds_array(field_type) or self.is_boxed(found, field_type)) continue
 
-                let inner = self.marks_of(var layouts, field_type) or return #none
-                let word = layouts.field_at(found, $cast(index)).offset / layout.word
+                let inner = self.marks_of(field_type) or return #none
+                let word = self.layouts.field_at(found, $cast(index)).offset / layout.word
 
                 if (not fits_in_marks(inner, word)) return #none
 
@@ -5167,8 +5165,8 @@ const marks_of (var self: lowerer) = (var layouts: layout.t, found: type_id): ?u
             #some(marks)
         },
         #fixed_array(shape) => {
-            let inner = self.marks_of(var layouts, shape.element) or return #none
-            let stride = layouts.of(shape.element).size / layout.word
+            let inner = self.marks_of(shape.element) or return #none
+            let stride = self.layouts.of(shape.element).size / layout.word
             var marks: u64 = 0
 
             for (index in 0..shape.length) {
@@ -5249,10 +5247,8 @@ const owned (var self: lowerer) = (array: node_id): operand {
         else => return self.lower(array)
     }
 
-    var layouts = layout.new(self.store)
-
-    let size = operand.whole({ magnitude = layouts.of(element).size, is_negative = false })
-    let shape = operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
+    let size = operand.whole({ magnitude = self.layouts.of(element).size, is_negative = false })
+    let shape = operand.whole({ magnitude = self.layouts.shape_of(element), is_negative = false })
 
     // Where the place is reached through an address, the copy is put back there.
     var address: ?operand = #none
@@ -5287,8 +5283,7 @@ const owned (var self: lowerer) = (array: node_id): operand {
 
     // Where the items hold arrays at words known now, the runtime marks them as it
     // copies, so the loop that does is written once, in the runtime.
-    var layouts_now = layout.new(self.store)
-    let marks = if (self.holds_array(element)) self.marks_of(var layouts_now, element) else #some(0)
+    let marks = if (self.holds_array(element)) self.marks_of(element) else #some(0)
 
     let made = match (marks) {
         #some(words) => {
@@ -5396,189 +5391,661 @@ const is_place (self: lowerer) = (id: node_id): bool {
 }
 
 /**
- * The array that grows a view is of, when the view is a part cut from one, or the
- * array itself passed where a view is wanted. A strand of a string is such a view. A view of a fixed array follows it,
- * and a view held in a name marked its array when it was kept.
+ * What becomes of the views in the value of a node of the file being lowered. A view makes
+ * what it is of shared unless it is only read, so anything that is not known to only read is
+ * taken to keep it.
  */
-const view_source (self: lowerer) = (id: node_id): ?node_id {
-    match (self.store.kind_of(self.unit.node_types[id])) {
-        #view(element) => {},
-        type_kind.text_view => {},
-        else => return #none
-    }
+private use_of (self: lowerer) = (id: node_id): view_use {
+    if (self.file >= self.view_uses.len()) return #kept
 
-    let source = match (self.unit.tree.nodes[id]) {
-        #index(parts) => match (self.unit.tree.nodes[parts.index]) {
-            #range_expression(found) => parts.target,
-            else => return #none
-        },
-        else => id
-    }
+    self.view_uses[self.file].get(id) or #kept
+}
 
-    match (self.store.kind_of(self.unit.found_types[source])) {
-        #dynamic_array(element) => #some(source),
-        type_kind.text => #some(source),
-        else => #none
+/** Whether a type is that of an array that grows or of a string, whose block a view leads into. */
+private is_viewed (self: lowerer) = (found: type_id): bool {
+    match (self.store.kind_of(found)) {
+        #dynamic_array or #text => true,
+        else => false
     }
+}
+
+/** Whether a value of a type may hold a view. What a reference leads to is kept already. */
+private may_hold_view (var self: lowerer) = (found: type_id): bool {
+    if (#some(known) = self.view_holders.get(found)) return known
+
+    let answer = self.store.has_part(found, (part: type_kind): types.search_step {
+        match (part) {
+            #view or #text_view or #anything or #unknown or #variable or #constrained => #matches,
+            #function => #pass_over,
+            else => #look_inside
+        }
+    })
+
+    self.view_holders.set(found, answer)
+
+    answer
 }
 
 /**
- * Marks the array that grows at a place shared, so that a write to it copies. An
- * array that is not at a place is held by nothing else, so it needs no mark.
+ * Marks the array or the string that a view is made of as shared, where the view is kept: the
+ * value made at `id` holds a view of `value`, which is what is written at `source`.
  */
-const share_place (var self: lowerer) = (source: node_id) {
-    if (not self.is_place(source)) return
+private mark_viewed (var self: lowerer) = (id: node_id, source: node_id, value: operand) {
+    let is_kept = match (self.use_of(id)) {
+        #kept => true,
+        #given_back => not self.result_is_read,
+        else => false
+    }
 
-    // The array as it is, and not as the view it is given as where it is used.
-    let array = self.typed(self.lower_node(source), self.unit.found_types[source])
-    let _ = self.call_runtime("share", [array], types.void_type)
+    if (not is_kept) return
+    if (self.is_fresh(source) or self.is_last_use(source)) return
+
+    let held_type = self.unit.found_types[source]
+
+    self.share_value(self.typed(value, held_type), held_type)
 }
 
 /**
- * Marks the arrays that the views passed to a call are of, when the function keeps
- * what it is given: a view that is kept sees the items as they were. A function
- * that is not known, as one called through a value, is taken to keep it.
+ * What a function does with the views in what it is given, found from its body the first time
+ * it is asked. One that is being looked through already, as it calls itself, or that the
+ * checker has not finished is taken to keep everything.
  */
-const mark_kept_views (var self: lowerer) = (call: node_id, callee: ?declaration_id) {
-    let arguments = match (self.unit.tree.nodes[call]) {
-        #call(parts) => self.unit.tree.children(parts.arguments),
-        else => return
-    }
-
-    for (place in 0..arguments.len()) {
-        let value = match (self.unit.tree.nodes[arguments[place]]) {
-            #argument(parts) => {
-                // An argument passed to be changed is written, not kept.
-                if (parts.mode != #none) continue
-
-                parts.value
-            },
-            else => arguments[place]
-        }
-
-        let source = self.view_source(value) or continue
-
-        let is_kept = match (callee) {
-            #some(found) => self.keeps_parameter(found, place),
-            #none => true
-        }
-
-        if (is_kept) self.share_place(source)
-    }
-}
-
-/**
- * Whether a function keeps what is passed as its parameter at `place`, a view:
- * whether its body holds the view, or a part of it, in a name, a field or an
- * item, gives it back, passes it to a function that keeps it, or captures it in a
- * function written inside. What cannot be told is taken to keep it.
- */
-const keeps_parameter (var self: lowerer) = (callee: declaration_id, place: int): bool {
-    if (place >= 64) return true
-
-    let found = self.aliased(callee)
-
-    let kept = match (self.kept_parameters.get(found)) {
-        #some(known) => known,
-        #none => {
-            // A call of the function from its own body, while it is looked at,
-            // is taken to keep what it is given.
-            self.kept_parameters.set(found, 0xffffffffffffffff)
-
-            let worked_out = self.parameters_kept(found)
-
-            self.kept_parameters.set(found, worked_out)
-
-            worked_out
-        }
-    }
-
-    (kept >> $cast(u64, place)) & 1 != 0
-}
-
-/** The view parameters a function keeps, as `keeps_parameter` says, one bit each. */
-const parameters_kept (var self: lowerer) = (callee: declaration_id): u64 {
-    let every: u64 = 0xffffffffffffffff
+private handed_by (var self: lowerer) = (callee: declaration_id): views_handed {
     let declared = self.program.declarations[callee]
     let home = self.files[declared.file].unit
 
     let literal = match (home.tree.nodes[declared.node]) {
         #declaration(parts) => parts.value,
-        else => return every
+        else => return everything_stored
     }
 
-    let parts = match (home.tree.nodes[literal]) {
-        #function_literal(found) => found,
-        else => return every
+    match (home.tree.nodes[literal]) {
+        #function_literal => {},
+        else => return everything_stored
     }
 
-    // The nodes of the function are those read before its literal, back to the
-    // first that is written inside it.
-    let whole = home.tree.spans[literal]
-    var first = literal
+    let place = check.node_place { file = declared.file, node = literal }
 
-    while (first > 0 and home.tree.spans[first - 1].start >= whole.start and home.tree.spans[first - 1].end <= whole.end) {
-        first = first - 1
-    }
+    if (#some(known) = self.handed.get(place)) return known
+    if (declared.state != check.progress.done) return everything_stored
 
-    let parameters = home.tree.children(parts.parameters)
-    var kept: u64 = 0
+    self.find_view_uses(declared.file, literal)
 
-    for (place in 0..parameters.len()) {
-        let parameter = home.references[parameters[place]] or continue
-
-        match (self.store.kind_of(self.program.declarations[parameter].declared_type)) {
-            #view(element) => {},
-            else => continue
-        }
-
-        if (self.is_kept_in(home, first, literal, parts.body, parameter)) {
-            kept = kept | (1 << $cast(u64, place))
-        }
-    }
-
-    kept
+    self.handed.get(place) or everything_stored
 }
 
 /**
- * Whether the nodes from `first` up to `last`, a function's, keep what a parameter
- * holds: in a name, an assignment, a `return`, a literal, a call that keeps it, a
- * pattern that may bind a part of it, or the value the body gives.
+ * Finds what becomes of the value of every node of a function or a test, from the outside in:
+ * what is done with a block is done with its last value, and what is done with a slice with
+ * what it is cut from. Nodes are numbered as they are read, so a node comes after all it holds.
  */
-const is_kept_in (var self: lowerer) = (
-    home: &check.unit,
-    first: node_id,
-    last: node_id,
-    body: node_id,
-    parameter: declaration_id
-): bool {
-    for (found in self.program.captures) {
-        if (found.declared == parameter) return true
-    }
+private find_view_uses (var self: lowerer) = (file: u32, function: node_id) {
+    let home = self.files[file].unit
+    let place = check.node_place { file, node = function }
 
-    if (self.derives(home, body, parameter)) return true
+    if (self.handed.has(place)) return
 
-    for (node in first..last) {
-        let is_kept = match (home.tree.nodes[node]) {
-            #declaration(parts) => self.derives(home, parts.value, parameter),
-            #assignment(parts) => self.derives(home, parts.value, parameter),
-            #return_expression(value) => match (value) {
-                #some(given) => self.derives(home, given, parameter),
-                #none => false
-            },
-            #item(parts) => self.derives(home, parts.value, parameter),
-            #data_literal(parts) => self.any_derives(home, parts.items, parameter),
-            #comprehension(parts) => self.derives(home, parts.value, parameter),
-            #call(parts) => self.call_keeps(home, parts.callee, parts.arguments, parameter),
-            #condition(parts) => parts.pattern != #none and self.derives(home, parts.value, parameter),
-            #match_expression(parts) => self.derives(home, parts.subject, parameter),
-            else => false
+    // What is asked of it before it is found is that it keeps everything.
+    self.handed.set(place, everything_stored)
+
+    while (self.view_uses.len() <= file) self.view_uses.push([])
+    while (self.view_uses[file].len() < home.tree.nodes.len()) self.view_uses[file].push(#kept)
+
+    let whole = home.tree.spans[function]
+    var open: []open_function = []
+    var started: ?node_id = #none
+    var node: int = function
+
+    while (node >= 0) {
+        let span = home.tree.spans[node]
+
+        if (span.start < whole.start or span.end > whole.end) break
+
+        while (open.len() > 1) {
+            let inner = open[open.len() - 1]
+            let around = home.tree.spans[inner.literal]
+
+            if (span.start >= around.start and span.end <= around.end) break
+
+            self.handed.set({ file, node = inner.literal }, inner.handed)
+            open.pop()
         }
 
-        if (is_kept) return true
+        let id: node_id = $cast(node)
+
+        match (home.tree.nodes[id]) {
+            #function_literal(parts) => {
+                open.push(opened(home, id, parts.parameters))
+                self.view_uses[file][id] = #kept
+                self.view_uses[file][parts.body] = #given_back
+            },
+            else => self.pass_use_on(home, file, id, var open, var started)
+        }
+
+        node = node - 1
+    }
+
+    for (one in open) self.handed.set({ file, node = one.literal }, one.handed)
+}
+
+/** Whether the variable, or `self`, that a place is in is named somewhere in `within`. */
+private names_root_of = (home: &check.unit, within: node_id, place: node_id): bool {
+    var root = place
+
+    while (true) {
+        root = match (home.tree.nodes[root]) {
+            #field(parts) => parts.target,
+            #index(parts) => parts.target,
+            #unwrap(inner) => inner,
+            else => break
+        }
+    }
+
+    let is_self = home.tree.nodes[root] == tree.node.self_value
+    let declared = home.references[root]
+    let whole = home.tree.spans[within]
+    var node: int = within
+
+    while (node >= 0 and home.tree.spans[node].start >= whole.start and home.tree.spans[node].end <= whole.end) {
+        if (is_self and home.tree.nodes[node] == tree.node.self_value) return true
+        if (declared != #none and home.references[node] == declared) return true
+
+        node = node - 1
     }
 
     false
+}
+
+/** A function as it is before its body is looked through. */
+private opened = (home: &check.unit, literal: node_id, parameters: node_range): open_function {
+    var plain: []?declaration_id = []
+
+    for (parameter in home.tree.children(parameters)) {
+        let is_plain = match (home.tree.nodes[parameter]) {
+            #parameter(shape) => shape.qualifiers == 0 or home.tree.token_text(shape.name - 1) != "var",
+            else => false
+        }
+
+        plain.push(if (is_plain) home.references[parameter] else #none)
+    }
+
+    { literal, parameters = plain, handed = {} }
+}
+
+/**
+ * Notes what becomes of what a node is made of, from what becomes of the node itself, and what
+ * that says of the parameters of the function it is in. `started` is the call that the `async`
+ * just passed starts as a task.
+ */
+private pass_use_on (var self: lowerer) = (
+    home: &check.unit,
+    file: u32,
+    id: node_id,
+    var open: []open_function,
+    var started: ?node_id
+) {
+    if (self.view_uses[file][id] == #called) return
+
+    let written = home.tree.nodes[id]
+
+    // An argument and an item are what is written in them, and may have no type of their own.
+    match (written) {
+        #argument(parts) => {
+            self.use_is(file, parts.value, self.view_uses[file][id])
+
+            return
+        },
+        #item(parts) => {
+            self.use_is(file, parts.value, self.view_uses[file][id])
+
+            return
+        },
+        else => {}
+    }
+
+    self.note_parameter(home, file, id, var open)
+
+    let use = self.view_uses[file][id]
+
+    let holds_view =
+        self.may_hold_view(home.node_types[id]) or
+        self.may_hold_view(home.found_types[id])
+
+    // What becomes of a part of it: one that holds no view keeps none of what it was made from.
+    let of_part: view_use = if (holds_view) use else #read
+
+    match (written) {
+        #string_literal(parts) => {
+            for (part in home.tree.children(parts)) self.use_is(file, part, #read)
+        },
+        #unary(parts) => {
+            self.use_is(file, parts.operand, #read)
+        },
+        #binary(parts) => {
+            self.use_is(file, parts.left, of_part)
+            self.use_is(file, parts.right, of_part)
+        },
+        #range_expression(parts) => {
+            if (#some(from) = parts.from) self.use_is(file, from, #read)
+            if (#some(to) = parts.to) self.use_is(file, to, #read)
+        },
+        #catch_expression(parts) => {
+            self.use_is(file, parts.operand, if (parts.binding == #none) of_part else #kept)
+            self.use_is(file, parts.body, of_part)
+        },
+        #field(parts) => {
+            self.use_is(file, parts.target, of_part)
+        },
+        #index(parts) => {
+            self.use_is(file, parts.target, of_part)
+            self.use_is(file, parts.index, #read)
+        },
+        #propagate(inner) or #unwrap(inner) or #await_expression(inner) or #compile_time(inner) => {
+            self.use_is(file, inner, of_part)
+            self.note_copied_body(home, inner, var open)
+        },
+        #either_reading(parts) => {
+            self.use_is(file, parts.as_value, of_part)
+        },
+        #task(operand) => {
+            started = #some(operand)
+        },
+        #comprehension(parts) => {
+            self.use_is(file, parts.iterable, self.use_of_items(home, parts.iterable))
+            self.use_is(file, parts.value, of_part)
+
+            if (#some(filter) = parts.filter) self.use_is(file, filter, #read)
+        },
+        #data_literal(parts) => {
+            for (item in home.tree.children(parts.items)) self.use_is(file, item, of_part)
+        },
+        #block(run) => {
+            let all = home.tree.children(run)
+
+            for (place in 0..all.len()) {
+                self.use_is(file, all[place], if (place == all.len() - 1) of_part else #read)
+            }
+        },
+        #declaration(parts) => match (home.tree.nodes[parts.pattern]) {
+            #wildcard_pattern => self.use_is(file, parts.value, #read),
+            else => {}
+        },
+        #assignment(parts) => {
+            self.use_is(file, parts.target, #read)
+        },
+        #defer_statement(body) => {
+            self.use_is(file, body, #read)
+        },
+        #errdefer_statement(parts) => {
+            self.use_is(file, parts.body, #read)
+        },
+        #if_expression(parts) => {
+            self.use_is(file, parts.condition, #read)
+            self.use_is(file, parts.then, of_part)
+
+            if (#some(other) = parts.otherwise) self.use_is(file, other, of_part)
+        },
+        #condition(parts) => {
+            if (parts.pattern == #none) self.use_is(file, parts.value, #read)
+        },
+        #while_expression(parts) => {
+            self.use_is(file, parts.condition, #read)
+            self.use_is(file, parts.body, #read)
+        },
+        #for_expression(parts) => {
+            // A part of what the body changes is read on, as it was, after the change.
+            let is_changed = self.is_part(home, parts.iterable) and self.changes(home, parts.body, parts.iterable)
+
+            self.use_is(file, parts.iterable, if (is_changed) #kept else self.use_of_items(home, parts.iterable))
+            self.use_is(file, parts.body, #read)
+        },
+        #match_expression(parts) => {
+            for (arm in home.tree.children(parts.arms)) self.use_is(file, arm, of_part)
+        },
+        #arm(parts) => {
+            self.use_is(file, parts.body, of_part)
+
+            if (#some(guard) = parts.guard) self.use_is(file, guard, #read)
+        },
+        #return_expression(value) => {
+            if (#some(given) = value) self.use_is(file, given, #given_back)
+        },
+        #call(parts) => {
+            // A task reads what it is given after the code that started it has gone on.
+            if (started == #some(id)) {
+                started = #none
+                self.call_name_is(home, file, parts.callee)
+
+                return
+            }
+
+            self.pass_to_call(home, file, id, parts.callee, parts.arguments, parts.trailing, var open)
+        },
+        #call_type(parts) => {
+            self.pass_to_call(home, file, id, parts.callee, parts.arguments, #none, var open)
+        },
+        else => {}
+    }
+}
+
+/** Says what becomes of the value of a node. */
+private use_is (var self: lowerer) = (file: u32, id: node_id, use: view_use) {
+    self.view_uses[file][id] = use
+}
+
+/** What becomes of what a loop reads items of: it is kept when the items may hold views themselves. */
+private use_of_items (var self: lowerer) = (home: &check.unit, iterable: node_id): view_use {
+    let element = self.element_of(home.node_types[iterable]) or return #read
+
+    if (self.may_hold_view(element)) #kept else #read
+}
+
+/** Whether a node gives a view or a strand. */
+private is_part (self: lowerer) = (home: &check.unit, id: node_id): bool {
+    match (self.store.kind_of(home.node_types[id])) {
+        #view or #text_view => true,
+        else => false
+    }
+}
+
+/** Whether something in `body` changes a variable that is named in `within`, or what `self` is. */
+private changes (self: lowerer) = (home: &check.unit, body: node_id, within: node_id): bool {
+    let whole = home.tree.spans[body]
+    var node: int = body
+
+    while (node >= 0 and home.tree.spans[node].start >= whole.start and home.tree.spans[node].end <= whole.end) {
+        let changed: ?node_id = match (home.tree.nodes[node]) {
+            #assignment(parts) => #some(parts.target),
+            #argument(parts) => if (#some(word) = parts.mode) {
+                if (home.tree.token_text(word) == "var") #some(parts.value) else #none
+            } else {
+                #none
+            },
+            #call(parts) => self.changed_by(home, parts.callee),
+            else => #none
+        }
+
+        if (#some(place) = changed) {
+            if (names_root_of(home, within, place)) return true
+        }
+
+        node = node - 1
+    }
+
+    false
+}
+
+/** What a call changes because it is called on it, if it calls a method that does. */
+private changed_by (self: lowerer) = (home: &check.unit, callee: node_id): ?node_id {
+    let target = match (home.tree.nodes[callee]) {
+        #field(parts) => parts.target,
+        else => return #none
+    }
+
+    let own = self.program.members[self.member_of[home.references[callee]?]?]
+
+    if (own.changes_self) #some(target) else #none
+}
+
+/**
+ * Takes every function around a `const for` to keep all it is given: its body is checked as a
+ * copy for each item, which is not among the nodes of the function.
+ */
+private note_copied_body (self: lowerer) = (home: &check.unit, inner: node_id, var open: []open_function) {
+    match (home.tree.nodes[inner]) {
+        #for_expression => {},
+        else => return
+    }
+
+    for (place in 0..open.len()) {
+        open[place].handed = everything_stored
+    }
+}
+
+/**
+ * Notes what a node says of the function it is in: that it gives back a view it makes, or that
+ * it holds on to the views in a parameter the node names, or gives them back.
+ */
+private note_parameter (var self: lowerer) = (
+    home: &check.unit,
+    file: u32,
+    id: node_id,
+    var open: []open_function
+) {
+    let use = self.view_uses[file][id]
+
+    if (open.len() == 0) return
+
+    let last = open.len() - 1
+
+    if (self.makes_view(home, id)) {
+        if (use == #given_back) {
+            open[last].handed.gives_made = true
+        }
+
+        return
+    }
+
+    if (not self.may_hold_view(home.found_types[id])) return
+
+    match (home.tree.nodes[id]) {
+        #self_value => if (last > 0 or use == #kept) {
+            open[0].handed.self_stored = true
+        } else if (use == #given_back) {
+            open[0].handed.self_given_back = true
+        },
+        #name => {
+            let declared = home.references[id]
+
+            if (declared == #none) return
+
+            for (depth in 0..open.len()) {
+                for (place in 0..open[depth].parameters.len()) {
+                    if (open[depth].parameters[place] != declared) continue
+
+                    let bit: u64 = if (place < 64) 1 << $cast(u64, place) else 0xffffffffffffffff
+
+                    // One that a function written inside captured may be held for as long as that is.
+                    if (depth < last or use == #kept) {
+                        open[depth].handed.stored = open[depth].handed.stored | bit
+                    } else if (use == #given_back) {
+                        open[depth].handed.given_back = open[depth].handed.given_back | bit
+                    }
+                }
+            }
+        },
+        else => {}
+    }
+}
+
+/**
+ * Whether a node makes a view of an array or a string that another value holds: a part cut
+ * from one, or one given where a view of it is wanted.
+ */
+private makes_view (var self: lowerer) = (home: &check.unit, id: node_id): bool {
+    match (home.tree.nodes[id]) {
+        #index(parts) => match (home.tree.nodes[parts.index]) {
+            #range_expression => if (self.is_viewed(home.found_types[parts.target])) return true,
+            else => {}
+        },
+        else => {}
+    }
+
+    let own = home.found_types[id]
+
+    self.is_viewed(own) and own != home.node_types[id] and self.may_hold_view(home.node_types[id])
+}
+
+/** Notes that a node is what a call calls, and that a method's value is only read. */
+private call_name_is (var self: lowerer) = (home: &check.unit, file: u32, callee: node_id) {
+    self.use_is(file, callee, #called)
+
+    match (home.tree.nodes[callee]) {
+        #field(parts) => self.use_is(file, parts.target, #kept),
+        else => {}
+    }
+}
+
+/** What becomes of each value a call is given, from what it calls and what becomes of what it gives. */
+private pass_to_call (var self: lowerer) = (
+    home: &check.unit,
+    file: u32,
+    call: node_id,
+    callee: node_id,
+    arguments: node_range,
+    trailing: ?node_id,
+    var open: []open_function
+) {
+    let use = self.view_uses[file][call]
+
+    let of_result: view_use = if (self.may_hold_view(home.found_types[call])) use else #read
+
+    self.use_is(file, callee, #called)
+
+    var given = home.tree.children(arguments).to_array()
+
+    if (#some(function) = trailing) given.push(function)
+
+    var target: ?node_id = #none
+    var is_provided_by_type = false
+
+    match (home.tree.nodes[callee]) {
+        // What `$ref` makes is reached by every copy of the reference.
+        #prelude_name(literal) => if (home.references[callee] == #none or home.tree.prelude_text(literal) == "$ref") {
+            let use: view_use = if (home.tree.prelude_text(literal) == "$ref") #kept else of_result
+
+            for (one in given) self.use_is(file, one, use)
+
+            return
+        },
+        #bare_tag => {
+            for (one in given) self.use_is(file, one, of_result)
+
+            return
+        },
+        #name or #named_type => {},
+        #field(parts) => {
+            target = #some(parts.target)
+            self.use_is(file, parts.target, #read)
+
+            is_provided_by_type = home.references[callee] == #none and match (self.store.kind_of(home.node_types[parts.target])) {
+                #record_of or #reference => false,
+                else => true
+            }
+        },
+        // A function that a value holds, as one out of an array or written where it is called.
+        else => self.use_is(file, callee, #kept)
+    }
+
+    // A tag named through its type, and what `raw`, the runtime and a number give, hold what they are given.
+    if (is_provided_by_type) {
+        for (one in given) self.use_is(file, one, of_result)
+
+        return
+    }
+
+    let found = match (home.references[callee]) {
+        #some(declared) => self.aliased(declared),
+        #none => return
+    }
+
+    if (self.outside_of(found) != #none) {
+        for (one in given) self.use_is(file, one, #read)
+
+        return
+    }
+
+    // A function that a value holds is not known, so it may hold on to all it is given.
+    if (not self.is_written_function(found)) return
+
+    let declared = self.program.declarations[found]
+
+    // What the compiler provides holds on to nothing, but what it gives may hold what it was given.
+    let handed = if (check.is_provided(self.files[declared.file].unit.tree, declared.node)) {
+        views_handed { given_back = 0xffffffffffffffff, self_given_back = true }
+    } else {
+        self.handed_by(found)
+    }
+
+    if (handed.gives_made and of_result == #given_back) {
+        open[open.len() - 1].handed.gives_made = true
+    }
+
+    if (#some(place) = self.member_of[found]) {
+        let own = self.program.members[place]
+
+        if (own.takes_self) {
+            let is_on_value = match (target) {
+                #some(receiver) => match (self.store.kind_of(home.node_types[receiver])) {
+                    #meta or #module => false,
+                    else => true
+                },
+                #none => false
+            }
+
+            // Named through its type, or by another name, a method is given its value first.
+            let self_value = if (is_on_value) target! else if (given.len() > 0) given[0] else return
+
+            if (not own.changes_self) {
+                self.use_is(
+                    file,
+                    self_value,
+                    if (handed.self_stored) #kept
+                    else if (handed.self_given_back) of_result
+                    else #read
+                )
+            }
+
+            if (not is_on_value) {
+                given = given[1..given.len()].to_array()
+            }
+        }
+    }
+
+    let places = self.parameters_given(home, callee, given.len())
+
+    for (index in 0..given.len()) {
+        let place = if (#some(known) = places) known[index] else index
+        let bit: u64 = if (place < 64) 1 << $cast(u64, place) else 0xffffffffffffffff
+
+        self.use_is(
+            file,
+            given[index],
+            if (handed.stored & bit != 0) #kept
+            else if (handed.given_back & bit != 0) of_result
+            else #read
+        )
+    }
+}
+
+/**
+ * The place of the parameter that each argument of a call fills, where the call leaves out
+ * some that are `const`, or `#none` where each fills the one at its own place.
+ */
+private parameters_given (self: lowerer) = (home: &check.unit, callee: node_id, count: int): ?[]int {
+    let found = home.references[callee] or return #none
+    let generic = self.program.declarations[found].generic_of or return #none
+    let declared = self.program.declarations[generic]
+    let written_in = self.files[declared.file].unit
+
+    let literal = match (written_in.tree.nodes[declared.node]) {
+        #declaration(written) => written.value,
+        else => return #none
+    }
+
+    let parameters = match (written_in.tree.nodes[literal]) {
+        #function_literal(written) => written_in.tree.children(written.parameters),
+        else => return #none
+    }
+
+    let is_left_out = check.left_out(written_in.tree, parameters, count) or return #none
+    var places: []int = []
+
+    for (place in 0..parameters.len()) {
+        if (not is_left_out[place]) places.push(place)
+    }
+
+    #some(places)
 }
 
 /**
@@ -5590,101 +6057,6 @@ const is_written_callee (self: lowerer) = (home: &check.unit, callee: node_id): 
     let declared = self.program.declarations[found]
 
     not check.is_provided(self.files[declared.file].unit.tree, declared.node)
-}
-
-/** Whether a call keeps a view of what a parameter holds, passed as one of its arguments. */
-const call_keeps (var self: lowerer) = (
-    home: &check.unit,
-    callee: node_id,
-    arguments: node_range,
-    parameter: declaration_id
-): bool {
-    match (home.tree.nodes[callee]) {
-        #prelude_name(literal) => if (not self.is_written_callee(home, callee)) {
-            return home.tree.prelude_text(literal) == "$ref" and self.any_derives(home, arguments, parameter)
-        },
-        // What the compiler provides for a type of the prelude keeps nothing.
-        #field(parts) => {
-            let name = match (home.references[callee]) {
-                #none => return false,
-                #some(found) => {
-                    let declared = self.program.declarations[found]
-
-                    if (declared.is_built_member) {
-                        check.provided_name(self.files[declared.file].unit.tree, declared.node)
-                    } else {
-                        #none
-                    }
-                }
-            }
-
-            if (name != #none) return false
-        },
-        else => {}
-    }
-
-    let target = match (home.references[callee]) {
-        #some(found) => found,
-        #none => return self.any_derives(home, arguments, parameter)
-    }
-
-    let written = home.tree.children(arguments)
-
-    for (place in 0..written.len()) {
-        if (self.derives(home, written[place], parameter) and self.keeps_parameter(target, place)) return true
-    }
-
-    false
-}
-
-/** Whether any of a run of nodes is a view of what a parameter holds. */
-const any_derives (var self: lowerer) = (home: &check.unit, run: node_range, parameter: declaration_id): bool {
-    for (one in home.tree.children(run)) {
-        if (self.derives(home, one, parameter)) return true
-    }
-
-    false
-}
-
-/**
- * Whether a value is a view of what a parameter holds: the parameter, a part cut
- * from it, a block, branch or arm that gives one, or a call that gives back one
- * it is passed.
- */
-const derives (var self: lowerer) = (home: &check.unit, value: node_id, parameter: declaration_id): bool {
-    match (home.tree.nodes[value]) {
-        #name(literal) => home.references[value] == #some(parameter),
-        #argument(parts) => self.derives(home, parts.value, parameter),
-        #item(parts) => self.derives(home, parts.value, parameter),
-        #index(parts) => match (home.tree.nodes[parts.index]) {
-            #range_expression(found) => self.derives(home, parts.target, parameter),
-            else => false
-        },
-        #block(run) => {
-            let all = home.tree.children(run)
-
-            all.len() > 0 and self.derives(home, all[all.len() - 1], parameter)
-        },
-        #if_expression(parts) => {
-            if (self.derives(home, parts.then, parameter)) return true
-
-            match (parts.otherwise) {
-                #some(other) => self.derives(home, other, parameter),
-                #none => false
-            }
-        },
-        #match_expression(parts) => self.any_derives(home, parts.arms, parameter),
-        #arm(parts) => self.derives(home, parts.body, parameter),
-        #catch_expression(parts) => self.derives(home, parts.operand, parameter) or self.derives(home, parts.body, parameter),
-        #call(parts) => match (home.tree.nodes[parts.callee]) {
-            #prelude_name(literal) =>
-                self.is_written_callee(home, parts.callee) and
-                self.call_keeps(home, parts.callee, parts.arguments, parameter),
-            #field(found) => home.references[parts.callee] != #none and self.call_keeps(home, parts.callee, parts.arguments, parameter),
-            else => self.call_keeps(home, parts.callee, parts.arguments, parameter)
-        },
-        else => false
-    }
 }
 
 /**
@@ -5833,8 +6205,6 @@ const changed_argument (var self: lowerer) = (value: node_id): operand {
 const lower_kept (var self: lowerer) = (id: node_id): operand {
     let value = self.lower(id)
     let held_type = self.unit.node_types[id]
-
-    if (#some(source) = self.view_source(id)) self.share_place(source)
 
     if (self.is_fresh(id) or self.is_last_use(id) or not self.holds_array(held_type)) return value
 
@@ -6378,7 +6748,7 @@ const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range):
     if (not check.is_conversion_name(name) and name != "reshape") {
         let values = self.argument_values(arguments)
 
-        if (name == "length" or name == "own" or name == "to_array") {
+        if (is_array_part(name)) {
             return self.lower_array_part(id, name, values[1])
         }
 
@@ -6448,9 +6818,7 @@ private lower_shape (var self: lowerer) = (id: node_id, written: node_id): opera
         else => return self.not_handled(id)
     }
 
-    var layouts = layout.new(self.store)
-
-    operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
+    operand.whole({ magnitude = self.layouts.shape_of(element), is_negative = false })
 }
 
 /**
@@ -7036,10 +7404,6 @@ const lower_call (var self: lowerer) = (
                     else => {}
                 }
 
-                if (self.store.is_text(self.unit.node_types[parts.target])) {
-                    return self.lower_text_method(id, parts.target, text, arguments)
-                }
-
                 if (self.is_integer(self.unit.node_types[parts.target])) {
                     return self.lower_integer_method(id, parts.target, text, arguments)
                 }
@@ -7124,10 +7488,12 @@ const lower_call (var self: lowerer) = (
         }
     }
 
-    let callee_function = if (self.gives_up_arguments(declared, arguments)) self.owning_version(target_function) else target_function
+    let callee_function =
+        if (self.gives_up_arguments(declared, arguments)) self.version_of(target_function, #owns_given)
+        else if (self.only_reads_result(id, declared)) self.version_of(target_function, #result_is_read)
+        else target_function
 
     self.lower_arguments(id, var given)
-    self.mark_kept_views(id, if (self.task_call == #some(id)) #none else #some(declared))
 
     // A call of a function whose body uses `$caller()` says where it is written.
     if (self.declaration_uses_caller(declared)) {
@@ -7151,7 +7517,6 @@ private gives_up_arguments (var self: lowerer) = (declared: declaration_id, argu
 
     for (value in self.argument_values(arguments)) {
         if (not self.holds_array(self.unit.node_types[value])) continue
-        if (self.view_source(value) != #none) return false
         if (not self.is_fresh(value) and not self.is_last_use(value)) return false
 
         gives_one = true
@@ -7161,11 +7526,26 @@ private gives_up_arguments (var self: lowerer) = (declared: declaration_id, argu
 }
 
 /**
- * A function lowered again as one that owns what it is given: what it keeps of it has no mark,
- * as the value of a local that is not read again has none.
+ * Whether a call only reads what a function gives back of a view that it makes, so that what
+ * the view is of needs no mark.
  */
-private owning_version (var self: lowerer) = (written: function_id): function_id {
-    if (#some(known) = self.owning_versions.get(written)) return known
+private only_reads_result (var self: lowerer) = (call: node_id, callee: declaration_id): bool {
+    if (self.task_call == #some(call)) return false
+
+    let is_read = match (self.use_of(call)) {
+        #read => true,
+        #given_back => self.result_is_read,
+        else => false
+    }
+
+    is_read and self.handed_by(callee).gives_made
+}
+
+/** A function lowered again as the version of it that a call asks for. */
+private version_of (var self: lowerer) = (written: function_id, kind: version_kind): function_id {
+    let asked = version { written, kind }
+
+    if (#some(known) = self.versions.get(asked)) return known
 
     let made: function_id = $cast(self.functions.len())
 
@@ -7186,8 +7566,8 @@ private owning_version (var self: lowerer) = (written: function_id): function_id
         blocks = []
     })
 
-    self.owning_versions.set(written, made)
-    self.owning.add(made)
+    self.versions.set(asked, made)
+    self.version_kinds.set(made, kind)
 
     made
 }
@@ -8005,10 +8385,8 @@ const lower_to_array (var self: lowerer) = (id: node_id, seen: operand, own: typ
         else => return self.not_handled(id)
     }
 
-    var layouts = layout.new(self.store)
-
-    let size = operand.whole({ magnitude = layouts.of(element).size, is_negative = false })
-    let shape = operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
+    let size = operand.whole({ magnitude = self.layouts.of(element).size, is_negative = false })
+    let shape = operand.whole({ magnitude = self.layouts.shape_of(element), is_negative = false })
 
     let made = self.call_runtime("clone", [seen, size, shape], self.unit.found_types[id])
 
@@ -8202,7 +8580,6 @@ const lower_value_call (var self: lowerer) = (
     var given: []operand = []
 
     self.lower_arguments(id, var given)
-    self.mark_kept_views(id, #none)
 
     self.finish_call(id, called.value(held), given)
 }
@@ -9842,8 +10219,8 @@ test "an array is built, read, changed and cut" {
             "    store t25, 7\n" +
             "    t26 = length t4\n" +
             "    check_range 1, t26, t26\n" +
-            "    t27 = call runtime.slice(t4, 1, t26)\n" +
             "    call runtime.share(t4)\n" +
+            "    t27 = call runtime.slice(t4, 1, t26)\n" +
             "    t28 = copy t27\n" +
             "    t29 = length t28\n" +
             "    t30 = length t4\n" +
@@ -10177,13 +10554,19 @@ test "a view passed to a function that keeps it marks the array it was cut from"
         |     var numbers: []int = [1, 2, 3]
         |     let made = held(numbers)
         |
+        |     numbers.push(4)
+        |
         |     made.part.len()
         | \}
         |
         | const h = (): int \{
         |     var numbers: []int = [1, 2, 3]
         |
-        |     named(numbers[0..1])
+        |     let size = named(numbers[0..1])
+        |
+        |     numbers.push(4)
+        |
+        |     size
         | \}
         |"
 
@@ -10197,6 +10580,47 @@ test "a view passed to a function that keeps it marks the array it was cut from"
             std.check.equal(mentions(made.program.print_function($cast(place)), "runtime.share"), true)?
         }
     }
+}
+
+test "a view is marked by what becomes of it, through branches, calls and what they give back" {
+    let source =
+        |"
+        | const start = (items: []int): [&]int \{
+        |     items[0..2]
+        | \}
+        |
+        | const read = (is_first: bool): int \{
+        |     var numbers: []int = [1, 2, 3]
+        |     let size = start(numbers).len()
+        |     let item = (if (is_first) numbers[0..1] else numbers[1..2])[0]
+        |
+        |     numbers.push(4)
+        |
+        |     size + item
+        | \}
+        |
+        | const kept = (): int \{
+        |     var numbers: []int = [1, 2, 3]
+        |     let part = start(numbers)
+        |
+        |     numbers.push(4)
+        |
+        |     part.len()
+        | \}
+        |
+        | const last = (): int \{
+        |     let numbers: []int = [1, 2, 3]
+        |     let part = numbers[0..2]
+        |
+        |     part.len()
+        | \}
+        |"
+
+    // One version of `start` marks what it gives a part of, for the call that keeps it.
+    std.check.equal(occurrences(lowered_named(source, ["function start("]), "function start("), 2)?
+    std.check.equal(occurrences(lowered_named(source, ["function start("]), "runtime.share"), 1)?
+    std.check.equal(mentions(lowered_named(source, ["function read("]), "runtime.share"), false)?
+    std.check.equal(mentions(lowered_named(source, ["function last("]), "runtime.share"), false)?
 }
 
 test "a strand of a string marks the string only when it is kept" {
@@ -10240,7 +10664,7 @@ test "a strand of a string marks the string only when it is kept" {
     }
 }
 
-test "clearing an array and changing a string are calls of the runtime given where it is held" {
+test "clearing an array or a string is a call of the runtime given where it is held" {
     let source =
         |"
         | const f = () \{
@@ -10248,25 +10672,35 @@ test "clearing an array and changing a string are calls of the runtime given whe
         |     var text = "a"
         |
         |     numbers.clear()
-        |     text.append("b")
-        |     text.push('c')
         |     text.clear()
         | \}
         |"
 
-    let printed = last_lowered(source)
+    // The runtime gives a shared block's holder a new one, so nothing is checked or copied here.
+    for (named in ["function []int.clear(", "function string.clear("]) {
+        let clearing = lowered_named(source, [named])
 
-    // The runtime copies a shared block itself, so nothing is checked where the change is.
-    std.check.equal(mentions(printed, " = shared "), false)?
-
-    for (called in ["append_at", "push_rune_at"]) {
-        std.check.equal(mentions(printed, "call runtime.{called}("), true)?
+        std.check.equal(mentions(clearing, " = shared "), false)?
+        std.check.equal(mentions(clearing, "call runtime.clear_at("), true)?
     }
+}
 
-    let clearing = lowered_named(source, ["function []int.clear("])
+test "adding to a string copies one that is shared, and the runtime is called only to make room" {
+    let source =
+        |"
+        | const f = () \{
+        |     var text = "a"
+        |
+        |     text.append("b")
+        | \}
+        |"
 
-    std.check.equal(mentions(clearing, " = shared "), false)?
-    std.check.equal(mentions(clearing, "call runtime.clear_at("), true)?
+    let adding = lowered_named(source, ["function string.append("])
+
+    std.check.equal(occurrences(adding, " = shared "), 1)?
+    std.check.equal(occurrences(adding, "call runtime.copy_array("), 1)?
+    std.check.equal(occurrences(adding, "call runtime.grow("), 1)?
+    std.check.equal(occurrences(adding, "call runtime."), 2)?
 }
 
 test "a push or a pop copies an array that is shared, and puts the item or takes it off itself" {
@@ -10368,6 +10802,8 @@ test "an array passed as a view that is kept is marked as the array, not as the 
         | const g = (): int \{
         |     var numbers: []int = [1, 2, 3]
         |     let made = held(numbers)
+        |
+        |     numbers.push(4)
         |
         |     made.part.len()
         | \}
@@ -11164,7 +11600,7 @@ test "a variable of a file is reached by its address, and set before the program
     )?
 }
 
-test "is_empty compares a length, and the runtime copies a view or counts runes" {
+test "the runtime copies a view, and what the prelude writes in Ruka is called" {
     let source =
         |"
         | const f = (xs: [&]u16, text: string): bool \{
@@ -11181,19 +11617,17 @@ test "is_empty compares a length, and the runtime copies a view or counts runes"
             "block0:\n" +
             "    t2 = call runtime.clone(t0, 2, 0)\n" +
             "    t3 = copy t2\n" +
-            "    t4 = call runtime.view(t1)\n" +
-            "    t5 = call runtime.rune_count(t4)\n" +
-            "    t6 = copy t5\n" +
-            "    t8 = call []u16.is_empty(t3)\n" +
-            "    t7 = copy t8\n" +
-            "    branch t7, block2, block1\n" +
+            "    t4 = call string.rune_count(t1)\n" +
+            "    t5 = copy t4\n" +
+            "    t7 = call []u16.is_empty(t3)\n" +
+            "    t6 = copy t7\n" +
+            "    branch t6, block2, block1\n" +
             "block1:\n" +
-            "    t10 = length t1\n" +
-            "    t9 = equal t10, 0\n" +
-            "    t7 = copy t9\n" +
+            "    t8 = call string.is_empty(t1)\n" +
+            "    t6 = copy t8\n" +
             "    jump block2\n" +
             "block2:\n" +
-            "    return t7"
+            "    return t6"
     )?
 }
 
@@ -11840,10 +12274,8 @@ test "a value worked out when the program is built is read from the program's da
         | \}
         |"
 
-    let made = program(check.alone(parse.file(source)))
-
     std.check.equal(
-        made.program.print_function($cast(made.program.functions.len() - 1)),
+        lowered_named(source, ["function read("]),
         "function read(): string\n" +
             "block0:\n" +
             "    t0 = data 1\n" +
@@ -11852,6 +12284,8 @@ test "a value worked out when the program is built is read from the program's da
 
     // The data is the string written in make, and the field read. The field is a
     // pointer to the string's record, whose first word points to its bytes.
+    let made = program(check.alone(parse.file(source)))
+
     std.check.equal(made.program.data.len(), 2)?
     std.check.equal(made.program.data[1].pointers, [0, 16])?
 }
@@ -12289,7 +12723,7 @@ test "a call started as a task is made by a function of its own, with what it is
             "    t2 = call runtime.allocate(16, 522)\n" +
             "    t3 = field_address t2, part1\n" +
             "    store t3, t0\n" +
-            "    t4 = function task2, with t2\n" +
+            "    t4 = function task3, with t2\n" +
             "    t5 = field_address t2, part0\n" +
             "    t6 = call runtime.start_task(t5, t4)\n" +
             "    t7 = copy t6\n" +
@@ -12305,7 +12739,7 @@ test "a call started as a task is made by a function of its own, with what it is
             "    call runtime.end_tasks(t1)\n" +
             "    end_cleanup\n" +
             "\n" +
-            "function task2(): void\n" +
+            "function task3(): void\n" +
             "block0:\n" +
             "    t0 = environment\n" +
             "    t1 = field_address t0, part1\n" +
