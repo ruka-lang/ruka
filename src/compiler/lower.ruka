@@ -421,7 +421,9 @@ const place_from (var self: lowerer) = (start: int) {
         let home = self.files[self.program.declarations[id].file]
         let is_of_prelude = home.path == load.prelude_root or home.path == load.raw_file
 
-        if (is_of_prelude and check.is_provided(home.unit.tree, self.program.declarations[id].node)) continue
+        let is_called_by_name = is_of_prelude and self.program.declarations[id].is_file_level
+
+        if (is_called_by_name and check.is_provided(home.unit.tree, self.program.declarations[id].node)) continue
 
         let place = self.functions.len()
 
@@ -3019,22 +3021,6 @@ const lower_prelude_method (var self: lowerer) = (
     let is_growing = match (growing) {
         #some(element) => true,
         #none => false
-    }
-
-    if (#task(gives) = self.store.kind_of(self.unit.node_types[target])) {
-        let task = self.lower(target)
-
-        if (name == "outcome") {
-            let own = self.unit.found_types[id]
-            let waits = self.waiting_function("$outcome", [self.unit.node_types[target]], own)
-
-            return self.finish_call(id, called.function(waits), [task])
-        }
-
-        // A task of compile-time code is done already.
-        if (self.is_for_runs) return operand.nothing
-
-        return self.finish_call(id, called.runtime("cancel"), [task])
     }
 
     let source = if (changes and is_growing) self.owned(target) else self.lower(target)
@@ -6306,18 +6292,17 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
 /**
  * Lowers `raw.provided` written as a part of a function of the prelude. With a type and a
  * value it is a conversion of a number, which the prelude has chosen, or `reshape`, which is
- * every conversion that is not of one number to another. With a name alone it is what the
- * function of the runtime of that name gives, whose body is the compiler's.
+ * every conversion that is not of one number to another. With any other name it is a call of
+ * the function of the runtime of that name, with what comes after it.
  */
 const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let given = self.unit.tree.children(arguments)
 
-    if (given.len() != 3 and given.len() != 1) return self.not_handled(id)
+    if (given.len() == 0) return self.not_handled(id)
 
     let name = load.text_argument(self.unit.tree, given[0]) or return self.not_handled(id)
 
-    // What a function of the runtime gives, whose body is the compiler's.
-    if (given.len() == 1) return self.call_runtime(name, [], self.unit.found_types[id])
+    if (not check.is_conversion_name(name) and name != "reshape") return self.lower_runtime_part(id, name, given)
 
     let value = match (self.unit.tree.nodes[given[2]]) {
         #argument(parts) => parts.value,
@@ -6341,6 +6326,27 @@ const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range):
     self.add(instruction.convert({ target, operation, source }))
 
     operand.held(target)
+}
+
+/** Lowers a call of a function of the runtime that a function of the prelude is written over. */
+private lower_runtime_part (var self: lowerer) = (id: node_id, name: string, given: [&]node_id): operand {
+    let own = self.unit.found_types[id]
+    var passed: []operand = []
+
+    for (one in given[1..given.len()]) {
+        let value = match (self.unit.tree.nodes[one]) {
+            #argument(parts) => parts.value,
+            else => one
+        }
+
+        passed.push(self.typed(self.lower(value), self.unit.node_types[value]))
+    }
+
+    // Compile-time code has no scheduler: a task it started is done already.
+    if (self.is_for_runs and name == "cancel") return operand.nothing
+    if (self.is_for_runs and name == "wait_until_ended") return operand.truth(true)
+
+    self.call_runtime(name, passed, own)
 }
 
 /**
@@ -6926,12 +6932,7 @@ const lower_call (var self: lowerer) = (
                     else => {}
                 }
 
-                let is_of_task = match (self.store.kind_of(self.unit.node_types[parts.target])) {
-                    #task(gives) => true,
-                    else => false
-                }
-
-                if (is_of_task or self.element_of(self.unit.node_types[parts.target]) != #none) {
+                if (self.element_of(self.unit.node_types[parts.target]) != #none) {
                     return self.lower_prelude_method(id, parts.target, text, arguments)
                 }
 
@@ -7109,12 +7110,13 @@ private lower_task (var self: lowerer) = (operand_id: node_id): operand {
 
     if (self.gives_value(own)) self.store_in_block(block, block_type, 0, self.typed(found, own))
 
-    self.task_from("done_task", [block], own)
+    self.task_from("done_task", [self.part_of_block(block, block_type, 0)], own)
 }
 
 /**
- * The type of the block a task has: what it gives first, where whatever waits for it reads
- * it, and then what its call is given.
+ * The type of the block a task has: a part for what it gives, then one for each thing its call
+ * is given. They are stored largest alignment first, as any record's are, so the task is told
+ * where the first part is, and whatever waits for it reads it there.
  */
 private task_block (var self: lowerer) = (parts: [&]type_id): type_id {
     var fields: []types.field = []
@@ -7184,7 +7186,7 @@ private start_task (var self: lowerer) = (callee: called, given: []operand, own:
         if (not self.is_reachable) return operand.nothing
         if (self.gives_value(own)) self.store_in_block(block, block_type, 0, found)
 
-        return self.copied(block, self.store.add(type_kind.task(own)))
+        return self.copied(self.part_of_block(block, block_type, 0), self.store.add(type_kind.task(own)))
     }
 
     var place: u32 = 1
@@ -7202,12 +7204,12 @@ private start_task (var self: lowerer) = (callee: called, given: []operand, own:
     let run = self.new_temporary(run_type)
 
     self.add(instruction.function_value({ target = run, callee = made, captured = block }))
-    self.task_from("start_task", [block, operand.held(run)], own)
+    self.task_from("start_task", [self.part_of_block(block, block_type, 0), operand.held(run)], own)
 }
 
 /**
  * The function a task runs: it makes the call with what the task's block holds, and puts
- * what that gives first in the block. `kept` is what the call is given, and then the value
+ * what that gives in the part of the block that is for it. `kept` is what the call is given, and then the value
  * that holds the function, when it is called through one.
  */
 private task_function (var self: lowerer) = (
@@ -7386,13 +7388,13 @@ private awaited (var self: lowerer) = (held: operand, gives: type_id): operand {
     self.given_by(held, gives)
 }
 
-/** What a task that is done gave. The first word of the task is where that is. */
+/** What a task that is done gave, which is where the first word of the task says. */
 private given_by (var self: lowerer) = (held: operand, gives: type_id): operand {
     if (not self.gives_value(gives)) return operand.nothing
 
     let gives_pointer = self.store.add(type_kind.pointer(gives))
 
-    // In a run a task is the block itself.
+    // In a run a task is where its value is.
     if (self.is_for_runs) return self.value_of_task(self.copied(held, gives_pointer), gives)
 
     let first = self.copied(held, self.store.add(type_kind.pointer(gives_pointer)))
@@ -7469,7 +7471,6 @@ private waiting_function (var self: lowerer) = (name: strand, taken: []type_id, 
             taken[0],
             own
         )
-        else if (name == "$outcome") self.value_if_done("wait_until_ended", given, taken[0], own)
         else if (name == "$all" and is_record) self.wait_for_fields(given[0], taken[0], own)
         else if (name == "$all") self.wait_for_items(given[0], taken[0], own)
         else if (is_record) self.first_of_fields(given[0], taken[0], own)
@@ -12042,8 +12043,9 @@ test "what a function put off is written out for a call of it that is cancelled,
             "    t4 = field_address t3, part1\n" +
             "    store t4, t0\n" +
             "    t5 = function task2, with t3\n" +
-            "    t6 = call runtime.start_task(t3, t5)\n" +
-            "    t7 = copy t6\n" +
+            "    t6 = field_address t3, part0\n" +
+            "    t7 = call runtime.start_task(t6, t5)\n" +
+            "    t8 = copy t7\n" +
             "    jump block5\n" +
             "block1:\n" +
             "    cleanup\n" +
@@ -12105,15 +12107,16 @@ test "a call started as a task is made by a function of its own, with what it is
             "    t3 = field_address t2, part1\n" +
             "    store t3, t0\n" +
             "    t4 = function task2, with t2\n" +
-            "    t5 = call runtime.start_task(t2, t4)\n" +
-            "    t6 = copy t5\n" +
-            "    call runtime.wait_for(t6)\n" +
+            "    t5 = field_address t2, part0\n" +
+            "    t6 = call runtime.start_task(t5, t4)\n" +
             "    t7 = copy t6\n" +
-            "    t8 = load t7\n" +
+            "    call runtime.wait_for(t7)\n" +
+            "    t8 = copy t7\n" +
             "    t9 = load t8\n" +
-            "    t10 = copy t9\n" +
+            "    t10 = load t9\n" +
+            "    t11 = copy t10\n" +
             "    call runtime.end_tasks(t1)\n" +
-            "    return t10\n" +
+            "    return t11\n" +
             "block1:\n" +
             "    cleanup\n" +
             "    call runtime.end_tasks(t1)\n" +

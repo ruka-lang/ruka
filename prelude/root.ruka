@@ -73,6 +73,28 @@ private fixed = (const count: int, const t: type): type {
     raw.storage("fixed", count, t)
 }
 
+/** A call that runs beside others. `async t` is short for `task(t)`, where `t` is what the call gives. */
+private task = (const t: type): type {
+    const started = raw.storage("task", t)
+
+    /**
+     * Stops the task where it waits, and waits until it has ended. One that has ended, or was
+     * cancelled already, is left as it is.
+     */
+    const cancel (self: started) = (): void {
+        raw.provided("cancel", self)
+    }
+
+    /** Waits for the task, and gives its value, or `#none` when it was cancelled. */
+    const outcome (self: started) = (): ?t {
+        let is_done: bool = raw.provided("wait_until_ended", self)
+
+        if (is_done) #some(self.await) else #none
+    }
+
+    started
+}
+
 /** A value, or nothing. `?t` is short for `option(t)`. */
 private option = (const t: type): type {
     variant {

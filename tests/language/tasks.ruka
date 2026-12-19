@@ -395,6 +395,30 @@ private with_tasks = (): int {
 /** A value tasks worked out while the program was built. */
 private built = with_tasks()
 
+/** What a task that has ended gives where its value is asked for, cancelled or not. */
+private ended = (): string {
+    var sum = 0
+    let one = async add_now(var sum, [1, 2, 3])
+    let given = one.outcome()
+
+    one.cancel()
+
+    "{given == #none} {one.outcome() == given} {sum}"
+}
+
+/** The same, worked out while the program was built. */
+private ended_when_built = ended()
+
+/** What any task can do, whatever it gives. */
+private stops = interface {
+    cancel: (self) () -> void
+}
+
+/** Cancels any task. */
+private stop = (const t: stops, one: t) {
+    one.cancel()
+}
+
 test "a task started while the program is built runs at once" {
     std.check.equal(built, 20)?
     std.check.equal(with_tasks(), 20)?
@@ -510,4 +534,54 @@ test "a program ends though a task of its has not" {
     let _ = async forever()
 
     std.check.equal((async bump(var of_file, 1)).await, 2)?
+}
+
+test "a task that has ended is not changed by being cancelled, as a program runs and as it is built" {
+    std.check.equal(ended(), "false true 6")?
+    std.check.equal(ended_when_built, "false true 6")?
+}
+
+test "a task has its methods as any value has those of its type" {
+    let number = async note("one")
+    let text = async add_twice("a")
+    let waits: ?async int = #some(number)
+
+    stop(number)
+    stop(text)
+
+    std.check.equal(number.outcome(), #none)?
+    std.check.equal((async string).outcome(text), #none)?
+
+    if (#some(found) = waits) std.check.equal(found.outcome(), #none)?
+}
+
+/** The text twice. */
+private add_twice = (text: string): string { text + text }
+
+/** Whether a number is below 300, which is told from the whole of it. */
+private is_low = (number: int): bool { number < 300 }
+
+/** A letter by its place, or nothing after the last. */
+private letter = (names: []rune, place: int): ?rune {
+    if (place < names.len()) #some(names[place]) else #none
+}
+
+/** What tasks whose values are smaller than what they are given give. */
+private small_ones = (number: int): string {
+    let names = ['a', 'b']
+    let low = async is_low(number)
+    let high = async is_low(number + 300)
+    let second = async letter(names, number - 255)
+    let after = async letter(names, number)
+    let asked = async second.outcome()
+
+    "{low.await} {high.await} {second.await == #some('b')} {after.await == #none} {asked.await == #some(#some('b'))}"
+}
+
+/** The same, worked out while the program was built. */
+private small_when_built = small_ones(256)
+
+test "a task gives its value whatever its size is beside what it was given" {
+    std.check.equal(small_ones(256), "true false true true true")?
+    std.check.equal(small_when_built, "true false true true true")?
 }

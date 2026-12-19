@@ -641,13 +641,22 @@ const described_declaration = (every: [&]check.t, file: int, found: reference): 
         }
     }
 
-    // Only what is declared at the top of a file has a comment of its own above it.
+    // What is declared at the top of a file has a comment of its own above it, and so has what
+    // is declared on a type, wherever the type is.
     let documentation =
-        if (declared.is_file_level) {
+        if (declared.is_file_level or is_member(home.unit.tree, declared.node)) {
             comment_above(home.unit.tree.source, home.unit.tree.spans[declared.name_node].start)
         } else ""
 
     #some({ signature, documentation })
+}
+
+/** Whether a declaration is of something that belongs to a type, as a method does. */
+private is_member = (parsed: tree.t, declared: tree.node_id): bool {
+    match (parsed.nodes[declared]) {
+        #declaration(parts) => parts.receiver != #none,
+        else => false
+    }
 }
 
 /**
@@ -687,7 +696,6 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
                 #integer(found) => prelude.integer_methods,
                 #dynamic_array(found) or #view(found) => prelude.array_methods,
                 #fixed_array(found) => prelude.array_methods,
-                #task(found) => prelude.task_methods,
                 else => return #some({ signature = typed, documentation = "" })
             }
 
@@ -1347,6 +1355,34 @@ test "a function with a const parameter is described" {
     std.check.equal(used.signature, "half(int): (int) -> int")?
 }
 
+/** A function that builds a type with a method, and a call of the method. */
+private bags =
+    |"
+    | const bag = (const t: type): type \{
+    |     const made = record \{ item: t \}
+    |
+    |     /** What the bag holds. */
+    |     const take (self: made) = (): t \{ self.item \}
+    |
+    |     made
+    | \}
+    |
+    | const taken = (held: bag(int)): int \{ held.take() \}
+    |"
+
+test "a method of a type a function builds is described with the comment above it" {
+    let reading = (path: string): ?string {
+        if (path == "main.ruka") return #some(bags)
+
+        #none
+    }
+
+    let called = describe(checked_by("main.ruka", reading), 0, find(bags, "held.take") + 6)!
+
+    std.check.equal(called.signature, "take: () -> int")?
+    std.check.equal(called.documentation, "What the bag holds.")?
+}
+
 test "what raw gives is described as the prelude's raw.ruka declares it" {
     let source = "private raw = $import(\"raw\")\n\nconst block: ?raw.ptr(u8) = #none\n"
 
@@ -1389,12 +1425,14 @@ test "a method of a string, an array or an integer is described with its type wh
 
     std.check.equal(
         described_at("cancel()", 1),
-        "cancel: () -> void\n--\nStops the task where it waits, and waits until it has ended."
+        "cancel: () -> void\n--\n" +
+            "Stops the task where it waits, and waits until it has ended. One that has ended, or was\n" +
+            "cancelled already, is left as it is."
     )?
 
     std.check.equal(
         described_at("outcome()", 1),
-        "outcome: () -> ?[]int\n--\nWaits for the task, and gives its value, or `none` when it was cancelled."
+        "outcome: () -> ?[]int\n--\nWaits for the task, and gives its value, or `#none` when it was cancelled."
     )?
 
     std.check.equal(
