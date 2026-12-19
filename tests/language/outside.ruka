@@ -19,3 +19,51 @@ test "a function whose arguments vary is passed them where the system's library 
 
     std.check.equal(raw.text(block, $cast(count)), "-4 1.5 hi")?
 }
+
+/** What is read through pointers that were moved on, moved back and seen as another type. */
+private read_around = (): []int {
+    var numbers: [4]i32 = [4]i32 [1, 2, 3, 4]
+
+    let first = raw.items(numbers)
+    let third = first.offset(2)
+    let bytes = third.cast(raw.ptr(u8))
+    let again = raw.from_address(i32, bytes.address())
+
+    [
+        $cast(int, third.value),
+        $cast(int, third.offset(-1).value),
+        $cast(int, bytes.offset(4).cast(raw.ptr(i32)).value),
+        $cast(int, third.address() - first.address()),
+        $cast(int, again.value)
+    ]
+}
+
+private read_when_built = read_around()
+
+test "a pointer is moved on and back and seen as another type, in a running program and as one is built" {
+    std.check.equal(read_around(), [3, 2, 4, 8, 3])?
+    std.check.equal(read_when_built, [3, 2, 4, 8, 3])?
+}
+
+/** A record with a pointer as its own field, whose method goes through `self`. */
+private cursor = record { place: raw.ptr(i32) }
+
+private advance (var self: cursor) = (): int {
+    let seen = self.place.value
+
+    self.place = self.place.offset(1)
+
+    $cast(int, seen)
+}
+
+test "a pointer named by its method, and one held in a record, are moved on" {
+    var numbers: [3]i32 = [3]i32 [5, 6, 7]
+    var held: cursor = { place = raw.items(numbers) }
+
+    let further = raw.ptr(i32).offset
+    let last = further(held.place, 2)
+
+    std.check.equal(held.advance() + held.advance(), 11)?
+    std.check.equal(last.value, 7)?
+    std.check.equal(held.place == last, true)?
+}

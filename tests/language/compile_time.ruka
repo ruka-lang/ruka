@@ -243,9 +243,6 @@ const sign_of = (const t: type): string {
 }
 
 test "a type's associated values are known when the program is built" {
-    std.check.equal(u8.max, 255)?
-    std.check.equal(i8.min, -128)?
-    std.check.equal(i16.max, 32767)?
     std.check.equal(u32.bits, 32)?
     std.check.equal(sign_of(i8), "signed")?
     std.check.equal(sign_of(u64), "unsigned")?
@@ -443,7 +440,7 @@ test "$location gives where it is written" {
     let place = $location()
 
     std.check.equal(place.file, "tests/language/compile_time.ruka")?
-    std.check.equal(place.line, 443)?
+    std.check.equal(place.line, 440)?
 }
 
 /** A note, read from a file when the program is built. */
@@ -638,4 +635,29 @@ test "the const arguments left out are those another argument decides, and then 
     std.check.equal(small, 200)?
     std.check.equal(wide, 200)?
     std.check.equal(both, 200)?
+}
+
+private labelled = (const t: type): type {
+    const made = record { value: t }
+
+    /** How many bytes a value of another type takes beside one of these. */
+    const beside (made) = (const other: type, value: other): int {
+        size_beside(t, other)
+    }
+
+    made
+}
+
+private size_beside = (const left: type, const right: type): int {
+    $cast(int, $size_of(left) + $size_of(right))
+}
+
+private both_sizes = labelled(u8).beside(u32, 7)
+
+test "a function with a const parameter declared beside a type runs while the program is built" {
+    // The function declared beside the type does not see this name.
+    let size_beside = "mine"
+
+    std.check.equal(both_sizes, 5)?
+    std.check.equal(labelled(u8).beside(u16, 7) + size_beside.len(), 7)?
 }

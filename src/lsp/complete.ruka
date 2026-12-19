@@ -350,21 +350,9 @@ private add_members (var self: lister) = (owner: type_id) {
         #meta(inner) => return self.add_type_members(state.resolve(inner)),
         #module(home) => return self.add_declared(home, false),
         #constrained(parts) => return self.add_listed(owner, parts.constraint, true),
-        type_kind.raw_module => {
-            for (one in types.raw_members) self.add_named(types.raw_name(one), #function, "", "")
-
-            return
-        },
-        #pointer(held) => {
-            let offset = state.store.function([types.int_type], owner)
-
-            self.add_typed("value", held, #field, "")
-            self.add_typed("offset", offset, #method, "")
-            self.add_typed("address", state.store.function([], types.uint_type), #method, "")
-            self.add_named("cast", #method, "", "")
-
-            return
-        },
+        type_kind.raw_module => return self.add_declared(state.raw_place or return, false),
+        // What a pointer points at is written as a field is, and nothing declares it.
+        #pointer(held) => self.add_typed("value", held, #field, "What the pointer points at."),
         else => {}
     }
 
@@ -404,6 +392,7 @@ private add_declared_members (var self: lister) = (owner: type_id, is_on_value: 
         for (member in state.program.members) {
             if (member.owner != one or seen.has(member.name)) continue
             if (state.program.is_removed(member.declaration)) continue
+            if (state.program.declarations[member.declaration].generic_of != #none) continue
 
             seen.add(member.name)
 
@@ -431,11 +420,8 @@ private add_type_members (var self: lister) = (owner: type_id) {
     state.declare_every_member(owner)
     self.add_declared_members(owner, false)
 
-    for (name in ["item", "length", "value", "result"]) {
-        match (check.prelude_associated(state.store, owner, name) or continue) {
-            #of_type(inner) => self.add_named(name, #type_name, "{name}: {self.shown(inner)}", ""),
-            #of_value(known) => self.add_typed(name, known.held_as, #constant, "")
-        }
+    if (#some(given) = check.function_result(state.store, owner)) {
+        self.add_named("result", #type_name, "result: {self.shown(given)}", "")
     }
 }
 
@@ -929,7 +915,20 @@ test "after a type are its tags and what is declared on it, and after a file wha
         offered_at(shapes_source + "const f = () \{ shape.| \}"),
         "circle($\{1:value\})\nbox($\{1:value\})\nempty\n"
     )?
-    std.check.equal(offered_at("const a = u8.|"), "bits\nis_signed\nmin\nmax\n")?
+    std.check.equal(offered_at("const a = u8.|"), "bits\nis_signed\n")?
+    std.check.equal(offered_at("const row = [3]u8\nconst a = row.|"), "item\nlength\n")?
+    std.check.equal(offered_at("const held = &u8\nconst a = held.|"), "value\n")?
+    std.check.equal(
+        offered_at("private raw = $import(\"raw\")\nconst f = (block: raw.ptr(u8)) \{ block.| \}"),
+        "value\naddress()\noffset($\{1:count\})\ncast($\{1:to\})\n"
+    )?
+    std.check.equal(
+        offered_at("private raw = $import(\"raw\")\nconst f = () \{ raw.| \}"),
+        "ptr($\{1:t\})\nextern($\{1:name\})\nextern_varying($\{1:name\}, $\{2:fixed\})\nfrom_address($\{1:t\}, $\{2:address\})\n" +
+            "items($\{1:buffer\})\nbytes($\{1:text\})\naddress_of(var $\{1:variable\})\ntext($\{1:bytes\}, $\{2:length\})\n" +
+            "view($\{1:items\}, $\{2:count\})\n"
+    )?
+    std.check.equal(offered_at("const step = (u8) -> int\nconst a = step.|"), "result\n")?
 
     let others = [_]other_file [{ path = "shapes.ruka", source = shapes_source }]
     let import = "const shapes = $import(\"shapes.ruka\")\n"

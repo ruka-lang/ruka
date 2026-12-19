@@ -284,10 +284,15 @@ test "a small number is added and taken away, up to the ends of a type" {
     std.check.equal(whole +% 1, 0)?
 }
 
+/** The smallest number of a small integer type. */
+private least_of = (const t: type): int {
+    const if (t.is_signed) -1 << (t.bits - 1) else 0
+}
+
 /** Whether the methods of every pair of numbers of a small type give what working it out in an `int` does. */
 private every_pair_agrees = (const t: type): bool {
-    let least: int = t.min
-    let most: int = t.max
+    let least = least_of(t)
+    let most = least + (1 << t.bits) - 1
 
     for (left in least..=most) {
         for (right in least..=most) {
@@ -297,6 +302,9 @@ private every_pair_agrees = (const t: type): bool {
             if (not agrees(a.checked_add(b), a.saturating_add(b), a.wrapping_add(b), left + right)) return false
             if (not agrees(a.checked_sub(b), a.saturating_sub(b), a.wrapping_sub(b), left - right)) return false
             if (not agrees(a.checked_mul(b), a.saturating_mul(b), a.wrapping_mul(b), left * right)) return false
+
+            if ($cast(int, a.min(b)) != (if (left < right) left else right)) return false
+            if ($cast(int, a.max(b)) != (if (left < right) right else left)) return false
 
             if (right == 0) continue
 
@@ -311,8 +319,8 @@ private every_pair_agrees = (const t: type): bool {
 
 /** Whether what three methods gave is right for an answer that may not fit their type. */
 private agrees = (const t: type, checked: ?t, stopped: t, wrapped: t, answer: int): bool {
-    let least: int = t.min
-    let most: int = t.max
+    let least = least_of(t)
+    let most = least + (1 << t.bits) - 1
     let fits = answer >= least and answer <= most
     let nearest = if (answer < least) least else if (answer > most) most else answer
 
@@ -330,26 +338,26 @@ test "the methods of a small integer give what a larger one works out, for every
 }
 
 test "checked and saturating products are right at the ends of every width" {
-    let low: i64 = i64.min
+    let low: i64 = -9_223_372_036_854_775_808
     let negative: i64 = -1
-    let wide: i33 = i33.min
-    let narrow: i32 = i32.min
+    let wide: i33 = -4_294_967_296
+    let narrow: i32 = -2_147_483_648
     let large: u64 = 1 << 32
-    let odd: u63 = u63.max
+    let odd: u63 = 9_223_372_036_854_775_807
 
     std.check.equal(low.checked_mul(-1), #none)?
     std.check.equal(negative.checked_mul(low), #none)?
-    std.check.equal(low.saturating_mul(-1), i64.max)?
-    std.check.equal(negative.saturating_mul(low), i64.max)?
-    std.check.equal(low.saturating_mul(2), i64.min)?
-    std.check.equal(low.checked_mul(1), #some(i64.min))?
+    std.check.equal(low.saturating_mul(-1), 9_223_372_036_854_775_807)?
+    std.check.equal(negative.saturating_mul(low), 9_223_372_036_854_775_807)?
+    std.check.equal(low.saturating_mul(2), -9_223_372_036_854_775_808)?
+    std.check.equal(low.checked_mul(1), #some(-9_223_372_036_854_775_808))?
     std.check.equal(low.checked_mul(0), #some(0))?
     std.check.equal(wide.checked_mul(-1), #none)?
-    std.check.equal(wide.checked_mul(1), #some(i33.min))?
-    std.check.equal(narrow.saturating_mul(narrow), i32.max)?
+    std.check.equal(wide.checked_mul(1), #some(-4_294_967_296))?
+    std.check.equal(narrow.saturating_mul(narrow), 2_147_483_647)?
     std.check.equal(large.checked_mul(large), #none)?
     std.check.equal(large.checked_mul(large - 1), #some(18_446_744_069_414_584_320))?
-    std.check.equal(odd.saturating_add(1), u63.max)?
+    std.check.equal(odd.saturating_add(1), 9_223_372_036_854_775_807)?
     std.check.equal(odd.checked_mul(2), #none)?
     std.check.equal(low.mod(-1), 0)?
 }
@@ -365,6 +373,9 @@ test "a number with a fraction has a square root, and a number without its sign"
     std.check.equal((two * two).sqrt(), 2.0)?
     std.check.equal((-two).sqrt() == (-two).sqrt(), false)?
     std.check.equal(below.abs(), 1.5)?
+    std.check.equal(below.min(quarter), -1.5)?
+    std.check.equal(below.max(quarter), 0.25)?
+    std.check.equal(two.max(3), 3.0)?
     std.check.equal((-two).abs(), 2.0)?
     std.check.equal(1.0 / zero.abs() > 0.0, true)?
 }
@@ -415,7 +426,7 @@ test "a copy of a number has its methods and its values" {
     std.check.equal(walked.is_far(), true)?
     std.check.equal(walked.checked_add(1), #none)?
     std.check.equal(walked.truncate(u8), 255)?
-    std.check.equal(walked.saturating_add(5), steps.max)?
+    std.check.equal(walked.saturating_add(5), 65_535)?
 }
 
 private shifted = (const t: type, number: t, by: int): t {
@@ -429,5 +440,5 @@ test "a shift drops the bits past the width while the program is built as it doe
     std.check.equal(shifted_out, shifted(u8, 200, 1))?
     std.check.equal(shifted_out, 144)?
     std.check.equal(shifted_to_sign, shifted(i8, 1, 7))?
-    std.check.equal(shifted_to_sign, i8.min)?
+    std.check.equal(shifted_to_sign, -128)?
 }

@@ -40,6 +40,16 @@ const abs (self: f32) = (): f32 {
     if (self <= 0.0) 0.0 - self else self
 }
 
+/** The smaller of two numbers. */
+const min (self: f32) = (other: f32): f32 {
+    if (other < self) other else self
+}
+
+/** The larger of two numbers. */
+const max (self: f32) = (other: f32): f32 {
+    if (other > self) other else self
+}
+
 /** The square root of the number, which is not a number for one below zero. */
 const sqrt (self: f32) = (): f32 {
     raw.provided("square_root", self)
@@ -55,6 +65,16 @@ const bits (f64) = 64
 const abs (self: f64) = (): f64 {
     // Zero may have a sign too, which a comparison with zero does not see.
     if (self <= 0.0) 0.0 - self else self
+}
+
+/** The smaller of two numbers. */
+const min (self: f64) = (other: f64): f64 {
+    if (other < self) other else self
+}
+
+/** The larger of two numbers. */
+const max (self: f64) = (other: f64): f64 {
+    if (other > self) other else self
 }
 
 /** The square root of the number, which is not a number for one below zero. */
@@ -380,11 +400,15 @@ private signed = (const bits: int, const is_pointer_sized: bool): type {
     /** Whether the type has numbers below zero. */
     const is_signed (number) = true
 
-    /** The smallest number of the type. */
-    const min (number): number = -1 << (bits - 1)
+    /** The smaller of two numbers. */
+    const min (self: number) = (other: number): number {
+        if (other < self) other else self
+    }
 
-    /** The largest number of the type. */
-    const max (number): number = not number.min
+    /** The larger of two numbers. */
+    const max (self: number) = (other: number): number {
+        if (other > self) other else self
+    }
 
     /** The number without its sign. That of the smallest number does not fit, and is a panic. */
     const abs (self: number) = (): number {
@@ -428,7 +452,9 @@ private signed = (const bits: int, const is_pointer_sized: bool): type {
 
         if ((sum < self) == (other < 0)) return sum
 
-        if (other < 0) number.min else number.max
+        const least: number = -1 << (bits - 1)
+
+        if (other < 0) least else not least
     }
 
     /** Subtracts, stopping at the largest or the smallest number. */
@@ -437,14 +463,18 @@ private signed = (const bits: int, const is_pointer_sized: bool): type {
 
         if ((left > self) == (other < 0)) return left
 
-        if (other < 0) number.max else number.min
+        const least: number = -1 << (bits - 1)
+
+        if (other < 0) not least else least
     }
 
     /** Multiplies, stopping at the largest or the smallest number. */
     const saturating_mul (self: number) = (other: number): number {
         if (#some(product) = self.checked_mul(other)) return product
 
-        if ((self < 0) == (other < 0)) number.max else number.min
+        const least: number = -1 << (bits - 1)
+
+        if ((self < 0) == (other < 0)) not least else least
     }
 
     /** Adds, giving `#none` when the sum does not fit. */
@@ -463,16 +493,19 @@ private signed = (const bits: int, const is_pointer_sized: bool): type {
 
     /** Multiplies, giving `#none` when it does not fit. */
     const checked_mul (self: number) = (other: number): ?number {
+        const least: number = -1 << (bits - 1)
+        const most: number = not least
+
         const if (bits <= 32) {
             let left: i64 = self
             let product = left * other
 
-            if (product < number.min or product > number.max) return #none
+            if (product < least or product > most) return #none
 
             #some(raw.provided("wrap", number, product))
         } else {
             // The one division that has no answer is of the smallest number by -1.
-            if (self == -1) return if (other == number.min) #none else #some(-other)
+            if (self == -1) return if (other == least) #none else #some(-other)
 
             let product = self *% other
 
@@ -496,11 +529,15 @@ private unsigned = (const bits: int, const is_pointer_sized: bool): type {
     /** Whether the type has numbers below zero. */
     const is_signed (number) = false
 
-    /** The smallest number of the type. */
-    const min (number): number = 0
+    /** The smaller of two numbers. */
+    const min (self: number) = (other: number): number {
+        if (other < self) other else self
+    }
 
-    /** The largest number of the type. */
-    const max (number): number = not number.min
+    /** The larger of two numbers. */
+    const max (self: number) = (other: number): number {
+        if (other > self) other else self
+    }
 
     /** The number, which has no sign to take off. */
     const abs (self: number) = (): number {
@@ -540,7 +577,7 @@ private unsigned = (const bits: int, const is_pointer_sized: bool): type {
     const saturating_add (self: number) = (other: number): number {
         let sum = self +% other
 
-        if (sum < self) number.max else sum
+        if (sum < self) not 0 else sum
     }
 
     /** Subtracts, stopping at zero. */
@@ -550,7 +587,7 @@ private unsigned = (const bits: int, const is_pointer_sized: bool): type {
 
     /** Multiplies, stopping at the largest number. */
     const saturating_mul (self: number) = (other: number): number {
-        self.checked_mul(other) or number.max
+        self.checked_mul(other) or not 0
     }
 
     /** Adds, giving `#none` when the sum does not fit. */
@@ -568,10 +605,11 @@ private unsigned = (const bits: int, const is_pointer_sized: bool): type {
     /** Multiplies, giving `#none` when it does not fit. */
     const checked_mul (self: number) = (other: number): ?number {
         const if (bits <= 32) {
+            const most: number = not 0
             let left: u64 = self
             let product = left * other
 
-            if (product > number.max) return #none
+            if (product > most) return #none
 
             #some(raw.provided("wrap", number, product))
         } else {
@@ -586,12 +624,23 @@ private unsigned = (const bits: int, const is_pointer_sized: bool): type {
 
 /** A value in the heap that every copy shares. `&t` is short for `reference(t)`. */
 private reference = (const t: type): type {
-    raw.storage("reference", t)
+    const handle = raw.storage("reference", t)
+
+    /** The type of what it leads to. */
+    const value (handle) = t
+
+    handle
 }
 
 /** So many items of a type, held in place. `[4]int` is short for `fixed(4, int)`. */
 private fixed = (const count: int, const t: type): type {
     const items = raw.storage("fixed", count, t)
+
+    /** The type of one item. */
+    const item (items) = t
+
+    /** How many items an array of the type holds. */
+    const length (items) = count
 
     /** How many items the array holds. */
     const len (self: items) = (): int {
@@ -633,6 +682,9 @@ private block = (const t: type): type {
 /** Items of a type, one after another, as many as are added. `[]int` is short for `array(int)`. */
 private array = (const t: type): type {
     const items = raw.storage("array", t)
+
+    /** The type of one item. */
+    const item (items) = t
 
     /** How many items the array holds. */
     const len (self: items) = (): int {
@@ -705,6 +757,9 @@ private array = (const t: type): type {
  */
 private view = (const t: type): type {
     const items = raw.storage("view", t)
+
+    /** The type of one item. */
+    const item (items) = t
 
     /** How many items the view shows. */
     const len (self: items) = (): int {
@@ -883,22 +938,14 @@ const timeout = (const t: type, task: async t, milliseconds: int): ?t {
     raw.provided("timeout", t, task, milliseconds)
 }
 
-/** Whether a type declares something of a name, as `u8` declares `bits`. */
-private declares = (const t: type, const name: string): bool {
-    const if (#record_info(info) = $type_info(t)) {
-        const for (one in info.declarations) {
-            const if (one.name == name) {
-                return true
-            }
-        }
-    }
-
-    false
+/** What a whole number has, and no other type of the prelude does. */
+private whole_number = interface {
+    wrapping_add: (self) (self) -> self
 }
 
-/** Whether a type is a whole number: one that says whether it has a sign. */
+/** Whether a type is a whole number. */
 private is_whole = (const t: type): bool {
-    declares(t, "is_signed")
+    $satisfies(t, whole_number)
 }
 
 /** Whether a type is a number with a fraction. */

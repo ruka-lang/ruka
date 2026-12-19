@@ -1985,7 +1985,7 @@ A prelude type's parameters and properties are associated values that the prelud
 | `bool` | variant | the tags `false` and `true`, backed by `u1` |
 | `never` | variant | no tags |
 | `void`, `rune`, `string`, `type` | record | no fields |
-| integers | record | no fields; `bits`, `is_signed`, `min` and `max` |
+| integers | record | no fields; `bits` and `is_signed` |
 | floats | record | no fields; `bits` |
 | `[]T`, `[&]T` | record | no fields; `item` |
 | `[N]T` | record | no fields; `item` and `length` |

@@ -1533,26 +1533,6 @@ const value_operand (var self: lowerer) = (id: node_id, known: evaluate.value): 
     self.fresh_copy(operand.held(target), known.held_as)
 }
 
-/**
- * Lowers a name written through a type that is not a declaration: a value the
- * prelude's type declares, as `u8.max`, or a tag written through its variant.
- */
-const lower_type_member (var self: lowerer) = (id: node_id, owner: type_id, text: strand): operand {
-    match (check.prelude_associated(self.store, owner, text)) {
-        #some(found) => match (found) {
-            #of_value(known) => {
-                let given = evaluate.operand_of(self.store, known) or return self.not_handled(id)
-
-                if (self.is_float(known.held_as)) return self.copied(given, known.held_as)
-
-                given
-            },
-            else => self.not_handled(id)
-        },
-        #none => self.lower_bare_tag(id)
-    }
-}
-
 /** Lowers the reading the checker took of an expression that parses two ways. */
 const lower_chosen_reading (var self: lowerer) = (id: node_id): operand {
     let branches = self.unit.chosen.get(id) or return self.not_handled(id)
@@ -3123,19 +3103,20 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
 }
 
 /**
- * The name of what the compiler provides as the whole body of a method of an array, a string
- * or a view of one, where the method is called on a value.
+ * The name of what the compiler provides as the whole body of a method of an array, a string,
+ * a view of one or a pointer, where the method is called on a value.
  */
-private provided_for_items (var self: lowerer) = (declared: declaration_id, target: node_id): ?string {
-    if (self.element_of(self.unit.node_types[target]) == #none) return #none
+private provided_for_storage (var self: lowerer) = (declared: declaration_id, target: node_id): ?string {
+    if (self.element_of(self.unit.node_types[target]) == #none and not self.is_pointer(target)) return #none
 
     let found = self.program.declarations[declared]
+    let path = self.files[found.file].path
 
-    if (self.files[found.file].path != load.prelude_root) return #none
+    if (path != load.prelude_root and path != load.raw_file) return #none
 
     let name = check.provided_name(self.files[found.file].unit.tree, found.node) or return #none
 
-    if (is_array_part(name)) #some(name) else #none
+    if (is_storage_part(name)) #some(name) else #none
 }
 
 /** The nodes of the values a call is given. */
@@ -3152,23 +3133,39 @@ private argument_values (self: lowerer) = (arguments: node_range): []node_id {
     values
 }
 
-/** Whether a name is that of something the compiler provides for what has items. */
-private is_array_part = (name: strand): bool {
-    name == "length" or name == "own" or name == "to_array" or name == "as_bytes"
+/** Whether a name is that of something the compiler provides for what holds items, or points at them. */
+private is_storage_part = (name: strand): bool {
+    name == "length" or name == "own" or name == "to_array" or name == "as_bytes" or
+        name == "address" or name == "offset"
 }
 
 /**
- * Lowers what the compiler provides for an array, a string or a view of one, under the name the
- * prelude gives it: how many items it has, its block once no other value shares it, a copy of a
- * view's items, and a strand as the view of bytes it is laid out as.
+ * Lowers what the compiler provides for an array, a string, a view of one or a pointer, under the
+ * name the prelude gives it: how many items it has, its block once no other value shares it, a copy
+ * of a view's items, a strand as the view of bytes it is laid out as, a pointer's address, and a
+ * pointer so many items on. What the call is given besides is `others`.
  */
-private lower_array_part (var self: lowerer) = (id: node_id, name: string, target: node_id): operand {
+private lower_storage_part (var self: lowerer) = (
+    id: node_id,
+    name: string,
+    target: node_id,
+    others: []node_id
+): operand {
     if (name == "own") return self.copied(self.owned(target), self.unit.found_types[id])
 
     let source = self.lower(target)
 
     if (name == "length") return self.length_of(source)
-    if (name == "as_bytes") return self.copied(source, self.unit.found_types[id])
+    if (name == "as_bytes" or name == "address") return self.copied(source, self.unit.found_types[id])
+    if (name == "offset") {
+        let held = match (self.store.kind_of(self.unit.node_types[target])) {
+            #pointer(found) => found,
+            else => return self.not_handled(id)
+        }
+
+        return self.item_address(source, self.lower(others[0]), held)
+    }
+
     if (name == "to_array") return self.lower_to_array(id, source, self.unit.node_types[target])
 
     self.not_handled(id)
@@ -4975,7 +4972,8 @@ const lower_self (var self: lowerer) = (id: node_id): operand {
         #none => return self.not_handled(id)
     }
 
-    if (not self.is_address(holder)) return operand.held(holder)
+    // The type of what it holds does not say, as `self` may be a pointer itself.
+    if (not self.self_is_address) return operand.held(holder)
 
     let target = self.new_temporary(self.unit.found_types[id])
 
@@ -6276,7 +6274,7 @@ const place_address (var self: lowerer) = (id: node_id, is_write: bool): operand
                 #none => return self.not_handled(id)
             }
 
-            if (self.is_address(holder)) return operand.held(holder)
+            if (self.self_is_address) return operand.held(holder)
 
             let pointer_type = self.store.add(type_kind.pointer(self.temporaries[holder]))
             let target = self.new_temporary(pointer_type)
@@ -6628,7 +6626,7 @@ const lower_field (var self: lowerer) = (id: node_id, target: node_id, name: str
         // A constant that belongs to a type, or a tag written through its type.
         #meta(inner) => match (self.unit.references[id]) {
             #some(found) => return self.lower_named(id, found),
-            #none => return self.lower_type_member(id, inner, name)
+            #none => return self.lower_bare_tag(id)
         },
         // What a pointer points at is read from the address it holds.
         #pointer(held) => {
@@ -6748,8 +6746,8 @@ const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range):
     if (not check.is_conversion_name(name) and name != "reshape") {
         let values = self.argument_values(arguments)
 
-        if (is_array_part(name)) {
-            return self.lower_array_part(id, name, values[1])
+        if (is_storage_part(name)) {
+            return self.lower_storage_part(id, name, values[1], values[2..values.len()].to_array())
         }
 
         if (name == "shape") return self.lower_shape(id, values[1])
@@ -7320,11 +7318,6 @@ const lower_call (var self: lowerer) = (
 ): operand {
     match (self.store.kind_of(self.unit.node_types[callee])) {
         #raw_member(which) => return self.lower_raw_call(id, which, arguments),
-        // The same address, in a temporary of the other pointer type.
-        #pointer_cast(from) => match (self.unit.tree.nodes[callee]) {
-            #field(parts) => return self.copied(self.lower(parts.target), self.unit.found_types[id]),
-            else => return self.not_handled(id)
-        },
         else => {}
     }
 
@@ -7404,9 +7397,6 @@ const lower_call (var self: lowerer) = (
                     #reference(held) => if (self.is_record(held)) {
                         return self.lower_value_call(id, callee, arguments)
                     },
-                    #pointer(held) => {
-                        return self.lower_pointer_method(id, parts.target, text, held, arguments)
-                    },
                     else => {}
                 }
 
@@ -7447,8 +7437,8 @@ const lower_call (var self: lowerer) = (
 
     // What the compiler provides for an array is done where it is called, as the array is there.
     if (#some(target) = receiver) {
-        if (#some(name) = self.provided_for_items(declared, target)) {
-            return self.lower_array_part(id, name, target)
+        if (#some(name) = self.provided_for_storage(declared, target)) {
+            return self.lower_storage_part(id, name, target, self.argument_values(arguments))
         }
     }
 
@@ -8317,14 +8307,19 @@ const lower_raw_call (var self: lowerer) = (
         return self.call_runtime("pair", given, self.unit.found_types[id])
     }
 
+    // A number that is an address is the pointer, whatever the type written before it.
+    if (which == types.raw_member.from_address) {
+        let values = self.argument_values(arguments)
+
+        return self.copied(self.lower(values[values.len() - 1]), self.unit.found_types[id])
+    }
+
     let value = match (self.only_argument(arguments)) {
         #some(found) => found,
         #none => return self.not_handled(id)
     }
 
     match (which) {
-        // A number that is an address is the pointer.
-        types.raw_member.from_address => self.copied(self.lower(value), self.unit.found_types[id]),
         // The address of a fixed array is the address of its first item, and a
         // view or an array that grows keeps the address of its items.
         types.raw_member.items => match (self.store.kind_of(self.unit.node_types[value])) {
@@ -8351,30 +8346,6 @@ const lower_raw_call (var self: lowerer) = (
         types.raw_member.address_of => self.raw_address(value, true),
         else => self.not_handled(id)
     }
-}
-
-/** Lowers a function called on a pointer: `offset`, or `address`. */
-const lower_pointer_method (var self: lowerer) = (
-    id: node_id,
-    target: node_id,
-    name: strand,
-    held: type_id,
-    arguments: node_range
-): operand {
-    let source = self.lower(target)
-
-    if (name == "address") return self.copied(source, types.uint_type)
-
-    if (name == "offset") {
-        let count = match (self.only_argument(arguments)) {
-            #some(found) => found,
-            #none => return self.not_handled(id)
-        }
-
-        return self.item_address(source, self.lower(count), held)
-    }
-
-    self.not_handled(id)
 }
 
 /**
@@ -11089,14 +11060,20 @@ test "a pointer is read and written through, moved on, and seen as another type"
             "    t8 = copy t6\n" +
             "    t9 = load t0\n" +
             "    t10 = copy t9\n" +
-            "    t11 = copy t0\n" +
+            "    t11 = call raw.ptr(point).cast(raw.ptr(u8))(t0)\n" +
             "    t12 = copy t11\n" +
             "    t13 = copy t0\n" +
             "    t14 = copy t13\n" +
             "    t15 = copy t14\n" +
             "    t16 = copy t15\n" +
             "    t17 = equal t16, t0\n" +
-            "    return t17"
+            "    return t17\n" +
+            "\n" +
+            "function raw.ptr(point).cast(raw.ptr(u8))(t0: raw.ptr(point)): raw.ptr(u8)\n" +
+            "block0:\n" +
+            "    t1 = copy t0\n" +
+            "    t2 = copy t1\n" +
+            "    return t2"
     )?
 }
 

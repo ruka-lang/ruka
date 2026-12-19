@@ -9,12 +9,38 @@
  * Created: 2026-12-18
  */
 
-/**
- * A pointer to a `t`: an address, and nothing more. What it points at is its `value`; it
- * also has `offset`, `cast` and `address`.
- */
+private raw = $import("raw")
+
+/** A pointer to a `t`: an address, and nothing more. What it points at is its `value`. */
 const ptr = (const t: type): type {
-    storage("pointer", t)
+    const pointer = storage("pointer", t)
+
+    /** The address, as a number. */
+    const address (self: pointer) = (): uint {
+        provided("address", self)
+    }
+
+    /** A pointer to the item so many places after this one, or before it for a number below zero. */
+    const offset (self: pointer) = (count: int): pointer {
+        provided("offset", self, count)
+    }
+
+    /** The same address as a pointer of another type, as `bytes.cast(raw.ptr(u32))`. */
+    const cast (self: pointer) = (const to: type): to {
+        const if ($satisfies(to, any_pointer)) {
+            raw.from_address(self.address())
+        } else {
+            $error("a pointer is seen as another pointer, not as {to}")
+        }
+    }
+
+    pointer
+}
+
+/** What every pointer has. */
+private any_pointer = interface {
+    address: (self) () -> uint,
+    offset: (self) (int) -> self
 }
 
 /**

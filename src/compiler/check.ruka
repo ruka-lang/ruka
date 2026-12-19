@@ -656,6 +656,13 @@ const checker = record {
     open_uses: []open_use = [],
     /** The members used on types that have something to find, which the prelude declares once it is found. */
     waiting_members: []waiting_member = [],
+    /**
+     * The methods the prelude declares on the types it makes whose bodies are not checked, each
+     * with the names its body sees, until something names it.
+     */
+    waiting_bodies: std.map(declaration_id, local_generic) = std.map(declaration_id, local_generic).empty(),
+    /** The function made of each of them that something named, with its body checked. */
+    bodies_given: std.map(declaration_id, declaration_id) = std.map(declaration_id, declaration_id).empty(),
     /** The functions of the prelude whose source was read for the names they declare on types. */
     read_makers: std.set(name_id) = std.set(name_id).empty(),
     /** The names each of them declares. */
@@ -2813,6 +2820,8 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
 
     self.instance_makers = makers
 
+    self.forget_waiting_bodies()
+
     for (key in self.local_generics.keys()) {
         if (self.program.is_removed(key)) {
             let _ = self.local_generics.remove(key)
@@ -3724,6 +3733,8 @@ const payload_type_of (self: checker) = (owner: type_id, place: u32): type_id {
  */
 const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
     match (self.unit.tree.nodes[id]) {
+        #boolean_literal(written) =>
+            #some(evaluate.from_whole(self.store, types.bool_type, if (written) 1 else 0)),
         #name(literal) => {
             let found = self.unit.references[id]?
 
@@ -4118,6 +4129,9 @@ const declarations_info (var self: checker) = (owner: type_id): []evaluate.known
 
         let declared = self.program.declarations[found.declaration]
 
+        // An instance of a method is not declared beside it.
+        if (declared.generic_of != #none) continue
+
         if (declared.is_private and declared.file != self.current) continue
 
         var value = self.settled(declared.declared_type)
@@ -4145,27 +4159,9 @@ const declarations_info (var self: checker) = (owner: type_id): []evaluate.known
         ]))
     }
 
-    let names: []string = match (self.store.kind_of(owner)) {
-        #dynamic_array or #view => []string ["item"],
-        #fixed_array(parts) => []string ["item", "length"],
-        #reference(held) => []string ["value"],
-        #function(parts) => []string ["result"],
-        else => []string []
-    }
-
-    for (text in names) {
-        let value_type = match (prelude_associated(self.store, owner, text)) {
-            #some(found) => match (found) {
-                #of_type(inner) => types.type_type,
-                #of_value(known) => known.held_as
-            },
-            #none => continue
-        }
-
-        listed.push(evaluate.known.parts([
-            evaluate.known.text(text),
-            evaluate.known.whole($cast(value_type))
-        ]))
+    // Nothing in the prelude declares what a function type has.
+    if (function_result(self.store, owner) != #none) {
+        listed.push(evaluate.known.parts([evaluate.known.text("result"), evaluate.known.whole($cast(types.type_type))]))
     }
 
     listed
@@ -4516,7 +4512,7 @@ const known_whole (var self: checker) = (id: node_id): ?i64 {
 
 /**
  * The value a type's associated value named `text` is, for a target that is a type and a name
- * declared on it whose value is known, as `u8.max` is.
+ * declared on it whose value is known, as `u8.bits` is.
  */
 const associated_value (self: checker) = (id: node_id, target: node_id, text: strand): ?evaluate.value {
     let owner = match (self.store.kind_of(self.resolve(self.unit.node_types[target]))) {
@@ -4532,30 +4528,13 @@ const associated_value (self: checker) = (id: node_id, target: node_id, text: st
         return #some(evaluate.from_whole(self.store, self.resolve(declared.declared_type), declared.folded?))
     }
 
-    match (prelude_associated(self.store, owner, text)?) {
-        #of_value(found) => #some(found),
-        else => #none
-    }
+    #none
 }
 
-/**
- * The values the compiler gives a type of the prelude, as `[]t.item` and `[n]t.length`: what it
- * is made from, each a type or a value.
- */
-const prelude_associated = (store: types.t, owner: type_id, text: strand): ?compile_time_argument {
+/** What a function type gives, which is its `result`: the one thing named through a type that nothing declares. */
+const function_result = (store: types.t, owner: type_id): ?type_id {
     match (store.kind_of(owner)) {
-        #dynamic_array(element) or #view(element) => if (text == "item") #some(compile_time_argument.of_type(element)) else #none,
-        #fixed_array(parts) => match (text) {
-            "item" => #some(compile_time_argument.of_type(parts.element)),
-            "length" => {
-                let length: i64 = $cast(parts.length)
-
-                #some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, length)))
-            },
-            else => #none
-        },
-        #reference(held) => if (text == "value") #some(compile_time_argument.of_type(held)) else #none,
-        #function(parts) => if (text == "result") #some(compile_time_argument.of_type(parts.result)) else #none,
+        #function(parts) => #some(parts.result),
         else => #none
     }
 }
@@ -10218,11 +10197,23 @@ const take_back_since (var self: checker) = (checking: attempt, gone: std.set(no
 
     for (one in copies) self.copies.push(one)
 
+    self.forget_waiting_bodies()
+
     for (key in self.local_generics.keys()) {
         if (not self.program.is_removed(key)) continue
 
         let _ = self.local_generics.remove(key)
         let _ = self.generic_signatures.remove(key)
+    }
+}
+
+/** Forgets the bodies that wait, and those given, of methods that were taken back. */
+private forget_waiting_bodies (var self: checker) = () {
+    for (key in self.waiting_bodies.keys()) {
+        if (not self.program.is_removed(key)) continue
+
+        let _ = self.waiting_bodies.remove(key)
+        let _ = self.bodies_given.remove(key)
     }
 }
 
@@ -11817,7 +11808,6 @@ const check_declared_call (var self: checker) = (
     match (self.store.kind_of(callee_type)) {
         #function(found) => self.type_given(id, callee, self.check_function_call(id, callee, callee_type, given, trailing)),
         #raw_member(which) => self.check_raw_call(id, which, arguments, wanted),
-        #pointer_cast(from) => self.check_pointer_cast(id, given),
         type_kind.unknown => {
             for (argument in given) self.check_argument(argument, expectation.anything)
 
@@ -15118,8 +15108,13 @@ const make_instance (var self: checker) = (
 
     let before = self.made_so_far()
 
-    match (self.local_generic_of(generic)) {
-        #some(written_in) => self.check_local_instance(made, parts.value, written_in),
+    let written_in = match (self.local_generic_of(generic)) {
+        #some(found) => #some(found),
+        #none => self.waiting_bodies.get(generic)
+    }
+
+    match (written_in) {
+        #some(found) => self.check_local_instance(made, parts.value, found),
         #none => self.require(made)
     }
 
@@ -15178,7 +15173,7 @@ private note_built (var self: checker) = (
 
         match (self.unit.tree.nodes[member.node]) {
             #declaration(written) => {
-                if (written.receiver != #none) {
+                if (written.receiver != #none and not self.waiting_bodies.has($cast(place))) {
                     self.program.declarations[place].is_built_member = true
                 }
             },
@@ -15209,17 +15204,20 @@ const local_generic_of (self: checker) = (found: declaration_id): ?local_generic
 /**
  * Checks an instance of a function with a `const` parameter declared in a function,
  * with the names that were in scope where it was written. It is built as a member
- * of a type built by an instance is.
+ * of a type built by an instance is. What checking it leaves to find is found here, as it may be
+ * of another file than what asked for it.
  */
 const check_local_instance (var self: checker) = (made: declaration_id, value: node_id, written_in: local_generic) {
-    let depth = self.visible.len()
+    let made_earlier = self.made_so_far()
+    let nodes_before = self.unit.tree.nodes.len()
 
-    for (one in written_in.visible) self.visible.push(one)
+    // It sees the names where it was written, and none of the function that needed it.
+    let outer_visible = self.visible
+    let outer_enclosures = self.enclosures
 
-    let signature = self.signature(value)
-
-    self.unify(self.program.declarations[made].declared_type, signature)
-    self.program.declarations[made].is_built_member = true
+    self.visible = written_in.visible
+    self.enclosures = []
+    self.program.declarations[made].state = progress.checking
 
     let outer_self = self.self_type
     let outer_self_is_mutable = self.self_is_mutable
@@ -15236,14 +15234,29 @@ const check_local_instance (var self: checker) = (made: declaration_id, value: n
 
     self.checking = #some(made)
     self.kept_depth = 0
-    self.check_body(value, signature)
+
+    var checking = self.begin_attempt(self.owner_of(made), #some(made))
+
+    while (true) {
+        let signature = self.signature(value)
+
+        self.unify(self.program.declarations[made].declared_type, signature)
+        self.program.declarations[made].is_built_member = true
+        self.check_body(value, signature)
+        self.unit.node_types[value] = signature
+
+        if (not self.needs_another_pass(var checking)) break
+    }
+
+    self.finish_attempt(var checking)
+    self.settle_in_place(made, made_earlier.declarations, nodes_before)
+    self.program.declarations[made].state = progress.done
     self.self_type = outer_self
     self.self_is_mutable = outer_self_is_mutable
     self.checking = outer_checking
     self.kept_depth = outer_kept
-    self.unit.node_types[value] = signature
-
-    self.leave(depth)
+    self.visible = outer_visible
+    self.enclosures = outer_enclosures
 }
 
 /**
@@ -15401,6 +15414,8 @@ private written_in (self: checker) = (body: node_id, wanted: type_id): ?node_id 
 
 /** The name of an instance: its function's name, then its `const` arguments, as `swap(int)`. */
 const instance_name (self: checker) = (name: name_id, arguments: [&]compile_time_argument): string {
+    if (arguments.len() == 0) return self.store.tables.names.text(name)
+
     var printed = self.store.tables.names.text(name) + "("
 
     for (place in 0..arguments.len()) {
@@ -15649,7 +15664,12 @@ const declare_local_member (var self: checker) = (
 
     self.add_member({ owner, name = member_name, declaration = made, takes_self, changes_self, takes_by_move })
 
-    // What stands for every type of a syntax is asked only for its signatures.
+    // What stands for every type of a syntax is asked only for its signatures, and a type of one
+    // has the body of a method once something names it.
+    let waits = not self.is_pattern(owner) and self.is_declared_for(owner)
+
+    if (waits) self.waiting_bodies.set(made, { declaration = made, visible = self.visible })
+
     #some({
         node = id,
         declaration = made,
@@ -15658,7 +15678,7 @@ const declare_local_member (var self: checker) = (
         takes_self,
         changes_self,
         takes_by_move,
-        skips_body = self.is_pattern(owner)
+        skips_body = waits or self.is_pattern(owner)
     })
 }
 
@@ -17612,6 +17632,11 @@ const field_names (self: checker) = (id: type_id): []string {
 
 /** What a message about a name that is no field of a type says besides: the fields that may be used here. */
 private fields_help (self: checker) = (id: type_id): ?string {
+    match (self.store.kind_of(id)) {
+        #pointer => return #some("what it points at is its value"),
+        else => {}
+    }
+
     let fields = self.field_names(id)
 
     if (fields.len() == 0) #none else #some("its fields are {listed(fields)}")
@@ -19393,22 +19418,30 @@ private waiting_member = record {
     name: name_id
 }
 
-/** A call of a function of the prelude that the syntax of a type is short for. */
+/**
+ * A call of a function of the prelude that the syntax of a type is short for, or of the one that
+ * makes it, as `raw.ptr` does: the file of the function, its name, and what it is given.
+ */
 private written_out = record {
+    home: ?file_id,
     maker: string,
     arguments: []compile_time_argument
 }
 
 /** What the syntax of a type is short for, when the function of the prelude declares members for it. */
 private short_for (var self: checker) = (owner: type_id): ?written_out {
+    let home = self.prelude_place
+
     match (self.store.kind_of(owner)) {
-        #task(gives) => #some({ maker = "task", arguments = [#of_type(gives)] }),
-        #dynamic_array(element) => #some({ maker = "array", arguments = [#of_type(element)] }),
-        #view(element) => #some({ maker = "view", arguments = [#of_type(element)] }),
+        #task(gives) => #some({ home, maker = "task", arguments = [#of_type(gives)] }),
+        #dynamic_array(element) => #some({ home, maker = "array", arguments = [#of_type(element)] }),
+        #view(element) => #some({ home, maker = "view", arguments = [#of_type(element)] }),
+        #reference(held) => #some({ home, maker = "reference", arguments = [#of_type(held)] }),
+        #pointer(held) => #some({ home = self.raw_place, maker = "ptr", arguments = [#of_type(held)] }),
         #fixed_array(parts) => {
             let count = evaluate.from_whole(self.store, types.int_type, $cast(parts.length))
 
-            #some({ maker = "fixed", arguments = [#of_value(count), #of_type(parts.element)] })
+            #some({ home, maker = "fixed", arguments = [#of_value(count), #of_type(parts.element)] })
         },
         #integer(parts) => {
             let bits = evaluate.from_whole(self.store, types.int_type, $cast(parts.bits))
@@ -19417,6 +19450,7 @@ private short_for (var self: checker) = (owner: type_id): ?written_out {
             let is_pointer_sized = evaluate.from_whole(self.store, types.bool_type, is_own)
 
             #some({
+                home,
                 maker = if (parts.is_signed) "signed" else "unsigned",
                 arguments = [#of_value(bits), #of_value(is_pointer_sized)]
             })
@@ -19428,7 +19462,7 @@ private short_for (var self: checker) = (owner: type_id): ?written_out {
 /** What the type of an array or a task is made from: `int` for `[]int`. */
 const innermost_of = (store: types.t, owner: type_id): type_id {
     match (store.kind_of(owner)) {
-        #task(inner) or #dynamic_array(inner) or #view(inner) => inner,
+        #task(inner) or #dynamic_array(inner) or #view(inner) or #reference(inner) or #pointer(inner) => inner,
         #fixed_array(parts) => parts.element,
         else => types.unknown_type
     }
@@ -19464,6 +19498,8 @@ private pattern_for (var self: checker) = (owner: type_id): type_id {
         #task => type_kind.task(parameter),
         #dynamic_array => type_kind.dynamic_array(parameter),
         #view => type_kind.view(parameter),
+        #reference => type_kind.reference(parameter),
+        #pointer => type_kind.pointer(parameter),
         #fixed_array(parts) => type_kind.fixed_array({ length = parts.length, element = parameter }),
         else => return owner
     })
@@ -19472,7 +19508,7 @@ private pattern_for (var self: checker) = (owner: type_id): type_id {
 /** Calls the function of the prelude that a type's syntax is short for, which declares the type's members. */
 private declare_for (var self: checker) = (owner: type_id) {
     let found = self.short_for(owner) or return
-    let home = self.prelude_place or return
+    let home = found.home or return
     let asking = self.current
 
     if (#some(made) = self.declared_for.get(owner)) {
@@ -19507,7 +19543,7 @@ const declare_members (var self: checker) = (owner: type_id, name: name_id) {
 
     let short = self.short_for(top) or return
 
-    if (not self.maker_declares(short.maker, name)) return
+    if (not self.maker_declares(short, name)) return
 
     let pattern = self.pattern_for(top)
 
@@ -19525,17 +19561,16 @@ const declare_members (var self: checker) = (owner: type_id, name: name_id) {
  * Whether a function of the prelude declares a name on the types it makes, read from its source,
  * so that a type is asked for a name it has nowhere without any of its members being declared.
  */
-private maker_declares (var self: checker) = (maker: string, name: name_id): bool {
-    let called = self.store.tables.names.intern(maker)
+private maker_declares (var self: checker) = (short: written_out, name: name_id): bool {
+    let called = self.store.tables.names.intern(short.maker)
 
-    if (not self.read_makers.has(called)) self.read_maker(called)
+    if (not self.read_makers.has(called)) self.read_maker(short.home or return false, called)
 
     self.maker_names.has({ maker = called, name })
 }
 
 /** Notes each name a function of the prelude declares on the types it makes. */
-private read_maker (var self: checker) = (maker: name_id) {
-    let home = self.prelude_place or return
+private read_maker (var self: checker) = (home: file_id, maker: name_id) {
     let found = self.units[home].file_names.get(maker) or return
     let last = self.program.declarations[found].node
     let asking = self.current
@@ -19572,15 +19607,54 @@ const declare_every_member (var self: checker) = (owner: type_id) {
  * type's syntax: at once, or when what the type is made from is found.
  */
 private want_own_member (var self: checker) = (id: node_id, found: member) {
-    let original = found.inherited_from or return
+    let is_own = found.inherited_from == #none or not self.is_pattern(found.inherited_from!)
 
-    if (not self.is_pattern(original)) return
+    if (is_own) return self.want_body(id, found.declaration)
 
     let before = self.waiting_members.len()
 
     self.waiting_members.push({ file = self.current, node = id, owner = found.owner, name = found.name })
 
     if (not self.store.holds_variable(self.settled_open(found.owner))) self.give_waiting_members(before)
+}
+
+/** Whether the prelude is declaring the members of a type that has a syntax of its own. */
+private is_declared_for (var self: checker) = (owner: type_id): bool {
+    let found = self.short_for(owner) or return false
+
+    found.home == #some(self.current)
+}
+
+/**
+ * Has a node that names a method whose body waits name the one whose body is checked, which is
+ * made the first time, as the instance of a function is.
+ */
+private want_body (var self: checker) = (id: node_id, named: declaration_id) {
+    if (not self.waiting_bodies.has(named)) return
+
+    let method = self.member_for(named) or return
+
+    // What is wrong with a type that is not known was reported where it is written.
+    if (self.store.holds_unknown(method.owner)) return
+
+    // What uses the body uses the type it belongs to, so that neither is taken back without the other.
+    self.declare_for(method.owner)
+
+    if (#some(made) = self.bodies_given.get(named)) {
+        if (not self.program.is_removed(made)) {
+            self.note_use(self.owner_of(made))
+            self.note_leaning(made)
+            self.note_maker(made)
+            self.unit.references[id] = #some(made)
+
+            return
+        }
+    }
+
+    let made = self.instance_of(named, [], id)
+
+    self.bodies_given.set(named, made)
+    self.unit.references[id] = #some(made)
 }
 
 /** Gives the members that wait since `from` was how many there were, where their types are found now. */
@@ -19604,6 +19678,12 @@ private give_waiting_members (var self: checker) = (from: int) {
 
         if (#some(found) = self.own_member(owner, one.name)) {
             self.units[one.file].references[one.node] = #some(found.declaration)
+
+            let asking = self.current
+
+            self.enter(one.file)
+            self.want_body(one.node, found.declaration)
+            self.enter(asking)
         }
     }
 }
@@ -20292,7 +20372,8 @@ const field_of_type (var self: checker) = (
         #module(home) => return self.module_member(id, home, text),
         type_kind.host_module => return self.host_member(id, text),
         type_kind.raw_module => return self.raw_member(id, text),
-        #pointer(held) => return self.pointer_member(id, target_type, held, text),
+        // What a pointer points at is the one thing it has that nothing declares.
+        #pointer(held) => if (text == "value") return held,
         #variable(number) => {
             self.note_open_use(target_type, target, use_of_open.member(field_name))
 
@@ -20347,13 +20428,13 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
 
     self.unit.references[id] = #some(found.declaration)
 
-    let is_array = match (self.store.kind_of(self.resolve(self.unit.node_types[target]))) {
-        #dynamic_array or #fixed_array or #view => true,
+    let is_stored_here = match (self.store.kind_of(self.resolve(self.unit.node_types[target]))) {
+        #dynamic_array or #fixed_array or #view or #pointer => true,
         else => false
     }
 
-    // What the compiler does with an array where the call is written is the same for every array.
-    let is_done_here = is_array and self.called == #some(id) and self.is_provided_member(found)
+    // What the compiler does with one where the call is written is the same for every type of the syntax.
+    let is_done_here = is_stored_here and self.called == #some(id) and self.is_provided_member(found)
 
     if (not is_done_here) self.want_own_member(id, found)
 
@@ -20424,11 +20505,8 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
         return self.store.function_made(parameters, shape.result, false, true)
     }
 
-    if (#some(found) = prelude_associated(self.store, owner, text)) {
-        return match (found) {
-            #of_type(inner) => self.store.add(type_kind.meta(inner)),
-            #of_value(known) => known.held_as
-        }
+    if (text == "result") {
+        if (#some(given) = function_result(self.store, owner)) return self.store.add(type_kind.meta(given))
     }
 
     match (self.store.kind_of(owner)) {
@@ -21851,55 +21929,6 @@ const raw_member (var self: checker) = (id: node_id, text: strand): type_id {
     types.unknown_type
 }
 
-/**
- * Something named on a pointer: `value`, which is what it points at, or one of the
- * functions that give its address or another pointer.
- */
-const pointer_member (var self: checker) = (
-    id: node_id,
-    pointer: type_id,
-    held: type_id,
-    text: strand
-): type_id {
-    if (text == "value") return held
-    if (text == "offset") return self.store.function([types.int_type], pointer)
-    if (text == "address") return self.store.function([], types.uint_type)
-    if (text == "cast") return self.store.add(type_kind.pointer_cast(pointer))
-
-    self.fail_with_help(
-        id,
-        "a pointer has nothing named {text}",
-        "what it points at is its value; it also has offset, cast and address"
-    )
-
-    types.unknown_type
-}
-
-/** Checks `pointer.cast(type)`: the same address, seen as a pointer of another type. */
-const check_pointer_cast (var self: checker) = (id: node_id, given: [&]node_id): type_id {
-    if (given.len() != 1) {
-        self.fail(id, "cast takes the pointer type to see this pointer as")
-
-        return types.unknown_type
-    }
-
-    let made = self.type_argument(given[0])
-
-    match (self.store.kind_of(made)) {
-        #pointer(held) => made,
-        type_kind.unknown => made,
-        else => {
-            self.fail_with_help(
-                given[0],
-                "a pointer is seen as another pointer, not as {self.describe(made)}",
-                "write the type as raw.ptr({self.store.print(made)}), or use address() for a number"
-            )
-
-            types.unknown_type
-        }
-    }
-}
-
 /** The type written as an argument, as `u8` is in `raw.ptr(u8)`. */
 const type_argument (var self: checker) = (id: node_id): type_id {
     let value = match (self.unit.tree.nodes[id]) {
@@ -21953,9 +21982,11 @@ const check_raw_call (var self: checker) = (
         else => {}
     }
 
-    // A string and a view are made from where they start and how long they are.
+    // A string and a view are made from where they start and how long they are, and a pointer is
+    // given what it points at where nothing else says.
     let takes = match (which) {
         types.raw_member.text or types.raw_member.view or types.raw_member.outside_varying => 2,
+        types.raw_member.from_address => if (given.len() == 2) 2 else 1,
         else => 1
     }
 
@@ -22008,7 +22039,9 @@ const check_raw_call (var self: checker) = (
             types.unknown_type
         },
         types.raw_member.from_address => {
-            self.check_argument(given[0], expectation.exactly(types.uint_type))
+            self.check_argument(given[given.len() - 1], expectation.exactly(types.uint_type))
+
+            if (given.len() == 2) return self.store.add(type_kind.pointer(self.type_argument(given[0])))
 
             if (#some(expected) = self.wanted_type(wanted)) {
                 match (self.store.kind_of(expected)) {
@@ -22020,7 +22053,7 @@ const check_raw_call (var self: checker) = (
             self.fail_with_help(
                 id,
                 "the type of this pointer is not known",
-                "give what holds it a type: let block: raw.ptr(u8) = raw.from_address(place)"
+                "write what it points at first: raw.from_address(u8, place), or give what holds it a type"
             )
 
             types.unknown_type
@@ -27687,6 +27720,15 @@ test "raw gives the addresses of Ruka's own data, and functions from outside" {
     )?
 }
 
+test "a pointer is seen only as another pointer" {
+    std.check.equal(
+        messages_with_runtime(
+            "private raw = $import(\"raw\")\n\nconst f = (block: raw.ptr(u8)) \{\n    let _ = block.cast(int)\n\}"
+        ),
+        "a pointer is seen as another pointer, not as int\n"
+    )?
+}
+
 test "what raw is given wrongly is reported" {
     let source =
         |"
@@ -27697,7 +27739,6 @@ test "what raw is given wrongly is reported" {
         |     let lost = raw.from_address(8)
         |     let missing = raw.nothing
         |     let field = block.x
-        |     let seen = block.cast(int)
         |     let place = raw.address_of(count)
         |     let items = raw.items(count)
         |     let text = raw.text(block)
@@ -27711,8 +27752,7 @@ test "what raw is given wrongly is reported" {
             "raw.extern takes the name of the function, as a string\n" +
             "the type of this pointer is not known\n" +
             "raw has nothing named nothing\n" +
-            "a pointer has nothing named x\n" +
-            "a pointer is seen as another pointer, not as an int\n" +
+            "a raw.ptr(point) has no field or method named x\n" +
             "raw.address_of takes a variable that is marked var\n" +
             "raw.items takes an array, and this is an int\n" +
             "raw.text takes 2 arguments, but 1 was given\n" +
@@ -29292,8 +29332,8 @@ test "a type's associated values, $type_of and a field named in brackets" {
         |
         | const f = (x: u16): int \{
         |     let same: $type_of(x) = 3
-        |     let top: u8 = u8.max
-        |     let bottom: i8 = i8.min
+        |     let top: int = u8.bits
+        |     let least: i8 = x.truncate(i8).min(3)
         |     let items: [4]string = $fill("a")
         |     let one: $type_of(items).item = "b"
         |     let length: int = $type_of(items).length
@@ -29971,6 +30011,76 @@ test "a constant of a type a type builder builds is of the type written, and wor
     let mistakes = "expected an i8, found a string\nexpected an i8, found an i64\n"
 
     std.check.equal(messages_with_runtime(source), mistakes + mistakes)?
+}
+
+test "an instance of a function declared beside a type sees no name of the function that calls it" {
+    let source =
+        |"
+        | private helper = (n: int): int \{ n + 1 \}
+        |
+        | private box = (const t: type): type \{
+        |     const made = record \{ value: t \}
+        |
+        |     const of (made) = (const from: type, value: from): int \{
+        |         helper(2)
+        |     \}
+        |
+        |     made
+        | \}
+        |
+        | const f = (): int \{
+        |     let helper = "mine"
+        |
+        |     box(int).of(int, 3) + helper.len()
+        | \}
+        |"
+
+    std.check.equal(messages(source), "")?
+}
+
+test "a method of a prelude type has its body checked once something names it" {
+    let source =
+        |"
+        | const f = (n: u8, xs: []int): ?u8 \{
+        |     if (xs.get(0) == #none) return n.checked_add(1)
+        |
+        |     n.checked_add(2)
+        | \}
+        |"
+
+    let kept = kept_program([{ path = "main.ruka", tree = parse.file(source) }])
+    var named = ""
+
+    for (one in kept.instances) {
+        if (kept.waiting_bodies.has(one.generic)) {
+            named = named + kept.store.tables.names.text(kept.program.declarations[one.made].name) + "\n"
+        }
+    }
+
+    std.check.equal(named, "get\nchecked_add\n")?
+}
+
+test "a type lists a method with a const parameter once, and none of its instances" {
+    let source =
+        |"
+        | const f = (n: u8): int \{
+        |     let a = n.truncate(u4)
+        |     let b = n.truncate(u3)
+        |     var count = 0
+        |
+        |     const if (#record_info(info) = $type_info(u8)) \{
+        |         const for (one in info.declarations) \{
+        |             const if (one.name == "truncate" or one.name == "truncate(u4)" or one.name == "mod") \{
+        |                 $error("has \{one.name\}")
+        |             \}
+        |         \}
+        |     \}
+        |
+        |     count
+        | \}
+        |"
+
+    std.check.equal(messages_with_runtime(source), "has mod\nhas truncate\n")?
 }
 
 test "a function with a const parameter taken out of a file is reached through the file that takes it" {

@@ -1408,6 +1408,27 @@ test "what raw gives is described as the prelude's raw.ruka declares it" {
     std.check.equal(pointer.documentation[0..19], "A pointer to a `t`:")?
 }
 
+test "a method of a pointer, and the type an array is made of, are described as the prelude declares them" {
+    let source =
+        "private raw = $import(\"raw\")\n\nconst row = [3]u8\nconst first: row.item = 1\n\n" +
+        "const next = (block: raw.ptr(u8)): raw.ptr(u8) \{ block.offset(1) \}\n"
+
+    let reading = (path: string): ?string {
+        if (path == "main.ruka") #some(source) else #none
+    }
+
+    let checked = checked_by("main.ruka", reading)
+    let moved = describe(checked, 0, find(source, "block.offset") + 7)!
+    let item = describe(checked, 0, find(source, "row.item") + 5)!
+
+    std.check.equal(moved.signature, "offset: (int) -> raw.ptr(u8)")?
+    std.check.equal(
+        moved.documentation,
+        "A pointer to the item so many places after this one, or before it for a number below zero."
+    )?
+    std.check.equal(item.documentation, "The type of one item.")?
+}
+
 /** What a hover shows at a place in `figures`, with its documentation after a line of `--`. */
 private described_at = (wanted: string, into: int): string {
     let reading = (path: string): ?string {
