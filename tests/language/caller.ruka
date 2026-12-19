@@ -78,3 +78,42 @@ test "$caller in a function written in another gives the place it is written" {
 test "$caller gives the place a function was called from when the program is built" {
     std.check.equal(built_place.line, 36)?
 }
+
+test "$caller in a function that captures gives the place it is written, and the function reads what it captured" {
+    let here = $location()
+    var count: u32 = 0
+    let counted = () {
+        count = count + 1
+
+        $caller()
+    }
+
+    std.check.equal(counted().line, here.line + 2)?
+    std.check.equal(counted().file, "tests/language/caller.ruka")?
+    std.check.equal(count, 2)?
+}
+
+test "$location is known when the program is built, and is where it is written each time" {
+    const first = $location()
+    let second = $location()
+
+    std.check.equal(second.line, first.line + 1)?
+    std.check.equal(first.file, "tests/language/caller.ruka")?
+}
+
+test "$caller is found in a function with many calls of functions that ask, at each of them" {
+    var lines: []u32 = []
+
+    for (0..3) {
+        lines.push(called_from().line)
+        lines.push(relayed().line)
+        lines.push(called_from().line)
+    }
+
+    let here = $location()
+
+    std.check.equal(lines[0], here.line - 5)?
+    std.check.equal(lines[1], 18)?
+    std.check.equal(lines[2], here.line - 3)?
+    std.check.equal(lines[6], here.line - 5)?
+}

@@ -287,7 +287,12 @@ const instruction = variant {
         /** Where the result goes, unless the function gives nothing. */
         target: ?temporary,
         callee: function_id,
-        arguments: []operand
+        arguments: []operand,
+        /**
+         * The value that says where the call is written, by its number among the program's
+         * values, when the function called uses `$caller()`.
+         */
+        place: ?u32 = #none
     },
     /**
      * A function as a value, which may be passed on and called later. With it goes
@@ -305,7 +310,9 @@ const instruction = variant {
     call_value: record {
         target: ?temporary,
         callee: operand,
-        arguments: []operand
+        arguments: []operand,
+        /** As a call's: where the call is written, for the function the value holds. */
+        place: ?u32 = #none
     },
     jump: block_id,
     branch: record {
@@ -408,7 +415,17 @@ const program = record {
     /** The variables of the program's files, which every function reaches by number. */
     variables: []variable,
     /** The values worked out while the program was built that its functions read. */
-    data: []data_block
+    data: []data_block,
+    /** The prelude's `caller`, which says where the function that calls it was called from. */
+    caller: ?function_id
+}
+
+/** Where a call is written, as it is printed after the call: the number of the value that says it. */
+private print_place = (place: ?u32): string {
+    match (place) {
+        #some(data) => " at data {data}",
+        #none => ""
+    }
 }
 
 /** The name the runtime declares a function with: a dot is written as an underscore. */
@@ -632,7 +649,7 @@ const print_instruction (self: program) = (one: instruction): string {
                 printed = printed + print_operand(parts.arguments[place])
             }
 
-            printed = printed + ")"
+            printed = printed + ")" + print_place(parts.place)
 
             match (parts.target) {
                 #some(target) => "t{target} = " + printed,
@@ -659,7 +676,7 @@ const print_instruction (self: program) = (one: instruction): string {
                 printed = printed + print_operand(parts.arguments[place])
             }
 
-            printed = printed + ")"
+            printed = printed + ")" + print_place(parts.place)
 
             match (parts.target) {
                 #some(target) => "t{target} = " + printed,
@@ -738,6 +755,7 @@ test "a function is printed as its blocks of instructions" {
         types = table,
         variables = [],
         data = [],
+        caller = #none,
         functions = [
             {
                 name = "double",

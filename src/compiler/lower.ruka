@@ -202,14 +202,12 @@ const lowerer = record {
      */
     self_holder: ?temporary,
     /**
-     * The temporary that holds where the function being built was called from,
-     * which it takes last when its body uses `$caller()`, and whether it holds the
-     * address of that place. Without it, `$caller()` gives the place of
-     * `caller_written`, the function itself, as it is only ever called as a value.
+     * The value that says where the call being made is written, when the function it
+     * calls uses `$caller()`. The call takes it, and leaves none.
      */
-    caller_holder: ?temporary = #none,
-    caller_is_address: bool = false,
-    caller_written: node_id = 0,
+    placed: ?u32 = #none,
+    /** The prelude's `caller`, if the program has it. */
+    caller_function: ?function_id = #none,
     self_is_address: bool,
     /** The layouts of the types, for what is passed by its address. */
     layouts: layout.t,
@@ -294,7 +292,7 @@ const lowerer = record {
 const program = (checked: [&]check.t): t {
     if (checked.len() == 0) {
         return {
-            program = { types = types.t.new(), functions = [], variables = [], data = [] },
+            program = { types = types.t.new(), functions = [], variables = [], data = [], caller = #none },
             errors = [],
             homes = [],
             starts = [],
@@ -342,7 +340,8 @@ const program = (checked: [&]check.t): t {
             types = state.store,
             functions = if (state.has_tasks) waits.marked(state.functions) else state.functions,
             variables = state.variables,
-            data = state.data
+            data = state.data,
+            caller = state.caller_function
         },
         errors = state.errors,
         homes = state.homes,
@@ -436,6 +435,10 @@ const place_from (var self: lowerer) = (start: int) {
         self.homes.push(self.program.declarations[id].file)
 
         let name = self.name_of($cast(id))
+
+        if (home.path == load.prelude_root and name == "caller") {
+            self.caller_function = #some($cast(place))
+        }
 
         if (name.len() > 8 and name[0..8] == "runtime.") {
             if (not self.runtime_functions.has(name)) self.runtime_functions.set(name, $cast(place))
@@ -568,6 +571,10 @@ const for_expression (var self: lowerer) = (
         for (callee in self.callees_of(next)) {
             self.grow_marks()
 
+            // A run has the calls being made itself, and answers the prelude's `caller`
+            // from them: its body reads the stack of a built program, and is not run.
+            if (self.caller_function == #some(callee)) continue
+
             // A function an earlier run could not lower is still not lowered.
             if (self.is_broken[callee]) {
                 self.cannot_run(callee)
@@ -670,7 +677,8 @@ const finished_since (self: lowerer) = (errors_before: int): t {
             types = self.store,
             functions = self.functions,
             variables = self.variables,
-            data = self.data
+            data = self.data,
+            caller = self.caller_function
         },
         errors,
         homes = self.homes,
@@ -1902,7 +1910,6 @@ const begin (var self: lowerer) = (result: type_id) {
     self.self_holder = #none
     self.self_is_address = false
     self.read_only_holders = []
-    self.caller_holder = #none
     self.result_type = result
     self.start(self.new_block())
 }
@@ -2018,25 +2025,6 @@ const take_parameters (var self: lowerer) = (parameters: node_range): bool {
     is_handled
 }
 
-/**
- * Takes where the function written at `literal` was called from, after its other
- * parameters, when its body uses `$caller()`. Gives how many parameters that adds.
- */
-const take_caller (var self: lowerer) = (literal: node_id): u32 {
-    if (not self.uses_caller(self.file, literal)) return 0
-
-    let place_type = check.location_type(var self.store)
-    let is_address = self.is_passed_by_address(place_type)
-    let holder = self.new_temporary(if (is_address) self.store.add(type_kind.pointer(place_type)) else place_type)
-
-    self.caller_holder = #some(holder)
-    self.caller_is_address = is_address
-
-    if (is_address) self.read_only_holders.push(holder)
-
-    1
-}
-
 /** Whether the function written at `literal` in a file uses `$caller()`. */
 const uses_caller (self: lowerer) = (file: u32, literal: node_id): bool {
     self.program.caller_users.has({ file, node = literal })
@@ -2052,29 +2040,20 @@ const declaration_uses_caller (self: lowerer) = (declared: declaration_id): bool
     }
 }
 
-/** Where a node of the file being lowered is, as `$location()` gives it. */
-const place_value (var self: lowerer) = (id: node_id): operand {
+/**
+ * The value that says where a node of the file being lowered is, as `$caller()` gives it
+ * for a call written there, by its number among the program's values.
+ */
+const place_data (var self: lowerer) = (id: node_id): u32 {
     let place_type = check.location_type(var self.store)
     let start: int = $cast(self.unit.tree.spans[id].start)
     let found = check.location_known(self.files[self.file].path, self.unit.lines, start)
+    let known = evaluate.encode(self.store, place_type, found)
+    let number: u32 = $cast(self.data.len())
 
-    self.value_operand(id, evaluate.encode(self.store, place_type, found))
-}
+    self.data.push({ bytes = known.bytes, pointers = known.pointers })
 
-/** `$caller()`: what the function was given as where it was called from, or the place of the function. */
-const lower_caller (var self: lowerer) = (id: node_id): operand {
-    let holder = match (self.caller_holder) {
-        #some(found) => found,
-        #none => return self.place_value(self.caller_written)
-    }
-
-    if (not self.caller_is_address) return operand.held(holder)
-
-    let target = self.new_temporary(self.unit.found_types[id])
-
-    self.add(instruction.load({ target, source = operand.held(holder) }))
-
-    operand.held(target)
+    number
 }
 
 /** Whether a value of a type is too large for registers, and so is passed by its address. */
@@ -2417,9 +2396,6 @@ const lower_inner_function (var self: lowerer) = (
     let outer_self = self.self_holder
     let outer_self_is_address = self.self_is_address
     var outer_read_only = self.read_only_holders
-    let outer_caller_holder = self.caller_holder
-    let outer_caller_is_address = self.caller_is_address
-    let outer_caller_written = self.caller_written
     let outer_result = self.result_type
     let outer_current = self.current
     let outer_is_reachable = self.is_reachable
@@ -2479,14 +2455,6 @@ const lower_inner_function (var self: lowerer) = (
 
     let is_handled = self.take_parameters(parameters) and self.is_simple(result)
 
-    // A member is called directly, and may be told where from; a function written
-    // as a value is called only through the value.
-    self.caller_written = id
-
-    if (member != #none) {
-        parameter_count = parameter_count + self.take_caller(id)
-    }
-
     // What it was given is taken apart first: each local is held by its address.
     var outer_by_address: []bool = []
 
@@ -2540,9 +2508,6 @@ const lower_inner_function (var self: lowerer) = (
     self.self_holder = outer_self
     self.self_is_address = outer_self_is_address
     self.read_only_holders = outer_read_only
-    self.caller_holder = outer_caller_holder
-    self.caller_is_address = outer_caller_is_address
-    self.caller_written = outer_caller_written
     self.result_type = outer_result
     self.current = outer_current
     self.is_reachable = outer_is_reachable
@@ -2554,9 +2519,17 @@ const lower_inner_function (var self: lowerer) = (
 
     if (member != #none) return operand.nothing
 
+    // A function written as a value is called only through the value, which cannot say
+    // where it is: one that uses `$caller()` is called by a function made here, from here.
+    var held = made
+
+    if (self.uses_caller(self.file, id)) {
+        held = self.placed_function(id, own, made, carried.len() > 0) or return self.not_handled(id)
+    }
+
     let target = self.new_temporary(own)
 
-    self.add(instruction.function_value({ target, callee = made, captured }))
+    self.add(instruction.function_value({ target, callee = held, captured }))
 
     operand.held(target)
 }
@@ -2622,8 +2595,6 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     }
 
     parameter_count = parameter_count + written_count
-    self.caller_written = written.value
-    parameter_count = parameter_count + self.take_caller(written.value)
 
     if (is_handled) {
         self.cell_parameters(parts.parameters, written.value)
@@ -4963,8 +4934,8 @@ const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id):
 
     // A function that is named and not called is a value.
     if (#some(callee) = self.function_of[found]) {
-        // One that uses `$caller()` is told where it became a value, since a call
-        // through the value cannot say where it is.
+        // One that uses `$caller()` is called from where it became a value, since a
+        // call through the value cannot say where it is.
         if (self.declaration_uses_caller(found)) return self.placed_function_value(id, callee)
 
         let target = self.new_temporary(self.unit.found_types[id])
@@ -6065,7 +6036,7 @@ const lower_method_value (var self: lowerer) = (
     // A method that changes the value would change the copy, not the value.
     if (own.changes_self or not self.has_plain_parameters(declared)) return self.not_handled(id)
 
-    // Its function would carry the place as well as the value, which is not made yet.
+    // Its function would be called from here with the value, which is not made yet.
     if (self.declaration_uses_caller(declared)) {
         return self.report(id, "a method that uses $caller() is not made a value yet; call it, or wrap the call in a function")
     }
@@ -6137,17 +6108,35 @@ const lower_method_value (var self: lowerer) = (
 
 /**
  * A function that uses `$caller()`, made a value at `id`: a function of its own that
- * carries that place, and passes it on to `callee` after the arguments it is given.
+ * calls `callee` with what it is given, as a call written at `id`. A call through a
+ * value cannot say where it is, so `$caller()` gives where the function became one.
  */
 const placed_function_value (var self: lowerer) = (id: node_id, callee: function_id): operand {
     let made_type = self.unit.found_types[id]
+    let made = self.placed_function(id, made_type, callee, false) or return self.not_handled(id)
+    let held = self.new_temporary(made_type)
 
+    self.add(instruction.function_value({ target = held, callee = made, captured = operand.nothing }))
+
+    operand.held(held)
+}
+
+/**
+ * A function of the type `made_type` that calls `callee` with what it is given, as a call
+ * written at `id`. With `is_capturing`, `callee` reads what it captured, which is what
+ * the function made is given as captured, and it passes that on.
+ */
+const placed_function (var self: lowerer) = (
+    id: node_id,
+    made_type: type_id,
+    callee: function_id,
+    is_capturing: bool
+): ?function_id {
     let shape = match (self.store.kind_of(made_type)) {
         #function(found) => found,
-        else => return self.not_handled(id)
+        else => return #none
     }
 
-    let place_type = check.location_type(var self.store)
     var temporaries: []type_id = []
     var arguments: []operand = []
 
@@ -6157,37 +6146,40 @@ const placed_function_value (var self: lowerer) = (id: node_id, callee: function
     }
 
     let count: u32 = $cast(temporaries.len())
-    let cell: temporary = count
-    let place: temporary = count + 1
 
     for (number in 0..count) {
         arguments.push(operand.held(number))
     }
 
-    // The cell holds the place, which nothing changes, so a place too large for
-    // registers is passed as the cell, with no copy.
-    let passes_cell = self.is_passed_by_address(place_type)
+    let place = #some(self.place_data(id))
+    let gives = self.gives_value(shape.result)
+    var steps: []instruction = []
+    var next = count
 
-    temporaries.push(self.store.add(type_kind.pointer(place_type)))
-    temporaries.push(place_type)
-    arguments.push(operand.held(if (passes_cell) cell else place))
+    var through: ?operand = #none
 
-    var steps: []instruction = [instruction.environment(cell)]
+    if (is_capturing) {
+        let cell: temporary = next
+        let value: temporary = next + 1
 
-    if (not passes_cell) {
-        steps.push(instruction.load({ target = place, source = operand.held(cell) }))
+        next = next + 2
+        temporaries.push(self.store.add(type_kind.pointer(types.uint_type)))
+        temporaries.push(made_type)
+        steps.push(instruction.environment(cell))
+        steps.push(instruction.function_value({ target = value, callee, captured = operand.held(cell) }))
+        through = #some(operand.held(value))
     }
 
-    if (self.gives_value(shape.result)) {
-        let answer: temporary = count + 2
+    let target: ?temporary = if (gives) #some(next) else #none
 
-        temporaries.push(shape.result)
-        steps.push(instruction.call({ target = #some(answer), callee, arguments }))
-        steps.push(instruction.give(operand.held(answer)))
-    } else {
-        steps.push(instruction.call({ target = #none, callee, arguments }))
-        steps.push(instruction.give(operand.nothing))
-    }
+    if (gives) temporaries.push(shape.result)
+
+    steps.push(match (through) {
+        #some(value) => instruction.call_value({ target, callee = value, arguments, place }),
+        #none => instruction.call({ target, callee, arguments, place })
+    })
+
+    steps.push(instruction.give(if (gives) operand.held(next) else operand.nothing))
 
     let made: function_id = $cast(self.functions.len())
 
@@ -6203,12 +6195,7 @@ const placed_function_value (var self: lowerer) = (id: node_id, callee: function
         blocks = [{ instructions = steps }]
     })
 
-    let captured = self.cell_of(self.place_value(id), place_type)
-    let held = self.new_temporary(made_type)
-
-    self.add(instruction.function_value({ target = held, callee = made, captured }))
-
-    operand.held(held)
+    #some(made)
 }
 
 /** Lowers `target.name` where it reads a field of a record. */
@@ -6361,16 +6348,20 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
 }
 
 /**
- * Lowers `raw.provided(name, to, value)` written as a part of a function of the prelude: a
- * conversion of a number, which the prelude has chosen, or `reshape`, which is every
- * conversion that is not of one number to another.
+ * Lowers `raw.provided` written as a part of a function of the prelude. With a type and a
+ * value it is a conversion of a number, which the prelude has chosen, or `reshape`, which is
+ * every conversion that is not of one number to another. With a name alone it is what the
+ * function of the runtime of that name gives, whose body is the compiler's.
  */
 const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let given = self.unit.tree.children(arguments)
 
-    if (given.len() != 3) return self.not_handled(id)
+    if (given.len() != 3 and given.len() != 1) return self.not_handled(id)
 
     let name = load.text_argument(self.unit.tree, given[0]) or return self.not_handled(id)
+
+    // What a function of the runtime gives, whose body is the compiler's.
+    if (given.len() == 1) return self.call_runtime(name, [], self.unit.found_types[id])
 
     let value = match (self.unit.tree.nodes[given[2]]) {
         #argument(parts) => parts.value,
@@ -6917,16 +6908,6 @@ const lower_call (var self: lowerer) = (
             if (text == "$panic") return self.lower_panic(id, arguments)
             if (text == "$error") return self.lower_error(id, arguments)
 
-            // Where code is written is known as the program is built.
-            if (text == "$caller") return self.lower_caller(id)
-
-            if (text == "$location") {
-                let place: int = $cast(self.unit.tree.spans[id].start)
-                let found = check.location_known(self.files[self.file].path, self.unit.lines, place)
-
-                return self.value_operand(id, evaluate.encode(self.store, self.unit.found_types[id], found))
-            }
-
             // Whether a type satisfies an interface was worked out by the checker.
             if (text == "$satisfies") {
                 let found = self.unit.worked_out.get(id) or return self.not_handled(id)
@@ -7078,8 +7059,10 @@ const lower_call (var self: lowerer) = (
     self.lower_arguments(id, var given)
     self.mark_kept_views(id, if (self.task_call == #some(id)) #none else #some(declared))
 
-    // A function whose body uses `$caller()` is told where this call is.
-    if (self.declaration_uses_caller(declared)) given.push(self.place_value(id))
+    // A call of a function whose body uses `$caller()` says where it is written.
+    if (self.declaration_uses_caller(declared)) {
+        self.placed = #some(self.place_data(id))
+    }
 
     self.finish_call(id, called.function(target_function), given)
 }
@@ -7119,7 +7102,13 @@ private add_call (var self: lowerer) = (callee: called, arguments: []operand, ow
     let target = if (self.gives_value(own)) #some(self.new_temporary(own)) else #none
 
     self.add(match (callee) {
-        #function(found) => instruction.call({ target, callee = found, arguments }),
+        #function(found) => {
+            let place = self.placed
+
+            self.placed = #none
+
+            instruction.call({ target, callee = found, arguments, place })
+        },
         #value(holder) => instruction.call_value({ target, callee = holder, arguments }),
         #runtime(name) => instruction.call_runtime({ target, name, arguments }),
         #outside(parts) => instruction.call_outside({
@@ -10489,7 +10478,7 @@ test "a function written in place is a function of its own" {
     )?
 }
 
-test "a function that uses $caller is given the place of each call after its arguments" {
+test "a call of a function that uses $caller says where it is written, and the function takes nothing more" {
     let source =
         |"
         | const line_of_call = (step: u32): u32 \{
@@ -10499,24 +10488,38 @@ test "a function that uses $caller is given the place of each call after its arg
         | const f = (): u32 \{
         |     line_of_call(1)
         | \}
+        |
+        | const g = (): u32 \{
+        |     let held = line_of_call
+        |     let written = () \{ $caller().line \}
+        |
+        |     held(2) + written()
+        | \}
         |"
 
-    let made = program(check.alone(parse.file(source)))
-
     std.check.equal(
-        made.program.print(),
-        "function line_of_call(t0: u32, t1: record \{ file: string, line: u32 \}): u32\n" +
+        lowered_named(source, ["function line_of_call", "function f("]),
+        "function line_of_call(t0: u32): u32\n" +
             "block0:\n" +
-            "    t2 = field t1, line\n" +
-            "    t3 = add checked t2, t0\n" +
+            "    t2 = call caller()\n" +
+            "    t1 = field t2, line\n" +
+            "    t3 = add checked t1, t0\n" +
             "    return t3\n" +
             "\n" +
             "function f(): u32\n" +
             "block0:\n" +
-            "    t0 = data 0\n" +
-            "    t1 = call line_of_call(1, t0)\n" +
-            "    return t1"
+            "    t0 = call line_of_call(1) at data 0\n" +
+            "    return t0"
     )?
+
+    // A call through a value cannot say where it is. What `g` holds are functions made where
+    // each became a value, which call the one that asks from there.
+    let through = lowered_named(source, ["function g(", "function function"])
+
+    std.check.equal(mentions(through, "t1 = call line_of_call(t0) at data 1\n"), true)?
+    std.check.equal(mentions(through, "() at data 2\n"), true)?
+    std.check.equal(occurrences(through, " at data "), 2)?
+    std.check.equal(occurrences(through, "call_value"), 2)?
 }
 
 test "an item of a fixed array in a field or behind an address is changed there" {

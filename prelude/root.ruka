@@ -371,10 +371,55 @@ const align_of = (const t: type): uint {
 
 /** The file and the line this is written at. */
 const location = (): record { file: string, line: u32 } {
-    raw.provided("location")
+    $caller()
 }
 
-/** The file and the line the function this is written in was called from. */
+/** The four bytes at an address, as a number, lowest byte first. */
+private four_at = (address: uint): uint {
+    let found: raw.ptr(u32) = raw.from_address(address)
+
+    $cast(found.value)
+}
+
+/**
+ * The file and the line the function this is written in was called from.
+ *
+ * A frame starts with where the frame of the function that called it starts, and the word
+ * above that is where it returns to. So where the function that asks returns to is read from
+ * its frame, and looked for in the table the compiler writes of the calls of functions that
+ * ask: each entry is how many bytes before the table a call returns to, and how many bytes
+ * into the program's values the one that says where the call is written is, from the first
+ * call in the code.
+ */
 const caller = (): record { file: string, line: u32 } {
-    raw.provided("caller")
+    let unknown: record { file: string, line: u32 } = { file = "", line = 0 }
+    let own: uint = raw.provided("frame_start")
+    let asking: raw.ptr(uint) = raw.from_address(own)
+    let returns_to: raw.ptr(uint) = raw.from_address(asking.value + 8)
+    let table: uint = raw.provided("call_places")
+    let count = four_at(table)
+
+    if (count == 0 or returns_to.value >= table) return unknown
+
+    let before = table - returns_to.value
+    var low: uint = 0
+    var high = count - 1
+
+    // A later call is fewer bytes before the table.
+    while (low < high) {
+        let middle = (low + high) / 2
+
+        if (four_at(table + 4 + middle * 8) > before) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+
+    if (four_at(table + 4 + low * 8) != before) return unknown
+
+    let values: uint = raw.provided("values_start")
+    let found: raw.ptr(record { file: string, line: u32 }) = raw.from_address(values + four_at(table + 8 + low * 8))
+
+    found.value
 }

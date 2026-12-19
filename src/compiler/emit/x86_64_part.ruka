@@ -57,7 +57,8 @@ const slot_size = 8
 const line = variant {
     label: x86.label,
     code: code,
-    returned: steps.returned
+    returned: steps.returned,
+    placed: u64
 }
 
 /** What a program holds besides its code and its texts, which is passed on to Write as it is. */
@@ -69,6 +70,8 @@ const data = record {
     has_collector: bool = false,
     /** Whether the program cancels tasks, and so has a table of where their calls go on. */
     has_cleanups: bool = false,
+    /** Whether the program asks where a call was written, and so has a table of that. */
+    has_call_places: bool = false,
     maps: [][]u32 = [],
     variable_map: []u32 = []
 }
@@ -202,7 +205,8 @@ const first_free_label = (found: steps.routine): x86.label {
         let used = match (one) {
             #label(target) => target,
             #step(wanted) => jumped_to(wanted) or continue,
-            #returned(known) => continue
+            #returned(known) => continue,
+            #placed(value) => continue
         }
 
         if (used >= next) {
@@ -221,7 +225,8 @@ const instructions_of = (found: steps.routine): []line {
         match (one) {
             #label(target) => made.lines.push(line.label(target)),
             #step(wanted) => made.write(wanted),
-            #returned(known) => made.lines.push(line.returned(known))
+            #returned(known) => made.lines.push(line.returned(known)),
+            #placed(value) => made.lines.push(line.placed(value))
         }
     }
 
@@ -870,6 +875,7 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
     var constant_fixups: []assembled.reach = []
     var returns: []assembled.return_place = []
     var cleanups: []assembled.cleanup_place = []
+    var call_places: []assembled.call_place = []
 
     for (found in texts) {
         text_starts.push($cast(text.len()))
@@ -902,7 +908,8 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                 #code(made) => {
                     length = length + x86.encode(made, 0).len()
                 },
-                #returned(known) => {}
+                #returned(known) => {},
+                #placed(value) => {}
             }
         }
 
@@ -918,6 +925,11 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
                     if (#some(target) = known.cleanup) {
                         assembled.note_cleanup(var cleanups, start + at, start + places[target])
                     }
+
+                    continue
+                },
+                #placed(value) => {
+                    call_places.push({ place = $cast(start + at), value = $cast(value) })
 
                     continue
                 }
@@ -980,6 +992,15 @@ const assemble = (routines: []steps.routine, texts: []string, held: data): assem
             var symbols,
             assembled.cleanups_symbol,
             (at) { assembled.cleanup_table(cleanups, at) }
+        )
+    }
+
+    if (held.has_call_places) {
+        assembled.add_table(
+            var bytes,
+            var symbols,
+            assembled.call_places_symbol,
+            (at) { assembled.call_places_table(call_places, at) }
         )
     }
 
@@ -1170,7 +1191,8 @@ const print_routine = (found: steps.routine): string {
         printed = printed + match (one) {
             #label(target) => "\n" + x86.print_label(target) + ":",
             #code(made) => "\n    " + x86.print(made),
-            #returned(known) => ""
+            #returned(known) => "",
+            #placed(value) => ""
         }
     }
 

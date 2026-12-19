@@ -33,6 +33,18 @@ const stack_maps_symbol = "_runtime:stack_maps"
 /** The symbol the table of where calls go on when they are cancelled is at, after the table of maps. */
 const cleanups_symbol = "_runtime:cleanups"
 
+/** The symbol the table of where calls are written is at, after the other tables. */
+const call_places_symbol = "_runtime:call_places"
+
+/**
+ * That the call returning to `place`, in bytes from the start of the code, is written where
+ * the value at `value` says, in bytes from the start of the program's values.
+ */
+const call_place = record {
+    place: u32,
+    value: u32
+}
+
 /**
  * That the calls returning to `place`, and those after it up to the next of these, go on at
  * `target` when their task is cancelled, both in bytes from the start of the code.
@@ -163,6 +175,25 @@ const cleanup_table = (cleanups: [&]cleanup_place, at: int): []u8 {
     for (found in cleanups) {
         push_word(var table, $cast(at - $cast(int, found.place)))
         push_word(var table, $cast(at - $cast(int, found.target)))
+    }
+
+    table
+}
+
+/**
+ * The table of where calls are written, for the prelude's `caller`, at `at` in the code: how
+ * many entries it has, and then each from the first in the code, as how many bytes before
+ * the table the place its call returns to is, and how many bytes into the program's values
+ * the one that says where it is written is, all in four bytes each.
+ */
+const call_places_table = (places: [&]call_place, at: int): []u8 {
+    var table: []u8 = []
+
+    push_word(var table, $cast(places.len()))
+
+    for (found in places) {
+        push_word(var table, $cast(at - $cast(int, found.place)))
+        push_word(var table, found.value)
     }
 
     table
@@ -558,4 +589,13 @@ test "where cancelled calls go on is told once for calls in a row that go on at 
     let words = [word_at(table, place * 4) for (place in 0..table.len() / 4)]
 
     std.check.equal(words, [3, 56, 24, 40, 32, 12, 4])?
+}
+
+test "the table of where calls are written has each place as bytes before it, with where its value is" {
+    let table = call_places_table([{ place = 16, value = 0 }, { place = 40, value = 32 }], 100)
+
+    std.check.equal(
+        table,
+        [2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 32, 0, 0, 0]
+    )?
 }

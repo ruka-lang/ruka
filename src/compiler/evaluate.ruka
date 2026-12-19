@@ -116,6 +116,13 @@ const machine = record {
     limit: u64,
     /** The functions being run, the outermost first. */
     calls: []function_id,
+    /**
+     * For each function being run, the value that says where the call of it is written,
+     * which the call has when the function uses `$caller()`.
+     */
+    call_places: []?u32 = [],
+    /** What the call about to be made has as where it is written. */
+    next_place: ?u32 = #none,
     stopped: ?stop,
     /** The names of the runtime's functions, as `runtime.concatenate`, and the place of each. */
     runtime_functions: std.map(string, function_id),
@@ -1407,6 +1414,8 @@ const call (var self: machine) = (
     var places: []u64 = []
 
     self.calls.push(callee)
+    self.call_places.push(self.next_place)
+    self.next_place = #none
 
     for (held_as in function.temporaries) {
         places.push(self.allocate(self.size_of(held_as)))
@@ -1453,6 +1462,7 @@ const call (var self: machine) = (
     }
 
     self.calls.pop()
+    self.call_places.pop()
 
     // The memory of the frame is handed out again, unless something was put above it.
     if (self.used == frame_end) {
@@ -1552,6 +1562,21 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
         #call_outside(parts) => self.call_outside(running, parts.target, parts.name, parts.arguments),
         #call_runtime(parts) => self.call_runtime(running, parts.target, parts.name, parts.arguments),
         #call(parts) => {
+            // The prelude's `caller` reads the stack of a built program. A run has the
+            // calls being made itself, and the last is of the function that asks.
+            if (self.program.caller == #some(parts.callee)) {
+                let asked = if (self.call_places.len() == 0) #none else self.call_places[self.call_places.len() - 1]
+
+                match (asked) {
+                    #some(data) => {
+                        if (#some(target) = parts.target) self.load_data(running, target, self.program.data[data])
+                    },
+                    #none => self.fail("$caller has no call to give the place of, as nothing written called the function it is in")
+                }
+
+                return exit.carry_on
+            }
+
             // The runtime's panic prints, so a run stops with its message itself.
             if (#some(callee) = self.panic_function) {
                 if (parts.callee == callee) {
@@ -1572,6 +1597,7 @@ const run (var self: machine) = (running: frame, one: instruction, target: ?u64)
                 }
             }
 
+            self.next_place = parts.place
             self.call(running, parts.callee, parts.arguments, place_of(running, parts.target))
         },
         #jump(block) => return exit.go_to(block),

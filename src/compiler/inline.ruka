@@ -14,7 +14,9 @@
  * Some functions stay calls whatever their size: one that calls itself, one that reads what
  * it captured, one with something to run when its task is cancelled, and one that never
  * gives anything. So does one whose body is Emit's, and one that calls such a function, as
- * what `frame_start` gives is the frame of what called it.
+ * what `frame_start` gives is the frame of what called it. The prelude's `caller` is kept as
+ * those are: it reads where the function that called it returns to, which that function has
+ * only as a call of its own.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-18
@@ -43,6 +45,8 @@ private filled_names = [_]string [
     "runtime.first_place",
     "runtime.stack_maps",
     "runtime.cleanup_places",
+    "runtime.call_places",
+    "runtime.values_start",
     "runtime.frame_start",
     "runtime.variables_start"
 ]
@@ -73,8 +77,11 @@ const t = record {
     known: []state
 }
 
-/** What replaces calls in the functions of a program. */
-const new = (functions: []linear.function): t {
+/**
+ * What replaces calls in the functions of a program. `caller` is the prelude's function of
+ * that name, if the program has it.
+ */
+const new = (functions: []linear.function, caller: ?function_id): t {
     var is_filled: []bool = []
 
     for (one in functions) {
@@ -89,6 +96,10 @@ const new = (functions: []linear.function): t {
         }
 
         is_filled.push(found)
+    }
+
+    if (#some(place) = caller) {
+        is_filled[place] = true
     }
 
     {
@@ -266,7 +277,8 @@ private renamed (self: renaming) = (one: instruction): instruction {
         #call(parts) => instruction.call({
             target = self.target_of(parts.target),
             callee = parts.callee,
-            arguments = self.operands_of(parts.arguments)
+            arguments = self.operands_of(parts.arguments),
+            place = parts.place
         }),
         #function_value(parts) => instruction.function_value({
             target = self.temporary_of(parts.target),
@@ -277,7 +289,8 @@ private renamed (self: renaming) = (one: instruction): instruction {
         #call_value(parts) => instruction.call_value({
             target = self.target_of(parts.target),
             callee = self.operand_of(parts.callee),
-            arguments = self.operands_of(parts.arguments)
+            arguments = self.operands_of(parts.arguments),
+            place = parts.place
         }),
         #jump(target) => instruction.jump(self.blocks[target]),
         #branch(parts) => instruction.branch({
@@ -616,7 +629,7 @@ private reached_by_address = (written: linear.function): []bool {
 /** One function of a source text, by its name, as it is with its calls replaced. */
 private expanded_text = (source: string, name: string): string {
     var made = lower.program(check.alone(parse.file(source))).program
-    var replaces = new(made.functions)
+    var replaces = new(made.functions, #none)
 
     for (place in 0..made.functions.len()) {
         if (made.functions[place].name != name) continue
@@ -830,7 +843,7 @@ test "a function whose body is Emit's stays a call, and so does one that calls i
         function_of("f", calling(1)),
         function_of("plain", [instruction.give(zero)]),
         function_of("g", calling(3))
-    ])
+    ], #none)
 
     let counts = [replaces.expanded($cast(place)).blocks[0].instructions.len() for (place in 0..5)]
     let is_call = (found: linear.function): bool {
@@ -846,4 +859,45 @@ test "a function whose body is Emit's stays a call, and so does one that calls i
     // What `plain` gives is copied to where the call's result went.
     std.check.equal(is_call(replaces.expanded(4)), false)?
     std.check.equal(counts, [1, 2, 2, 1, 2])?
+}
+
+test "the prelude's caller stays a call, and so does a function that calls it, with the place of each call kept" {
+    let zero = operand.whole({ magnitude = 0, is_negative = false })
+
+    let calling = (callee: function_id, place: ?u32): []instruction {
+        [
+            instruction.call({ target = #some(0), callee, arguments = [], place }),
+            instruction.give(operand.held(0))
+        ]
+    }
+
+    var replaces = new(
+        [
+            function_of("caller", [instruction.give(zero)]),
+            function_of("asks", calling(0, #none)),
+            function_of("f", calling(1, #some(7))),
+            function_of("g", calling(2, #none))
+        ],
+        #some(0)
+    )
+
+    // `asks` and `f` are small, and `f` is put where `g` calls it, with its call of `asks`.
+    let place_of = (found: linear.function): ?u32 {
+        match (found.blocks[0].instructions[0]) {
+            #call(parts) => parts.place,
+            else => #none
+        }
+    }
+
+    let callee_of = (found: linear.function): ?function_id {
+        match (found.blocks[0].instructions[0]) {
+            #call(parts) => #some(parts.callee),
+            else => #none
+        }
+    }
+
+    std.check.equal(callee_of(replaces.expanded(1)), #some(0))?
+    std.check.equal(callee_of(replaces.expanded(2)), #some(1))?
+    std.check.equal(callee_of(replaces.expanded(3)), #some(1))?
+    std.check.equal(place_of(replaces.expanded(3)), #some(7))?
 }

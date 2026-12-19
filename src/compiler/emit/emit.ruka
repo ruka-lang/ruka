@@ -84,6 +84,8 @@ const t = record {
     has_collector: bool = false,
     /** Whether the program cancels tasks, and so has a table of where their calls go on. */
     has_cleanups: bool = false,
+    /** Whether the program asks where a call was written, and so has a table of that. */
+    has_call_places: bool = false,
     /**
      * The maps of the program's calls, each once, at the number a `returned` line
      * names: the words of a frame the collector scans while the call has not come
@@ -167,6 +169,13 @@ const emitter = record {
     has_collector: bool,
     /** Whether the program cancels tasks, and so has a table of where their calls go on. */
     has_cleanups: bool,
+    /** Whether the program asks where a call was written, and so has a table of that. */
+    has_call_places: bool = false,
+    /**
+     * Where in the program's values the one that says where the call being emitted is
+     * written is, when the function it calls uses `$caller()`.
+     */
+    calling_from: ?u64 = #none,
     /**
      * Where the calls of the block being emitted go on when they are cancelled, if the function
      * has something to run then, and where it returns to its caller with nothing to run.
@@ -565,6 +574,7 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
         constant_pointers = state.constant_pointers,
         has_collector = state.has_collector,
         has_cleanups = state.has_cleanups,
+        has_call_places = state.has_call_places,
         maps = state.maps,
         variable_map = state.variable_map()
     }
@@ -579,7 +589,7 @@ const program_for = (lowered: linear.program, built_for: targets.t): t {
  */
 const reached_from = (lowered: linear.program, entry: string, built_for: targets.t, inlines: bool): t {
     var state = new_emitter(lowered, built_for)
-    var replaces = inline.new(if (inlines) lowered.functions else [])
+    var replaces = inline.new(if (inlines) lowered.functions else [], lowered.caller)
     var routines: []steps.routine = []
     var errors: []failure = []
 
@@ -624,6 +634,7 @@ const reached_from = (lowered: linear.program, entry: string, built_for: targets
         constant_pointers = state.constant_pointers,
         has_collector = state.has_collector,
         has_cleanups = state.has_cleanups,
+        has_call_places = state.has_call_places,
         maps = state.maps,
         variable_map = state.variable_map()
     }
@@ -691,9 +702,27 @@ const fail (var self: emitter) = (message: string) {
     }
 }
 
+/** Where in the program's values the one a call has as where it is written is. */
+private place_of_call (self: emitter) = (place: ?u32): ?u64 {
+    let data = place?
+
+    #some(self.constant_starts[data])
+}
+
 /** Adds a step to the function. */
 const add (var self: emitter) = (made: step) {
     self.lines.push(steps.line.step(made))
+
+    // A call of a function that uses `$caller()` is found by where it returns to.
+    match (made) {
+        #call or #call_value => {
+            if (#some(value) = self.calling_from) {
+                self.lines.push(steps.line.placed(value))
+                self.calling_from = #none
+            }
+        },
+        else => {}
+    }
 
     if (not self.has_collector) return
 
@@ -1995,7 +2024,9 @@ private emit_switch (var self: emitter) = () {
  * `variables_start` where the program's variables are, or zero when it has none,
  * `stack_fault_place` where `stack_fault` is, which the system calls,
  * `first_place` where `run_first` is, which a new stack starts in,
- * `cleanup_places` where the table of where cancelled calls go on is, and
+ * `cleanup_places` where the table of where cancelled calls go on is,
+ * `call_places` where the table of where calls are written is,
+ * `values_start` where the values worked out while the program was built are, and
  * `switch_stack` goes from one stack to another.
  * Says whether the function is one of those.
  */
@@ -2022,6 +2053,12 @@ const emit_filled (var self: emitter) = (name: string): bool {
         self.has_cleanups = true
 
         step.function_address({ target = given, name = assembled.cleanups_symbol })
+    } else if (name == "runtime.call_places") {
+        self.has_call_places = true
+
+        step.function_address({ target = given, name = assembled.call_places_symbol })
+    } else if (name == "runtime.values_start") {
+        step.constant_address({ target = given, offset = 0 })
     } else if (name == "runtime.frame_start") {
         // The frame pointer the function's own frame saved is its caller's.
         step.load({ target = given, base = register.frame, offset = 0, size = 8, is_signed = false })
@@ -3208,13 +3245,17 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             self.store(first, parts.target)
         },
         #call_runtime(parts) => self.emit_runtime_call(parts.target, parts.name, parts.arguments),
-        #call(parts) => self.emit_call(
-            parts.target,
-            self.symbol_of(parts.callee),
-            reached.by_name,
-            self.program.functions[parts.callee].result,
-            parts.arguments
-        ),
+        #call(parts) => {
+            self.calling_from = self.place_of_call(parts.place)
+
+            self.emit_call(
+                parts.target,
+                self.symbol_of(parts.callee),
+                reached.by_name,
+                self.program.functions[parts.callee].result,
+                parts.arguments
+            )
+        },
         // A function as a value is where its code is, then what it captured, which
         // is nothing so far.
         #function_value(parts) => {
@@ -3250,6 +3291,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
 
             let callee = self.source_of(parts.callee)
 
+            self.calling_from = self.place_of_call(parts.place)
             self.emit_call(parts.target, "", reached.by_value(callee), given, parts.arguments)
         },
         #call_outside(parts) => {
@@ -3748,6 +3790,7 @@ const assemble (self: t) = (): assembled.t {
             constant_pointers = self.constant_pointers,
             has_collector = self.has_collector,
             has_cleanups = self.has_cleanups,
+            has_call_places = self.has_call_places,
             maps = self.maps,
             variable_map = self.variable_map
         })
@@ -3759,6 +3802,7 @@ const assemble (self: t) = (): assembled.t {
         constant_pointers = self.constant_pointers,
         has_collector = self.has_collector,
         has_cleanups = self.has_cleanups,
+        has_call_places = self.has_call_places,
         maps = self.maps,
         variable_map = self.variable_map
     })
@@ -6334,6 +6378,7 @@ private kept_at_calls_of = (built: t): string {
 
                     printed = printed + "{routine.symbol} calls {callee}: {kept}\n"
                 },
+                #placed(value) => {},
                 #label(target) => {}
             }
         }

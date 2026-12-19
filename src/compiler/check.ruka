@@ -348,7 +348,10 @@ const program_tables = record {
     members: []member,
     /** What the functions of every file captured. */
     captures: []capture,
-    /** The functions of every file whose bodies use `$caller()`, by the node of each. */
+    /**
+     * The functions of every file whose bodies use `$caller()`, by the node of each. A
+     * call of one says where it is written, in the table that `$caller()` reads.
+     */
     caller_users: std.set(node_place),
     /**
      * Whether each declaration was made while one was checked that was taken back to
@@ -3734,18 +3737,11 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
 
             let text = self.unit.tree.prelude_text(literal)
 
-            if (text == "$location") {
-                let place: int = $cast(self.unit.tree.spans[id].start)
-                let found = location_known(self.units[self.current].path, self.unit.lines, place)
-
-                return #some(self.encoded(self.platform_types_of().location, found))
-            }
-
             if (text == "$satisfies") {
                 return self.unit.worked_out.get(id)
             }
 
-            if (text != "$type_info") return #none
+            if (text != "$type_info") return self.known_alone(id, self.unit.references[parts.callee]?)
 
             let given = self.unit.tree.children(parts.arguments)
 
@@ -3774,11 +3770,10 @@ const reflection_types = record {
     declaration_info: type_id
 }
 
-/** The types of the prelude that say what a program is built for, and where code is written. */
+/** The types of the prelude that say what a program is built for. */
 const platform_types = record {
     os: type_id,
-    arch: type_id,
-    location: type_id
+    arch: type_id
 }
 
 /**
@@ -3807,9 +3802,7 @@ const platform_types_of (var self: checker) = (): platform_types {
         { name = self.store.tables.names.intern("x86_64"), payload = types.void_type }
     ], #none)
 
-    let location = location_type(var self.store)
-
-    let found: platform_types = { os, arch, location }
+    let found: platform_types = { os, arch }
 
     self.platform = #some(found)
 
@@ -3892,24 +3885,16 @@ const location_known = (path: string, lines: position.lines, start: int): evalua
 }
 
 /**
- * Checks `$caller()`, which gives where the function it is written in was called
- * from. The function then takes that place as an argument no one writes, which
- * each call of it passes, so it is noted here for lowering. `main` is called as
- * the program starts, by no call that could pass it.
+ * Notes a call of `$caller()`, which gives where the function it is written in was called
+ * from: each call of that function then says where it is written, so the function is
+ * noted here for lowering. `main` is called as the program starts, by no call that is
+ * written anywhere.
  */
-const check_caller (var self: checker) = (id: node_id, given: [&]node_id): type_id {
-    let made = self.platform_types_of().location
-
-    if (given.len() > 0) {
-        let were = if (given.len() == 1) "was" else "were"
-
-        self.fail(id, "$caller takes nothing, but {given.len()} {were} given")
-    }
-
+const note_caller (var self: checker) = (id: node_id) {
     if (self.enclosures.len() == 0) {
         self.fail(id, "$caller gives where the function it is written in was called from, so it is written in a function")
 
-        return made
+        return
     }
 
     let literal = self.enclosures[self.enclosures.len() - 1].literal
@@ -3917,12 +3902,10 @@ const check_caller (var self: checker) = (id: node_id, given: [&]node_id): type_
     if (self.is_main(literal)) {
         self.fail(id, "main is called as the program starts, so $caller has no call to give the place of")
 
-        return made
+        return
     }
 
     self.program.caller_users.add({ file = self.current, node = literal })
-
-    made
 }
 
 /** Whether a function literal is the program's `main`: the one its first file declares. */
@@ -4300,12 +4283,38 @@ const decoded (var self: checker) = (found: evaluate.value): ?evaluate.known {
 }
 
 /**
+ * What a call of a function that takes nothing gives, by running it where it is written:
+ * `$location()` is one, and gives something else at each place.
+ */
+const known_alone (var self: checker) = (id: node_id, callee: declaration_id): ?evaluate.value {
+    let declared = self.program.declarations[callee]
+    let home = self.units[declared.file]
+
+    if (declared.generic_of != #none or declared.is_generic) return #none
+
+    let literal = match (home.tree.nodes[declared.node]) {
+        #declaration(written) => written.value,
+        else => return #none
+    }
+
+    // Only the prelude's are run so: another's may do what is not to be done while a file is checked.
+    if (not self.is_of_prelude(declared.file) or const_parameters(home.tree, literal).len() > 0) return #none
+
+    let held_as = self.settled(self.unit.node_types[id])
+
+    if (not evaluate.is_data(self.store, held_as)) return #none
+
+    self.run_value(id, held_as)
+}
+
+/**
  * What a call of a function gives, where the function has `const` parameters and no others:
  * all it is given is known, so it is worked out once, for the first call of that instance.
  * It is `#none` for a call of any other function, and for one that could not be worked out.
  */
 const known_call (var self: checker) = (id: node_id, callee: node_id): ?evaluate.value {
     let made = self.unit.references[callee]?
+
     let generic = self.program.declarations[made].generic_of?
 
     if (#some(known) = self.instance_results.get(made)) return #some(known)
@@ -11661,6 +11670,8 @@ const check_call (var self: checker) = (
             let errors_before = self.unit.errors.len()
             let made = self.check_declared_call(id, callee, arguments, trailing, wanted)
 
+            if (self.unit.tree.prelude_text(literal) == "$caller") self.note_caller(id)
+
             // A call with a mistake in it is reported, and is nothing to run.
             if (self.unit.errors.len() == errors_before) {
                 self.read_when_built(id, self.unit.tree.prelude_text(literal), given, made)
@@ -12342,17 +12353,6 @@ const check_prelude_call (var self: checker) = (
 
     if (name == "$error") return self.check_error(id, given)
 
-    if (name == "$caller") return self.check_caller(id, given)
-
-    if (name == "$location") {
-        if (given.len() > 0) {
-            let were = if (given.len() == 1) "was" else "were"
-
-            self.fail(id, "{name} takes nothing, but {given.len()} {were} given")
-        }
-
-        return self.platform_types_of().location
-    }
     if (name == "$all" or name == "$first") return self.check_several_tasks(id, name, given)
     if (name == "$timeout") return self.check_timeout(id, given)
     if (name == "$fill") return self.check_fill(id, given, wanted)
@@ -29415,7 +29415,7 @@ test "$target gives what the program is built for, and $location where it is wri
 
     std.check.equal(
         messages_of(program_for(files, targets.named("aarch64-macos")!)[0]),
-        "$location takes nothing, but 1 was given\n" +
+        "this function takes 0 arguments, but 1 was given\n" +
             "this function takes 0 arguments, but 2 were given\n"
     )?
 }
@@ -29473,7 +29473,7 @@ test "$caller gives where the function it is written in was called from, and is 
 
     std.check.equal(
         messages(source),
-        "$caller takes nothing, but 1 was given\n" +
+        "this function takes 0 arguments, but 1 was given\n" +
             "$caller gives where the function it is written in was called from, so it is written in a function\n" +
             "main is called as the program starts, so $caller has no call to give the place of\n" +
             "$caller gives where the function it is written in was called from, so it is written in a function\n"
