@@ -263,7 +263,6 @@ const is_data = (store: types.t, found: type_id): bool {
             #dynamic_array(element) or #view(element) => #look_inside,
             #fixed_array(parts) => #look_inside,
             #record_of(place) or #variant_of(place) => #look_inside,
-            #range_of(element) => #look_inside,
             else => #matches
         }
     })
@@ -370,7 +369,7 @@ const capture_parts (var self: machine) = (
                 self.capture_parts(var captured, parts.element, place + index * size, address + index * size)
             }
         },
-        #record_of(number) or #range_of(number) => {
+        #record_of(number) => {
             let fields = store.fields_of(held_as)
 
             for (index in 0..fields.len()) {
@@ -840,7 +839,7 @@ const decode_part = (
             decode_items(store, var layouts, bytes, element, from, count)
         },
         #fixed_array(parts) => decode_items(store, var layouts, bytes, parts.element, place, parts.length),
-        #record_of(number) or #range_of(number) => {
+        #record_of(number) => {
             var each: []known = []
             let fields = store.fields_of(held_as)
 
@@ -958,6 +957,15 @@ const print_part = (
     held_as: type_id,
     place: u64
 ): string {
+    // A range is written as it is in source, and not as the record it is.
+    if (#some(element) = store.range_of(held_as)) {
+        let first = print_part(store, var layouts, bytes, element, place + layouts.field_at(held_as, 0).offset)
+        let last = print_part(store, var layouts, bytes, element, place + layouts.field_at(held_as, 1).offset)
+        let is_inclusive = get_bytes(bytes, place + layouts.field_at(held_as, 2).offset, 1) == 1
+
+        return first + (if (is_inclusive) "..=" else "..") + last
+    }
+
     match (store.kind_of(held_as)) {
         #text or #text_view => "\"" + text_at(store, bytes, held_as, place) + "\"",
         #dynamic_array(element) => {
@@ -974,7 +982,7 @@ const print_part = (
             print_items(store, var layouts, bytes, element, items, length)
         },
         #fixed_array(parts) => print_items(store, var layouts, bytes, parts.element, place, parts.length),
-        #record_of(number) or #range_of(number) => {
+        #record_of(number) => {
             let fields = store.fields_of(held_as)
 
             if (fields.len() == 0) return "\{\}"

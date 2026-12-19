@@ -3441,10 +3441,7 @@ const known_items (var self: checker) = (iterable: node_id): ?[]compile_time_arg
         #range_expression(parts) => {
             let range_type = self.resolve(self.check(iterable, expectation.anything))
 
-            let element = match (self.store.kind_of(range_type)) {
-                #range_of(found) => self.settled(found),
-                else => return #none
-            }
+            let element = self.settled(self.store.range_of(range_type)?)
 
             let from = parts.from or return self.not_known(iterable, "for")
             let to = parts.to or return self.not_known(iterable, "for")
@@ -4934,11 +4931,6 @@ const settled_parts (var self: checker) = (top: type_id, keeps_open: bool): type
 
             if (settled_held == held) top else self.store.add(type_kind.pointer(settled_held))
         },
-        #range_of(element) => {
-            let settled_element = self.settled_as(element, keeps_open)
-
-            if (settled_element == element) top else self.store.add(type_kind.range_of(settled_element))
-        },
         #reference(held) => {
             let settled_held = self.settled_as(held, keeps_open)
 
@@ -5105,10 +5097,6 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
         },
         #view(element) => match (right_kind) {
             #view(other) => self.unify(element, other),
-            else => false
-        },
-        #range_of(element) => match (right_kind) {
-            #range_of(other) => self.unify(element, other),
             else => false
         },
         // A function that may be called once is not one that may be called again, and
@@ -14652,9 +14640,10 @@ const solve (var self: checker) = (
             #task(gives) => self.solve(home, parameters, inner, gives, is_defaulting, var solved),
             else => {}
         },
-        #range_type(inner) => match (self.store.kind_of(top)) {
-            #range_of(counted) => self.solve(home, parameters, inner, counted, is_defaulting, var solved),
-            else => {}
+        #range_type(inner) => {
+            if (#some(counted) = self.store.range_of(top)) {
+                self.solve(home, parameters, inner, counted, is_defaulting, var solved)
+            }
         },
         #result_type(written) => {
             let sides = self.store.result_of(top) or return
@@ -16854,7 +16843,7 @@ const type_from (var self: checker) = (id: node_id): type_id {
         #named_type(path) => self.named_type(id, path.first, path.names),
         #option_type(inner) => self.store.option(self.type_from(inner)),
         #reference_type(inner) => self.store.add(type_kind.reference(self.type_from(inner))),
-        #range_type(inner) => self.store.add(type_kind.range_of(self.type_from(inner))),
+        #range_type(inner) => self.store.range(self.type_from(inner)),
         #task(inner) => self.store.add(type_kind.task(self.type_of_value(inner))),
         #result_type(parts) => {
             let value = self.result_value(parts.value)
@@ -17564,13 +17553,22 @@ const build_tags (var self: checker) = (written: node_range, backing: ?type_id):
     tags
 }
 
-/** The names of a record's fields. */
+/** The names of a record's fields that may be used here. */
 const field_names (self: checker) = (id: type_id): []string {
     var found: []string = []
 
-    for (one in self.store.fields_of(id)) found.push(self.store.tables.names.text(one.name))
+    for (one in self.store.fields_of(id)) {
+        if (not self.is_hidden_field(id, one.is_private)) found.push(self.store.tables.names.text(one.name))
+    }
 
     found
+}
+
+/** What a message about a name that is no field of a type says besides: the fields that may be used here. */
+private fields_help (self: checker) = (id: type_id): ?string {
+    let fields = self.field_names(id)
+
+    if (fields.len() == 0) #none else #some("its fields are {listed(fields)}")
 }
 
 /** The names of a variant's tags. */
@@ -19217,13 +19215,15 @@ const check_record_pattern (var self: checker) = (
         if (self.is_undecided(target)) self.note_open_use(target, id, use_of_open.member(name))
 
         let field_type = match (self.store.find_field(target, name)) {
-            #some(found) => found.field_type,
+            #some(found) => {
+                if (self.is_hidden_field(target, found.is_private)) {
+                    self.refuse_private_field(one, target, text)
+                }
+
+                found.field_type
+            },
             #none => if (not is_record) types.unknown_type else {
-                self.fail_with_help(
-                    one,
-                    "{self.describe(target)} has no field named {text}",
-                    "its fields are {listed(self.field_names(target))}"
-                )
+                self.report(one, "{self.describe(target)} has no field named {text}", self.fields_help(target))
 
                 types.unknown_type
             }
@@ -20137,17 +20137,10 @@ const field_of_type (var self: checker) = (
 
     if (#some(found) = self.prelude_method(target, target_type, text)) return found
 
-    let fields = self.field_names(target_type)
+    let help = self.fields_help(target_type)
+    let kinds = if (help == #none) "method" else "field or method"
 
-    if (fields.len() > 0) {
-        self.fail_with_help(
-            id,
-            "{self.describe(target_type)} has no field or method named {text}",
-            "its fields are {listed(fields)}"
-        )
-    } else {
-        self.fail(id, "{self.describe(target_type)} has no method named {text}")
-    }
+    self.report(id, "{self.describe(target_type)} has no {kinds} named {text}", help)
 
     types.unknown_type
 }
@@ -20826,10 +20819,10 @@ const check_record_literal (var self: checker) = (
             },
             #none => {
                 if (target != types.unknown_type) {
-                    self.fail_with_help(
+                    self.report(
                         one,
                         "{self.describe(target)} has no field named {text}",
-                        "its fields are {listed(self.field_names(target))}"
+                        self.fields_help(target)
                     )
                 }
 
@@ -20905,7 +20898,7 @@ const check_range (var self: checker) = (id: node_id, from: ?node_id, to: ?node_
         element = self.check_bound(last)
     }
 
-    self.store.add(type_kind.range_of(element))
+    self.store.range(element)
 }
 
 /**
@@ -21012,10 +21005,12 @@ const check_for (var self: checker) = (
 const check_iterable (var self: checker) = (iterable: node_id): type_id {
     let iterable_type = self.resolve(self.check(iterable, expectation.anything))
 
+    if (#some(counted) = self.store.range_of(iterable_type)) return counted
+
     match (self.store.kind_of(iterable_type)) {
         #dynamic_array(found) => found,
         #fixed_array(parts) => parts.element,
-        #view(found) or #range_of(found) => found,
+        #view(found) => found,
         type_kind.unknown => types.unknown_type,
         else => {
             if (self.is_undecided(iterable_type)) {
@@ -21558,7 +21553,7 @@ const note_type_uses (var self: checker) = (found: type_id) {
         #dynamic_array(inner) or #view(inner) or #pointer(inner) or #reference(inner) => {
             self.note_type_uses(inner)
         },
-        #meta(inner) or #var_parameter(inner) or #move_parameter(inner) or #range_of(inner) or #task(inner) => {
+        #meta(inner) or #var_parameter(inner) or #move_parameter(inner) or #task(inner) => {
             self.note_type_uses(inner)
         },
         #fixed_array(parts) => self.note_type_uses(parts.element),
@@ -21571,8 +21566,10 @@ const note_type_uses (var self: checker) = (found: type_id) {
     }
 }
 
-/** The file a named record or variant is declared in. */
+/** The file a record or variant is declared in: the prelude's for one that has a syntax of its own. */
 const home_of (self: checker) = (owner: type_id): ?file_id {
+    if (self.store.built_of(owner) != #none) return self.prelude_place
+
     self.homes.get(owner)
 }
 
@@ -21595,7 +21592,7 @@ const refuse_private_field (var self: checker) = (id: node_id, owner: type_id, t
 
     self.fail_with_help(
         id,
-        "{text} is a private field of {self.store.print(owner)}",
+        "{text} is a private field of {self.store.print(self.settled(owner))}",
         "it can be used only in {path}"
     )
 }
@@ -22123,9 +22120,14 @@ private members_of = (checking: t, name: string): string {
 
 /** The messages of the errors found in a file, each with its help on a line after it. */
 private messages_with_help = (source: string): string {
+    messages_with_help_of(file(parse.file(source)))
+}
+
+/** The same, of a file that is checked already. */
+private messages_with_help_of = (checked: t): string {
     var listed = ""
 
-    for (found in file(parse.file(source)).unit.errors) {
+    for (found in checked.unit.errors) {
         listed = listed + found.message + "\n"
 
         if (#some(help) = found.help) {
@@ -25681,6 +25683,20 @@ test "a result with a side nothing says the type of is not given back by a funct
     )?
 }
 
+test "the parts of a range are the prelude's own, and no program reads, gives or matches them" {
+    let body = (text: string): string {
+        messages("const f = () \{\n    let steps = 1..4\n\n    {text}\n\}")
+    }
+
+    std.check.equal(body("let a = steps.first"), "first is a private field of [..]int\n")?
+    std.check.equal(body("let a = steps.start"), "[..]int has no method named start\n")?
+    std.check.equal(
+        body("let a: [..]int = \{ first = 1 \}"),
+        "first is a private field of [..]int\n[..]int has private fields, so it cannot be built here\n"
+    )?
+    std.check.equal(body("let \{ last \} = steps"), "last is a private field of [..]int\n")?
+}
+
 test "a variant may store its tags as numbers" {
     let source = "const opcode = variant(u8) \{load = 1, halt = 0xFF\}\nconst last = opcode.halt"
 
@@ -26767,6 +26783,21 @@ test "what is private is used only in its own file" {
         "count is a private field of t\n" +
             "a locked has private fields, so it cannot be built here\n" +
             "reset is private to counter.ruka\n"
+    )?
+
+    // A pattern reads a field as a dot does, and what cannot be used is not suggested.
+    let taken = head +
+        |"
+        | const f = (c: counter.t) \{
+        |     let \{ count \} = c
+        |     c.missing
+        | \}
+        |"
+
+    std.check.equal(
+        messages_with_help_of(check_sources(["main.ruka", taken, "counter.ruka", counter_source])[0]),
+        "count is a private field of t\nhelp: it can be used only in counter.ruka\n" +
+            "a t has no field or method named missing\nhelp: its fields are step\n"
     )?
 }
 
@@ -28843,7 +28874,7 @@ test "a range needs both ends, but in a slice, and its parts are not fields" {
     std.check.equal(
         messages(source),
         "a range needs both of its ends here\n" +
-            "[..]int has no field or method named start\n" +
+            "[..]int has no method named start\n" +
             "a range needs both of its ends here\n"
     )?
 }

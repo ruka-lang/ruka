@@ -146,8 +146,6 @@ const kind = variant {
     move_parameter: type_id,
     record_of: u32,
     variant_of: u32,
-    /** A range of values of this type, as `0..10` is. */
-    range_of: type_id,
     /** An interface, by its place in the table of interfaces. */
     interface_of: u32,
     /**
@@ -279,11 +277,13 @@ const copy_definition = record {
  */
 const builder_names = [_]string [
     "option",
-    "result"
+    "result",
+    "range"
 ]
 
 const option_builder: u32 = 0
 const result_builder: u32 = 1
+const range_builder: u32 = 2
 
 /**
  * What such a function builds: `whole` is the type it gives for `parameters`, which are types
@@ -315,13 +315,6 @@ const tag_names = record {
     err: name_id
 }
 
-/** The names of the parts of a range, which only the compiler reads. */
-const range_names = record {
-    first: name_id,
-    last: name_id,
-    is_inclusive: name_id
-}
-
 /**
  * The types seen so far, which every stage adds to: the checker, and Lower as it
  * runs code while the program is built. A type is found again through `keys`, by a
@@ -335,7 +328,6 @@ const tables = record {
     /** The names of the program: of its declarations, fields and tags. */
     names: names.t,
     /** The names the parts of a range are kept under. */
-    range_parts: range_names,
     tag_names: tag_names,
     /**
      * How many times a record was given its fields or a variant its tags. A layout worked
@@ -373,12 +365,6 @@ const strand_type: type_id = 10
 const new (t) = (): t {
     var known = names.t.new()
 
-    let range_parts: range_names = {
-        first = known.intern("first"),
-        last = known.intern("last"),
-        is_inclusive = known.intern("is_inclusive")
-    }
-
     let tag_names: tag_names = {
         some = known.intern("some"),
         none = known.intern("none"),
@@ -392,7 +378,6 @@ const new (t) = (): t {
             lists = [],
             keys = std.map(string, type_id).empty(),
             names = known,
-            range_parts,
             tag_names,
             records = [],
             variants = [],
@@ -457,7 +442,6 @@ const key_of (self: t) = (made: kind): string {
         #move_parameter(inner) => "move {inner}",
         #record_of(place) => "record#{place}",
         #variant_of(place) => "variant#{place}",
-        #range_of(element) => "[..]{element}",
         #interface_of(place) => "interface#{place}",
         #copy_of(place) => "copy#{place}",
         kind.interface_self => "self",
@@ -556,6 +540,20 @@ const built (var self: t) = (builder: u32, arguments: []type_id): type_id {
 
             kind.variant_of($cast(self.tables.variants.len() - 1))
         },
+        #record_of(place) => {
+            var fields: []field = []
+
+            for (one in self.tables.records[place].fields) {
+                var made = one
+
+                made.field_type = self.replaced(one.field_type, definition.parameters, arguments)
+                fields.push(made)
+            }
+
+            self.tables.records.push({ name = #none, fields })
+
+            kind.record_of($cast(self.tables.records.len() - 1))
+        },
         else => return unknown_type
     }
 
@@ -580,6 +578,18 @@ const option (var self: t) = (inner: type_id): type_id {
 /** A result that holds a value or an error: `int!string` for `int` and `string`. */
 const result (var self: t) = (value: type_id, error: type_id): type_id {
     self.built(result_builder, [value, error])
+}
+
+/** A range of numbers of a type: `[..]int` for `int`. */
+const range (var self: t) = (element: type_id): type_id {
+    self.built(range_builder, [element])
+}
+
+/** The type of the numbers a range is of, or `#none` for a type that is not one. */
+const range_of (self: t) = (id: type_id): ?type_id {
+    let found = self.built_of(self.first_original(id))?
+
+    if (found.builder == range_builder) #some(found.arguments[0]) else #none
 }
 
 /** What an option holds under `#some`, or `#none` for a type that is not one. */
@@ -925,7 +935,6 @@ const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): 
             self.add(kind.fixed_array({ length = parts.length, element }))
         },
         #view(element) => self.add(kind.view(self.replaced(element, from, to))),
-        #range_of(element) => self.add(kind.range_of(self.replaced(element, from, to))),
         #reference(held) => self.add(kind.reference(self.replaced(held, from, to))),
         #task(gives) => self.add(kind.task(self.replaced(gives, from, to))),
         #meta(inner) => self.add(kind.meta(self.replaced(inner, from, to))),
@@ -961,7 +970,6 @@ const holds_unknown (self: t) = (id: type_id): bool {
         #dynamic_array(element) => self.holds_unknown(element),
         #fixed_array(parts) => self.holds_unknown(parts.element),
         #view(element) => self.holds_unknown(element),
-        #range_of(element) => self.holds_unknown(element),
         #reference(held) => self.holds_unknown(held),
         #task(gives) => self.holds_unknown(gives),
         #pointer(held) => self.holds_unknown(held),
@@ -1006,7 +1014,6 @@ const holds_variable (self: t) = (id: type_id): bool {
         #dynamic_array(element) => self.holds_variable(element),
         #fixed_array(parts) => self.holds_variable(parts.element),
         #view(element) => self.holds_variable(element),
-        #range_of(element) => self.holds_variable(element),
         #reference(held) => self.holds_variable(held),
         #task(gives) => self.holds_variable(gives),
         #pointer(held) => self.holds_variable(held),
@@ -1038,7 +1045,6 @@ const holds_constrained (self: t) = (id: type_id): bool {
         #dynamic_array(element) => self.holds_constrained(element),
         #fixed_array(parts) => self.holds_constrained(parts.element),
         #view(element) => self.holds_constrained(element),
-        #range_of(element) => self.holds_constrained(element),
         #reference(held) => self.holds_constrained(held),
         #task(gives) => self.holds_constrained(gives),
         #meta(inner) => self.holds_constrained(inner),
@@ -1069,7 +1075,6 @@ const interface_inside (self: t) = (id: type_id): ?type_id {
         #dynamic_array(element) => self.interface_inside(element),
         #fixed_array(parts) => self.interface_inside(parts.element),
         #view(element) => self.interface_inside(element),
-        #range_of(element) => self.interface_inside(element),
         #reference(held) => self.interface_inside(held),
         #task(gives) => self.interface_inside(gives),
         #var_parameter(inner) => self.interface_inside(inner),
@@ -1170,24 +1175,12 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
     self.add_with_key(key, kind.variant_of($cast(self.tables.variants.len() - 1)))
 }
 
-/**
- * The fields of a record, or none for any other type. A range is kept as a record
- * is: its first end, its last end, and whether the last is in it.
- */
+/** The fields of a record, or none for any other type. */
 const fields_of (self: t) = (id: type_id): []field {
     let nothing: []field = []
 
     match (self.kind_of(id)) {
         #record_of(place) => self.tables.records[place].fields,
-        #range_of(element) => {
-            let names = self.tables.range_parts
-
-            [
-                { name = names.first, field_type = element, is_private = true, initial = #none, home = 0 },
-                { name = names.last, field_type = element, is_private = true, initial = #none, home = 0 },
-                { name = names.is_inclusive, field_type = bool_type, is_private = true, initial = #none, home = 0 }
-            ]
-        },
         else => nothing
     }
 }
@@ -1222,7 +1215,6 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
         match (self.kind_of(next)) {
             #dynamic_array(element) or #view(element) => waiting.push(element),
             #fixed_array(parts) => waiting.push(parts.element),
-            #range_of(element) => waiting.push(element),
             #task(gives) => waiting.push(gives),
             #var_parameter(inner) or #move_parameter(inner) => waiting.push(inner),
             #function(parts) => {
@@ -1243,13 +1235,8 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
     false
 }
 
-/** The field of a record with this name. The parts of a range are not fields. */
+/** The field of a record with this name. */
 const find_field (self: t) = (id: type_id, name: name_id): ?field {
-    match (self.tables.kinds[id]) {
-        #range_of(element) => return #none,
-        else => {}
-    }
-
     for (found in self.fields_of(id)) {
         if (found.name == name) return #some(found)
     }
@@ -1379,7 +1366,6 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             #some(name) => self.tables.names.text(name),
             #none => self.print_inline_variant(self.tables.variants[place].tags, is_brief)
         },
-        #range_of(element) => "[..]" + self.print_part(element, is_brief),
         #copy_of(place) => self.tables.names.text(self.tables.copies[place].name),
         #interface_of(place) => match (self.tables.interfaces[place].name) {
             #some(name) => self.tables.names.text(name),
@@ -1412,6 +1398,7 @@ private print_built (self: t) = (found: built_definition, is_brief: bool): strin
     let first = found.arguments[0]
 
     if (found.builder == option_builder) return "?" + self.print_part(first, is_brief)
+    if (found.builder == range_builder) return "[..]" + self.print_part(first, is_brief)
 
     let error = found.arguments[1]
 
@@ -1529,7 +1516,6 @@ const holds_interface_self (self: t) = (id: type_id): bool {
         #dynamic_array(element) => self.holds_interface_self(element),
         #fixed_array(parts) => self.holds_interface_self(parts.element),
         #view(element) => self.holds_interface_self(element),
-        #range_of(element) => self.holds_interface_self(element),
         #reference(held) => self.holds_interface_self(held),
         #task(gives) => self.holds_interface_self(gives),
         #var_parameter(inner) => self.holds_interface_self(inner),
@@ -1635,6 +1621,10 @@ private with_builders = (): t {
     table.define_builder(option_builder, [first], table.inline_variant(option_tags, #none))
     table.define_builder(result_builder, [first, second], table.inline_variant(result_tags, #none))
 
+    let first_end = plain_field(table.tables.names.intern("first"), first)
+
+    table.define_builder(range_builder, [first], table.inline_record([first_end]))
+
     table
 }
 
@@ -1716,6 +1706,15 @@ test "a type the prelude builds is one type for the same arguments, and is the v
     std.check.equal(table.option_of(maybe), #some(int_type))?
     std.check.equal(table.option_of(parsed), #none)?
     std.check.equal(table.result_of(parsed)!.error, string_type)?
+
+    let counted = table.range(int_type)
+
+    std.check.equal(table.range(int_type), counted)?
+    std.check.equal(table.replaced(table.range(open), [open], [int_type]), counted)?
+    std.check.equal([one.field_type for (one in table.fields_of(counted))], [int_type])?
+    std.check.equal(table.range_of(counted), #some(int_type))?
+    std.check.equal(table.range_of(maybe), #none)?
+    std.check.equal(table.print(table.option(counted)), "?[..]int")?
 
     // A variant with the same tags written elsewhere is another type, which holds the same.
     let written = table.inline_variant(table.tags_of(maybe), #none)

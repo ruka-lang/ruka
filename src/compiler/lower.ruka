@@ -1228,7 +1228,6 @@ const is_simple (self: lowerer) = (found: type_id): bool {
         type_kind.no_return => true,
         #record_of(place) => true,
         #variant_of(place) => true,
-        #range_of(element) => true,
         type_kind.text or type_kind.text_view => true,
         #dynamic_array(element) => true,
         #fixed_array(parts) => true,
@@ -3213,10 +3212,7 @@ const lower_range (var self: lowerer) = (
     let last = to or return self.not_handled(id)
     let owner = self.unit.found_types[id]
 
-    let element = match (self.store.kind_of(owner)) {
-        #range_of(found) => found,
-        else => return self.not_handled(id)
-    }
+    let element = self.store.range_of(owner) or return self.not_handled(id)
 
     let start = self.fit(first, self.lower(first), self.unit.node_types[first], element)
     let end = self.fit(last, self.lower(last), self.unit.node_types[last], element)
@@ -3266,10 +3262,7 @@ const lower_for (var self: lowerer) = (
 
     match (self.unit.tree.nodes[iterable]) {
         #range_expression(parts) => {
-            counted = match (self.store.kind_of(iterable_type)) {
-                #range_of(found) => found,
-                else => return self.not_handled(iterable)
-            }
+            counted = self.store.range_of(iterable_type) or return self.not_handled(iterable)
 
             start = match (parts.from) {
                 #some(written) => self.lower(written),
@@ -3283,22 +3276,21 @@ const lower_for (var self: lowerer) = (
 
             is_inclusive = parts.is_inclusive
         },
-        else => match (self.store.kind_of(iterable_type)) {
-            #range_of(found) => {
-                let kept = self.lower(iterable)
-                let first = self.new_temporary(found)
-                let last = self.new_temporary(found)
-                let flag = self.new_temporary(types.bool_type)
+        else => if (#some(found) = self.store.range_of(iterable_type)) {
+            let kept = self.lower(iterable)
+            let first = self.new_temporary(found)
+            let last = self.new_temporary(found)
+            let flag = self.new_temporary(types.bool_type)
 
-                self.read_field(first, kept, iterable_type, 0)
-                self.read_field(last, kept, iterable_type, 1)
-                self.read_field(flag, kept, iterable_type, 2)
+            self.read_field(first, kept, iterable_type, 0)
+            self.read_field(last, kept, iterable_type, 1)
+            self.read_field(flag, kept, iterable_type, 2)
 
-                counted = found
-                start = operand.held(first)
-                limit = operand.held(last)
-                says_inclusive = #some(flag)
-            },
+            counted = found
+            start = operand.held(first)
+            limit = operand.held(last)
+            says_inclusive = #some(flag)
+        } else match (self.store.kind_of(iterable_type)) {
             type_kind.text or type_kind.text_view => return self.not_handled(iterable),
             else => {
                 element = self.element_of(iterable_type)
@@ -5022,7 +5014,7 @@ const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
         type_kind.text => {
             let _ = self.call_runtime("share", [value], types.void_type)
         },
-        #record_of(place) or #range_of(place) => {
+        #record_of(place) => {
             let fields = self.store.fields_of(held_type)
 
             for (index in 0..fields.len()) {
@@ -5089,7 +5081,7 @@ const marks_of (var self: lowerer) = (var layouts: layout.t, found: type_id): ?u
     match (self.store.kind_of(found)) {
         #dynamic_array(element) => #some(1),
         type_kind.text => #some(1),
-        #record_of(place) or #range_of(place) => {
+        #record_of(place) => {
             let fields = self.store.fields_of(found)
             var marks: u64 = 0
 
