@@ -199,7 +199,18 @@ const instance_call = record {
     first_node: node_id,
     /** The function it is an instance of, and the function it is. */
     generic: declaration_id,
-    literal: node_id
+    literal: node_id,
+    made: declaration_id
+}
+
+/**
+ * An error in an instance of a function of the prelude, which is about the call that made
+ * the instance. It is kept, as each later call that the instance serves has the same mistake.
+ */
+const passed_error = record {
+    made: declaration_id,
+    message: string,
+    help: ?string
 }
 
 /**
@@ -280,8 +291,6 @@ const whole_use = variant {
     range_end,
     /** It has `-` in front, which a number with a fraction may too, but not one with no negative values. */
     negated,
-    /** A value of this type is converted to it with `$cast`, which need not give a number. */
-    converted: type_id,
     /** An operand of this operator, which `not` takes a `bool` for too. */
     operand: token_id
 }
@@ -543,10 +552,17 @@ const checker = record {
     noted_makers: std.set(instance_maker),
     /** The calls that made the instances being checked, the latest last. */
     making: []instance_call = [],
+    /** The errors of the prelude's instances that are about the calls that made them. */
+    passed_errors: []passed_error = [],
     /** What each `const` parameter of an instance stands for, by the node of the copy it is at. */
     parameter_arguments: std.map(node_place, compile_time_argument),
     /** The type of each function with `const` parameters with what they are given put in, if it has one. */
     generic_signatures: std.map(declaration_id, generic_signature),
+    /**
+     * What each instance of a function with `const` parameters and no others gives, once a
+     * call of it was worked out. Every call of it gives the same, so no other is run.
+     */
+    instance_results: std.map(declaration_id, evaluate.value),
     /**
      * What is being checked for: the node of the declaration at the top of a file, the
      * instance or the test that what checking makes now belongs to. It is `#none` while
@@ -639,6 +655,12 @@ const checker = record {
     narrower: []found_name = [],
     /** By its number, whether a type holds no variable, and so is the same however it is settled. */
     closed_types: []bool = [],
+    /**
+     * The layouts that values known while the program is built are made and taken apart
+     * with, kept from one value to the next, and what the types were when they were made.
+     */
+    value_layouts: layout.t,
+    value_layouts_made: int = -1,
     /** The types found for names by a pass over the function they are in, for the next one. */
     found_names: []found_name = [],
     /** The types declared in the functions being checked, which keep their types between passes. */
@@ -808,6 +830,8 @@ const use_of_open = variant {
     beside_text,
     /** It was passed to a function over any type, which is made for the type it has. */
     passed,
+    /** The result of a call goes to it, which decides the first `const` argument of the call, of this name. */
+    awaited: name_id,
     /** It is a record literal or a bare tag, whose type is to be found. */
     filled
 }
@@ -1081,14 +1105,6 @@ const with_prelude = (files: [&]load.source_file): []load.source_file {
             has_raw = true
         }
 
-        if (not imports_raw) {
-            for (written in load.imports_of(one.tree)) {
-                if (written == "raw") {
-                    imports_raw = true
-                }
-            }
-        }
-
         every.push(one)
     }
 
@@ -1098,6 +1114,17 @@ const with_prelude = (files: [&]load.source_file): []load.source_file {
         }
 
         every.push({ path = load.prelude_root, tree = prelude_tree!, is_whole = false })
+    }
+
+    // The prelude is one of the files that may import it.
+    for (one in every) {
+        if (imports_raw) break
+
+        for (written in load.imports_of(one.tree)) {
+            if (written == "raw") {
+                imports_raw = true
+            }
+        }
     }
 
     if (imports_raw and not has_raw) {
@@ -2711,6 +2738,13 @@ const take_back (var self: checker) = (gone: std.set(node_place)) {
         }
     }
 
+    // What an instance that is gone gave is not what one made in its place gives.
+    for (made in self.instance_results.keys()) {
+        if (self.program.is_removed(made)) {
+            let _ = self.instance_results.remove(made)
+        }
+    }
+
     var makers: []instance_maker = []
 
     self.noted_makers = std.set(instance_maker).empty()
@@ -2881,6 +2915,8 @@ const new_checker = (files: [&]load.source_file): checker {
 
     for (units) error_owners.push([])
 
+    let store = types.t.new()
+
     {
         error_owners,
         units,
@@ -2895,7 +2931,9 @@ const new_checker = (files: [&]load.source_file): checker {
         members_ahead = std.map(node_place, declared_member).empty(),
         parameter_arguments = std.map(node_place, compile_time_argument).empty(),
         generic_signatures = std.map(declaration_id, generic_signature).empty(),
-        store = types.t.new(),
+        instance_results = std.map(declaration_id, evaluate.value).empty(),
+        store,
+        value_layouts = layout.new(store),
         program = $ref(program_tables {
             declarations = [],
             members = [],
@@ -3030,74 +3068,107 @@ const name_start (self: t) = (id: declaration_id): u32 {
 
 /** Records an error about the text of a node. */
 const fail (var self: checker) = (id: node_id, message: string) {
-    let place = self.unit.tree.spans[id]
-
-    self.unit.errors.push({
-        message,
-        start = place.start,
-        length = place.end - place.start,
-        help = #none,
-        trail = self.trail_of(id)
-    })
-
-    self.error_owners[self.current].push(self.owner)
-    self.has_errors = true
+    self.report(id, message, #none)
 }
 
 /** Records an error about the text of a node, with a suggested fix. */
 const fail_with_help (var self: checker) = (id: node_id, message: string, help: string) {
-    let place = self.unit.tree.spans[id]
+    self.report(id, message, #some(help))
+}
 
-    self.unit.errors.push({
+/**
+ * Records an error about the text of a node, in the file being checked.
+ *
+ * One in an instance of a function of the prelude's own files is about the call that made
+ * the instance instead, the nearest that is in no such file: the mistake is in what the call
+ * gives, and the prelude is not the program's to change.
+ */
+const report (var self: checker) = (id: node_id, message: string, help: ?string) {
+    var file = self.current
+    var place = self.unit.tree.spans[id]
+    var trail = self.trail_of(id, self.making.len())
+
+    if (self.is_of_prelude(self.current)) {
+        if (#some(inside) = self.instance_at(id, self.making.len())) {
+            var asking = inside
+
+            // The calls that made it, from the nearest, until one a program wrote.
+            while (asking > 0 and self.is_of_prelude(self.making[asking].file)) {
+                asking = asking - 1
+            }
+
+            let made_by = self.making[asking]
+
+            if (not self.is_of_prelude(made_by.file)) {
+                file = made_by.file
+                place = self.units[file].tree.spans[made_by.call]
+                trail = self.trail_of(made_by.call, asking)
+
+                self.passed_errors.push({ made = made_by.made, message, help })
+            }
+        }
+    }
+
+    self.units[file].errors.push({
         message,
         start = place.start,
         length = place.end - place.start,
-        help = #some(help),
-        trail = self.trail_of(id)
+        help,
+        trail
     })
 
-    self.error_owners[self.current].push(self.owner)
+    self.error_owners[file].push(self.owner)
     self.has_errors = true
 }
 
 /**
- * For an error at a node of the copy an instance is checked as: the calls that made
- * that instance, and the instances those calls are in, the nearest first. A copy is
- * after every node its file had, so a node of the file at or after where a copy
- * starts is in that copy, or in one made inside it, which is later in the list.
+ * Which of the first `count` instances being made a node is in, the innermost: a copy is
+ * after every node its file had, so a node of the file at or after where a copy starts is in
+ * that copy, or in one made inside it, which is later in the list.
  */
-const trail_of (self: checker) = (id: node_id): ?string {
-    var place = self.making.len()
+const instance_at (self: checker) = (id: node_id, count: int): ?int {
+    var place = count
 
     while (place > 0) {
         place = place - 1
 
         let found = self.making[place]
 
-        if (found.home != self.current or id < found.first_node) continue
+        // The call that made an instance is in the file that asked for it.
+        let home = if (count == self.making.len()) self.current else self.making[count].file
 
-        var trail = "this happened"
-
-        while (true) {
-            let made_by = self.making[place]
-            let unit = self.units[made_by.file]
-            let lines = unit.lines
-            let start: int = unit.tree.spans[made_by.call].start
-            let line = lines.line_of(start) + 1
-            let column = lines.columns(start) + 1
-
-            trail = trail + (if (trail == "this happened") " in " else ", in ") +
-                "{made_by.name}, made for the call at {unit.path}:{line}:{column}"
-
-            if (place == 0) break
-
-            place = place - 1
-        }
-
-        return #some(trail)
+        if (found.home == home and id >= found.first_node) return #some(place)
     }
 
     #none
+}
+
+/**
+ * For an error at a node of the copy an instance is checked as: the calls that made
+ * that instance, and the instances those calls are in, the nearest first. The node is
+ * in the file being checked, or is the call that made the instance at `count`.
+ */
+const trail_of (self: checker) = (id: node_id, count: int): ?string {
+    var place = self.instance_at(id, count)?
+    var trail = "this happened"
+
+    while (true) {
+        let made_by = self.making[place]
+        let unit = self.units[made_by.file]
+        let lines = unit.lines
+        let start: int = unit.tree.spans[made_by.call].start
+        let line = lines.line_of(start) + 1
+        let column = lines.columns(start) + 1
+
+        trail = trail + (if (trail == "this happened") " in " else ", in ") +
+            "{made_by.name}, made for the call at {unit.path}:{line}:{column}"
+
+        if (place == 0) break
+
+        place = place - 1
+    }
+
+    #some(trail)
 }
 
 /** Reports something this part of the checker does not handle, and gives no type. */
@@ -3379,7 +3450,7 @@ const known_items (var self: checker) = (iterable: node_id): ?[]compile_time_arg
                 else => return self.not_known(iterable, "for")
             }
 
-            let each = match (evaluate.decode(self.store, whole)) {
+            let each = match (self.decoded(whole)) {
                 #some(found) => match (found) {
                     #items(listed) => listed,
                     else => return self.not_known(iterable, "for")
@@ -3388,7 +3459,7 @@ const known_items (var self: checker) = (iterable: node_id): ?[]compile_time_arg
             }
 
             for (one in each) {
-                let item = evaluate.encode(self.store, element, one)
+                let item = self.encoded(element, one)
 
                 if (element == types.type_type) {
                     match (one) {
@@ -3548,7 +3619,7 @@ const known_match (var self: checker) = (id: node_id, pattern: node_id, value: n
         }
     }
 
-    let decoded = evaluate.decode(self.store, found) or return self.not_handled_known(value)
+    let decoded = self.decoded(found) or return self.not_handled_known(value)
 
     let parts = match (self.unit.tree.nodes[pattern]) {
         #tag_pattern(written) => written,
@@ -3574,7 +3645,7 @@ const known_match (var self: checker) = (id: node_id, pattern: node_id, value: n
         let held = shape.payload or return #some(true)
         let payload_type = self.payload_type_of(subject_type, shape.tag)
 
-        self.program.declarations[bound].value = #some(evaluate.encode(self.store, payload_type, held))
+        self.program.declarations[bound].value = #some(self.encoded(payload_type, held))
     }
 
     #some(true)
@@ -3642,14 +3713,14 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
             let fields = self.store.fields_of(whole.held_as)
             let wanted = self.store.tables.names.intern(self.name_at(id, parts.name))
 
-            let decoded = match (evaluate.decode(self.store, whole)?) {
+            let decoded = match (self.decoded(whole)?) {
                 #parts(each) => each,
                 else => return #none
             }
 
             for (index in 0..fields.len()) {
                 if (fields[index].name == wanted and index < decoded.len()) {
-                    return #some(evaluate.encode(self.store, fields[index].field_type, decoded[index]))
+                    return #some(self.encoded(fields[index].field_type, decoded[index]))
                 }
             }
 
@@ -3658,7 +3729,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
         #call(parts) => {
             let literal = match (self.unit.tree.nodes[parts.callee]) {
                 #prelude_name(found) => found,
-                else => return #none
+                else => return self.known_call(id, parts.callee)
             }
 
             let text = self.unit.tree.prelude_text(literal)
@@ -3667,7 +3738,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
                 let place: int = $cast(self.unit.tree.spans[id].start)
                 let found = location_known(self.units[self.current].path, self.unit.lines, place)
 
-                return #some(evaluate.encode(self.store, self.platform_types_of().location, found))
+                return #some(self.encoded(self.platform_types_of().location, found))
             }
 
             if (text == "$satisfies") {
@@ -3689,7 +3760,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
             let info_type = self.type_info_type()
             let info = self.type_info_of(described)
 
-            #some(evaluate.encode(self.store, info_type, info))
+            #some(self.encoded(info_type, info))
         },
         else => #none
     }
@@ -3747,7 +3818,7 @@ const platform_types_of (var self: checker) = (): platform_types {
 
 /**
  * Whether a function of the prelude, declared at the node `declared` of the prelude's tree, is
- * the compiler's own: its body is `$builtin`, so a call of it is what the compiler does where
+ * the compiler's own: its body is `raw.provided`, so a call of it is what the compiler does where
  * the call is written. Any other is written in Ruka, and is called and lowered as a function.
  */
 const is_provided = (parsed: tree.t, declared: node_id): bool {
@@ -3773,10 +3844,30 @@ const is_provided = (parsed: tree.t, declared: node_id): bool {
         else => return false
     }
 
-    match (parsed.nodes[callee]) {
-        #prelude_name(literal) => parsed.prelude_text(literal) == "$builtin",
-        else => false
+    is_compilers_own(parsed, callee)
+}
+
+/**
+ * Whether what a call calls is `raw.storage` or `raw.provided`, which the prelude's own
+ * files write, `raw.ruka` with no `raw.` before them.
+ */
+const is_compilers_own = (parsed: tree.t, callee: node_id): bool {
+    let name = match (parsed.nodes[callee]) {
+        #name(literal) => literal,
+        #field(parts) => match (parsed.nodes[parts.target]) {
+            #name(literal) => {
+                if (parsed.token_text(literal) != "raw") return false
+
+                parts.name
+            },
+            else => return false
+        },
+        else => return false
     }
+
+    let text = parsed.token_text(name)
+
+    text == "storage" or text == "provided"
 }
 
 /** The type `$location()` and `$caller()` give: `record \{ file: string, line: u32 \}`. */
@@ -3931,10 +4022,9 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
 
     let declarations = self.declarations_info(owner)
 
-    // The layouts are worked out from the types as they are now, as more may be made later.
-    var layouts = layout.new(self.store)
+    self.renew_layouts()
 
-    let laid_out = layouts.of(owner)
+    let laid_out = self.value_layouts.of(owner)
 
     match (self.store.kind_of(owner)) {
         #record_of(place) => {
@@ -4179,6 +4269,69 @@ const run_value (var self: checker) = (id: node_id, held_as: type_id): ?evaluate
         },
         evaluate.outcome.left_out => #none
     }
+}
+
+/**
+ * Has the layouts of the types as they are now. They are kept while no type is added and
+ * none is given its fields or its tags, so that a value is not laid out afresh each time
+ * one is made or taken apart, and are started again once one is.
+ */
+const renew_layouts (var self: checker) = () {
+    let made = self.store.tables.kinds.len() + self.store.tables.shape_changes
+
+    if (self.value_layouts_made != made) {
+        self.value_layouts = layout.new(self.store)
+        self.value_layouts_made = made
+    }
+}
+
+/** The value of type `held_as` that a known value is, laid out as the target lays it out. */
+const encoded (var self: checker) = (held_as: type_id, found: evaluate.known): evaluate.value {
+    self.renew_layouts()
+
+    evaluate.encode_with(self.store, var self.value_layouts, held_as, found)
+}
+
+/** A value as its parts, or `#none` for one that holds what is not known as parts. */
+const decoded (var self: checker) = (found: evaluate.value): ?evaluate.known {
+    self.renew_layouts()
+
+    evaluate.decode_part(self.store, var self.value_layouts, found.bytes, found.held_as, 0)
+}
+
+/**
+ * What a call of a function gives, where the function has `const` parameters and no others:
+ * all it is given is known, so it is worked out once, for the first call of that instance.
+ * It is `#none` for a call of any other function, and for one that could not be worked out.
+ */
+const known_call (var self: checker) = (id: node_id, callee: node_id): ?evaluate.value {
+    let made = self.unit.references[callee]?
+    let generic = self.program.declarations[made].generic_of?
+
+    if (#some(known) = self.instance_results.get(made)) return #some(known)
+
+    let declared = self.program.declarations[generic]
+    let home = self.units[declared.file]
+
+    let literal = match (home.tree.nodes[declared.node]) {
+        #declaration(written) => written.value,
+        else => return #none
+    }
+
+    for (is_const in const_parameters(home.tree, literal)) {
+        if (not is_const) return #none
+    }
+
+    let held_as = self.settled(self.unit.node_types[id])
+
+    // A type, and what holds one, is not a value that running gives.
+    if (not evaluate.is_data(self.store, held_as)) return #none
+
+    let found = self.run_value(id, held_as)?
+
+    self.instance_results.set(made, found)
+
+    #some(found)
 }
 
 /**
@@ -4474,6 +4627,28 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
                 return #none
             }
 
+            // Two texts that are known are compared as they are, with nothing run.
+            if (left_type == types.string_type and right_type == types.string_type) {
+                let left = evaluate.text_of_value(self.store, self.known_value_of(parts.left)?)
+                let right = evaluate.text_of_value(self.store, self.known_value_of(parts.right)?)
+
+                if (operator == "==") return #some(left == right)
+                if (operator == "!=") return #some(left != right)
+
+                return #none
+            }
+
+            // Two bools that are known are the same or are not.
+            if (left_type == types.bool_type and right_type == types.bool_type) {
+                let left = self.known_bool(parts.left)?
+                let right = self.known_bool(parts.right)?
+
+                if (operator == "==") return #some(left == right)
+                if (operator == "!=") return #some(left != right)
+
+                return #none
+            }
+
             let left = self.fold(parts.left)?
             let right = self.fold(parts.right)?
 
@@ -4485,6 +4660,15 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
                 ">" => #some(left > right),
                 else => #some(left >= right)
             }
+        },
+        #call(parts) => {
+            self.check(id, expectation.exactly(types.bool_type))
+
+            let known = self.known_value_of(id)?
+
+            if (known.held_as != types.bool_type or known.bytes.len() == 0) return #none
+
+            #some(known.bytes[0] != 0)
         },
         else => {
             self.check(id, expectation.exactly(types.bool_type))
@@ -4520,7 +4704,7 @@ const known_type (var self: checker) = (id: node_id, found: type_id): ?type_id {
         #none => self.run_value(id, types.type_type)?
     }
 
-    match (evaluate.decode(self.store, known)?) {
+    match (self.decoded(known)?) {
         #whole(number) => #some($cast(number)),
         else => #none
     }
@@ -4658,12 +4842,16 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
     if (id < self.closed_types.len() and self.closed_types[id]) return id
 
     let top = self.resolve(id)
+
+    // A variable that stands for a type with nothing left to find is that type.
+    if (top < self.closed_types.len() and self.closed_types[top]) return top
+
     let found = self.settled_parts(top, keeps_open)
 
-    if (found == id and not self.store.holds_variable(id)) {
-        while (self.closed_types.len() <= id) self.closed_types.push(false)
+    if (found == top and not self.store.holds_variable(top)) {
+        while (self.closed_types.len() <= top) self.closed_types.push(false)
 
-        self.closed_types[id] = true
+        self.closed_types[top] = true
     }
 
     found
@@ -5520,7 +5708,7 @@ const prelude_declared (self: checker) = (name: name_id, is_function: bool): ?de
     #some(found)
 }
 
-/** Whether a file is one of the prelude's own two, which alone may use `$builtin`. */
+/** Whether a file is one of the prelude's own two, which alone may use `raw.storage` and `raw.provided`. */
 const is_of_prelude (self: checker) = (place: file_id): bool {
     let path = self.units[place].path
 
@@ -6863,7 +7051,6 @@ const settle (var self: checker) = (variables_before: int, literals_before: int,
     }
 
     self.settle_failures(variables_before, shared)
-    self.refuse_open_casts(variables_before, wholes_before, shared)
 
     // A name is reported when its type ends at a variable that is still free, which
     // may be another name's: `w * h` leaves both without a type.
@@ -6961,7 +7148,6 @@ const default_indexes (var self: checker) = (wholes_before: int, shared: [&]u32)
         match (one.used) {
             #operand(operator) => continue,
             #negated => continue,
-            #converted(from) => continue,
             #index or #range_end => {}
         }
 
@@ -7002,15 +7188,6 @@ const check_wholes (var self: checker) = (wholes_before: int, shared: [&]u32) {
         }
 
         self.enter(one.file)
-
-        match (one.used) {
-            #converted(from) => {
-                let _ = self.check_conversion(one.blame, from, top)
-
-                continue
-            },
-            else => {}
-        }
 
         if (not self.may_be_whole(top, one.used)) {
             // A number that was written took its type from what is beside it, which is to blame.
@@ -7057,59 +7234,6 @@ const may_be_whole (self: checker) = (held_as: type_id, used: whole_use): bool {
     }
 }
 
-/**
- * Reports each `$cast` to a type that nothing says. When it is also that of a name, as of
- * a `{}` that what it gives was added to, the name is reported and not the `$cast`.
- */
-const refuse_open_casts (var self: checker) = (variables_before: int, wholes_before: int, shared: [&]u32) {
-    let asking = self.current
-
-    for (place in wholes_before..self.wholes.len()) {
-        let one = self.wholes[place]
-
-        match (one.used) {
-            #converted(from) => {},
-            else => continue
-        }
-
-        let number = match (self.store.kind_of(self.resolve(one.held_as))) {
-            #variable(found) => found,
-            else => continue
-        }
-
-        if (self.bindings[number] != binding.free or holds_number(shared, number)) continue
-        if (self.is_of_name(number, variables_before)) continue
-
-        self.enter(one.file)
-        self.refuse_cast(one.blame)
-        self.enter(asking)
-        self.set_binding(number, binding.bound(types.unknown_type))
-    }
-}
-
-/** Whether a variable made since `variables_before` that a name is of ends at this one. */
-const is_of_name (var self: checker) = (number: u32, variables_before: int): bool {
-    for (place in variables_before..self.bindings.len()) {
-        if (self.origins[place] == #none) continue
-
-        match (self.store.kind_of(self.resolve(self.store.add(type_kind.variable($cast(place)))))) {
-            #variable(other) => if (other == number) return true,
-            else => {}
-        }
-    }
-
-    false
-}
-
-/** Reports a `$cast` that nothing says the type for. */
-const refuse_cast (var self: checker) = (id: node_id) {
-    self.fail_with_help(
-        id,
-        "$cast needs to know the type to convert to",
-        "name the type first, as in $cast(u8, value), or give what it is assigned to a type"
-    )
-}
-
 /** Whether a type is that of whole numbers that are never below zero. */
 const is_unsigned (self: checker) = (held_as: type_id): bool {
     match (self.store.kind_of(self.resolve(held_as))) {
@@ -7128,8 +7252,6 @@ const refuse_whole (var self: checker) = (id: node_id, held_as: type_id, used: w
         #negated =>
             if (self.is_unsigned(held_as)) "- cannot be used on {found}, which has no negative values"
             else "- cannot be used on {found}",
-        // `check_conversion` says why one value is not converted to another.
-        #converted(from) => "{self.describe(from)} cannot be converted to {found}",
         #operand(operator) => "{self.text_of(operator)} cannot be used on {found}"
     }
 
@@ -7229,6 +7351,7 @@ const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open)
         #beside_rune => "it is compared with a rune",
         #beside_text => "it is compared with text",
         #passed => "it is passed to a function of any type",
+        #awaited(name) => "the result of a call goes to it",
         #filled => "it is made"
     }
 
@@ -7237,6 +7360,66 @@ const refuse_open_use (var self: checker) = (target: node_id, used: use_of_open)
         "the type of this must be known before {what}",
         "give it a type where it is declared"
     )
+}
+
+/**
+ * Whether a call whose result decides its first `const` argument goes where the type is
+ * that of a name still to find, or what an array or an option of such a name holds. The
+ * call is then checked in the next pass, when what comes after it has said the type.
+ */
+const awaits_result (var self: checker) = (call: node_id, wanted: expectation, name: name_id): bool {
+    if (self.attempt_depth == 0) return false
+
+    let result = self.wanted_type(wanted) or return false
+
+    match (self.store.kind_of(result)) {
+        #variable(number) => {},
+        else => return false
+    }
+
+    for (index in self.names_floor..self.open_names.len()) {
+        let held_as = self.open_names[index].held_as
+        let top = self.resolve(held_as)
+
+        if (top == result or self.innermost(top) == result) {
+            self.note_open_use(held_as, call, use_of_open.awaited(name))
+
+            return true
+        }
+    }
+
+    false
+}
+
+/** Reports a call whose first `const` argument is left out where nothing says the type of the result. */
+const refuse_undecided_first (var self: checker) = (call: node_id, name: strand) {
+    self.fail_with_help(
+        call,
+        "nothing in this call decides {name}, so it is given as an argument",
+        "write it first, or give what the result goes to a type"
+    )
+}
+
+/**
+ * Reports a call whose result went to a name that no pass found the type of. When the name
+ * is reported itself, as a `[]` that nothing says the type of is, the call is not.
+ */
+const refuse_awaited (var self: checker) = (checking: attempt, call: node_id, top: type_id, name: strand) {
+    if (not self.store.holds_variable(self.settled_open(top))) return
+
+    for (index in checking.open_names..self.open_names.len()) {
+        let found = self.open_names[index]
+
+        if (self.resolve(found.held_as) != top) continue
+
+        match (self.unit.tree.nodes[found.node]) {
+            #parameter(written) => {},
+            #function_literal(written) => {},
+            else => return
+        }
+    }
+
+    self.refuse_undecided_first(call, name)
 }
 
 /**
@@ -8212,6 +8395,22 @@ const is_used_for (self: checker) = (checking: attempt, held_as: type_id, wanted
     false
 }
 
+/** Whether the result of a call that it decides went to a value of a type that was not known, in a pass. */
+const is_awaited (self: checker) = (checking: attempt, held_as: type_id): bool {
+    let top = self.resolve(held_as)
+
+    for (place in checking.open_uses..self.open_uses.len()) {
+        let one = self.open_uses[place]
+
+        match (one.used) {
+            #awaited(name) => if (self.resolve(one.held_as) == top) return true,
+            else => {}
+        }
+    }
+
+    false
+}
+
 /** Whether a type is that of a name that a later pass may find, and nothing is known of it yet. */
 const is_to_find (self: checker) = (held_as: type_id): bool {
     if (self.attempt_depth == 0 or not self.is_undecided(held_as)) return false
@@ -8240,7 +8439,8 @@ const is_of_open_name (var self: checker) = (held_as: type_id): bool {
 
 /**
  * The names whose types nothing else said, with the default of each: that of a number
- * whose methods were used or that a function over any type was given, a rune for what stands
+ * whose methods were used, that a function over any type was given or that the result of a
+ * call that it decides went to, a rune for what stands
  * beside one, and a bool for what `or` is used on.
  */
 const names_by_default (var self: checker) = (checking: attempt): []found_name {
@@ -8260,7 +8460,7 @@ const names_by_default (var self: checker) = (checking: attempt): []found_name {
         }
 
         // It may be an array of numbers, or an option of one, as well as a number.
-        if (self.is_used_for(checking, name.held_as, use_of_open.passed)) {
+        if (self.is_used_for(checking, name.held_as, use_of_open.passed) or self.is_awaited(checking, name.held_as)) {
             let usual = self.settled(name.held_as)
 
             if (self.found_type(name.key) == #none and not self.store.holds_unknown(usual)) {
@@ -9605,6 +9805,16 @@ const refuse_open_uses (var self: checker) = (var checking: attempt) {
 
         // These say nothing of it, and `settle` reports what it stands for.
         if (one.used == use_of_open.operated or one.used == use_of_open.passed) continue
+
+        // A call whose result nothing gave a type has an argument that nothing decides.
+        match (one.used) {
+            #awaited(name) => {
+                self.refuse_awaited(checking, one.target, top, self.store.tables.names.text(name))
+
+                continue
+            },
+            else => {}
+        }
 
         // So is what a function around this one finds the type of, or reports.
         if (self.is_shared(top, shared)) continue
@@ -11466,7 +11676,7 @@ const check_call (var self: checker) = (
 
 /**
  * A function of the prelude that is written in Ruka, by the name it is called with: one the
- * prelude declares for every file whose body is not `$builtin`.
+ * prelude declares for every file whose body is not `raw.provided`.
  */
 const written_function (var self: checker) = (literal: token_id): ?declaration_id {
     let name = self.unit.tree.prelude_text(literal)
@@ -11504,6 +11714,15 @@ const check_declared_call (var self: checker) = (
             let is_unknown =
                 self.lookup(self.store.tables.names.intern(text)) == #none and
                 self.prelude_type(text) == #none
+
+            // `raw.ruka` writes the two names nothing declares with no `raw.` before them.
+            if (is_unknown and self.unit.path == load.raw_file and is_compilers_own(self.unit.tree, callee)) {
+                let which = if (text == "storage") types.raw_member.storage else types.raw_member.provided
+
+                self.unit.node_types[callee] = self.store.add(type_kind.raw_member(which))
+
+                return self.check_raw_call(id, which, arguments, wanted)
+            }
 
             if (is_unknown) {
                 self.refuse_unknown_name(callee, text, wanted)
@@ -12051,8 +12270,6 @@ const check_prelude_call (var self: checker) = (
     let name = self.unit.tree.prelude_text(literal)
     let given = self.unit.tree.children(arguments)
 
-    if (name == "$builtin") return self.check_builtin(id, given, wanted)
-
     // What the prelude declares is what there is to call, and a call refers to its declaration.
     let bare = name[1..name.len()]
 
@@ -12085,7 +12302,6 @@ const check_prelude_call (var self: checker) = (
         return types.void_type
     }
 
-    if (name == "$cast") return self.check_cast(id, given, wanted)
     if (name == "$ref") return self.check_reference(id, given, wanted)
 
     if (name == "$type_info") {
@@ -12158,52 +12374,52 @@ const check_prelude_call (var self: checker) = (
     types.unknown_type
 }
 
+/** Whether `raw.provided` names a conversion of a number, which takes the type to give and the value. */
+const is_conversion_name = (text: strand): bool {
+    text == "widen" or text == "narrow" or text == "to_float" or text == "to_integer"
+}
+
 /**
- * Checks `$builtin(name, …)`, which only the prelude's own files write: what the compiler
- * provides under that name. A type whose storage is the compiler's is at home in the file
- * that names it so, which is where its methods are declared.
+ * The name `raw.storage` or `raw.provided` is given, which is its first argument. Only the
+ * prelude's own files write the two, and anywhere else they are refused, with `refusal`.
  */
-const check_builtin (var self: checker) = (id: node_id, given: [&]node_id, wanted: expectation): type_id {
+const compilers_name (var self: checker) = (
+    id: node_id,
+    given: [&]node_id,
+    written: string,
+    refusal: string
+): ?string {
     if (not self.is_of_prelude(self.current)) {
         self.fail_with_help(
             id,
-            "$builtin names what the compiler provides, and only the prelude's own files use it",
+            "{written} {refusal}, and only the prelude's own files use it",
             "what it names is declared in the prelude, and is used by the name it has there"
         )
 
         for (argument in given) self.check_argument(argument, expectation.anything)
 
-        return types.unknown_type
+        return #none
     }
 
     let name = if (given.len() > 0) load.text_argument(self.unit.tree, given[0]) else #none
 
-    let text = match (name) {
-        #some(written) => written,
-        #none => {
-            self.fail(id, "$builtin takes the name of what the compiler provides, as a string")
+    if (name == #none) self.fail(id, "{written} takes the name of what the compiler provides, as a string")
 
-            return types.unknown_type
-        }
-    }
+    name
+}
 
-    let made = match (self.builtin_type(id, text, given[1..given.len()])) {
+/**
+ * Checks `raw.storage(name, …)`: a type with no fields, whose storage is the compiler's own,
+ * so that the prelude declares it and what it has as it does any other type.
+ */
+const check_storage (var self: checker) = (id: node_id, given: [&]node_id): type_id {
+    let text = self.compilers_name(id, given, "raw.storage", "names a type whose storage is the compiler's") or
+        return types.unknown_type
+
+    let made = match (self.storage_type(id, text, given[1..given.len()])) {
         #some(found) => found,
         #none => {
-            // As the body of a function it is an operation, which gives what the function says
-            // it gives: nothing is beneath it to check it against. Any name is taken, so that a
-            // tool checks the prelude of the one it builds, and a call of what the compiler
-            // does not provide is refused where it is written.
-            if (self.is_in_function) {
-                for (argument in given[1..given.len()]) self.check_argument(argument, expectation.anything)
-
-                return match (wanted) {
-                    #exactly(known) => known,
-                    else => types.never_type
-                }
-            }
-
-            self.fail(id, "the compiler provides nothing named {text}")
+            self.fail(id, "the compiler has no storage named {text}")
 
             return types.unknown_type
         }
@@ -12214,8 +12430,51 @@ const check_builtin (var self: checker) = (id: node_id, given: [&]node_id, wante
     self.store.add(type_kind.meta(made))
 }
 
+/**
+ * Checks `raw.provided(name, …)`: what the compiler still provides, as Ruka cannot say it
+ * yet. A conversion of a number takes the type to give and the value, and is that type.
+ *
+ * Anything else is the whole body of a function, and gives what the function says it
+ * gives: nothing is beneath it to check it against. Any name is taken, so that a tool
+ * checks the prelude of the one it builds, and a call of what the compiler does not
+ * provide is refused where it is written.
+ */
+const check_provided (var self: checker) = (id: node_id, given: [&]node_id, wanted: expectation): type_id {
+    let text = self.compilers_name(id, given, "raw.provided", "names what the compiler still provides") or
+        return types.unknown_type
+
+    if (not self.is_in_function) {
+        self.fail(id, "raw.provided is written in a function, which it is the body of or a part of")
+
+        return types.unknown_type
+    }
+
+    if (is_conversion_name(text) or text == "reshape") {
+        if (given.len() != 3) {
+            self.fail(id, "raw.provided(\"{text}\") takes the type to give and the value")
+
+            return types.unknown_type
+        }
+
+        let target = self.type_of_value(self.argument_value(given[1]))
+        let found = self.check(self.argument_value(given[2]), expectation.anything)
+
+        // The prelude chooses a conversion of numbers. What is left is told apart here.
+        if (text == "reshape") return self.check_conversion(id, found, target)
+
+        return target
+    }
+
+    for (argument in given[1..given.len()]) self.check_argument(argument, expectation.anything)
+
+    match (wanted) {
+        #exactly(known) => known,
+        else => types.never_type
+    }
+}
+
 /** The type the compiler provides under a name, with what it is made from, if it provides one. */
-const builtin_type (var self: checker) = (id: node_id, text: string, given: [&]node_id): ?type_id {
+const storage_type (var self: checker) = (id: node_id, text: string, given: [&]node_id): ?type_id {
     if (text == "signed" or text == "unsigned") {
         return #some(self.sized_integer(id, if (text == "signed") "$int" else "$uint", given))
     }
@@ -12508,7 +12767,7 @@ const check_type_from_info (var self: checker) = (id: node_id, given: [&]node_id
         }
     }
 
-    let tagged = match (evaluate.decode(self.store, whole)) {
+    let tagged = match (self.decoded(whole)) {
         #some(found) => match (found) {
             #tagged(parts) => parts,
             else => return self.not_handled(value)
@@ -12724,52 +12983,6 @@ const argument_value (self: checker) = (id: node_id): node_id {
     }
 }
 
-/**
- * Checks `$cast(value)`, which converts to the type wanted where it is written, and
- * `$cast(type, value)`, which names the type.
- */
-const check_cast (var self: checker) = (
-    id: node_id,
-    given: [&]node_id,
-    wanted: expectation
-): type_id {
-    if (given.len() == 0 or given.len() > 2) {
-        self.fail(id, "$cast takes a value, or a type and a value")
-
-        return types.unknown_type
-    }
-
-    let value = self.argument_value(given[given.len() - 1])
-    let found = self.check(value, expectation.anything)
-    var target = types.unknown_type
-
-    if (given.len() == 2) {
-        target = self.type_of_value(self.argument_value(given[0]))
-    } else {
-        match (wanted) {
-            #exactly(expected) => {
-                target = expected
-            },
-            else => {
-                self.refuse_cast(id)
-
-                return types.unknown_type
-            }
-        }
-    }
-
-    // Either may turn out to be no number, so it is looked at again once both are known.
-    if (self.is_open(target) or self.is_undecided(found)) {
-        let used = whole_use.converted(found)
-
-        self.wholes.push({ file = self.current, blame = id, held_as = target, used })
-
-        return target
-    }
-
-    self.check_conversion(id, found, target)
-}
-
 /** Whether a type is one that is not known yet, or known only to be that of a number. */
 const is_open (self: checker) = (id: type_id): bool {
     match (self.store.kind_of(self.resolve(id))) {
@@ -12794,12 +13007,10 @@ const check_conversion (var self: checker) = (id: node_id, found: type_id, targe
     // A variant with tag values is stored as its backing type.
     if (self.is_backing_of(from, to) or self.is_backing_of(to, from)) return target
 
-    // A number that is written out is of the backing type when it is cast to the variant.
+    // A whole number of any type may be the value of a tag, which is found as the program runs.
     match (self.store.kind_of(to)) {
         #variant_of(place) => {
-            if (#some(stored) = self.store.tables.variants[place].backing) {
-                if (self.is_numeric(found) and self.unify(found, stored)) return target
-            }
+            if (self.store.tables.variants[place].backing != #none and self.is_integer(from)) return target
         },
         else => {}
     }
@@ -13278,6 +13489,75 @@ const is_const_parameter = (home: tree.t, parameter: node_id): bool {
     false
 }
 
+/**
+ * Whether the written type of another parameter names the `const` parameter at `place`, so
+ * that the argument given for that other parameter decides it.
+ */
+const is_decided_by_argument = (home: tree.t, parameters: [&]node_id, place: int): bool {
+    let name = match (home.nodes[parameters[place]]) {
+        #parameter(shape) => home.token_text(shape.name),
+        else => return false
+    }
+
+    for (other in parameters) {
+        if (is_const_parameter(home, other)) continue
+
+        let shape = match (home.nodes[other]) {
+            #parameter(found) => found,
+            else => continue
+        }
+
+        let annotation = shape.declared_type or continue
+        let written = home.spans[annotation]
+        var token = shape.name + 1
+
+        while (token < home.tokens.len() and home.tokens[token].start < written.end) {
+            if (home.tokens[token].kind == token_kind.name and home.token_text(token) == name) return true
+
+            token = token + 1
+        }
+    }
+
+    false
+}
+
+/**
+ * Which parameters a call that gives `count` arguments leaves out, each a `const` one, or
+ * none when no reading of the call gives that many. The first left out are those another
+ * argument decides, from the last back, so that the arguments given fill the parameters from
+ * the left. The first parameter is left out after them, and is then decided by where the
+ * result goes, as only it may be.
+ */
+const left_out = (home: tree.t, parameters: [&]node_id, count: int): ?[]bool {
+    var is_left_out: []bool = []
+
+    for (parameter in parameters) is_left_out.push(false)
+
+    var missing = parameters.len() - count
+
+    if (missing < 0) return #none
+
+    var place = parameters.len() - 1
+
+    while (missing > 0 and place >= 0) {
+        if (is_const_parameter(home, parameters[place]) and is_decided_by_argument(home, parameters, place)) {
+            is_left_out[place] = true
+            missing = missing - 1
+        }
+
+        place = place - 1
+    }
+
+    if (missing > 0 and parameters.len() > 0 and not is_left_out[0] and is_const_parameter(home, parameters[0])) {
+        is_left_out[0] = true
+        missing = missing - 1
+    }
+
+    if (missing > 0) return #none
+
+    #some(is_left_out)
+}
+
 /** The place of the `const` parameter a parameter's annotation is only the name of, if it is. */
 const const_named = (home: tree.t, parameters: [&]node_id, annotation: node_id): ?int {
     let path = match (home.nodes[annotation]) {
@@ -13512,9 +13792,9 @@ const is_outside (self: checker) = (id: declaration_id): bool {
 /**
  * Checks a call of a function with a `const` parameter. Its `const` arguments are
  * worked out, and the instance for them is found, or made and checked, then the
- * other arguments are checked against the instance's parameters. The `const`
- * arguments may be left out, all of them, and are then decided by the types of the
- * other arguments and of where the result goes.
+ * other arguments are checked against the instance's parameters. A `const` argument
+ * may be left out as `left_out` says, and is then decided by the types of the other
+ * arguments, or the first by where the result goes.
  */
 const check_generic_call (var self: checker) = (
     id: node_id,
@@ -13535,28 +13815,22 @@ const check_generic_call (var self: checker) = (
 
     let flags = const_parameters(home.tree, literal)
     let count = given.len() + (if (trailing == #none) 0 else 1)
-    var const_count = 0
 
-    for (flag in flags) {
-        if (flag) {
-            const_count = const_count + 1
+    let is_left_out = match (left_out(home.tree, parameters, count)) {
+        #some(found) => found,
+        #none => {
+            let were = if (count == 1) "was" else "were"
+
+            self.fail(id, "this function takes {counted(flags.len(), "argument")}, but {count} {were} given")
+
+            for (argument in given) self.check_argument(argument, expectation.anything)
+
+            return types.unknown_type
         }
     }
 
-    let is_inferred = count != flags.len() and count == flags.len() - const_count
-
-    if (count != flags.len() and not is_inferred) {
-        let were = if (count == 1) "was" else "were"
-
-        self.fail(id, "this function takes {counted(flags.len(), "argument")}, but {count} {were} given")
-
-        for (argument in given) self.check_argument(argument, expectation.anything)
-
-        return types.unknown_type
-    }
-
-    if (is_inferred) {
-        return self.check_inferred_call(id, callee, generic, literal, given, trailing, wanted)
+    if (count != flags.len()) {
+        return self.check_inferred_call(id, callee, generic, literal, given, trailing, wanted, is_left_out)
     }
 
     var arguments: []compile_time_argument = []
@@ -13809,9 +14083,11 @@ const check_inferred_call (var self: checker) = (
     literal: node_id,
     given: [&]node_id,
     trailing: ?node_id,
-    wanted: expectation
+    wanted: expectation,
+    is_left_out: []bool
 ): type_id {
-    let home = self.units[self.program.declarations[generic].file]
+    let home_file = self.program.declarations[generic].file
+    let home = self.units[home_file]
 
     let parts = match (home.tree.nodes[literal]) {
         #function_literal(written) => written,
@@ -13826,14 +14102,54 @@ const check_inferred_call (var self: checker) = (
     // which the arguments after it for that type are checked against.
     var first_given: []?type_id = []
 
-    for (parameter in parameters) {
+    // The `const` arguments that are given, each at the place of its parameter, and the
+    // arguments given for the other parameters, in order.
+    var written: []?compile_time_argument = []
+    var passed: []node_id = []
+    var const_count = 0
+    var is_known = true
+
+    for (place in 0..parameters.len()) {
         solved.push(#none)
         first_given.push(#none)
+        written.push(#none)
 
-        if (not is_const_parameter(home.tree, parameter)) taken_parameters.push(parameter)
+        if (is_const_parameter(home.tree, parameters[place])) {
+            const_count = const_count + 1
+        }
+
+        if (not is_left_out[place]) taken_parameters.push(parameters[place])
     }
 
     for (place in 0..given.len()) {
+        // A `const` argument that is given is worked out, and a type among them is what
+        // the arguments after it for that type are checked against.
+        if (is_const_parameter(home.tree, taken_parameters[place])) {
+            let found = self.argument_at_compile_time(given[place], home_file, taken_parameters[place])
+
+            for (index in 0..parameters.len()) {
+                if (parameters[index] != taken_parameters[place]) continue
+
+                written[index] = found
+
+                match (found) {
+                    #some(#of_type(named)) => {
+                        solved[index] = #some(named)
+                        first_given[index] = #some(named)
+                    },
+                    else => {}
+                }
+            }
+
+            if (found == #none) {
+                is_known = false
+            }
+
+            continue
+        }
+
+        passed.push(given[place])
+
         let annotation = match (home.tree.nodes[taken_parameters[place]]) {
             #parameter(shape) => shape.declared_type,
             else => #none
@@ -13873,7 +14189,7 @@ const check_inferred_call (var self: checker) = (
 
     // What comes after may say the type of one, or more of it, and the call is then checked
     // again.
-    for (argument in given) {
+    for (argument in passed) {
         let held_as = self.unit.node_types[argument]
 
         // What an array or an option holds is found on its own.
@@ -13887,6 +14203,8 @@ const check_inferred_call (var self: checker) = (
     // written, as what they default to.
     for (is_defaulting in [false, true]) {
         for (place in 0..given.len()) {
+            if (is_const_parameter(home.tree, taken_parameters[place])) continue
+
             let annotation = match (home.tree.nodes[taken_parameters[place]]) {
                 #parameter(shape) => shape.declared_type or continue,
                 else => continue
@@ -13907,10 +14225,22 @@ const check_inferred_call (var self: checker) = (
         }
     }
 
+    if (not is_known) {
+        if (#some(function) = trailing) self.check(function, expectation.anything)
+
+        return types.unknown_type
+    }
+
     var arguments: []compile_time_argument = []
 
     for (place in 0..parameters.len()) {
         if (not is_const_parameter(home.tree, parameters[place])) continue
+
+        if (#some(given_here) = written[place]) {
+            arguments.push(given_here)
+
+            continue
+        }
 
         match (solved[place]) {
             #some(found) => arguments.push(compile_time_argument.of_type(found)),
@@ -13920,12 +14250,24 @@ const check_inferred_call (var self: checker) = (
                     else => ""
                 }
 
-                self.fail(id, "nothing in this call decides {name}, so it is given as an argument")
+                // The first is the one that where the result goes decides, and what
+                // comes after may say the type of that, when it is of a name still to find.
+                if (place == 0 and self.awaits_result(id, wanted, self.store.tables.names.intern(name))) {
+                    if (#some(function) = trailing) self.check(function, expectation.anything)
+
+                    return self.wanted_type(wanted) or types.unknown_type
+                }
+
+                if (place == 0) {
+                    self.refuse_undecided_first(id, name)
+                } else {
+                    self.fail(id, "nothing in this call decides {name}, so it is given as an argument")
+                }
             }
         }
     }
 
-    if (arguments.len() != parameters.len() - taken_parameters.len()) {
+    if (arguments.len() != const_count) {
         if (#some(function) = trailing) self.check(function, expectation.anything)
 
         return types.unknown_type
@@ -13966,16 +14308,16 @@ const check_inferred_call (var self: checker) = (
 
     let taken = self.store.parameters_of(function.parameters)
 
-    for (place in 0..given.len()) {
+    for (place in 0..passed.len()) {
         if (place >= taken.len()) break
 
-        let value = match (self.unit.tree.nodes[given[place]]) {
+        let value = match (self.unit.tree.nodes[passed[place]]) {
             #argument(shape) => shape.value,
-            else => given[place]
+            else => passed[place]
         }
 
         // The argument becomes what the parameter takes, as an array does a view.
-        let found = self.unit.node_types[given[place]]
+        let found = self.unit.node_types[passed[place]]
         let wanted = self.store.taken_by(taken[place])
 
         self.unit.node_types[value] =
@@ -13991,7 +14333,7 @@ const check_inferred_call (var self: checker) = (
         }
     }
 
-    self.check_markers(callee, signature, given, trailing)
+    self.check_markers(callee, signature, passed, trailing)
 
     match (made) {
         #some(instance) => self.call_result(instance, function.result),
@@ -14370,6 +14712,15 @@ const argument_at_compile_time (var self: checker) = (
         }
     }
 
+    // A text that is written out is known as it is.
+    if (held_as == types.string_type) {
+        if (#some(text) = load.text_argument(self.unit.tree, given)) {
+            let known = self.encoded(held_as, evaluate.known.text(text))
+
+            return #some(compile_time_argument.of_value(known))
+        }
+    }
+
     match (self.unit.tree.nodes[value]) {
         #boolean_literal(written) => {
             let number = if (written) 1 else 0
@@ -14408,6 +14759,15 @@ const instance_of (var self: checker) = (
             self.note_use(self.owner_of(found.made))
             self.note_leaning(found.made)
             self.note_maker(found.made)
+
+            // A mistake in what an earlier call gave the prelude is this call's as well.
+            let passed = self.passed_errors.len()
+
+            for (place in 0..passed) {
+                let earlier = self.passed_errors[place]
+
+                if (earlier.made == found.made) self.report(call, earlier.message, earlier.help)
+            }
 
             return found.made
         }
@@ -14626,7 +14986,8 @@ const make_instance (var self: checker) = (
         home = self.current,
         first_node,
         generic,
-        literal = parts.value
+        literal = parts.value,
+        made
     })
 
     let before = self.made_so_far()
@@ -15918,7 +16279,7 @@ const check_satisfies_call (var self: checker) = (id: node_id, given: [&]node_id
 
     let answer = self.is_satisfied(id, described, wanted)
 
-    self.unit.worked_out.set(id, evaluate.encode(self.store, types.bool_type, flag(answer)))
+    self.unit.worked_out.set(id, self.encoded(types.bool_type, flag(answer)))
 
     types.bool_type
 }
@@ -21244,6 +21605,10 @@ const raw_names (self: checker) = (): string {
  * `raw.ruka` declares under that name, which the compiler provides.
  */
 const raw_member (var self: checker) = (id: node_id, text: strand): type_id {
+    // The two that nothing declares, which only the prelude's own files write.
+    if (text == "storage") return self.store.add(type_kind.raw_member(types.raw_member.storage))
+    if (text == "provided") return self.store.add(type_kind.raw_member(types.raw_member.provided))
+
     let place = match (self.raw_place) {
         #some(found) => found,
         #none => {
@@ -21372,6 +21737,13 @@ const check_raw_call (var self: checker) = (
 ): type_id {
     let given = self.unit.tree.children(arguments)
     let name = types.raw_name(which)
+
+    // The two that only the prelude's own files write take what their name asks for.
+    match (which) {
+        types.raw_member.storage => return self.check_storage(id, given),
+        types.raw_member.provided => return self.check_provided(id, given, wanted),
+        else => {}
+    }
 
     // A string and a view are made from where they start and how long they are.
     let takes = match (which) {
@@ -21522,7 +21894,8 @@ const check_raw_call (var self: checker) = (
                     types.unknown_type
                 }
             }
-        }
+        },
+        types.raw_member.storage or types.raw_member.provided => types.unknown_type
     }
 }
 
@@ -22238,10 +22611,13 @@ test "an operator is checked again once the type of what it is used on is known"
 }
 
 test "a cast is checked once the type it converts to is known" {
-    let reported = "$cast needs to know the type to convert to\n"
+    let reported = "nothing in this call decides to, so it is given as an argument\n"
 
     std.check.equal(messages("const f = (a: int) \{ $cast(a) \}"), reported)?
-    std.check.equal(messages("const f = (a: int) \{\n    if (a < 0) return $cast(0)\n\n    $cast(a)\n\}"), reported)?
+    std.check.equal(
+        messages("const f = (a: int) \{\n    if (a < 0) return $cast(0)\n\n    $cast(a)\n\}"),
+        reported + reported
+    )?
     std.check.equal(
         messages("const f = (a: int) \{\n    if (a < 0) return \"a\"\n\n    $cast(a)\n\}"),
         "an int cannot be converted to a string\n"
@@ -23101,6 +23477,53 @@ test "a name can stand for a type" {
     std.check.equal(messages("const a = 1\nconst b: a = 2"), "a is not a type: it is an int\n")?
 }
 
+test "a mistake in what the prelude is given is an error at each call that gives it" {
+    let source =
+        |"
+        | const f = (text: string) \{
+        |     let first = $cast(u8, text)
+        |     let second = $cast(u8, text)
+        | \}
+        |"
+
+    var listed = ""
+
+    for (found in file(parse.file(source)).unit.errors) {
+        listed = listed + "{found.start}: {found.message}\n"
+    }
+
+    // The two are the same instance of the prelude's function, and each call is reported.
+    std.check.equal(
+        listed,
+        "43: a string cannot be converted to a u8\n" +
+            "76: a string cannot be converted to a u8\n"
+    )?
+}
+
+test "a const if compares texts and bools that are known, and what a function of const parameters gives" {
+    let source =
+        |"
+        | const named = (const t: type, const name: string): bool \{
+        |     const if (name == "whole") \{
+        |         t.is_signed == true
+        |     \} else \{
+        |         false
+        |     \}
+        | \}
+        |
+        | const f = (): int \{
+        |     const if (named(i8, "whole") and not named(u8, "whole") and not named(i8, "other")) \{
+        |         1
+        |     \} else \{
+        |         "no"
+        |     \}
+        | \}
+        |"
+
+    // The function is run for each set of what it is given, so the runtime is there.
+    std.check.equal(messages_with_toolchain(source), "")?
+}
+
 test "a cast names its type or takes it from where it goes" {
     let source = "const f = (big: int) \{\n    let small: u8 = $cast(big)\n    let wide = $cast(f32, big)\n\}"
 
@@ -23109,7 +23532,7 @@ test "a cast names its type or takes it from where it goes" {
 
     std.check.equal(
         messages("const f = (big: int) \{\n    let small = $cast(big)\n\}"),
-        "$cast needs to know the type to convert to\n"
+        "nothing in this call decides to, so it is given as an argument\n"
     )?
     std.check.equal(
         messages("const f = (big: int) \{\n    let small: u8 = big\n\}"),
@@ -23827,25 +24250,42 @@ test "a function of the prelude is one its file declares without private, called
     std.check.equal(messages("const first = 1\nconst panic = (n: int) \{ n + first \}"), "")?
 }
 
-test "$builtin is the prelude's own, and names only what the compiler provides" {
+test "raw.storage and raw.provided are the prelude's own, and name only what the compiler has" {
+    let outside = "private raw = $import(\"raw\")\n"
+
     std.check.equal(
-        messages("const whole = $builtin(\"int\")"),
-        "$builtin names what the compiler provides, and only the prelude's own files use it\n"
+        messages_with_toolchain(outside + "const whole = raw.storage(\"int\")"),
+        "raw.storage names a type whose storage is the compiler's, and only the prelude's own files use it\n"
+    )?
+    std.check.equal(
+        messages_with_toolchain(outside + "const f = (n: int): int \{ raw.provided(\"panic\", n) \}"),
+        "raw.provided names what the compiler still provides, and only the prelude's own files use it\n"
     )?
 
-    let prelude_of = (source: string): string {
+    // The prelude's file of raw memory writes the two with no `raw.` before them.
+    let raw_of = (source: string): string {
         var listed = ""
 
-        for (found in program([{ path = load.prelude_root, tree = parse.file(source) }])[0].unit.errors) {
+        for (found in program([{ path = load.raw_file, tree = parse.file(source) }])[0].unit.errors) {
             listed = listed + found.message + "\n"
         }
 
         listed
     }
 
-    std.check.equal(prelude_of("const int = $builtin(\"int\")\nconst f = (n: int): int \{ $builtin(\"panic\", n) \}"), "")?
-    std.check.equal(prelude_of("const whole = $builtin(\"whole\")"), "the compiler provides nothing named whole\n")?
-    std.check.equal(prelude_of("const whole = $builtin(8)"), "$builtin takes the name of what the compiler provides, as a string\n")?
+    std.check.equal(
+        raw_of("const int = storage(\"int\")\nconst f = (n: int): int \{ provided(\"panic\", n) \}"),
+        ""
+    )?
+    std.check.equal(raw_of("const whole = storage(\"whole\")"), "the compiler has no storage named whole\n")?
+    std.check.equal(
+        raw_of("const whole = storage(8)"),
+        "raw.storage takes the name of what the compiler provides, as a string\n"
+    )?
+    std.check.equal(
+        raw_of("const whole = provided(\"panic\")"),
+        "raw.provided is written in a function, which it is the body of or a part of\n"
+    )?
 }
 
 test "the prelude the tool is built with checks, every declaration of it" {
@@ -23900,8 +24340,8 @@ test "what raw gives is what the prelude's raw.ruka declares, and a name read fr
         listed
     }
 
-    let small = "const ptr = (const t: type): type \{ $builtin(\"pointer\", t) \}\nprivate kept = 1\n" +
-        "const mapped = (const t: type): type \{ $builtin(\"pointer\", t) \}\n"
+    let small = "const ptr = (const t: type): type \{ storage(\"pointer\", t) \}\nprivate kept = 1\n" +
+        "const mapped = (const t: type): type \{ storage(\"pointer\", t) \}\n"
 
     std.check.equal(
         raw_of(small, "private raw = $import(\"raw\")\nconst a = raw.kept\nconst b = raw.items\n"),
@@ -23969,7 +24409,7 @@ test "a file is read when its import is checked, and what a library declares is 
     std.check.equal(
         listed,
         "main.ruka: expected a string, found an int expected a string, found an int\n" +
-            "prelude:root.ruka?:\nstd:root.ruka?:\na.ruka: expected an int, found a bool\n"
+            "prelude:root.ruka?:\nprelude:raw.ruka?:\nstd:root.ruka?:\na.ruka: expected an int, found a bool\n"
     )?
 
     var reads = ""
@@ -26455,8 +26895,8 @@ test "a cast converts a rune or a tag to and from its number" {
         "a rune cannot be converted to an f64\n"
     )?
     std.check.equal(
-        messages(head + "$cast(opcode, wide)\n\}"),
-        "a u16 cannot be converted to an opcode\n"
+        messages(head + "$cast(opcode, 1.5)\n\}"),
+        "an f64 cannot be converted to an opcode\n"
     )?
     std.check.equal(
         messages(head + "$cast(string, wide)\n\}"),
@@ -27966,6 +28406,42 @@ test "a const argument that is left out is worked out from the other arguments a
         |"
 
     std.check.equal(messages(source), "")?
+}
+
+test "the const arguments left out are those the other arguments decide, and then the first" {
+    let source =
+        |"
+        | const convert = (const to: type, const from: type, value: from): to \{
+        |     $cast(to, value)
+        | \}
+        |
+        | const filled = (const count: int, const t: type, value: t): [count]t \{
+        |     $fill(value)
+        | \}
+        |
+        | const sized = (value: int, const t: type): []t \{
+        |     []
+        | \}
+        |
+        | const f = (big: int, small: u8): u8 \{
+        |     let narrow: u8 = convert(big)
+        |     let wide = convert(i64, small)
+        |     let both = convert(u16, u8, small)
+        |     let four = filled(4, small)
+        |     let wrong: i64 = convert(u8, "a")
+        |     let items: []u8 = sized(3)
+        |
+        |     let _ = wide + 1 + $cast(i64, both) + $cast(i64, four[3])
+        |
+        |     narrow
+        | \}
+        |"
+
+    std.check.equal(
+        messages(source),
+        "a string cannot be converted to a u8\n" +
+            "this function takes 2 arguments, but 1 was given\n"
+    )?
 }
 
 test "the mistakes of leaving out a const argument" {

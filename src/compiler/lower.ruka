@@ -1273,7 +1273,8 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
     }
 
     let is_task = self.task_call == #some(id)
-    let skipped = self.compile_time_places(callee, arguments)
+    let count: int = $cast(arguments.length)
+    let skipped = self.compile_time_places(callee, arguments, count + (if (trailing == #none) 0 else 1))
     let written = self.unit.tree.children(arguments)
 
     for (place in 0..written.len()) {
@@ -1319,9 +1320,11 @@ const lower_arguments (var self: lowerer) = (id: node_id, var given: []operand) 
 
 /**
  * Which arguments of a call are given to `const` parameters, which the program does
- * not pass: those of an instance's function, when every argument is written.
+ * not pass: those of an instance's function that are written, as the `const` parameters
+ * the call leaves out have no argument. `count` is how many arguments the call gives,
+ * with a function written after it.
  */
-const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_range): []bool {
+const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_range, count: int): []bool {
     let none_skipped: []bool = []
 
     let found = match (self.unit.references[callee]) {
@@ -1342,11 +1345,21 @@ const compile_time_places (self: lowerer) = (callee: node_id, arguments: node_ra
         else => return none_skipped
     }
 
-    let flags = check.const_parameters(home.tree, literal)
+    let parameters = match (home.tree.nodes[literal]) {
+        #function_literal(written) => home.tree.children(written.parameters),
+        else => return none_skipped
+    }
 
-    if (flags.len() != arguments.length) return none_skipped
+    let is_left_out = check.left_out(home.tree, parameters, count) or return none_skipped
+    var skipped: []bool = []
 
-    flags
+    for (place in 0..parameters.len()) {
+        if (is_left_out[place]) continue
+
+        skipped.push(check.is_const_parameter(home.tree, parameters[place]))
+    }
+
+    skipped
 }
 
 /**
@@ -6347,22 +6360,48 @@ const lower_literal (var self: lowerer) = (id: node_id, items: node_range): oper
     operand.held(target)
 }
 
-/** Lowers `$cast`, which changes a number or a rune into one of another type. */
-const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): operand {
+/**
+ * Lowers `raw.provided(name, to, value)` written as a part of a function of the prelude: a
+ * conversion of a number, which the prelude has chosen, or `reshape`, which is every
+ * conversion that is not of one number to another.
+ */
+const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range): operand {
     let given = self.unit.tree.children(arguments)
 
-    if (given.len() == 0) return self.not_handled(id)
+    if (given.len() != 3) return self.not_handled(id)
 
-    let last = given[given.len() - 1]
+    let name = load.text_argument(self.unit.tree, given[0]) or return self.not_handled(id)
 
-    let value = match (self.unit.tree.nodes[last]) {
+    let value = match (self.unit.tree.nodes[given[2]]) {
         #argument(parts) => parts.value,
-        else => last
+        else => given[2]
     }
 
     let from = self.unit.node_types[value]
     let to = self.unit.found_types[id]
 
+    let operation = match (name) {
+        "widen" => linear.conversion.widen,
+        "narrow" => linear.conversion.narrow,
+        "to_float" => linear.conversion.to_float,
+        "to_integer" => linear.conversion.to_integer,
+        else => return self.lower_reshape(id, value, from, to)
+    }
+
+    let source = self.lower(value)
+    let target = self.new_temporary(to)
+
+    self.add(instruction.convert({ target, operation, source }))
+
+    operand.held(target)
+}
+
+/**
+ * Lowers a conversion that is not of one number to another: between a copy of a type and
+ * its original, between records with the same fields, and between a variant and the
+ * integer its tags are stored as.
+ */
+const lower_reshape (var self: lowerer) = (id: node_id, value: node_id, from: type_id, to: type_id): operand {
     // A copy holds its original's data, so between them nothing changes.
     if (self.store.first_original(from) == self.store.first_original(to)) return self.lower(value)
 
@@ -6371,36 +6410,7 @@ const lower_cast (var self: lowerer) = (id: node_id, arguments: node_range): ope
     if (self.is_backed(from)) return self.lower_tag_number(value, from, to)
     if (self.is_backed(to)) return self.lower_number_tag(value, to)
 
-    if (not self.is_scalar(from) or not self.is_scalar(to)) return self.not_handled(id)
-    if (from == types.bool_type or to == types.bool_type) return self.not_handled(id)
-
-    let source = self.lower(value)
-
-    if (from == to) return source
-
-    let from_bits = self.bits_of(from)
-    let to_bits = self.bits_of(to)
-
-    // An integer of the same size or wider holds every value only when the sign
-    // allows it; anything else may not fit, and is checked.
-    let keeps_every_value =
-        if (self.is_signed(from) == self.is_signed(to)) to_bits >= from_bits
-        else not self.is_signed(from) and to_bits > from_bits
-
-    let operation =
-        if (self.is_float(from) and self.is_float(to)) {
-            if (to_bits > from_bits) linear.conversion.widen else linear.conversion.narrow
-        } else if (self.is_float(to)) linear.conversion.to_float
-        else if (self.is_float(from)) linear.conversion.to_integer
-        else if (to == types.rune_type) linear.conversion.narrow
-        else if (keeps_every_value) linear.conversion.widen
-        else linear.conversion.narrow
-
-    let target = self.new_temporary(to)
-
-    self.add(instruction.convert({ target, operation, source }))
-
-    operand.held(target)
+    self.not_handled(id)
 }
 
 /** Whether a type is a record, or a copy of one. */
@@ -6897,7 +6907,6 @@ const lower_call (var self: lowerer) = (
         } else {
             let text = self.unit.tree.prelude_text(literal)
 
-            if (text == "$cast") return self.lower_cast(id, arguments)
             if (text == "$ref") return self.lower_reference(id, arguments)
             if (text == "$fill") return self.lower_fill(id, arguments)
 
@@ -7795,6 +7804,8 @@ const lower_raw_call (var self: lowerer) = (
     which: types.raw_member,
     arguments: node_range
 ): operand {
+    if (which == types.raw_member.provided) return self.lower_provided(id, arguments)
+
     // A strand and a view are the two words they are given: a start and a length.
     let is_pair = match (which) {
         types.raw_member.text => true,
@@ -8783,6 +8794,33 @@ private lowered = (source: string): string {
     printed
 }
 
+/**
+ * The linear form of the functions of a file whose first lines start with one of `headings`,
+ * in the order they were lowered. A function of the prelude is made for each set of types
+ * it is called with, and what chose its body while the program was built is lowered beside
+ * it, which a test of one function does not list.
+ */
+private lowered_named = (source: string, headings: [&]string): string {
+    let made = program(check.alone(parse.file(source)))
+    var printed = ""
+
+    for (place in 0..made.program.functions.len()) {
+        let one = made.program.print_function($cast(place))
+
+        for (heading in headings) {
+            if (one.len() < heading.len() or one[0..heading.len()] != heading) continue
+
+            printed = printed + (if (printed == "") "" else "\n\n") + one
+        }
+    }
+
+    for (problem in made.errors) {
+        printed = printed + "\nerror: {problem.found.message}"
+    }
+
+    printed
+}
+
 /** The linear form of the last function of a file, with what could not be lowered. */
 private last_lowered = (source: string): string {
     let made = program(check.alone(parse.file(source)))
@@ -9147,7 +9185,7 @@ test "a value too large for registers is passed by its address, and copied only 
     )?
 }
 
-test "a cast becomes the conversion its two types need" {
+test "a cast is a call of the prelude's function for its two types, which is the one conversion" {
     let source =
         |"
         | const f = (small: u8, big: int, part: f32, letter: rune) \{
@@ -9158,35 +9196,70 @@ test "a cast becomes the conversion its two types need" {
         |     let e = $cast(f64, part)
         |     let g = $cast(u32, letter)
         |     let h = $cast(rune, big)
-        |     let i = part + 0.5
-        |     let j = letter == 'a'
+        |     let i: u8 = $cast(b)
         | \}
         |"
 
     std.check.equal(
-        lowered(source),
+        lowered_named(source, ["function f(", "function cast("]),
         "function f(t0: u8, t1: int, t2: f32, t3: rune): void\n" +
             "block0:\n" +
-            "    t4 = widen t0\n" +
+            "    t4 = call cast(int, u8)(t0)\n" +
             "    t5 = copy t4\n" +
-            "    t6 = narrow t1\n" +
+            "    t6 = call cast(u8, int)(t1)\n" +
             "    t7 = copy t6\n" +
-            "    t8 = to_float t1\n" +
+            "    t8 = call cast(f64, int)(t1)\n" +
             "    t9 = copy t8\n" +
-            "    t10 = to_integer t2\n" +
+            "    t10 = call cast(int, f32)(t2)\n" +
             "    t11 = copy t10\n" +
-            "    t12 = widen t2\n" +
+            "    t12 = call cast(f64, f32)(t2)\n" +
             "    t13 = copy t12\n" +
-            "    t14 = widen t3\n" +
+            "    t14 = call cast(u32, rune)(t3)\n" +
             "    t15 = copy t14\n" +
-            "    t16 = narrow t1\n" +
+            "    t16 = call cast(rune, int)(t1)\n" +
             "    t17 = copy t16\n" +
-            "    t18 = constant 0.5\n" +
-            "    t19 = add checked t2, t18\n" +
-            "    t20 = copy t19\n" +
-            "    t21 = equal t3, 97\n" +
-            "    t22 = copy t21\n" +
-            "    return"
+            "    t18 = call cast(u8, u8)(t7)\n" +
+            "    t19 = copy t18\n" +
+            "    return\n" +
+            "\n" +
+            "function cast(int, u8)(t0: u8): int\n" +
+            "block0:\n" +
+            "    t1 = widen t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(u8, int)(t0: int): u8\n" +
+            "block0:\n" +
+            "    t1 = narrow t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(f64, int)(t0: int): f64\n" +
+            "block0:\n" +
+            "    t1 = to_float t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(int, f32)(t0: f32): int\n" +
+            "block0:\n" +
+            "    t1 = to_integer t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(f64, f32)(t0: f32): f64\n" +
+            "block0:\n" +
+            "    t1 = widen t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(u32, rune)(t0: rune): u32\n" +
+            "block0:\n" +
+            "    t1 = widen t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(rune, int)(t0: int): rune\n" +
+            "block0:\n" +
+            "    t1 = narrow t0\n" +
+            "    return t1\n" +
+            "\n" +
+            "function cast(u8, u8)(t0: u8): u8\n" +
+            "block0:\n" +
+            "    return t0"
     )?
 }
 
@@ -10419,8 +10492,8 @@ test "a function written in place is a function of its own" {
 test "a function that uses $caller is given the place of each call after its arguments" {
     let source =
         |"
-        | const line_of_call = (step: int): u32 \{
-        |     $caller().line + $cast(step)
+        | const line_of_call = (step: u32): u32 \{
+        |     $caller().line + step
         | \}
         |
         | const f = (): u32 \{
@@ -10432,12 +10505,11 @@ test "a function that uses $caller is given the place of each call after its arg
 
     std.check.equal(
         made.program.print(),
-        "function line_of_call(t0: int, t1: record \{ file: string, line: u32 \}): u32\n" +
+        "function line_of_call(t0: u32, t1: record \{ file: string, line: u32 \}): u32\n" +
             "block0:\n" +
             "    t2 = field t1, line\n" +
-            "    t3 = narrow t0\n" +
-            "    t4 = add checked t2, t3\n" +
-            "    return t4\n" +
+            "    t3 = add checked t2, t0\n" +
+            "    return t3\n" +
             "\n" +
             "function f(): u32\n" +
             "block0:\n" +
@@ -10594,7 +10666,9 @@ test "the addresses of a program's own data are taken, and a function from outsi
         |
         |     let again = raw.text(letters, text.len())
         |
-        |     write(1, letters, $cast(again.len()))
+        |     let _ = again.len()
+        |
+        |     write(1, letters, size)
         | \}
         |"
 
@@ -10626,9 +10700,8 @@ test "the addresses of a program's own data are taken, and a function from outsi
             "    t19 = call runtime.pair(t8, t18)\n" +
             "    t20 = copy t19\n" +
             "    t21 = length t20\n" +
-            "    t22 = narrow t21\n" +
-            "    t23 = call outside.write(1, t8, t22)\n" +
-            "    return t23\n" +
+            "    t22 = call outside.write(1, t8, t11)\n" +
+            "    return t22\n" +
             "block3:\n" +
             "    t16 = payload t13, some\n" +
             "    t17 = copy t16\n" +

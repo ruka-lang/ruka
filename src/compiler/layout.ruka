@@ -52,13 +52,21 @@ const tagged = record {
     payload_offset: u64
 }
 
-/** The layouts worked out so far, each at its type's own number. */
+/**
+ * The layouts worked out so far, each at its type's own number. They are kept in pages of
+ * `page_size` types, and a page is made when a type of it is first asked for: layouts are
+ * often made for a few types and dropped, and the number of a type may be in the thousands,
+ * so a place for every type before it would cost more than the layouts do.
+ */
 const t = record {
     types: types.t,
-    known: []?layout,
+    known: [][]?layout,
     /** The fields of each record in the order written, once they are placed. */
-    known_fields: []?[]placed
+    known_fields: [][]?[]placed
 }
+
+/** How many types a page of layouts is for. */
+const page_size = 256
 
 /** The size and alignment of a pointer, and of a word. */
 const word: u64 = 8
@@ -101,15 +109,22 @@ const tag_size_for = (count: int): u64 {
 
 /** The size and alignment of a type. */
 const of (var self: t) = (id: type_id): layout {
-    while (self.known.len() <= id) {
-        self.known.push(#none)
+    let page: int = $cast(id / page_size)
+    let slot: int = $cast(id % page_size)
+
+    while (self.known.len() <= page) {
+        self.known.push([])
     }
 
-    if (#some(found) = self.known[id]) return found
+    if (self.known[page].len() == 0) {
+        for (0..page_size) self.known[page].push(#none)
+    }
+
+    if (#some(found) = self.known[page][slot]) return found
 
     let made = self.work_out(id)
 
-    self.known[id] = #some(made)
+    self.known[page][slot] = #some(made)
 
     made
 }
@@ -209,11 +224,18 @@ const part_of (var self: t) = (owner: type_id, part: type_id): placed {
 
 /** Where each field of a record is, in the order the fields were written. */
 const fields_of (var self: t) = (owner: type_id): []placed {
-    while (self.known_fields.len() <= owner) {
-        self.known_fields.push(#none)
+    let page: int = $cast(owner / page_size)
+    let slot: int = $cast(owner % page_size)
+
+    while (self.known_fields.len() <= page) {
+        self.known_fields.push([])
     }
 
-    if (#some(found) = self.known_fields[owner]) return found
+    if (self.known_fields[page].len() == 0) {
+        for (0..page_size) self.known_fields[page].push(#none)
+    }
+
+    if (#some(found) = self.known_fields[page][slot]) return found
 
     var parts: []placed = []
 
@@ -236,7 +258,7 @@ const fields_of (var self: t) = (owner: type_id): []placed {
         alignment = alignment / 2
     }
 
-    self.known_fields[owner] = #some(parts)
+    self.known_fields[page][slot] = #some(parts)
 
     parts
 }

@@ -1759,7 +1759,17 @@ An error does not stop the analysis. Everything that does not depend on the type
 
 ### Inferred compile-time arguments
 
-A `const` argument may be left out when the other arguments or the result location determine it. The remaining arguments fill the other parameters in order. Passing it explicitly forces it.
+A `const` argument may be left out when another argument determines it, as `value: from` determines `from`. The first parameter may also be left out, and is then determined by the result location; no other parameter is, as only the last parameter takes a trailing function. The arguments that are written fill the parameters from the left: of those another argument determines, the last are left out first, and the first parameter after them. Passing an argument explicitly forces it.
+
+```ruka
+const convert = (const to: type, const from: type, value: from): to { ... }
+
+// both left out: to from the result location, from from big
+let small: u8 = convert(big)
+
+// to is written, and from is left out
+let wide = convert(i64, small)
+```
 
 ```ruka
 const max = (const t: comparable, a: t, b: t): t {
@@ -1857,7 +1867,7 @@ const build_squares = () {
 const squares = build_squares()
 ```
 
-Compile-time code may run any Ruka code, and may read files, list directories and read variables of the environment, within the package, with the functions of `std` a running program uses: `std.files.read`, `std.files.read_bytes`, `std.files.list` and `std.process.variable`. A path given to `std` is from the folder the tool is run in, as a running program's is from its own; `$location().file` is the path of the file it is written in, from that folder, for code that reads beside its own file. `$embed` takes a path relative to the file that embeds. A path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The variable `RUKA_TARGET` is always set, to what the program is built for, as `aarch64-macos`. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. A package sets a limit of its own with `step_limit` in its [manifest](#packages).
+Compile-time code may run any Ruka code, and may read files, list directories and read variables of the environment, within the package, with the functions of `std` a running program uses: `std.files.read`, `std.files.read_bytes`, `std.files.list` and `std.process.variable`. A path given to `std` is from the folder the tool is run in, as a running program's is from its own; `$location().file` is the path of the file it is written in, from that folder, for code that reads beside its own file. A path that leads outside the package is a compile error; a program that is not in a package may read below the folder of its start file. The variable `RUKA_TARGET` is always set, to what the program is built for, as `aarch64-macos`. The compiler records every path read and rebuilds when they change. Compile-time code may not write files, use the network, read clocks, or generate random numbers, and it has no output, so printing is an error; [`$error`](#compile-errors) reports a message. A step limit stops runaway evaluation, with an error that names the call that ran out and the calls that led to it. A package sets a limit of its own with `step_limit` in its [manifest](#packages).
 
 ### Generics
 
@@ -2154,7 +2164,6 @@ The prelude's functions and values. Its types are listed in [Prelude types](#pre
 | `$satisfies(t, interface)` | Whether a type satisfies an interface, a `bool` known at compile time. |
 | `$error(message)` | Report a compile error. |
 | `$panic(message)` | Panic at runtime. |
-| `$embed(path)` | A file's contents as a compile-time string. |
 | `$target()` | The target's operating system and architecture, `record { os: os, arch: arch }`. |
 | `$size_of(t)`, `$align_of(t)` | Size and alignment of a type, in bytes, as a `uint`. |
 | `$uint(width)`, `$int(width)` | An unsigned or signed integer type with a compile-time width. |

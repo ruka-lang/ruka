@@ -6,8 +6,9 @@
  * programs, which is short for a call of a private function here, as `i32` is for
  * `signed(32)`.
  *
- * `$builtin` names what the compiler provides: a type whose storage is the compiler's own,
- * which has no fields here. Only this file and `raw.ruka` use it.
+ * `raw.storage` names a type whose storage is the compiler's own, which has no fields here.
+ * `raw.provided` names what the compiler still provides, as Ruka cannot say it yet: each use
+ * of it is a gap. Only this file and `raw.ruka` use the two.
  *
  * Author: Devon James Webb <clake.dw@gmail.com>
  * Created: 2026-12-18
@@ -17,66 +18,66 @@ private std = $import("std")
 private raw = $import("raw")
 
 /** A whole number as wide as a pointer, with a sign: 64 bits. */
-const int = $builtin("int")
+const int = raw.storage("int")
 
 /** A whole number as wide as a pointer, without a sign: 64 bits. */
-const uint = $builtin("uint")
+const uint = raw.storage("uint")
 
 /** A number with a fraction. It is always an `f64`. */
-const float = $builtin("float")
+const float = raw.storage("float")
 
 /** A number with a fraction, of 32 bits. */
-const f32 = $builtin("f32")
+const f32 = raw.storage("f32")
 
 /** A number with a fraction, of 64 bits. */
-const f64 = $builtin("f64")
+const f64 = raw.storage("f64")
 
 /** `true` or `false`. */
-const bool = $builtin("bool")
+const bool = raw.storage("bool")
 
 /** One Unicode scalar value. */
-const rune = $builtin("rune")
+const rune = raw.storage("rune")
 
 /** Text, in UTF-8. */
-const string = $builtin("string")
+const string = raw.storage("string")
 
 /** A read-only view of a string's bytes, which a part of a string is. It copies nothing. */
-const strand = $builtin("strand")
+const strand = raw.storage("strand")
 
 /** No value: what a function that gives nothing gives. */
-const void = $builtin("void")
+const void = raw.storage("void")
 
 /** What never gives a value, as a panic or a return does. */
-const never = $builtin("never")
+const never = raw.storage("never")
 
 /** A type, as a value known while the program is built. */
-const type = $builtin("type")
+const type = raw.storage("type")
 
 /** A whole number of `bits` bits, with a sign. `i32` is short for `signed(32)`. */
 private signed = (const bits: int): type {
-    $builtin("signed", bits)
+    raw.storage("signed", bits)
 }
 
 /** A whole number of `bits` bits, without a sign. `u8` is short for `unsigned(8)`. */
 private unsigned = (const bits: int): type {
-    $builtin("unsigned", bits)
+    raw.storage("unsigned", bits)
 }
 
 /** A value in the heap that every copy shares. `&t` is short for `reference(t)`. */
 private reference = (const t: type): type {
-    $builtin("reference", t)
+    raw.storage("reference", t)
 }
 
 /** So many items of a type, held in place. `[4]int` is short for `fixed(4, int)`. */
 private fixed = (const count: int, const t: type): type {
-    $builtin("fixed", count, t)
+    raw.storage("fixed", count, t)
 }
 
 /** The systems a program is built for, which `$target().os` is one of. */
-const os = $builtin("os")
+const os = raw.storage("os")
 
 /** The processors a program is built for, which `$target().arch` is one of. */
-const arch = $builtin("arch")
+const arch = raw.storage("arch")
 
 /** One field of a record, as `$type_info` describes it. */
 const field_info = record {
@@ -134,47 +135,118 @@ const type_info = variant {
 
 /** Imports a file or a package: what it declares, read by name through what this gives. */
 const import = (const path: string): type {
-    $builtin("import", path)
+    raw.provided("import", path)
 }
 
 /** Writes a value to standard output. */
 const print = (const t: type, value: t) {
-    $builtin("print", t, value)
+    raw.provided("print", t, value)
 }
 
 /** Writes a value to standard output, and ends the line. */
 const println = (const t: type, value: t) {
-    $builtin("println", t, value)
+    raw.provided("println", t, value)
 }
 
 /** Waits for every task, and gives all the results. */
 const all = (const t: type, tasks: t) {
-    $builtin("all", t, tasks)
+    raw.provided("all", t, tasks)
 }
 
 /** Waits for the first task to finish, and gives its result. The others are cancelled. */
 const first = (const t: type, tasks: t) {
-    $builtin("first", t, tasks)
+    raw.provided("first", t, tasks)
 }
 
 /** Waits for a task for a limited time, and gives `#none` when the time runs out first. */
 const timeout = (const t: type, task: async t, milliseconds: int): ?t {
-    $builtin("timeout", t, task, milliseconds)
+    raw.provided("timeout", t, task, milliseconds)
 }
 
-/** Converts a value to another type. The type may come from where the result goes. */
+/** Whether a type declares something of a name, as `u8` declares `bits`. */
+private declares = (const t: type, const name: string): bool {
+    const if (#record_info(info) = $type_info(t)) {
+        const for (one in info.declarations) {
+            const if (one.name == name) {
+                return true
+            }
+        }
+    }
+
+    false
+}
+
+/** Whether a type is a whole number: one that says whether it has a sign. */
+private is_whole = (const t: type): bool {
+    declares(t, "is_signed")
+}
+
+/** Whether a type is a number with a fraction. */
+private is_fraction = (const t: type): bool {
+    t == f32 or t == f64
+}
+
+/**
+ * Whether every value of one type of whole number is a value of another, so that nothing
+ * is checked when one becomes the other.
+ */
+private holds_every = (const to: type, const from: type): bool {
+    const if (to.is_signed == from.is_signed) {
+        to.bits >= from.bits
+    } else {
+        not from.is_signed and to.bits > from.bits
+    }
+}
+
+/**
+ * Converts a value to another type. The type may come from where the result goes.
+ *
+ * Which conversion it is is chosen while the program is built, so the program has only the
+ * one. A number that may not fit its new type is checked as the program runs.
+ */
 const cast = (const to: type, const from: type, value: from): to {
-    $builtin("cast", to, from, value)
+    const if (to == from) {
+        value
+    } else if (is_fraction(to) and is_fraction(from)) {
+        const if (to.bits > from.bits) {
+            raw.provided("widen", to, value)
+        } else {
+            raw.provided("narrow", to, value)
+        }
+    } else if (is_fraction(to) and is_whole(from)) {
+        raw.provided("to_float", to, value)
+    } else if (is_whole(to) and is_fraction(from)) {
+        raw.provided("to_integer", to, value)
+    } else if (is_whole(to) and is_whole(from)) {
+        const if (holds_every(to, from)) {
+            raw.provided("widen", to, value)
+        } else {
+            raw.provided("narrow", to, value)
+        }
+    } else if (to == rune and is_whole(from)) {
+        // A rune is the number of its character, which not every number is.
+        raw.provided("narrow", to, value)
+    } else if (is_whole(to) and from == rune) {
+        const if (holds_every(to, u32)) {
+            raw.provided("widen", to, value)
+        } else {
+            raw.provided("narrow", to, value)
+        }
+    } else {
+        // A copy of a type and its original, records with the same fields, and a variant
+        // and the number its tags are stored as.
+        raw.provided("reshape", to, value)
+    }
 }
 
 /** A shared reference to a new copy of a value. */
 const ref = (const t: type, value: t): &t {
-    $builtin("ref", t, value)
+    raw.provided("ref", t, value)
 }
 
 /** A fixed array with every item equal to a value. Its length comes from where it goes. */
 const fill = (const count: int, const t: type, value: t): [count]t {
-    $builtin("fill", count, t, value)
+    raw.provided("fill", count, t, value)
 }
 
 /**
@@ -182,22 +254,22 @@ const fill = (const count: int, const t: type, value: t): [count]t {
  * once it is built, so the size and the alignment the description says are not read.
  */
 const type_from = (const info: type_info): type {
-    $builtin("type_from", info)
+    raw.provided("type_from", info)
 }
 
 /** Whether a type satisfies an interface, known while the program is built. */
 const satisfies = (const t: type, const wanted: type): bool {
-    $builtin("satisfies", t, wanted)
+    raw.provided("satisfies", t, wanted)
 }
 
 /** Reports an error while the program is built. */
 const error = (const message: string): never {
-    $builtin("error", message)
+    raw.provided("error", message)
 }
 
 /** Stops the program, saying why. */
 const panic = (message: string): never {
-    $builtin("panic", message)
+    raw.provided("panic", message)
 }
 
 /** The path that `path` names from the folder of the file at `reader`. */
@@ -299,10 +371,10 @@ const align_of = (const t: type): uint {
 
 /** The file and the line this is written at. */
 const location = (): record { file: string, line: u32 } {
-    $builtin("location")
+    raw.provided("location")
 }
 
 /** The file and the line the function this is written in was called from. */
 const caller = (): record { file: string, line: u32 } {
-    $builtin("caller")
+    raw.provided("caller")
 }

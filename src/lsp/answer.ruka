@@ -1071,8 +1071,8 @@ const find = (text: string, wanted: string): int {
 test "the errors of every file of a program are given, with the files that have none" {
     let found = errors_of(checked_by("main.ruka", read))
 
-    // The prelude is a file of every program.
-    std.check.equal(found.len(), 3)?
+    // The prelude is a file of every program, and so is its file of raw memory, which it imports.
+    std.check.equal(found.len(), 4)?
     std.check.equal(found[0].path, "main.ruka")?
     std.check.equal(found[0].errors.len(), 1)?
     std.check.equal(found[0].errors[0].message, "nothing here is named missing")?
@@ -1109,7 +1109,7 @@ test "a program kept from one check to the next is checked again only where a fi
     // Without its import, the program has other files, and is checked whole again.
     let alone = errors_of(checked(["main.ruka"], package.alone("main.ruka"), reader("const one = 1\n"), var held))
 
-    std.check.equal(alone.len(), 2)?
+    std.check.equal(alone.len(), 3)?
     std.check.equal(alone[0].errors.len(), 0)?
 }
 
@@ -1122,7 +1122,7 @@ test "a file that does not parse gives the errors of reading it" {
 
     let found = errors_of(checked_by("main.ruka", broken))
 
-    std.check.equal(found.len(), 2)?
+    std.check.equal(found.len(), 3)?
     std.check.equal(found[0].errors.len() > 0, true)?
 }
 
@@ -1322,10 +1322,15 @@ test "the prelude's functions and types are described" {
 
     // Each is described as any declaration is, by the comment above it in the prelude.
     std.check.equal(printing.documentation, "Writes a value to standard output, and ends the line.")?
-    std.check.equal(casting.documentation, "Converts a value to another type. The type may come from where the result goes.")?
-    std.check.equal(whole.signature, "const int = $builtin(\"int\")")?
+    std.check.equal(
+        casting.documentation,
+        "Converts a value to another type. The type may come from where the result goes.\n\n" +
+            "Which conversion it is is chosen while the program is built, so the program has only the\n" +
+            "one. A number that may not fit its new type is checked as the program runs."
+    )?
+    std.check.equal(whole.signature, "const int = raw.storage(\"int\")")?
     std.check.equal(whole.documentation, "A whole number as wide as a pointer, with a sign: 64 bits.")?
-    std.check.equal(shown_at("(): int", 4), "const int = $builtin(\"int\")")?
+    std.check.equal(shown_at("(): int", 4), "const int = raw.storage(\"int\")")?
 }
 
 test "a function with a const parameter is described" {

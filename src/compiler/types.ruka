@@ -39,10 +39,20 @@ const raw_member = variant {
     /** `raw.text(bytes, length)`: a strand over bytes that are already there, which are not copied. */
     text,
     /** `raw.view(items, count)`: a view over items that are already there. */
-    view
+    view,
+    /**
+     * `raw.storage(name)`: a type with no fields, whose storage is the compiler's own. Only
+     * the prelude's own files write it, and nothing declares it.
+     */
+    storage,
+    /**
+     * `raw.provided(name, …)`: what the compiler still provides, as Ruka cannot say it yet.
+     * Only the prelude's own files write it, and nothing declares it.
+     */
+    provided
 }
 
-/** Everything the layer of raw memory provides. */
+/** Everything the layer of raw memory declares, which a program may use. */
 const raw_members = [_]raw_member [
     #pointer_type,
     #outside,
@@ -66,7 +76,9 @@ const raw_name = (found: raw_member): string {
         raw_member.bytes => "bytes",
         raw_member.address_of => "address_of",
         raw_member.text => "text",
-        raw_member.view => "view"
+        raw_member.view => "view",
+        raw_member.storage => "storage",
+        raw_member.provided => "provided"
     }
 }
 
@@ -276,6 +288,11 @@ const tables = record {
     names: names.t,
     /** The names the parts of a range are kept under. */
     range_parts: range_names,
+    /**
+     * How many times a record was given its fields or a variant its tags. A layout worked
+     * out before the last of them may be of a type as it was.
+     */
+    shape_changes: int = 0,
     records: []record_definition,
     variants: []variant_definition,
     interfaces: []interface_definition,
@@ -611,6 +628,7 @@ const set_fields (var self: t) = (id: type_id, fields: []field) {
     match (self.tables.kinds[id]) {
         #record_of(place) => {
             self.tables.records[place].fields = fields
+            self.tables.shape_changes = self.tables.shape_changes + 1
         },
         else => {}
     }
@@ -928,6 +946,7 @@ const set_tags (var self: t) = (id: type_id, tags: []tag, backing: ?type_id) {
         #variant_of(place) => {
             self.tables.variants[place].tags = tags
             self.tables.variants[place].backing = backing
+            self.tables.shape_changes = self.tables.shape_changes + 1
         },
         else => {}
     }
