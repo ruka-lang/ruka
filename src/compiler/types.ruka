@@ -187,8 +187,6 @@ const kind = variant {
     raw_member: raw_member,
     /** `cast` on a pointer of this type, which is called with the type to see it as. */
     pointer_cast: type_id,
-    /** `truncate` on an integer of this type, which is called with the type to cut it to. */
-    truncation: type_id,
     /** The layer under std, as `$import("host")` gives it. */
     host_module,
     /** A value of any type, which only a function of the host takes. */
@@ -453,7 +451,6 @@ const key_of (self: t) = (made: kind): string {
         kind.raw_module => "raw",
         #raw_member(found) => "raw.{raw_name(found)}",
         #pointer_cast(from) => "cast of {from}",
-        #truncation(from) => "truncate of {from}",
         kind.host_module => "host",
         kind.anything => "any",
         #meta(inner) => "type {inner}",
@@ -987,7 +984,7 @@ const holds_unknown (self: t) = (id: type_id): bool {
     }
 }
 
-/** The types of the prelude with methods that are not arrays: text and the whole numbers. */
+/** The types of the prelude with methods that are not arrays: text and the numbers. */
 const method_types (var self: t) = (): []type_id {
     var found: []type_id = [string_type, strand_type, int_type, uint_type]
 
@@ -996,6 +993,9 @@ const method_types (var self: t) = (): []type_id {
             found.push(self.integer(bits, is_signed))
         }
     }
+
+    found.push(float_type)
+    found.push(self.add(kind.floating(32)))
 
     found
 }
@@ -1384,7 +1384,6 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
         kind.raw_module => "raw",
         #raw_member(found) => "raw.{raw_name(found)}",
         #pointer_cast(from) => "(type) -> pointer",
-        #truncation(from) => "(type) -> integer",
         kind.host_module => "host",
         kind.anything => "any",
         kind.type_value => "type",
@@ -1586,7 +1585,6 @@ const describe (self: t) = (id: type_id): string {
         kind.raw_module => "the layer of raw memory",
         #raw_member(found) => printed + ", which is only called",
         #pointer_cast(from) => "the cast of a pointer, which is only called",
-        #truncation(from) => "the truncate of an integer, which is only called",
         #pointer(target) => "a pointer, " + printed,
         #reference(target) => "a " + printed,
         #task(gives) => "an " + printed,

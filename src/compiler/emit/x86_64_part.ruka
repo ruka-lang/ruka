@@ -659,8 +659,22 @@ const write (var self: writer) = (found: steps.step) {
         ),
         #remainder(parts) => {
             let left = held_in(register.first)
+            let right = held_in(register.second)
 
-            self.write_divide(left, held_in(register.second), parts.is_signed)
+            if (parts.is_signed) {
+                let done = self.new_label()
+
+                // Nothing is left of a division by -1, and the processor stops the program at that of
+                // the least number, whose quotient does not fit.
+                self.add(code.two({ operation = operation.bit_xor, target = rdx, source = rdx }))
+                self.add(code.compare_number({ left = right, amount = -1 }))
+                self.add(code.jump_if({ condition = condition.equal, target = done }))
+                self.write_divide(left, right, true)
+                self.place_label(done)
+            } else {
+                self.write_divide(left, right, false)
+            }
+
             self.copy(left, rdx)
         },
         #negate(parts) => {
@@ -764,6 +778,12 @@ const write (var self: writer) = (found: steps.step) {
             float_held_in(parts.right),
             parts.is_double
         ),
+        #float_square_root(parts) => self.add(code.float_two({
+            operation = x86.float_operation.square_root,
+            target = float_held_in(parts.target),
+            source = float_held_in(parts.source),
+            is_double = parts.is_double
+        })),
         // The sign is the top bit, which is turned round in a general register.
         #float_negate(parts) => {
             let is_double = parts.is_double
@@ -1300,9 +1320,13 @@ test "a division works in rax and rdx, and a shift counts in cl" {
             "    xor rdx, rdx\n" +
             "    div r11\n" +
             "    mov r10, rax\n" +
+            "    xor rdx, rdx\n" +
+            "    cmp r11, -1\n" +
+            "    je L0\n" +
             "    mov rax, r10\n" +
             "    cqo\n" +
             "    idiv r11\n" +
+            "L0:\n" +
             "    mov r10, rdx\n" +
             "    mov rcx, r11\n" +
             "    sar r10, cl"

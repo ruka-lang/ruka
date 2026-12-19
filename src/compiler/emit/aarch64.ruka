@@ -283,6 +283,11 @@ const code = variant {
         source: register,
         is_double: bool
     },
+    float_square_root: record {
+        target: register,
+        source: register,
+        is_double: bool
+    },
     /** Sets the flags from two numbers with a fraction. */
     float_compare: record {
         left: register,
@@ -537,6 +542,11 @@ const print = (found: code): string {
             let letter = float_letter(parts.is_double)
 
             "fneg {letter}{parts.target}, {letter}{parts.source}"
+        },
+        #float_square_root(parts) => {
+            let letter = float_letter(parts.is_double)
+
+            "fsqrt {letter}{parts.target}, {letter}{parts.source}"
         },
         #float_compare(parts) => {
             let letter = float_letter(parts.is_double)
@@ -882,6 +892,12 @@ const encode = (found: code, distance: int): u32 {
             let source: u32 = parts.source
 
             0x1E214000 | double_bit(parts.is_double) | (source << 5) | target
+        },
+        #float_square_root(parts) => {
+            let target: u32 = parts.target
+            let source: u32 = parts.source
+
+            0x1E21C000 | double_bit(parts.is_double) | (source << 5) | target
         },
         #float_compare(parts) => {
             let left: u32 = parts.left
@@ -1465,6 +1481,13 @@ test "numbers with a fraction are worked on in registers of their own" {
     std.check.equal(encode(negate, 0), 0x1E614020)?
     std.check.equal(encode(narrow_negate, 0), 0x1E214062)?
     std.check.equal(print(negate), "fneg d0, d1")?
+
+    let root = code.float_square_root({ target = 0, source = 1, is_double = true })
+    let narrow_root = code.float_square_root({ target = 2, source = 3, is_double = false })
+
+    std.check.equal(encode(root, 0), 0x1E61C020)?
+    std.check.equal(encode(narrow_root, 0), 0x1E21C062)?
+    std.check.equal(print(narrow_root), "fsqrt s2, s3")?
 
     let compare = code.float_compare({ left = 0, right = 1, is_double = true })
     let narrow_compare = code.float_compare({ left = 2, right = 3, is_double = false })

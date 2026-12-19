@@ -31,8 +31,36 @@ const float = raw.storage("float")
 /** A number with a fraction, of 32 bits. */
 const f32 = raw.storage("f32")
 
+/** How many bits the type holds. */
+const bits (f32) = 32
+
+/** The number without its sign. */
+const abs (self: f32) = (): f32 {
+    // Zero may have a sign too, which a comparison with zero does not see.
+    if (self <= 0.0) 0.0 - self else self
+}
+
+/** The square root of the number, which is not a number for one below zero. */
+const sqrt (self: f32) = (): f32 {
+    raw.provided("square_root", self)
+}
+
 /** A number with a fraction, of 64 bits. */
 const f64 = raw.storage("f64")
+
+/** How many bits the type holds. */
+const bits (f64) = 64
+
+/** The number without its sign. */
+const abs (self: f64) = (): f64 {
+    // Zero may have a sign too, which a comparison with zero does not see.
+    if (self <= 0.0) 0.0 - self else self
+}
+
+/** The square root of the number, which is not a number for one below zero. */
+const sqrt (self: f64) = (): f64 {
+    raw.provided("square_root", self)
+}
 
 /** `true` or `false`. */
 const bool = raw.storage("bool")
@@ -339,14 +367,221 @@ const never = raw.storage("never")
 /** A type, as a value known while the program is built. */
 const type = raw.storage("type")
 
-/** A whole number of `bits` bits, with a sign. `i32` is short for `signed(32)`. */
-private signed = (const bits: int): type {
-    raw.storage("signed", bits)
+/**
+ * A whole number of `bits` bits, with a sign. `i32` is short for `signed(32, false)`, and `int`,
+ * which is a type of its own, for `signed(64, true)`.
+ */
+private signed = (const bits: int, const is_pointer_sized: bool): type {
+    const number = raw.storage("signed", bits, is_pointer_sized)
+
+    /** How many bits the type holds. */
+    const bits (number) = bits
+
+    /** Whether the type has numbers below zero. */
+    const is_signed (number) = true
+
+    /** The smallest number of the type. */
+    const min (number): number = -1 << (bits - 1)
+
+    /** The largest number of the type. */
+    const max (number): number = not number.min
+
+    /** The number without its sign. That of the smallest number does not fit, and is a panic. */
+    const abs (self: number) = (): number {
+        if (self < 0) -self else self
+    }
+
+    /** The remainder of a floored division, which takes the sign of the divisor. */
+    const mod (self: number) = (divisor: number): number {
+        let rest = self % divisor
+
+        if (rest != 0 and (rest < 0) != (divisor < 0)) rest + divisor else rest
+    }
+
+    /** The low bits of the number, as the integer type written. */
+    const truncate (self: number) = (const to: type): to {
+        const if (is_whole(to)) {
+            raw.provided("wrap", to, self)
+        } else {
+            $error("truncate cuts a number to an integer type, not to {to}")
+        }
+    }
+
+    /** Adds, wrapping around when the sum does not fit, as `+%` does. */
+    const wrapping_add (self: number) = (other: number): number {
+        self +% other
+    }
+
+    /** Subtracts, wrapping around when it does not fit, as `-%` does. */
+    const wrapping_sub (self: number) = (other: number): number {
+        self -% other
+    }
+
+    /** Multiplies, wrapping around when it does not fit, as `*%` does. */
+    const wrapping_mul (self: number) = (other: number): number {
+        self *% other
+    }
+
+    /** Adds, stopping at the largest or the smallest number. */
+    const saturating_add (self: number) = (other: number): number {
+        let sum = self +% other
+
+        if ((sum < self) == (other < 0)) return sum
+
+        if (other < 0) number.min else number.max
+    }
+
+    /** Subtracts, stopping at the largest or the smallest number. */
+    const saturating_sub (self: number) = (other: number): number {
+        let left = self -% other
+
+        if ((left > self) == (other < 0)) return left
+
+        if (other < 0) number.max else number.min
+    }
+
+    /** Multiplies, stopping at the largest or the smallest number. */
+    const saturating_mul (self: number) = (other: number): number {
+        if (#some(product) = self.checked_mul(other)) return product
+
+        if ((self < 0) == (other < 0)) number.max else number.min
+    }
+
+    /** Adds, giving `#none` when the sum does not fit. */
+    const checked_add (self: number) = (other: number): ?number {
+        let sum = self +% other
+
+        if ((sum < self) == (other < 0)) #some(sum) else #none
+    }
+
+    /** Subtracts, giving `#none` when it does not fit. */
+    const checked_sub (self: number) = (other: number): ?number {
+        let left = self -% other
+
+        if ((left > self) == (other < 0)) #some(left) else #none
+    }
+
+    /** Multiplies, giving `#none` when it does not fit. */
+    const checked_mul (self: number) = (other: number): ?number {
+        const if (bits <= 32) {
+            let left: i64 = self
+            let product = left * other
+
+            if (product < number.min or product > number.max) return #none
+
+            #some(raw.provided("wrap", number, product))
+        } else {
+            // The one division that has no answer is of the smallest number by -1.
+            if (self == -1) return if (other == number.min) #none else #some(-other)
+
+            let product = self *% other
+
+            if (self == 0 or product / self == other) #some(product) else #none
+        }
+    }
+
+    number
 }
 
-/** A whole number of `bits` bits, without a sign. `u8` is short for `unsigned(8)`. */
-private unsigned = (const bits: int): type {
-    raw.storage("unsigned", bits)
+/**
+ * A whole number of `bits` bits, without a sign. `u8` is short for `unsigned(8, false)`, and `uint`,
+ * which is a type of its own, for `unsigned(64, true)`.
+ */
+private unsigned = (const bits: int, const is_pointer_sized: bool): type {
+    const number = raw.storage("unsigned", bits, is_pointer_sized)
+
+    /** How many bits the type holds. */
+    const bits (number) = bits
+
+    /** Whether the type has numbers below zero. */
+    const is_signed (number) = false
+
+    /** The smallest number of the type. */
+    const min (number): number = 0
+
+    /** The largest number of the type. */
+    const max (number): number = not number.min
+
+    /** The number, which has no sign to take off. */
+    const abs (self: number) = (): number {
+        self
+    }
+
+    /** The remainder of a floored division, which takes the sign of the divisor. */
+    const mod (self: number) = (divisor: number): number {
+        self % divisor
+    }
+
+    /** The low bits of the number, as the integer type written. */
+    const truncate (self: number) = (const to: type): to {
+        const if (is_whole(to)) {
+            raw.provided("wrap", to, self)
+        } else {
+            $error("truncate cuts a number to an integer type, not to {to}")
+        }
+    }
+
+    /** Adds, wrapping around when the sum does not fit, as `+%` does. */
+    const wrapping_add (self: number) = (other: number): number {
+        self +% other
+    }
+
+    /** Subtracts, wrapping around when it does not fit, as `-%` does. */
+    const wrapping_sub (self: number) = (other: number): number {
+        self -% other
+    }
+
+    /** Multiplies, wrapping around when it does not fit, as `*%` does. */
+    const wrapping_mul (self: number) = (other: number): number {
+        self *% other
+    }
+
+    /** Adds, stopping at the largest number. */
+    const saturating_add (self: number) = (other: number): number {
+        let sum = self +% other
+
+        if (sum < self) number.max else sum
+    }
+
+    /** Subtracts, stopping at zero. */
+    const saturating_sub (self: number) = (other: number): number {
+        if (self < other) 0 else self -% other
+    }
+
+    /** Multiplies, stopping at the largest number. */
+    const saturating_mul (self: number) = (other: number): number {
+        self.checked_mul(other) or number.max
+    }
+
+    /** Adds, giving `#none` when the sum does not fit. */
+    const checked_add (self: number) = (other: number): ?number {
+        let sum = self +% other
+
+        if (sum < self) #none else #some(sum)
+    }
+
+    /** Subtracts, giving `#none` when it does not fit. */
+    const checked_sub (self: number) = (other: number): ?number {
+        if (self < other) #none else #some(self -% other)
+    }
+
+    /** Multiplies, giving `#none` when it does not fit. */
+    const checked_mul (self: number) = (other: number): ?number {
+        const if (bits <= 32) {
+            let left: u64 = self
+            let product = left * other
+
+            if (product > number.max) return #none
+
+            #some(raw.provided("wrap", number, product))
+        } else {
+            let product = self *% other
+
+            if (self == 0 or product / self == other) #some(product) else #none
+        }
+    }
+
+    number
 }
 
 /** A value in the heap that every copy shares. `&t` is short for `reference(t)`. */

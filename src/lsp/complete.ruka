@@ -381,18 +381,6 @@ private add_members (var self: lister) = (owner: type_id) {
 
     state.declare_every_member(owner)
     self.add_declared_members(owner, true)
-
-    // The prelude has a list of methods for each kind of type that has any.
-    let methods: [&]prelude.method = match (state.store.kind_of(owner)) {
-        #integer => prelude.integer_methods,
-        else => return
-    }
-
-    for (one in methods) {
-        let member = state.prelude_member(owner, one.name) or continue
-
-        self.add_typed(one.name, member.signature, #method, one.documentation)
-    }
 }
 
 /** Whether a private field of a type is another file's. */
@@ -440,9 +428,10 @@ private add_type_members (var self: lister) = (owner: type_id) {
         else => {}
     }
 
+    state.declare_every_member(owner)
     self.add_declared_members(owner, false)
 
-    for (name in ["bits", "is_signed", "min", "max", "item", "length", "value", "result"]) {
+    for (name in ["item", "length", "value", "result"]) {
         match (check.prelude_associated(state.store, owner, name) or continue) {
             #of_type(inner) => self.add_named(name, #type_name, "{name}: {self.shown(inner)}", ""),
             #of_value(known) => self.add_typed(name, known.held_as, #constant, "")

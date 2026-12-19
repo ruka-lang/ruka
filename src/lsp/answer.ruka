@@ -679,24 +679,18 @@ const described_node = (checked: check.t, node: tree.node_id, byte: int): ?descr
 
             let typed = name + ": " + store.print(checked.unit.node_types[node])
 
-            // A method of the prelude's types has no declaration to read a comment
-            // from, so what it does comes from the server's own table.
-            let methods: [&]prelude.method = match (store.kind_of(checked.unit.node_types[parts.target])) {
-                // A tag named on its variant, as `shape.circle`, is described by what it holds.
-                #meta(inner) => {
-                    let tag = store.find_tag(inner, store.tables.names.find(name)?)?
+            // A tag named on its variant, as `shape.circle`, is described by what it holds.
+            if (#meta(inner) = store.kind_of(checked.unit.node_types[parts.target])) {
+                let tag = store.find_tag(inner, store.tables.names.find(name)?)?
 
-                    let held =
-                        if (tag.payload == types.void_type) name.to_string()
-                        else name + ": " + store.print(tag.payload)
+                let held =
+                    if (tag.payload == types.void_type) name.to_string()
+                    else name + ": " + store.print(tag.payload)
 
-                    return #some({ signature = held, documentation = "" })
-                },
-                #integer(found) => prelude.integer_methods,
-                else => return #some({ signature = typed, documentation = "" })
+                return #some({ signature = held, documentation = "" })
             }
 
-            return #some({ signature = typed, documentation = prelude.method_of(methods, name) or "" })
+            return #some({ signature = typed, documentation = "" })
         },
         #field_definition(parts) => {
             if (not is_on(parsed, parts.name, byte)) return #none
@@ -1437,7 +1431,11 @@ test "a method of a string, an array or an integer is described with its type wh
     )?
 
     std.check.equal(described_at("len() +", 1), "len: () -> int\n--\nHow many items the array holds.")?
-    std.check.equal(described_at("abs()", 1), "abs: () -> int\n--\nThe number without its sign.")?
+
+    std.check.equal(
+        described_at("abs()", 1),
+        "abs: () -> int\n--\nThe number without its sign. That of the smallest number does not fit, and is a panic."
+    )?
 
     std.check.equal(
         described_at("cancel()", 1),

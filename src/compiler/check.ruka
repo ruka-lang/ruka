@@ -656,6 +656,10 @@ const checker = record {
     open_uses: []open_use = [],
     /** The members used on types that have something to find, which the prelude declares once it is found. */
     waiting_members: []waiting_member = [],
+    /** The functions of the prelude whose source was read for the names they declare on types. */
+    read_makers: std.set(name_id) = std.set(name_id).empty(),
+    /** The names each of them declares. */
+    maker_names: std.set(maker_name) = std.set(maker_name).empty(),
     /** What the prelude was called with to declare the members of a type with its own syntax, by the type. */
     declared_for: std.map(type_id, declaration_id) = std.map(type_id, declaration_id).empty(),
     /** The type that stands for every type of the same syntax, as `[]t` does for `[]int`, by the type. */
@@ -3730,7 +3734,7 @@ const known_value_of (var self: checker) = (id: node_id): ?evaluate.value {
             #some(evaluate.from_whole(self.store, self.settled(self.unit.node_types[id]), number))
         },
         #field(parts) => {
-            if (#some(known) = self.associated_value(parts.target, self.name_at(id, parts.name))) return #some(known)
+            if (#some(known) = self.associated_value(id, parts.target, self.name_at(id, parts.name))) return #some(known)
 
             let whole = self.known_value_of(parts.target)?
             let fields = self.store.fields_of(whole.held_as)
@@ -4105,6 +4109,8 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
  * functions and associated values, or those the prelude declares on its types.
  */
 const declarations_info (var self: checker) = (owner: type_id): []evaluate.known {
+    self.declare_every_member(owner)
+
     var listed: []evaluate.known = []
 
     for (found in self.program.members) {
@@ -4140,8 +4146,6 @@ const declarations_info (var self: checker) = (owner: type_id): []evaluate.known
     }
 
     let names: []string = match (self.store.kind_of(owner)) {
-        #integer(parts) => []string ["bits", "is_signed", "min", "max"],
-        #floating(bits) => []string ["bits"],
         #dynamic_array or #view => []string ["item"],
         #fixed_array(parts) => []string ["item", "length"],
         #reference(held) => []string ["value"],
@@ -4511,13 +4515,21 @@ const known_whole (var self: checker) = (id: node_id): ?i64 {
 }
 
 /**
- * The value a type's associated value named `text` is, for a target that is a type
- * of the prelude and a name it declares that is a value, as `u8.max` is.
+ * The value a type's associated value named `text` is, for a target that is a type and a name
+ * declared on it whose value is known, as `u8.max` is.
  */
-const associated_value (self: checker) = (target: node_id, text: strand): ?evaluate.value {
+const associated_value (self: checker) = (id: node_id, target: node_id, text: strand): ?evaluate.value {
     let owner = match (self.store.kind_of(self.resolve(self.unit.node_types[target]))) {
         #meta(inner) => self.resolve(inner),
         else => return #none
+    }
+
+    if (#some(found) = self.unit.references[id]) {
+        let declared = self.program.declarations[found]
+
+        if (#some(known) = declared.value) return #some(known)
+
+        return #some(evaluate.from_whole(self.store, self.resolve(declared.declared_type), declared.folded?))
     }
 
     match (prelude_associated(self.store, owner, text)?) {
@@ -4527,45 +4539,11 @@ const associated_value (self: checker) = (target: node_id, text: strand): ?evalu
 }
 
 /**
- * The values a type of the prelude declares, as `i32.bits`, `u8.max` or
- * `[]t.item`: its parameters and properties, each a type or a value.
+ * The values the compiler gives a type of the prelude, as `[]t.item` and `[n]t.length`: what it
+ * is made from, each a type or a value.
  */
 const prelude_associated = (store: types.t, owner: type_id, text: strand): ?compile_time_argument {
     match (store.kind_of(owner)) {
-        #integer(parts) => {
-            let bits: i64 = $cast(parts.bits)
-
-            match (text) {
-                "bits" => #some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, bits))),
-                "is_signed" => {
-                    let flag = if (parts.is_signed) 1 else 0
-
-                    #some(compile_time_argument.of_value(evaluate.from_whole(store, types.bool_type, flag)))
-                },
-                "min" => {
-                    let lowest: i64 = if (not parts.is_signed) 0 else if (bits == 64) lowest_whole else 0 - (1 << (bits - 1))
-
-                    #some(compile_time_argument.of_value(evaluate.from_whole(store, owner, lowest)))
-                },
-                "max" => {
-                    // The highest u64 is all ones, which is -1 as an `i64`.
-                    let highest: i64 =
-                        if (parts.is_signed) (if (bits == 64) highest_whole else (1 << (bits - 1)) - 1)
-                        else if (bits == 64) -1
-                        else (1 << bits) - 1
-
-                    #some(compile_time_argument.of_value(evaluate.from_whole(store, owner, highest)))
-                },
-                else => #none
-            }
-        },
-        #floating(bits) => {
-            if (text != "bits") return #none
-
-            let width: i64 = $cast(bits)
-
-            #some(compile_time_argument.of_value(evaluate.from_whole(store, types.int_type, width)))
-        },
         #dynamic_array(element) or #view(element) => if (text == "item") #some(compile_time_argument.of_type(element)) else #none,
         #fixed_array(parts) => match (text) {
             "item" => #some(compile_time_argument.of_type(parts.element)),
@@ -4607,7 +4585,7 @@ const known_bool (var self: checker) = (id: node_id): ?bool {
         #field(parts) => {
             self.check(id, expectation.exactly(types.bool_type))
 
-            let known = self.associated_value(parts.target, self.name_at(id, parts.name))?
+            let known = self.associated_value(id, parts.target, self.name_at(id, parts.name))?
 
             if (known.held_as != types.bool_type or known.bytes.len() == 0) return #none
 
@@ -9574,7 +9552,7 @@ const has_every (var self: checker) = (held_as: type_id, used: [&]name_id): bool
             continue
         }
 
-        if (self.prelude_member(held_as, self.store.tables.names.text(name)) == #none) return false
+        return false
     }
 
     true
@@ -11840,7 +11818,6 @@ const check_declared_call (var self: checker) = (
         #function(found) => self.type_given(id, callee, self.check_function_call(id, callee, callee_type, given, trailing)),
         #raw_member(which) => self.check_raw_call(id, which, arguments, wanted),
         #pointer_cast(from) => self.check_pointer_cast(id, given),
-        #truncation(from) => self.check_truncation(id, given),
         type_kind.unknown => {
             for (argument in given) self.check_argument(argument, expectation.anything)
 
@@ -12457,7 +12434,7 @@ const check_prelude_call (var self: checker) = (
 
 /** Whether `raw.provided` names a conversion of a number, which takes the type to give and the value. */
 const is_conversion_name = (text: strand): bool {
-    text == "widen" or text == "narrow" or text == "to_float" or text == "to_integer"
+    text == "widen" or text == "narrow" or text == "wrap" or text == "to_float" or text == "to_integer"
 }
 
 /**
@@ -12557,7 +12534,19 @@ const check_provided (var self: checker) = (id: node_id, given: [&]node_id, want
 /** The type the compiler provides under a name, with what it is made from, if it provides one. */
 const storage_type (var self: checker) = (id: node_id, text: string, given: [&]node_id): ?type_id {
     if (text == "signed" or text == "unsigned") {
-        return #some(self.sized_integer(id, if (text == "signed") "$int" else "$uint", given))
+        if (given.len() != 2) {
+            self.fail(id, "{text} takes a width in bits, and whether it is the one as wide as a pointer")
+
+            return #some(types.unknown_type)
+        }
+
+        let is_own = self.argument_value(given[1])
+
+        if (self.known_bool(is_own) == #some(true)) {
+            return #some(if (text == "signed") types.int_type else types.uint_type)
+        }
+
+        return #some(self.sized_integer(id, if (text == "signed") "$int" else "$uint", given[..1]))
     }
 
     if (text == "pointer") {
@@ -13400,16 +13389,7 @@ const work_out_local (var self: checker) = (made: declaration_id, value: node_id
 
     let errors_before = self.unit.errors.len()
 
-    let known = match (self.known_value_of(value)) {
-        #some(found) => #some(found),
-        #none => self.run_value(value, held_as)
-    }
-
-    if (#some(found) = known) {
-        self.program.declarations[made].value = #some(found)
-
-        return
-    }
+    if (self.keep_local_value(made, value, held_as)) return
 
     if (self.unit.errors.len() > errors_before) return
 
@@ -13420,6 +13400,18 @@ const work_out_local (var self: checker) = (made: declaration_id, value: node_id
         "{name} is a const, and its value is not known when the program is built",
         "declare it with let, which is worked out as the program runs"
     )
+}
+
+/** Keeps the value of a constant declared in a function, and gives whether it is one that is known. */
+private keep_local_value (var self: checker) = (made: declaration_id, value: node_id, held_as: type_id): bool {
+    let known = match (self.known_value_of(value)) {
+        #some(found) => #some(found),
+        #none => self.run_value(value, held_as)
+    }
+
+    self.program.declarations[made].value = known
+
+    known != #none
 }
 
 /**
@@ -15230,14 +15222,23 @@ const check_local_instance (var self: checker) = (made: declaration_id, value: n
     self.program.declarations[made].is_built_member = true
 
     let outer_self = self.self_type
+    let outer_self_is_mutable = self.self_is_mutable
     let outer_checking = self.checking
     let outer_kept = self.kept_depth
 
     self.self_type = #none
+
+    // The body of a method sees the value it was called on as `self`.
+    if (#some(method) = self.member_for(made)) {
+        self.self_type = #some(method.owner)
+        self.self_is_mutable = method.changes_self or method.takes_by_move
+    }
+
     self.checking = #some(made)
     self.kept_depth = 0
     self.check_body(value, signature)
     self.self_type = outer_self
+    self.self_is_mutable = outer_self_is_mutable
     self.checking = outer_checking
     self.kept_depth = outer_kept
     self.unit.node_types[value] = signature
@@ -15466,7 +15467,7 @@ const check_local_member (var self: checker) = (
                 }
             }
 
-            return self.check_local_constant(id, pattern, name, receiver, value)
+            return self.check_local_constant(id, name, receiver)
         }
     }
 
@@ -15611,12 +15612,6 @@ const declare_local_member (var self: checker) = (
     }
 
     if (is_generic) {
-        if (takes_self) {
-            self.fail(pattern, "a method that takes self and a const parameter is not handled yet")
-
-            return #none
-        }
-
         let made = self.declare(id, pattern, name, types.unknown_type, false, false)
         let member_name = self.program.declarations[made].name
         var seen: []declaration_id = []
@@ -15625,15 +15620,16 @@ const declare_local_member (var self: checker) = (
 
         self.program.declarations[made].is_generic = true
         if (not self.local_generics.has(made)) self.local_generics.set(made, { declaration = made, visible = seen })
-        self.add_member({ owner, name = member_name, declaration = made, takes_self = false, changes_self = false })
+        self.add_member({ owner, name = member_name, declaration = made, takes_self, changes_self, takes_by_move })
 
         return #some({
             node = id,
             declaration = made,
             owner,
             signature = types.unknown_type,
-            takes_self = false,
-            changes_self = false,
+            takes_self,
+            changes_self,
+            takes_by_move,
             skips_body = true
         })
     }
@@ -15669,15 +15665,17 @@ const declare_local_member (var self: checker) = (
 /**
  * Checks a constant declared in a function that belongs to a type declared there,
  * as `const inner (box) = t`. A use of it is its value, so it must be a type or a
- * whole number that is known.
+ * value that is known. One whose type is written is of that type.
  */
-const check_local_constant (var self: checker) = (
-    id: node_id,
-    pattern: node_id,
-    name: token_id,
-    receiver: node_id,
-    value: node_id
-) {
+const check_local_constant (var self: checker) = (id: node_id, name: token_id, receiver: node_id) {
+    let parts = match (self.unit.tree.nodes[id]) {
+        #declaration(found) => found,
+        else => return
+    }
+
+    let pattern = parts.pattern
+    let value = parts.value
+
     let owner = match (self.unit.tree.nodes[receiver]) {
         #type_receiver(on_type) => self.resolve(self.type_from(on_type)),
         else => {
@@ -15687,11 +15685,35 @@ const check_local_constant (var self: checker) = (
         }
     }
 
-    let found = self.settled(self.check(value, expectation.anything))
+    let wanted = match (parts.declared_type) {
+        #some(annotation) => expectation.exactly(self.type_from(annotation)),
+        #none => expectation.anything
+    }
+
+    let checked = self.settled(self.check(value, wanted))
+
+    let found = match (wanted) {
+        #exactly(written) => written,
+        else => checked
+    }
+
     let made = self.declare(id, pattern, name, found, false, false)
     let member_name = self.program.declarations[made].name
 
-    self.program.declarations[made].folded = self.fold(value)
+    // A whole number with no type written is of whichever integer type is wanted.
+    if (parts.declared_type == #none) {
+        self.program.declarations[made].folded = self.fold(value)
+    }
+
+    let is_type = match (self.store.kind_of(self.resolve(found))) {
+        #meta => true,
+        else => false
+    }
+
+    // One whose value is not found here is built where it is used.
+    if (not is_type and self.program.declarations[made].folded == #none) {
+        let _ = self.keep_local_value(made, value, found)
+    }
 
     if (self.has_member(owner, member_name) and owner != types.unknown_type) {
         self.fail(pattern, "{self.store.print(owner)} already has something named {self.text_of(name)}")
@@ -16490,7 +16512,7 @@ const member_problem (var self: checker) = (
 
     let found = match (self.find_member(given, member.name)) {
         #some(declared) => declared,
-        #none => return self.prelude_problem(given, member, wanted_signature, asked)
+        #none => return #some("it has no {self.store.tables.names.text(member.name)}")
     }
 
     match (member.takes_self) {
@@ -16521,41 +16543,6 @@ const member_problem (var self: checker) = (
     if (actual == wanted_signature) return #none
 
     #some("its {name} is {self.store.print(actual)}, and {asked} asks for {self.store.print(wanted_signature)}")
-}
-
-/**
- * What is wrong with the method the prelude gives a type for an interface that lists
- * one by its name, if anything. The prelude gives methods only.
- */
-const prelude_problem (var self: checker) = (
-    given: type_id,
-    member: types.interface_member,
-    wanted_signature: type_id,
-    asked: string
-): ?string {
-    let name = self.store.tables.names.text(member.name)
-    let found = self.prelude_member(given, name) or return #some("it has no {name}")
-
-    let taken = match (member.takes_self) {
-        #some(kind) => kind,
-        #none => return #some("its {name} is a method, and {asked} asks for an associated function")
-    }
-
-    let found_takes = if (found.changes_self) types.self_kind.var_self else types.self_kind.plain
-
-    if (not types.same_receiver(#some(found_takes), #some(taken))) {
-        let has = types.receiver_text(found_takes)
-        let wants = types.receiver_text(taken)
-
-        return #some("its {name} takes {has}, and {asked} asks for one that takes {wants}")
-    }
-
-    if (found.signature == wanted_signature) return #none
-
-    let has = self.store.print(found.signature)
-    let wants = self.store.print(wanted_signature)
-
-    #some("its {name} is {has}, and {asked} asks for {wants}")
 }
 
 /**
@@ -18104,7 +18091,7 @@ const fold (self: checker) = (id: node_id): ?i64 {
 
             evaluate.whole_of(self.store, self.program.declarations[found].value?)
         },
-        #field(parts) => evaluate.whole_of(self.store, self.associated_value(parts.target, self.name_at(id, parts.name))?),
+        #field(parts) => evaluate.whole_of(self.store, self.associated_value(id, parts.target, self.name_at(id, parts.name))?),
         #unary(parts) => {
             if (self.text_of(parts.operator) != "-") return #none
 
@@ -19391,6 +19378,12 @@ const add_member (var self: checker) = (made: member) {
     if (not self.declared_members.has(made.declaration)) self.declared_members.set(made.declaration, place)
 }
 
+/** A name that a function of the prelude declares on the types it makes, as `array` does `push`. */
+private maker_name = record {
+    maker: name_id,
+    name: name_id
+}
+
 /** A member used on a type that had something to find, for which the prelude declares it once that is found. */
 private waiting_member = record {
     file: file_id,
@@ -19416,6 +19409,17 @@ private short_for (var self: checker) = (owner: type_id): ?written_out {
             let count = evaluate.from_whole(self.store, types.int_type, $cast(parts.length))
 
             #some({ maker = "fixed", arguments = [#of_value(count), #of_type(parts.element)] })
+        },
+        #integer(parts) => {
+            let bits = evaluate.from_whole(self.store, types.int_type, $cast(parts.bits))
+
+            let is_own = if (parts.is_pointer_sized) 1 else 0
+            let is_pointer_sized = evaluate.from_whole(self.store, types.bool_type, is_own)
+
+            #some({
+                maker = if (parts.is_signed) "signed" else "unsigned",
+                arguments = [#of_value(bits), #of_value(is_pointer_sized)]
+            })
         },
         else => #none
     }
@@ -19501,7 +19505,9 @@ private declare_for (var self: checker) = (owner: type_id) {
 const declare_members (var self: checker) = (owner: type_id, name: name_id) {
     let top = self.store.first_original(owner)
 
-    if (self.short_for(top) == #none) return
+    let short = self.short_for(top) or return
+
+    if (not self.maker_declares(short.maker, name)) return
 
     let pattern = self.pattern_for(top)
 
@@ -19513,6 +19519,47 @@ const declare_members (var self: checker) = (owner: type_id, name: name_id) {
     let settled_top = self.settled_open(top)
 
     if (not self.store.holds_variable(settled_top)) self.declare_for(settled_top)
+}
+
+/**
+ * Whether a function of the prelude declares a name on the types it makes, read from its source,
+ * so that a type is asked for a name it has nowhere without any of its members being declared.
+ */
+private maker_declares (var self: checker) = (maker: string, name: name_id): bool {
+    let called = self.store.tables.names.intern(maker)
+
+    if (not self.read_makers.has(called)) self.read_maker(called)
+
+    self.maker_names.has({ maker = called, name })
+}
+
+/** Notes each name a function of the prelude declares on the types it makes. */
+private read_maker (var self: checker) = (maker: name_id) {
+    let home = self.prelude_place or return
+    let found = self.units[home].file_names.get(maker) or return
+    let last = self.program.declarations[found].node
+    let asking = self.current
+
+    self.read_makers.add(maker)
+    self.enter(home)
+
+    for (id in self.first_node_of_item(last)..last) {
+        match (self.unit.tree.nodes[id]) {
+            #declaration(parts) => if (parts.receiver != #none) {
+                match (self.unit.tree.nodes[parts.pattern]) {
+                    #bind_pattern(written) => {
+                        let name = self.store.tables.names.intern(self.text_of(written.name))
+
+                        self.maker_names.add({ maker, name })
+                    },
+                    else => {}
+                }
+            },
+            else => {}
+        }
+    }
+
+    self.enter(asking)
 }
 
 /** Has the prelude declare all that a type with a syntax of its own has, for the type itself. */
@@ -20167,59 +20214,6 @@ const place_root (self: checker) = (target: node_id): ?node_id {
     #none
 }
 
-/** The type of a method every integer of the type `own` has, if `text` names one. */
-const integer_method (var self: checker) = (own: type_id, text: strand): ?type_id {
-    if (text == "abs") return #some(self.store.function([], own))
-    if (text == "truncate") return #some(self.store.add(type_kind.truncation(own)))
-
-    let gives_own =
-        text == "mod" or
-        text == "wrapping_add" or
-        text == "wrapping_sub" or
-        text == "wrapping_mul" or
-        text == "saturating_add" or
-        text == "saturating_sub" or
-        text == "saturating_mul"
-
-    if (gives_own) return #some(self.store.function([own], own))
-
-    if (text == "checked_add" or text == "checked_sub" or text == "checked_mul") {
-        let maybe = self.store.option(own)
-
-        return #some(self.store.function([own], maybe))
-    }
-
-    #none
-}
-
-/**
- * Checks `number.truncate(type)`, which gives the low bits of an integer as an
- * integer of the type written.
- */
-const check_truncation (var self: checker) = (id: node_id, given: [&]node_id): type_id {
-    if (given.len() != 1) {
-        self.fail(id, "truncate takes the integer type to cut this number to")
-
-        return types.unknown_type
-    }
-
-    let made = self.type_argument(given[0])
-
-    match (self.store.kind_of(made)) {
-        #integer(parts) => made,
-        type_kind.unknown => made,
-        else => {
-            self.fail_with_help(
-                given[0],
-                "truncate cuts a number to an integer type, not to {self.describe(made)}",
-                "use $cast to make a number of another kind"
-            )
-
-            types.unknown_type
-        }
-    }
-}
-
 /**
  * Checks an assignment: its target must be something that can be changed, which is
  * a `var`, or a field or an item reached through one.
@@ -20322,8 +20316,6 @@ const field_of_type (var self: checker) = (
         return self.check_method(id, target, found)
     }
 
-    if (#some(found) = self.prelude_method(target, target_type, text)) return found
-
     let help = self.fields_help(target_type)
     let kinds = if (help == #none) "method" else "field or method"
 
@@ -20364,6 +20356,9 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
     let is_done_here = is_array and self.called == #some(id) and self.is_provided_member(found)
 
     if (not is_done_here) self.want_own_member(id, found)
+
+    // One with a `const` parameter is made an instance of by the call it is in.
+    if (self.local_generic_of(found.declaration) != #none) return types.unknown_type
 
     self.member_type_of(id, found)
 }
@@ -20447,41 +20442,6 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
     }
 
     types.unknown_type
-}
-
-/**
- * The methods the prelude gives arrays, strings and integers, called on `target`. A
- * method that changes what it is called on needs something that can be changed.
- */
-const prelude_method (var self: checker) = (
-    target: node_id,
-    target_type: type_id,
-    text: strand
-): ?type_id {
-    let found = self.prelude_member(target_type, text) or return #none
-
-    if (found.changes_self) self.require_held(target, text)
-
-    #some(found.signature)
-}
-
-/** A method of the prelude: its type, and whether it changes what it is called on. */
-const prelude_found = record {
-    signature: type_id,
-    changes_self: bool
-}
-
-/** A method of the prelude that only reads what it is called on. */
-const reads = (signature: type_id): prelude_found {
-    { signature, changes_self = false }
-}
-
-/** The method the compiler gives a type by this name, if it gives one. */
-const prelude_member (var self: checker) = (target_type: type_id, text: strand): ?prelude_found {
-    match (self.store.kind_of(target_type)) {
-        #integer(parts) => #some(reads(self.integer_method(target_type, text)?)),
-        else => #none
-    }
 }
 
 /** Whether a node is a literal in brackets, with or without its type. */
@@ -22719,6 +22679,18 @@ test "what is done with a parameter makes it an option, a rune or a bool when no
     std.check.equal(
         signatures(source),
         "first: (?int) -> int\nsecond: (rune) -> bool\nthird: (bool, bool) -> bool"
+    )?
+}
+
+test "the methods of numbers say which numbers a parameter may be" {
+    std.check.equal(messages("const f = (x) \{ x.sqrt() \}"), "the type of x could be f64 or f32\n")?
+    std.check.equal(
+        messages("const f = (x) \{ x.mod(x) \}"),
+        "the type of x could be int, uint, i8, i16 or another\n"
+    )?
+    std.check.equal(
+        messages("const f = (x) \{ x.halve() \}"),
+        "no type this file names has halve, which x is used for\n"
     )?
 }
 
@@ -27966,13 +27938,13 @@ test "the mistakes of the methods of integers" {
     )?
 
     std.check.equal(
-        messages("const f = (n: u8) \{\n    n.truncate(bool)\n\}"),
-        "truncate cuts a number to an integer type, not to a bool\n"
+        messages_with_runtime("const f = (n: u8) \{\n    n.truncate(bool)\n\}"),
+        "truncate cuts a number to an integer type, not to bool\n"
     )?
 
     std.check.equal(
         messages("const f = (n: u8) \{\n    n.truncate()\n\}"),
-        "truncate takes the integer type to cut this number to\n"
+        "nothing in this call decides to, so it is given as an argument\n"
     )?
 
     std.check.equal(
@@ -29950,8 +29922,8 @@ test "a function with a const parameter may belong to a type a type builder buil
         |         made
         |     \}
         |
-        |     const taking (self: t) = (const other: type): int \{
-        |         0
+        |     const taking (self: t) = (const other: type, value: other): int \{
+        |         const if (other == int) self.count + value else self.count
         |     \}
         |
         |     t
@@ -29962,16 +29934,43 @@ test "a function with a const parameter may belong to a type a type builder buil
         |     let again = bag(int).from(\{a = 3, b = 4\})
         |     let second = bag(string).from(true)
         |
-        |     first.count + again.count
+        |     first.taking(int, 3) + again.taking(string, "a") + first.taking(int, "b")
         | \}
         |"
 
     std.check.equal(
         messages_with_runtime(source),
-        "a method that takes self and a const parameter is not handled yet\n" +
-            "a method that takes self and a const parameter is not handled yet\n" +
-            "from takes a record, not bool\n"
+        "from takes a record, not bool\n" +
+            "expected an int, found a string\n"
     )?
+}
+
+test "a constant of a type a type builder builds is of the type written, and worked out" {
+    let source =
+        |"
+        | const sized = (const bits: int): type \{
+        |     const t = record \{ count: int \}
+        |
+        |     const least (t): i64 = -1 << (bits - 1)
+        |     const label (t): string = "a" + "b"
+        |     const wrong (t): i8 = "c"
+        |
+        |     const lowest (self: t) = (): i64 \{ t.least \}
+        |     const named (self: t) = (): string \{ t.label \}
+        |     const narrow (self: t) = (): i8 \{ t.least \}
+        |
+        |     t
+        | \}
+        |
+        | const f = (n: sized(8)): [sized(4).least + 8]int \{
+        |     []
+        | \}
+        |"
+
+    // The mistakes are in each of the two instances.
+    let mistakes = "expected an i8, found a string\nexpected an i8, found an i64\n"
+
+    std.check.equal(messages_with_runtime(source), mistakes + mistakes)?
 }
 
 test "a function with a const parameter taken out of a file is reached through the file that takes it" {

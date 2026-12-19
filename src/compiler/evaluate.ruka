@@ -24,6 +24,8 @@ private targets = $import("target.ruka")
 private parse = $import("parse.ruka")
 private types = $import("types.ruka")
 
+const system_square_root: (f64) -> f64 = raw.extern("sqrt")
+
 const block_id = linear.block_id
 const function_id = linear.function_id
 const instruction = linear.instruction
@@ -2466,7 +2468,8 @@ const binary (var self: machine) = (
         linear.binary_operation.shift_left => {
             if (is_checked and b >= $cast(u64, bits)) return self.fail(shift_message)
 
-            #some(a << (b % 64))
+            // The bits pushed past the type's width are dropped.
+            #some(normalized(a << (b % 64), bits, has_sign))
         },
         linear.binary_operation.shift_right => {
             if (is_checked and b >= $cast(u64, bits)) return self.fail(shift_message)
@@ -2616,11 +2619,16 @@ const unary (var self: machine) = (
     let bits = bits_of(store, worked_on)
 
     if (is_float(store, worked_on)) {
-        if (operation != linear.unary_operation.negate) return self.leave_out()
+        let given = self.float_value(running, source, worked_on)
 
-        let negated = 0.0 - self.float_value(running, source, worked_on)
+        // Taken from zero, zero would lose its sign.
+        let answer = match (operation) {
+            linear.unary_operation.negate => given * -1.0,
+            linear.unary_operation.square_root => system_square_root(given),
+            else => return self.leave_out()
+        }
 
-        return self.set_word(running, target, word_of_float(negated, bits))
+        return self.set_word(running, target, word_of_float(answer, bits))
     }
 
     let has_sign = is_signed(store, worked_on)
@@ -2650,7 +2658,8 @@ const unary (var self: machine) = (
             } else {
                 self.set_word(running, target, normalized(not a, bits, has_sign))
             }
-        }
+        },
+        linear.unary_operation.square_root => self.leave_out()
     }
 }
 

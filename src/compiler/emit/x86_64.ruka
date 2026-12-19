@@ -111,12 +111,13 @@ const shift_kind = variant {
     right_signed
 }
 
-/** What is worked out from two numbers with a fraction. */
+/** What is worked out from two numbers with a fraction, or, for a square root, from the source alone. */
 const float_operation = variant {
     add,
     subtract,
     multiply,
-    divide
+    divide,
+    square_root
 }
 
 /** A place in a function that a jump goes to, numbered within the function. */
@@ -410,7 +411,8 @@ const print_float_operation = (found: float_operation, is_double: bool): string 
         float_operation.add => "add",
         float_operation.subtract => "sub",
         float_operation.multiply => "mul",
-        float_operation.divide => "div"
+        float_operation.divide => "div",
+        float_operation.square_root => "sqrt"
     }
 
     word + float_letters(is_double)
@@ -763,6 +765,7 @@ const shift_field = (found: shift_kind): u8 {
 /** The third byte of an instruction for numbers with a fraction that works them out. */
 const float_opcode = (found: float_operation): u8 {
     match (found) {
+        float_operation.square_root => 0x51,
         float_operation.add => 0x58,
         float_operation.multiply => 0x59,
         float_operation.subtract => 0x5C,
@@ -1421,6 +1424,12 @@ test "numbers with a fraction are worked out, compared and changed" {
     encoded_as(subtract, 0, [0xF2, 0x0F, 0x5C, 0xC1], "subsd xmm0, xmm1")?
     encoded_as(multiply, 0, [0xF3, 0x0F, 0x59, 0xD3], "mulss xmm2, xmm3")?
     encoded_as(divide, 0, [0xF2, 0x44, 0x0F, 0x5E, 0xC1], "divsd xmm8, xmm1")?
+
+    let root = worked(float_operation.square_root, 0, 1, true)
+    let narrow_root = worked(float_operation.square_root, 2, 3, false)
+
+    encoded_as(root, 0, [0xF2, 0x0F, 0x51, 0xC1], "sqrtsd xmm0, xmm1")?
+    encoded_as(narrow_root, 0, [0xF3, 0x0F, 0x51, 0xD3], "sqrtss xmm2, xmm3")?
 
     let compared = (left: u8, right: u8, is_double: bool): code {
         code.float_compare({ left, right, is_double })
