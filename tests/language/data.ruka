@@ -512,7 +512,7 @@ test "a void value is held, shown and compared as any other is" {
     std.check.equal("{nothing_given()} {several}", "void [void, void]")?
     std.check.equal(gathered.len(), 3)?
     std.check.equal(grown.len(), 3)?
-    std.check.equal("{#some(nothing_given())}", "#some(void)")?
+    std.check.equal("{#some(nothing_given())}", "#some")?
     std.check.equal(nothing_given() == nothing_given(), true)?
 }
 
@@ -524,4 +524,72 @@ test "a shared reference holds a number or an array with no type written" {
     let nested = [$ref(1)]
 
     std.check.equal("{alias} {half} {numbers} {nested} {$ref($ref(2))}", "&3 &0.5 &[1, 2] [&1] &&2")?
+}
+
+const chain = variant {
+    last,
+    next: []int
+}
+
+test "a variant whose only value is an array is made, matched, shown and compared" {
+    let ends: chain = #last
+    let goes_on: chain = #next([1, 2])
+    let is_empty: chain = #next([])
+
+    std.check.equal("{ends} {goes_on} {is_empty}", "#last #next([1, 2]) #next([])")?
+    std.check.equal(ends == is_empty, false)?
+    std.check.equal(goes_on, #next([1, 2]))?
+
+    let count = match (goes_on) {
+        #last => 0,
+        #next(items) => items.len()
+    }
+
+    std.check.equal(count, 2)?
+}
+
+const boxed = (const t: type): type {
+    variant {
+        bare,
+        full: t
+    }
+}
+
+const box_of = (const t: type, value: t): boxed(t) { #full(value) }
+
+const unboxed = (const t: type, box: boxed(t), fallback: t): t {
+    match (box) {
+        #full(value) => value,
+        #bare => fallback
+    }
+}
+
+test "a tag that holds what its variant is given holds void as it holds any other value" {
+    var count = 0
+
+    let counted = (): void { count = count + 1 }
+    let held: boxed(void) = #full(void)
+    let outcome: void!string = #ok(counted())
+    let found: ?void = #some(counted())
+
+    std.check.equal(held, box_of(void, nothing_given()))?
+    std.check.equal(held, #full)?
+    std.check.equal(held, boxed(void).full(void))?
+    std.check.equal(held == #bare, false)?
+    std.check.equal("{held} {box_of(int, 3)}", "#full #full(3)")?
+    std.check.equal(unboxed(int, #full(3), 0), 3)?
+    std.check.equal("{unboxed(void, held, nothing_given())}", "void")?
+
+    std.check.equal(outcome, #ok)?
+    std.check.equal(found, #some)?
+
+    // What gives the `void` is run, as what gives any other value is.
+    std.check.equal(count, 2)?
+
+    let matched = match (outcome) {
+        #ok(_) => "went well",
+        #err(problem) => problem
+    }
+
+    std.check.equal(matched, "went well")?
 }

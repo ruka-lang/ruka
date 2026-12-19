@@ -111,11 +111,15 @@ const kind = variant {
         is_pointer_sized: bool
     },
     floating: u16,
-    option: type_id,
-    result: record {
-        value: type_id,
-        error: type_id
-    },
+    /**
+     * A type that a function of the prelude builds, which is written with syntax of its own,
+     * as `?int` is for `option(int)`: by its place in the table of built types. `kind_of`
+     * gives the kind of what the function builds, so that it is held and read as any record
+     * or variant is, and only what is named and compared is the function and its arguments.
+     */
+    built: u32,
+    /** A parameter of such a function, by its place, in the type its body was checked to give. */
+    parameter: u32,
     dynamic_array: type_id,
     fixed_array: record {
         length: u64,
@@ -217,12 +221,14 @@ const record_definition = record {
     fields: []field
 }
 
-/** A tag of a variant. A tag that holds nothing has the payload `void`. */
+/** A tag of a variant. One that holds nothing has the payload `void`, as one that holds a `void` has. */
 const tag = record {
     name: name_id,
     payload: type_id,
     /** The number a cast turns it into, in a variant with a backing type. */
-    value: i64 = 0
+    value: i64 = 0,
+    /** Whether it is declared with a type, as `full: t` is, and so takes a value where `t` is `void` too. */
+    holds_value: bool = false
 }
 
 /** What a variant is: its name, unless it was written inline, and its tags. */
@@ -267,6 +273,48 @@ const copy_definition = record {
     original: type_id
 }
 
+/**
+ * The functions of the prelude whose types have syntax of their own, by the names they have
+ * there. Each is known by its place here.
+ */
+const builder_names = [_]string [
+    "option",
+    "result"
+]
+
+const option_builder: u32 = 0
+const result_builder: u32 = 1
+
+/**
+ * What such a function builds: `whole` is the type it gives for `parameters`, which are types
+ * that stand for whatever it is given.
+ */
+const builder_definition = record {
+    parameters: []type_id,
+    whole: type_id
+}
+
+/** A type one of those functions built: the function, what it was given, and what that made. */
+const built_definition = record {
+    builder: u32,
+    arguments: []type_id,
+    data: kind
+}
+
+/** The two types a result holds one of. */
+const result_sides = record {
+    value: type_id,
+    error: type_id
+}
+
+/** The names of the tags that `?`, `!`, `catch` and `or` go by, which no program declares. */
+const tag_names = record {
+    some: name_id,
+    none: name_id,
+    ok: name_id,
+    err: name_id
+}
+
 /** The names of the parts of a range, which only the compiler reads. */
 const range_names = record {
     first: name_id,
@@ -288,6 +336,7 @@ const tables = record {
     names: names.t,
     /** The names the parts of a range are kept under. */
     range_parts: range_names,
+    tag_names: tag_names,
     /**
      * How many times a record was given its fields or a variant its tags. A layout worked
      * out before the last of them may be of a type as it was.
@@ -295,6 +344,9 @@ const tables = record {
     shape_changes: int = 0,
     records: []record_definition,
     variants: []variant_definition,
+    /** What each function of `builder_names` builds, once the checker has read it. */
+    builders: []?builder_definition,
+    built: []built_definition,
     interfaces: []interface_definition,
     copies: []copy_definition
 }
@@ -327,6 +379,13 @@ const new (t) = (): t {
         is_inclusive = known.intern("is_inclusive")
     }
 
+    let tag_names: tag_names = {
+        some = known.intern("some"),
+        none = known.intern("none"),
+        ok = known.intern("ok"),
+        err = known.intern("err")
+    }
+
     var table: t = {
         tables = $ref(tables {
             kinds = [],
@@ -334,8 +393,11 @@ const new (t) = (): t {
             keys = std.map(string, type_id).empty(),
             names = known,
             range_parts,
+            tag_names,
             records = [],
             variants = [],
+            builders = [#none for (0..builder_names.len())],
+            built = [],
             interfaces = [],
             copies = []
         })
@@ -373,8 +435,8 @@ const key_of (self: t) = (made: kind): string {
             if (parts.is_pointer_sized) "{letter}size" else "{letter}{parts.bits}"
         },
         #floating(bits) => "f{bits}",
-        #option(inner) => "?{inner}",
-        #result(parts) => "{parts.value}!{parts.error}",
+        #built(place) => built_key(self.tables.built[place].builder, self.tables.built[place].arguments),
+        #parameter(place) => "parameter {place}",
         #dynamic_array(element) => "[]{element}",
         #fixed_array(parts) => "[{parts.length}]{parts.element}",
         #view(element) => "[&]{element}",
@@ -416,6 +478,17 @@ const key_of (self: t) = (made: kind): string {
     }
 }
 
+/** The text that only the type a function of the prelude builds for these arguments has. */
+private built_key = (builder: u32, arguments: [&]type_id): string {
+    var key = "built {builder}"
+
+    for (argument in arguments) {
+        key = key + " {argument}"
+    }
+
+    key
+}
+
 /** The id of a type, which is added to the table if it is new. */
 const add (var self: t) = (made: kind): type_id {
     self.add_with_key(self.key_of(made), made)
@@ -445,7 +518,105 @@ const is_text (self: t) = (id: type_id): bool {
 const kind_of (self: t) = (id: type_id): kind {
     match (self.tables.kinds[id]) {
         #copy_of(place) => self.kind_of(self.tables.copies[place].original),
+        #built(place) => self.tables.built[place].data,
         else => self.tables.kinds[id]
+    }
+}
+
+/** Says what a function of `builder_names` builds, from the type it gives for `parameters`. */
+const define_builder (var self: t) = (builder: u32, parameters: []type_id, whole: type_id) {
+    self.tables.builders[builder] = #some(builder_definition { parameters, whole })
+}
+
+/**
+ * The type a function of `builder_names` builds for `arguments`, which is the same type each
+ * time it is asked for with the same ones. It is made from the type the function gives for its
+ * parameters, with the arguments in their place.
+ */
+const built (var self: t) = (builder: u32, arguments: []type_id): type_id {
+    let key = built_key(builder, arguments)
+
+    if (#some(known) = self.tables.keys.get(key)) return known
+
+    let definition = self.tables.builders[builder] or return unknown_type
+
+    let data = match (self.kind_of(definition.whole)) {
+        #variant_of(place) => {
+            let shape = self.tables.variants[place]
+            var tags: []tag = []
+
+            for (one in shape.tags) {
+                var made = one
+
+                made.payload = self.replaced(one.payload, definition.parameters, arguments)
+                tags.push(made)
+            }
+
+            self.tables.variants.push({ name = #none, tags, backing = shape.backing })
+
+            kind.variant_of($cast(self.tables.variants.len() - 1))
+        },
+        else => return unknown_type
+    }
+
+    self.tables.built.push({ builder, arguments, data })
+
+    self.add_with_key(key, kind.built($cast(self.tables.built.len() - 1)))
+}
+
+/** The function of the prelude that built a type, and what it was given, if one did. */
+const built_of (self: t) = (id: type_id): ?built_definition {
+    match (self.tables.kinds[id]) {
+        #built(place) => #some(self.tables.built[place]),
+        else => #none
+    }
+}
+
+/** An option of a type: `?int` for `int`. */
+const option (var self: t) = (inner: type_id): type_id {
+    self.built(option_builder, [inner])
+}
+
+/** A result that holds a value or an error: `int!string` for `int` and `string`. */
+const result (var self: t) = (value: type_id, error: type_id): type_id {
+    self.built(result_builder, [value, error])
+}
+
+/** What an option holds under `#some`, or `#none` for a type that is not one. */
+const option_of (self: t) = (id: type_id): ?type_id {
+    self.option_in(self.kind_of(id))
+}
+
+/** What a type of this kind holds under `#some`, when its tags are `#none` and `#some`. */
+const option_in (self: t) = (found: kind): ?type_id {
+    let tags = self.tags_in(found)
+    let names = self.tables.tag_names
+
+    if (tags.len() != 2 or tags[0].name != names.none or tags[1].name != names.some) return #none
+
+    #some(tags[1].payload)
+}
+
+/** What a result holds under `#ok` and `#err`, or `#none` for a type that is not one. */
+const result_of (self: t) = (id: type_id): ?result_sides {
+    self.result_in(self.kind_of(id))
+}
+
+/** What a type of this kind holds under `#ok` and `#err`, when those are its tags. */
+const result_in (self: t) = (found: kind): ?result_sides {
+    let tags = self.tags_in(found)
+    let names = self.tables.tag_names
+
+    if (tags.len() != 2 or tags[0].name != names.ok or tags[1].name != names.err) return #none
+
+    #some(result_sides { value = tags[0].payload, error = tags[1].payload })
+}
+
+/** The tags of a variant of this kind, or none for any other. */
+private tags_in (self: t) = (found: kind): []tag {
+    match (found) {
+        #variant_of(place) => self.tables.variants[place].tags,
+        else => []
     }
 }
 
@@ -741,12 +912,11 @@ const replaced (var self: t) = (id: type_id, from: [&]type_id, to: [&]type_id): 
     }
 
     match (self.tables.kinds[id]) {
-        #option(inner) => self.add(kind.option(self.replaced(inner, from, to))),
-        #result(parts) => {
-            let value = self.replaced(parts.value, from, to)
-            let error = self.replaced(parts.error, from, to)
+        #built(place) => {
+            let found = self.tables.built[place]
+            let arguments = [self.replaced(one, from, to) for (one in found.arguments)]
 
-            self.add(kind.result({ value, error }))
+            self.built(found.builder, arguments)
         },
         #dynamic_array(element) => self.add(kind.dynamic_array(self.replaced(element, from, to))),
         #fixed_array(parts) => {
@@ -781,8 +951,13 @@ const holds_unknown (self: t) = (id: type_id): bool {
     if (id == unknown_type) return true
 
     match (self.tables.kinds[id]) {
-        #option(inner) => self.holds_unknown(inner),
-        #result(parts) => self.holds_unknown(parts.value) or self.holds_unknown(parts.error),
+        #built(place) => {
+            for (one in self.tables.built[place].arguments) {
+                if (self.holds_unknown(one)) return true
+            }
+
+            false
+        },
         #dynamic_array(element) => self.holds_unknown(element),
         #fixed_array(parts) => self.holds_unknown(parts.element),
         #view(element) => self.holds_unknown(element),
@@ -821,8 +996,13 @@ const method_types (var self: t) = (): []type_id {
 const holds_variable (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
         #variable(number) => true,
-        #option(inner) => self.holds_variable(inner),
-        #result(parts) => self.holds_variable(parts.value) or self.holds_variable(parts.error),
+        #built(place) => {
+            for (one in self.tables.built[place].arguments) {
+                if (self.holds_variable(one)) return true
+            }
+
+            false
+        },
         #dynamic_array(element) => self.holds_variable(element),
         #fixed_array(parts) => self.holds_variable(parts.element),
         #view(element) => self.holds_variable(element),
@@ -848,8 +1028,13 @@ const holds_variable (self: t) = (id: type_id): bool {
 const holds_constrained (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
         #constrained(parts) => true,
-        #option(inner) => self.holds_constrained(inner),
-        #result(parts) => self.holds_constrained(parts.value) or self.holds_constrained(parts.error),
+        #built(place) => {
+            for (one in self.tables.built[place].arguments) {
+                if (self.holds_constrained(one)) return true
+            }
+
+            false
+        },
         #dynamic_array(element) => self.holds_constrained(element),
         #fixed_array(parts) => self.holds_constrained(parts.element),
         #view(element) => self.holds_constrained(element),
@@ -874,11 +1059,12 @@ const holds_constrained (self: t) = (id: type_id): bool {
 const interface_inside (self: t) = (id: type_id): ?type_id {
     match (self.tables.kinds[id]) {
         #interface_of(place) => #some(id),
-        #option(inner) => self.interface_inside(inner),
-        #result(parts) => {
-            if (#some(found) = self.interface_inside(parts.value)) return #some(found)
+        #built(place) => {
+            for (one in self.tables.built[place].arguments) {
+                if (#some(found) = self.interface_inside(one)) return #some(found)
+            }
 
-            self.interface_inside(parts.error)
+            #none
         },
         #dynamic_array(element) => self.interface_inside(element),
         #fixed_array(parts) => self.interface_inside(parts.element),
@@ -968,7 +1154,9 @@ const built_variant (var self: t) = (name: ?name_id, tags: []tag, backing: ?type
     }
 
     for (found in tags) {
-        key = key + "{found.name}:{found.payload}={found.value},"
+        let mark = if (found.holds_value) ":" else ""
+
+        key = key + "{found.name}{mark}:{found.payload}={found.value},"
     }
 
     if (#some(stored) = backing) {
@@ -1032,11 +1220,6 @@ const has_part (self: t) = (from: type_id, look: (kind) -> search_step): bool {
         }
 
         match (self.kind_of(next)) {
-            #option(inner) => waiting.push(inner),
-            #result(parts) => {
-                waiting.push(parts.value)
-                waiting.push(parts.error)
-            },
             #dynamic_array(element) or #view(element) => waiting.push(element),
             #fixed_array(parts) => waiting.push(parts.element),
             #range_of(element) => waiting.push(element),
@@ -1076,12 +1259,7 @@ const find_field (self: t) = (id: type_id, name: name_id): ?field {
 
 /** The tags of a variant, or none for any other type. */
 const tags_of (self: t) = (id: type_id): []tag {
-    let nothing: []tag = []
-
-    match (self.kind_of(id)) {
-        #variant_of(place) => self.tables.variants[place].tags,
-        else => nothing
-    }
+    self.tags_in(self.kind_of(id))
 }
 
 /** The tag of a variant with this name. */
@@ -1158,12 +1336,8 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
             else "uint"
         },
         #floating(bits) => "f{bits}",
-        #option(inner) => "?" + self.print_part(inner, is_brief),
-        #result(parts) => match (self.tables.kinds[parts.error]) {
-            kind.unknown => "!" + self.print_with(parts.value, is_brief),
-            #variable(number) => "!" + self.print_with(parts.value, is_brief),
-            else => self.print_value_part(parts.value, is_brief) + "!" + self.print_value_part(parts.error, is_brief)
-        },
+        #built(place) => self.print_built(self.tables.built[place], is_brief),
+        #parameter(place) => "parameter",
         #dynamic_array(element) => "[]" + self.print_part(element, is_brief),
         #fixed_array(parts) => "[{parts.length}]" + self.print_part(parts.element, is_brief),
         #view(element) => "[&]" + self.print_part(element, is_brief),
@@ -1233,6 +1407,20 @@ const print_with (self: t) = (id: type_id, is_brief: bool): string {
     }
 }
 
+/** A type a function of the prelude built, in the syntax it has for it. */
+private print_built (self: t) = (found: built_definition, is_brief: bool): string {
+    let first = found.arguments[0]
+
+    if (found.builder == option_builder) return "?" + self.print_part(first, is_brief)
+
+    let error = found.arguments[1]
+
+    match (self.tables.kinds[error]) {
+        kind.unknown or #variable => "!" + self.print_with(first, is_brief),
+        else => self.print_value_part(first, is_brief) + "!" + self.print_value_part(error, is_brief)
+    }
+}
+
 /**
  * A type that is written after `?`, `[]` or the like: a result in parentheses, since its
  * `!` would take what is in front with it.
@@ -1253,12 +1441,11 @@ const print_value_part (self: t) = (id: type_id, is_brief: bool): string {
 
 /** Whether a type is a result that is written with its error, as `int!string` is. */
 const is_result_with_error (self: t) = (id: type_id): bool {
-    let failure = match (self.tables.kinds[id]) {
-        #result(parts) => parts.error,
-        else => return false
-    }
+    let found = self.built_of(id) or return false
 
-    match (self.tables.kinds[failure]) {
+    if (found.builder != result_builder) return false
+
+    match (self.tables.kinds[found.arguments[1]]) {
         kind.unknown => false,
         #variable(number) => false,
         else => true
@@ -1332,8 +1519,13 @@ const member_type (var self: t) = (member: interface_member): type_id {
 const holds_interface_self (self: t) = (id: type_id): bool {
     match (self.tables.kinds[id]) {
         kind.interface_self => true,
-        #option(inner) => self.holds_interface_self(inner),
-        #result(parts) => self.holds_interface_self(parts.value) or self.holds_interface_self(parts.error),
+        #built(place) => {
+            for (one in self.tables.built[place].arguments) {
+                if (self.holds_interface_self(one)) return true
+            }
+
+            false
+        },
         #dynamic_array(element) => self.holds_interface_self(element),
         #fixed_array(parts) => self.holds_interface_self(parts.element),
         #view(element) => self.holds_interface_self(element),
@@ -1422,6 +1614,30 @@ const describe (self: t) = (id: type_id): string {
     }
 }
 
+/** A table that knows what the prelude's `option` and `result` build, as the checker reads it there. */
+private with_builders = (): t {
+    var table = t.new()
+
+    let names = table.tables.tag_names
+    let first = table.add(kind.parameter(0))
+    let second = table.add(kind.parameter(1))
+
+    let option_tags: []tag = [
+        { name = names.none, payload = void_type },
+        { name = names.some, payload = first }
+    ]
+
+    let result_tags: []tag = [
+        { name = names.ok, payload = first },
+        { name = names.err, payload = second }
+    ]
+
+    table.define_builder(option_builder, [first], table.inline_variant(option_tags, #none))
+    table.define_builder(result_builder, [first, second], table.inline_variant(result_tags, #none))
+
+    table
+}
+
 test "a type has one id however often it is made" {
     var table = t.new()
 
@@ -1451,7 +1667,7 @@ test "a function type is found again by its parameters and result" {
 }
 
 test "a type is searched through the parts it is made of, and no further than asked" {
-    var table = t.new()
+    var table = with_builders()
 
     let views = table.add(kind.view(int_type))
     let holder = table.new_record(table.tables.names.intern("holder"))
@@ -1459,7 +1675,7 @@ test "a type is searched through the parts it is made of, and no further than as
 
     // The record holds itself, so a search that went round it would never end.
     table.set_fields(holder, [
-        plain_field(table.tables.names.intern("next"), table.add(kind.option(holder))),
+        plain_field(table.tables.names.intern("next"), table.option(holder)),
         plain_field(table.tables.names.intern("call"), takes_views)
     ])
 
@@ -1484,6 +1700,33 @@ test "a type is searched through the parts it is made of, and no further than as
     std.check.equal(table.has_part(holder, is_view_outside_functions), false)?
 }
 
+test "a type the prelude builds is one type for the same arguments, and is the variant it is declared as" {
+    var table = with_builders()
+
+    let open = table.add(kind.variable(0))
+    let maybe = table.option(int_type)
+    let parsed = table.result(int_type, string_type)
+
+    std.check.equal(table.option(int_type), maybe)?
+    std.check.equal(table.option(string_type) == maybe, false)?
+    std.check.equal(table.replaced(table.option(open), [open], [int_type]), maybe)?
+    std.check.equal(table.replaced(table.result(open, string_type), [open], [int_type]), parsed)?
+
+    std.check.equal([one.payload for (one in table.tags_of(maybe))], [void_type, int_type])?
+    std.check.equal(table.option_of(maybe), #some(int_type))?
+    std.check.equal(table.option_of(parsed), #none)?
+    std.check.equal(table.result_of(parsed)!.error, string_type)?
+
+    // A variant with the same tags written elsewhere is another type, which holds the same.
+    let written = table.inline_variant(table.tags_of(maybe), #none)
+
+    std.check.equal(written == maybe, false)?
+    std.check.equal(table.option_of(written), #some(int_type))?
+
+    std.check.equal(table.holds_variable(table.option(open)), true)?
+    std.check.equal(table.holds_variable(parsed), false)?
+}
+
 test "the prelude's types are found by name" {
     var table = t.new()
 
@@ -1496,12 +1739,12 @@ test "the prelude's types are found by name" {
 }
 
 test "types print as they are written" {
-    var table = t.new()
+    var table = with_builders()
 
     let byte = table.integer(8, false)
-    let maybe = table.add(kind.option(table.add(kind.fixed_array({ length = 4, element = byte }))))
-    let failing = table.add(kind.result({ value = void_type, error = unknown_type }))
-    let named = table.add(kind.result({ value = int_type, error = string_type }))
+    let maybe = table.option(table.add(kind.fixed_array({ length = 4, element = byte })))
+    let failing = table.result(void_type, unknown_type)
+    let named = table.result(int_type, string_type)
 
     std.check.equal(table.print(maybe), "?[4]u8")?
     std.check.equal(table.print(failing), "!void")?
@@ -1512,23 +1755,23 @@ test "types print as they are written" {
     // A `!` takes all that is in front of it, so a result inside another type is in parentheses.
     let action = table.function([], int_type)
 
-    std.check.equal(table.print(table.add(kind.option(named))), "?(int!string)")?
+    std.check.equal(table.print(table.option(named)), "?(int!string)")?
     std.check.equal(table.print(table.add(kind.dynamic_array(named))), "[](int!string)")?
     std.check.equal(table.print(table.add(kind.view(named))), "[&](int!string)")?
-    std.check.equal(table.print(table.add(kind.option(failing))), "?!void")?
+    std.check.equal(table.print(table.option(failing)), "?!void")?
     std.check.equal(
-        table.print(table.add(kind.result({ value = table.add(kind.option(int_type)), error = string_type }))),
+        table.print(table.result(table.option(int_type), string_type)),
         "?int!string"
     )?
     std.check.equal(
-        table.print(table.add(kind.result({ value = action, error = string_type }))),
+        table.print(table.result(action, string_type)),
         "(() -> int)!string"
     )?
     std.check.equal(table.print(table.function([], named)), "() -> int!string")?
 }
 
 test "a type printed briefly shows an unnamed record as record \{ ... \}, wherever it is" {
-    var table = t.new()
+    var table = with_builders()
 
     let fields: []field = [{
         name = table.tables.names.intern("x"),
@@ -1542,17 +1785,17 @@ test "a type printed briefly shows an unnamed record as record \{ ... \}, wherev
 
     std.check.equal(table.print(many), "[]record \{ x: int \}")?
     std.check.equal(table.print_brief(many), "[]record \{ ... \}")?
-    std.check.equal(table.print_brief(table.add(kind.option(int_type))), "?int")?
+    std.check.equal(table.print_brief(table.option(int_type)), "?int")?
 }
 
 test "a message names a value by its type" {
-    var table = t.new()
+    var table = with_builders()
 
     std.check.equal(table.describe(int_type), "an int")?
     std.check.equal(table.describe(table.integer(8, false)), "a u8")?
     std.check.equal(table.describe(string_type), "a string")?
     std.check.equal(table.describe(float_type), "an f64")?
-    std.check.equal(table.describe(table.add(kind.option(int_type))), "?int")?
+    std.check.equal(table.describe(table.option(int_type)), "?int")?
 }
 
 test "a named record is its own type and an inline one is its fields" {

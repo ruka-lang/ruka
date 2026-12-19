@@ -1242,6 +1242,8 @@ private checked_state = (
 
     if (is_kept) state.keep_declared()
 
+    state.read_builders()
+
     for (place in 0..files.len()) {
         state.enter($cast(place))
         state.attach_members()
@@ -1271,6 +1273,40 @@ private checked_state = (
     }
 
     state
+}
+
+/**
+ * Finds what the functions of the prelude build that `?t` and `t!e` are short for, before any
+ * type is written with them. Each is checked once, for parameters that stand for any type, and
+ * the type it gives for a program's is made from that.
+ */
+private read_builders (var self: checker) = () {
+    let home = self.prelude_place or return
+
+    self.enter(home)
+
+    for (place in 0..types.builder_names.len()) {
+        let name = self.store.tables.names.intern(types.builder_names[place])
+        let found = self.unit.file_names.get(name) or continue
+        let declared = self.program.declarations[found].node
+
+        let written = match (self.unit.tree.nodes[declared]) {
+            #declaration(parts) => parts.value,
+            else => continue
+        }
+
+        let count = const_parameters(self.unit.tree, written).len()
+        var parameters: []type_id = []
+
+        for (number in 0..count) parameters.push(self.store.add(type_kind.parameter($cast(number))))
+
+        let arguments = [compile_time_argument.of_type(one) for (one in parameters)]
+        let made = self.make_instance(found, arguments, declared)
+        let whole = self.program.declarations[made].builds or continue
+
+        self.store.define_builder($cast(place), parameters, whole)
+        self.enter(home)
+    }
 }
 
 /**
@@ -3635,7 +3671,7 @@ const known_match (var self: checker) = (id: node_id, pattern: node_id, value: n
     }
 
     let tag_text = self.name_at(pattern, parts.path.first + (parts.path.names - 1) * 2)
-    let names = self.tag_names_of(subject_type)
+    let names = self.tag_names(self.resolve(subject_type))
 
     if (shape.tag >= names.len() or names[shape.tag] != tag_text) return #some(false)
 
@@ -3661,36 +3697,11 @@ const not_handled_known (var self: checker) = (id: node_id): ?bool {
     #none
 }
 
-/** The names of the tags of a variant, an option or a result, in the order they are numbered. */
-const tag_names_of (self: checker) = (owner: type_id): []string {
-    var names: []string = []
-
-    match (self.store.kind_of(self.resolve(owner))) {
-        #option(inner) => {
-            names.push("none")
-            names.push("some")
-        },
-        #result(parts) => {
-            names.push("ok")
-            names.push("err")
-        },
-        #variant_of(place) => {
-            for (one in self.store.tags_of(self.resolve(owner))) names.push(self.store.tables.names.text(one.name))
-        },
-        else => {}
-    }
-
-    names
-}
-
-/** What the tag at `place` of a variant, an option or a result holds. */
+/** What the tag at `place` of a variant holds. */
 const payload_type_of (self: checker) = (owner: type_id, place: u32): type_id {
-    match (self.store.kind_of(self.resolve(owner))) {
-        #option(inner) => if (place == 1) inner else types.void_type,
-        #result(parts) => if (place == 0) parts.value else parts.error,
-        #variant_of(number) => self.store.tags_of(self.resolve(owner))[place].payload,
-        else => types.unknown_type
-    }
+    let tags = self.store.tags_of(self.resolve(owner))
+
+    if (place < tags.len()) tags[place].payload else types.unknown_type
 }
 
 /**
@@ -3976,7 +3987,7 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
     let owner = self.resolve(described)
     let printed = self.store.print(owner)
 
-    let is_inline = match (self.store.kind_of(owner)) {
+    let is_inline = if (self.store.built_of(owner) != #none) false else match (self.store.kind_of(owner)) {
         #record_of(place) => self.store.tables.records[place].name == #none,
         #variant_of(place) => self.store.tables.variants[place].name == #none,
         else => false
@@ -4042,14 +4053,6 @@ const type_info_of (var self: checker) = (described: type_id): evaluate.known {
 
             variant_info(name, backing, tags, declarations, laid_out)
         },
-        #option(inner) => variant_info(name, absent(), [
-            tag_info("none", types.void_type, absent()),
-            tag_info("some", inner, absent())
-        ], declarations, laid_out),
-        #result(parts) => variant_info(name, absent(), [
-            tag_info("ok", parts.value, absent()),
-            tag_info("err", parts.error, absent())
-        ], declarations, laid_out),
         type_kind.boolean => {
             let backing = present(evaluate.known.whole($cast(self.store.integer(1, false))))
 
@@ -4731,12 +4734,9 @@ const fresh (var self: checker) = (known: binding, origin: ?node_id): type_id {
 
 /** Notes the error type of a function that gives `given`, when it is `!T` and still to be found. */
 const note_failure (var self: checker) = (given: type_id) {
-    let failure = match (self.store.kind_of(given)) {
-        #result(parts) => parts.error,
-        else => return
-    }
+    let sides = self.store.result_of(given) or return
 
-    match (self.store.kind_of(failure)) {
+    match (self.store.kind_of(sides.error)) {
         #variable(number) => self.failures.push(number),
         else => {}
     }
@@ -4794,12 +4794,9 @@ const settle_own_failure (var self: checker) = (signature: type_id) {
         if (self.store.holds_variable(self.settled_open(parameter))) return
     }
 
-    let failure = match (self.store.kind_of(self.resolve(parts.result))) {
-        #result(found) => found.error,
-        else => return
-    }
+    let sides = self.store.result_of(self.resolve(parts.result)) or return
 
-    let noted = match (self.store.kind_of(failure)) {
+    let noted = match (self.store.kind_of(sides.error)) {
         #variable(number) => number,
         else => return
     }
@@ -4868,6 +4865,14 @@ const settled_as (var self: checker) = (id: type_id, keeps_open: bool): type_id 
 
 /** A type that is no variable bound to another, settled part by part as `settled_as` settles it. */
 const settled_parts (var self: checker) = (top: type_id, keeps_open: bool): type_id {
+    if (#some(found) = self.store.built_of(top)) {
+        let arguments = [self.settled_as(one, keeps_open) for (one in found.arguments)]
+
+        // One whose parts settle as they are is itself, with no new type to make.
+        if (arguments == found.arguments) return top
+
+        return self.store.built(found.builder, arguments)
+    }
 
     match (self.store.kind_of(top)) {
         // A number nothing has pinned down yet is shown as what it will default to.
@@ -4876,20 +4881,6 @@ const settled_parts (var self: checker) = (top: type_id, keeps_open: bool): type
             binding.any_number => types.int_type,
             binding.any_fraction => types.float_type,
             else => types.unknown_type
-        },
-        // A type whose parts settle as they are is itself, with no new type to make.
-        #option(inner) => {
-            let settled_inner = self.settled_as(inner, keeps_open)
-
-            if (settled_inner == inner) top else self.store.add(type_kind.option(settled_inner))
-        },
-        #result(parts) => {
-            let value = self.settled_as(parts.value, keeps_open)
-            let failure = self.settled_as(parts.error, keeps_open)
-
-            if (value == parts.value and failure == parts.error) return top
-
-            self.store.add(type_kind.result({ value, error = failure }))
         },
         #dynamic_array(element) => {
             let settled_element = self.settled_as(element, keeps_open)
@@ -4971,6 +4962,11 @@ const settled_parts (var self: checker) = (top: type_id, keeps_open: bool): type
 const describe (var self: checker) = (id: type_id): string {
     let top = self.resolve(id)
 
+    if (#some(sides) = self.store.result_of(top)) {
+        // It is that of a function that uses `?`, before anything said what else it gives.
+        return if (self.is_undecided(sides.value)) "a result" else self.store.describe(self.settled(top))
+    }
+
     match (self.store.kind_of(top)) {
         #variable(number) => match (self.bindings[number]) {
             binding.any_number => "a number",
@@ -4978,12 +4974,6 @@ const describe (var self: checker) = (id: type_id): string {
             else => "a value of unknown type"
         },
         type_kind.nothing => "no value",
-        #result(parts) => {
-            let found = self.settled(top)
-
-            // It is that of a function that uses `?`, before anything said what else it gives.
-            if (self.is_undecided(parts.value)) "a result" else self.store.describe(found)
-        },
         else => {
             let found = self.settled(top)
 
@@ -5090,16 +5080,20 @@ const unify (var self: checker) = (first: type_id, second: type_id): bool {
     // A copy is a type of its own, though it is held as its original is.
     if (self.store.is_copy(left) or self.store.is_copy(right)) return false
 
+    // Two types a function of the prelude built are the same when what it was given is.
+    if (#some(found) = self.store.built_of(left)) {
+        let other = self.store.built_of(right) or return false
+
+        if (found.builder != other.builder) return false
+
+        for (place in 0..found.arguments.len()) {
+            if (not self.unify(found.arguments[place], other.arguments[place])) return false
+        }
+
+        return true
+    }
+
     match (left_kind) {
-        #option(inner) => match (right_kind) {
-            #option(other) => self.unify(inner, other),
-            else => false
-        },
-        #result(parts) => match (right_kind) {
-            #result(other) =>
-                self.unify(parts.value, other.value) and self.unify(parts.error, other.error),
-            else => false
-        },
         #dynamic_array(element) => match (right_kind) {
             #dynamic_array(other) => self.unify(element, other),
             else => false
@@ -5305,36 +5299,36 @@ const fits (var self: checker) = (found: type_id, wanted: type_id): bool {
  * side of a result is not wrapped, since nothing says which was meant.
  */
 const wraps (var self: checker) = (found: type_id, wanted: type_id): wrapping {
-    match (self.store.kind_of(self.resolve(wanted))) {
-        #option(inner) =>
-            if (self.is_decided(inner) and self.fits(found, inner)) wrapping.one_side
-            else wrapping.neither,
-        #result(parts) => {
-            // Each side is tried from the same start, so that what trying one
-            // decided of a type does not stand in the way of the other.
-            var before = self.bindings
-            let is_value = self.is_decided(parts.value) and self.fits(found, parts.value)
+    let expected = self.resolve(wanted)
 
-            self.bindings = before
-
-            let is_error = self.is_decided(parts.error) and self.fits(found, parts.error)
-
-            if (is_value and is_error) {
-                self.bindings = before
-
-                return wrapping.either_side
-            }
-
-            if (is_error) return wrapping.one_side
-
-            self.bindings = before
-
-            if (is_value and self.fits(found, parts.value)) return wrapping.one_side
-
-            wrapping.neither
-        },
-        else => wrapping.neither
+    if (#some(inner) = self.store.option_of(expected)) {
+        return if (self.is_decided(inner) and self.fits(found, inner)) wrapping.one_side else wrapping.neither
     }
+
+    let sides = self.store.result_of(expected) or return wrapping.neither
+
+    // Each side is tried from the same start, so that what trying one
+    // decided of a type does not stand in the way of the other.
+    var before = self.bindings
+    let is_value = self.is_decided(sides.value) and self.fits(found, sides.value)
+
+    self.bindings = before
+
+    let is_error = self.is_decided(sides.error) and self.fits(found, sides.error)
+
+    if (is_value and is_error) {
+        self.bindings = before
+
+        return wrapping.either_side
+    }
+
+    if (is_error) return wrapping.one_side
+
+    self.bindings = before
+
+    if (is_value and self.fits(found, sides.value)) return wrapping.one_side
+
+    wrapping.neither
 }
 
 /**
@@ -5358,11 +5352,10 @@ const literal_expectation (self: checker) = (id: node_id, wanted: expectation): 
 
     if (not is_literal) return wanted
 
-    match (self.store.kind_of(expected)) {
-        #option(inner) => expectation.exactly(inner),
-        #result(parts) => expectation.exactly(parts.value),
-        else => wanted
-    }
+    if (#some(inner) = self.store.option_of(expected)) return expectation.exactly(inner)
+    if (#some(sides) = self.store.result_of(expected)) return expectation.exactly(sides.value)
+
+    wanted
 }
 
 /** Whether a type is what the function being checked gives, when nothing has decided that yet. */
@@ -5459,23 +5452,21 @@ const gives_value (var self: checker) = (id: node_id, found: type_id, wanted: ty
         }
     }
 
-    match (self.store.kind_of(self.resolve(wanted))) {
-        #option(inner) => match (self.store.kind_of(top)) {
-            #option(held) => false,
-            else => self.fits(found, inner)
-        },
-        #result(parts) => match (self.store.kind_of(top)) {
-            #result(held) => false,
-            else => {
-                // One that only widens to the value, and is exactly the error, could be either.
-                let is_value = self.resolve(parts.value) == top or not self.is_decided(parts.value)
-                let could_be_either = not is_value and self.resolve(parts.error) == top
+    let expected = self.resolve(wanted)
 
-                not could_be_either and self.fits(found, parts.value)
-            }
-        },
-        else => false
+    if (#some(inner) = self.store.option_of(expected)) {
+        return self.store.option_of(top) == #none and self.fits(found, inner)
     }
+
+    let sides = self.store.result_of(expected) or return false
+
+    if (self.store.result_of(top) != #none) return false
+
+    // One that only widens to the value, and is exactly the error, could be either.
+    let is_value = self.resolve(sides.value) == top or not self.is_decided(sides.value)
+    let could_be_either = not is_value and self.resolve(sides.error) == top
+
+    not could_be_either and self.fits(found, sides.value)
 }
 
 /**
@@ -5484,10 +5475,7 @@ const gives_value (var self: checker) = (id: node_id, found: type_id, wanted: ty
  * as its error.
  */
 const result_help (self: checker) = (wanted: type_id): ?string {
-    let parts = match (self.store.kind_of(self.resolve(wanted))) {
-        #result(written) => written,
-        else => return #none
-    }
+    let parts = self.store.result_of(self.resolve(wanted))?
 
     if (self.is_undecided(parts.value)) return #some("write #ok(…) for a result")
 
@@ -5506,17 +5494,18 @@ const failure_help (self: checker) = (found: type_id, wanted: type_id): ?string 
     let given = self.store.kind_of(self.resolve(found))
     let expected = self.store.kind_of(self.resolve(wanted))
 
-    match (given) {
-        #result(parts) => match (expected) {
-            #result(other) => {
-                let is_same_value = self.resolve(parts.value) == self.resolve(other.value)
+    if (#some(parts) = self.store.result_in(given)) {
+        let other = self.store.result_in(expected)?
+        let is_same_value = self.resolve(parts.value) == self.resolve(other.value)
 
-                if (is_same_value and self.resolve(parts.error) == types.never_type) {
-                    return #some("this never fails, so ? after it gives its value")
-                }
-            },
-            else => {}
-        },
+        if (is_same_value and self.resolve(parts.error) == types.never_type) {
+            return #some("this never fails, so ? after it gives its value")
+        }
+
+        return #none
+    }
+
+    match (given) {
         #function(parts) => match (expected) {
             #function(other) => {
                 let inner = self.failure_help(parts.result, other.result)
@@ -7330,10 +7319,26 @@ const variables_shared (self: checker) = (): []u32 {
 const innermost (self: checker) = (held_as: type_id): type_id {
     let top = self.resolve(held_as)
 
+    if (#some(inner) = self.store.option_of(top)) return self.innermost(inner)
+
     match (self.store.kind_of(top)) {
-        #option(inner) or #dynamic_array(inner) or #view(inner) => self.innermost(inner),
+        #dynamic_array(inner) or #view(inner) => self.innermost(inner),
         else => top
     }
+}
+
+/**
+ * What an option, an array or a result holds in the end, however many are inside one another:
+ * one type, and two for each result on the way.
+ */
+private innermost_parts (self: checker) = (held_as: type_id): []type_id {
+    let top = self.innermost(held_as)
+    let sides = self.store.result_of(top) or return [top]
+    var parts = self.innermost_parts(sides.value)
+
+    for (one in self.innermost_parts(sides.error)) parts.push(one)
+
+    parts
 }
 
 /** Whether a variable is among these. */
@@ -7513,9 +7518,8 @@ const open_name_type (var self: checker) = (
 
         let element = self.open_name_type(inner, id, origin, is_parameter, types_around)
 
-        held_as = match (self.store.kind_of(held_as)) {
+        held_as = if (self.is_option(held_as)) self.store.option(element) else match (self.store.kind_of(held_as)) {
             #view(found) => self.store.add(type_kind.view(element)),
-            #option(found) => self.store.add(type_kind.option(element)),
             else => self.store.add(type_kind.dynamic_array(element))
         }
     }
@@ -7527,18 +7531,20 @@ const open_name_type (var self: checker) = (
 
 /** Whether a type is that of a name found to be an array or an option, of which nothing more is known yet. */
 const holds_only_unknown (self: checker) = (id: type_id): bool {
+    self.held_by_name(id) == #some(types.unknown_type)
+}
+
+/** What an array, a view or an option holds, which a name may be found to be before that is known. */
+private held_by_name (self: checker) = (id: type_id): ?type_id {
     match (self.store.kind_of(id)) {
-        #dynamic_array(element) or #view(element) or #option(element) => element == types.unknown_type,
-        else => false
+        #dynamic_array(element) or #view(element) => #some(element),
+        else => self.store.option_of(id)
     }
 }
 
 /** Whether a type is that of an option or an array, and nothing is settled of what it holds. */
 const holds_only_variable (self: checker) = (id: type_id): bool {
-    let held = match (self.store.kind_of(id)) {
-        #dynamic_array(element) or #view(element) or #option(element) => element,
-        else => return false
-    }
+    let held = self.held_by_name(id) or return false
 
     match (self.store.kind_of(held)) {
         #variable(number) => true,
@@ -7551,17 +7557,13 @@ const with_unknown (var self: checker) = (id: type_id): type_id {
     match (self.store.kind_of(id)) {
         #dynamic_array(element) => self.store.add(type_kind.dynamic_array(types.unknown_type)),
         #view(element) => self.store.add(type_kind.view(types.unknown_type)),
-        #option(element) => self.store.add(type_kind.option(types.unknown_type)),
-        else => id
+        else => if (self.is_option(id)) self.store.option(types.unknown_type) else id
     }
 }
 
 /** Whether a type is an option. */
 const is_option (self: checker) = (id: type_id): bool {
-    match (self.store.kind_of(id)) {
-        #option(inner) => true,
-        else => false
-    }
+    self.store.option_of(id) != #none
 }
 
 /** The records and variants in scope declared in the functions around this place, innermost first. */
@@ -8263,7 +8265,7 @@ const names_in_scope (var self: checker) = (var checking: attempt): []found_name
 
         // Only an option has these two, which are names of the prelude.
         if (self.has_tag_named(tags, "some") or self.has_tag_named(tags, "none")) {
-            found.push({ key = name.key, held_as = self.store.add(type_kind.option(types.unknown_type)) })
+            found.push({ key = name.key, held_as = self.store.option(types.unknown_type) })
 
             continue
         }
@@ -8568,12 +8570,17 @@ const array_has_every (var self: checker) = (used: [&]name_id): bool {
     self.has_every(self.store.add(type_kind.dynamic_array(types.unknown_type)), used)
 }
 
+/** Whether a tag is written with a value after it: one that holds nothing is not. */
+private takes_value = (found: types.tag): bool {
+    found.holds_value or found.payload != types.void_type
+}
+
 /** Whether a type has the tags a value was matched with. */
 const has_tags (self: checker) = (held_as: type_id, tags: [&]matched_tag): bool {
     for (tag in tags) {
         let found = self.store.find_tag(held_as, tag.name) or return false
 
-        if (tag.holds_value and found.payload == types.void_type) return false
+        if (tag.holds_value and not takes_value(found)) return false
     }
 
     true
@@ -9119,7 +9126,7 @@ const tag_goes (var self: checker) = (tag: written_tag, wanted: type_id): bool {
     let found = self.store.find_tag(owner, tag.name) or return false
 
     match (tag.value) {
-        #some(value) => found.payload != types.void_type and self.value_goes(value, found.payload),
+        #some(value) => takes_value(found) and self.value_goes(value, found.payload),
         #none => found.payload == types.void_type
     }
 }
@@ -9131,15 +9138,15 @@ const tag_goes (var self: checker) = (tag: written_tag, wanted: type_id): bool {
 const tag_owner (self: checker) = (name: name_id, wanted: type_id): ?type_id {
     let top = self.resolve(wanted)
 
-    match (self.store.kind_of(top)) {
-        #variant_of(place) => if (self.store.find_tag(top, name) != #none) #some(top) else #none,
-        #option(inner) => self.tag_owner(name, inner),
-        #result(parts) => match (self.tag_owner(name, parts.value)) {
-            #some(owner) => #some(owner),
-            #none => self.tag_owner(name, parts.error)
-        },
-        else => #none
+    if (#some(inner) = self.store.option_of(top)) return self.tag_owner(name, inner)
+
+    if (#some(sides) = self.store.result_of(top)) {
+        if (#some(owner) = self.tag_owner(name, sides.value)) return #some(owner)
+
+        return self.tag_owner(name, sides.error)
     }
+
+    if (self.store.find_tag(top, name) != #none) #some(top) else #none
 }
 
 /** Whether a literal with no type in front of it goes where a value of type `wanted` is wanted. */
@@ -9911,9 +9918,11 @@ const give_up (var self: checker) = (top: type_id) {
 const give_up_open (var self: checker) = (found: type_id) {
     let top = self.resolve(found)
 
+    if (#some(inner) = self.store.option_of(top)) return self.give_up_open(inner)
+
     match (self.store.kind_of(top)) {
         #variable(number) => if (self.is_undecided(top)) self.give_up(top),
-        #dynamic_array(inner) or #option(inner) => self.give_up_open(inner),
+        #dynamic_array(inner) => self.give_up_open(inner),
         else => {}
     }
 }
@@ -9933,8 +9942,7 @@ const written_type (self: checker) = (name: open_name, type_of_it: string): stri
 
         written = written + match (self.store.kind_of(around)) {
             #view(element) => "[&]",
-            #option(inner) => "?",
-            else => "[]"
+            else => if (self.is_option(around)) "?" else "[]"
         }
     }
 
@@ -10919,6 +10927,7 @@ const check_written_tag (var self: checker) = (
     }
 
     if (text == "none") return self.check_none(id, wanted)
+    if (text == "some" or text == "ok" or text == "err") return self.check_bare_constructor(id, text, wanted)
     if (#some(found) = self.check_bare_tag(id, text, wanted)) return found
     if (#some(found) = self.check_open_tag(id, text, #none, wanted)) return found
 
@@ -10929,12 +10938,6 @@ const check_written_tag (var self: checker) = (
 
 /** Reports a tag that nothing where it is written has: one that is wanted has no such tag, or nothing is. */
 const refuse_tag (var self: checker) = (id: node_id, text: strand, wanted: expectation) {
-    if (text == "some" or text == "ok" or text == "err") {
-        self.fail_with_help(id, "#{text} holds a value", "give it one, as in #{text}(value)")
-
-        return
-    }
-
     let expected = self.wanted_type(wanted) or types.unknown_type
 
     match (self.store.kind_of(expected)) {
@@ -11008,12 +11011,13 @@ const wants_void (self: checker) = (wanted: expectation): bool {
         expectation.anything => return false
     }
 
-    match (self.store.kind_of(expected)) {
-        type_kind.nothing => true,
-        #option(inner) => self.resolve(inner) == types.void_type,
-        #result(parts) => self.resolve(parts.value) == types.void_type or self.resolve(parts.error) == types.void_type,
-        else => false
+    if (#some(inner) = self.store.option_of(expected)) return self.resolve(inner) == types.void_type
+
+    if (#some(sides) = self.store.result_of(expected)) {
+        return self.resolve(sides.value) == types.void_type or self.resolve(sides.error) == types.void_type
     }
+
+    expected == types.void_type
 }
 
 /** The type that is wanted, with what has been decided of it, if a type is wanted. */
@@ -11027,13 +11031,10 @@ const wanted_type (self: checker) = (wanted: expectation): ?type_id {
 /** `#none`: the empty option of the type wanted, or of a type still to be decided. */
 const check_none (var self: checker) = (id: node_id, wanted: expectation): type_id {
     if (#some(expected) = self.wanted_type(wanted)) {
-        match (self.store.kind_of(expected)) {
-            #option(inner) => return expected,
-            else => {}
-        }
+        if (self.is_option(expected)) return expected
     }
 
-    self.store.add(type_kind.option(self.type_to_find(id, #some(id), false)))
+    self.store.option(self.type_to_find(id, #some(id), false))
 }
 
 /** A tag without its type, where a variant is wanted that has it. Gives `#none` where none is. */
@@ -11071,15 +11072,11 @@ const check_bare_tag (var self: checker) = (
 const is_tag_of_both (self: checker) = (name: name_id, wanted: expectation): bool {
     let expected = self.wanted_type(wanted) or return false
 
-    match (self.store.kind_of(expected)) {
-        #result(parts) => {
-            let of_value = self.tag_owner(name, parts.value) or return false
-            let of_error = self.tag_owner(name, parts.error) or return false
+    let sides = self.store.result_of(expected) or return false
+    let of_value = self.tag_owner(name, sides.value) or return false
+    let of_error = self.tag_owner(name, sides.error) or return false
 
-            of_value != of_error
-        },
-        else => false
-    }
+    of_value != of_error
 }
 
 /**
@@ -11349,10 +11346,7 @@ const refuse_operand (var self: checker) = (
     if (is_allowed) return false
 
     // A parameter that was given where an option is wanted may be what the option holds.
-    match (self.store.kind_of(self.resolve(found))) {
-        #option(inner) => self.note_narrower(id, found, inner),
-        else => {}
-    }
+    if (#some(inner) = self.store.option_of(self.resolve(found))) self.note_narrower(id, found, inner)
 
     self.fail(id, "{symbol} cannot be used on {self.describe(found)}")
 
@@ -11450,18 +11444,17 @@ const check_binary (var self: checker) = (
             let left_type = self.check(left, expectation.anything)
 
             // With an option on the left, `or` gives a fallback for `#none`.
+            if (#some(inner) = self.store.option_of(self.resolve(left_type))) {
+                let errors_before = self.unit.errors.len()
+
+                self.check_fallback(right, inner)
+
+                // A fallback of the wrong type is one mistake, not also one
+                // about where the whole expression goes.
+                return if (self.unit.errors.len() > errors_before) types.unknown_type else inner
+            }
+
             match (self.store.kind_of(self.resolve(left_type))) {
-                #option(inner) => {
-                    let errors_before = self.unit.errors.len()
-
-                    self.check_fallback(right, inner)
-
-                    // A fallback of the wrong type is one mistake, not also one
-                    // about where the whole expression goes.
-                    if (self.unit.errors.len() > errors_before) return types.unknown_type
-
-                    return inner
-                },
                 // It may be either, so only what stands in for it says what the two give.
                 type_kind.unknown => {
                     let right_type = self.check(right, expectation.anything)
@@ -11699,6 +11692,31 @@ const written_function (var self: checker) = (literal: token_id): ?declaration_i
     #some(found)
 }
 
+/**
+ * The type of a tag that holds a `void` where it is called through its variant, which `named`
+ * is: `box.full(void)`. Written without the call, `box.full` is the value itself.
+ */
+private called_void_tag (var self: checker) = (callee: node_id, named: type_id): ?type_id {
+    let parts = match (self.unit.tree.nodes[callee]) {
+        #field(found) => found,
+        else => return #none
+    }
+
+    let target = self.resolve(self.unit.node_types[parts.target])
+
+    if (self.store.kind_of(target) != type_kind.meta(named)) return #none
+
+    let found = self.tag_named(named, self.text_of(parts.name))?
+
+    if (not takes_value(found) or found.payload != types.void_type) return #none
+
+    let made = self.store.function([types.void_type], named)
+
+    self.unit.node_types[callee] = made
+
+    #some(made)
+}
+
 /** Checks a call of something declared, a tag or a value that is a function, and gives the type of what it gives. */
 const check_declared_call (var self: checker) = (
     id: node_id,
@@ -11756,7 +11774,8 @@ const check_declared_call (var self: checker) = (
 
     self.called = #some(callee)
 
-    let callee_type = self.resolve(self.check(callee, expectation.anything))
+    let named = self.resolve(self.check(callee, expectation.anything))
+    let callee_type = self.called_void_tag(callee, named) or named
 
     self.called = outer_called
 
@@ -12141,6 +12160,38 @@ const held_expectation (self: checker) = (value: node_id): expectation {
     }
 }
 
+/**
+ * Checks `#some`, `#ok` or `#err` with no value after it, which holds `void`, as any tag
+ * written so does: `#ok` is `#ok(void)`.
+ */
+const check_bare_constructor (var self: checker) = (id: node_id, text: strand, wanted: expectation): type_id {
+    let expected = self.wanted_type(wanted) or types.unknown_type
+
+    let held = if (text == "some") self.store.option_of(expected) else match (self.store.result_of(expected)) {
+        #some(sides) => #some(if (text == "ok") sides.value else sides.error),
+        #none => #none
+    }
+
+    if (#some(side) = held) {
+        if (self.unify(side, types.void_type)) return expected
+
+        self.fail_with_help(
+            id,
+            "the tag {text} holds {self.describe(side)}",
+            "give it its value, as in #{text}(value)"
+        )
+
+        return types.unknown_type
+    }
+
+    if (text == "some") return self.store.option(types.void_type)
+
+    // The half that is not given is decided by where the result goes.
+    let other = self.type_to_find(id, #none, false)
+
+    if (text == "ok") self.store.result(types.void_type, other) else self.store.result(other, types.void_type)
+}
+
 /** Checks `#some(value)`, `#ok(value)` or `#err(error)`. */
 const check_constructor (var self: checker) = (
     id: node_id,
@@ -12154,39 +12205,28 @@ const check_constructor (var self: checker) = (
     }
 
     let expected = self.wanted_type(wanted) or types.unknown_type
-    let expected_kind = self.store.kind_of(expected)
 
     if (text == "some") {
-        match (expected_kind) {
-            #option(inner) => {
-                self.check(value, expectation.exactly(inner))
-
-                return expected
-            },
-            else => {}
-        }
-
-        return self.store.add(type_kind.option(self.check(value, self.held_expectation(value))))
-    }
-
-    match (expected_kind) {
-        #result(parts) => {
-            let part = if (text == "ok") parts.value else parts.error
-
-            self.check(value, expectation.exactly(part))
+        if (#some(inner) = self.store.option_of(expected)) {
+            self.check(value, expectation.exactly(inner))
 
             return expected
-        },
-        else => {}
+        }
+
+        return self.store.option(self.check(value, self.held_expectation(value)))
+    }
+
+    if (#some(sides) = self.store.result_of(expected)) {
+        self.check(value, expectation.exactly(if (text == "ok") sides.value else sides.error))
+
+        return expected
     }
 
     // The half that is not given is decided by where the result goes.
     let given_type = self.check(value, self.held_expectation(value))
-    let other = self.fresh(binding.free, #none)
+    let other = self.type_to_find(id, #none, false)
 
-    if (text == "ok") return self.store.add(type_kind.result({ value = given_type, error = other }))
-
-    self.store.add(type_kind.result({ value = other, error = given_type }))
+    if (text == "ok") self.store.result(given_type, other) else self.store.result(other, given_type)
 }
 
 /**
@@ -12213,7 +12253,7 @@ const check_tag_call (var self: checker) = (
         return #some(types.unknown_type)
     }
 
-    if (found.payload == types.void_type) {
+    if (not takes_value(found)) {
         self.fail_with_help(id, "the tag {text} holds nothing", "write it without parentheses")
 
         return #some(target)
@@ -12670,7 +12710,7 @@ private check_record_of_tasks (var self: checker) = (id: node_id, name: strand, 
             initial = #none,
             home = self.current
         })
-        tags.push({ name = field_name, payload = gives, value = $cast(place) })
+        tags.push({ name = field_name, payload = gives, value = $cast(place), holds_value = true })
     }
 
     if (name == "$all") self.store.inline_record(fields) else self.store.inline_variant(tags, #none)
@@ -12695,7 +12735,7 @@ private check_timeout (var self: checker) = (id: node_id, given: [&]node_id): ty
 
     self.check_argument(given[1], expectation.exactly(types.int_type))
 
-    if (#some(gives) = self.given_by_task(found, task)) return self.store.add(type_kind.option(gives))
+    if (#some(gives) = self.given_by_task(found, task)) return self.store.option(gives)
 
     self.fail_with_help(
         task,
@@ -12920,7 +12960,7 @@ const variant_from_info (var self: checker) = (
             number = whole_in(given)
         }
 
-        tags.push({ name = tag_name, payload, value = number })
+        tags.push({ name = tag_name, payload, value = number, holds_value = option_in(parts[1]) != #none })
         next = number + 1
     }
 
@@ -13123,8 +13163,9 @@ const type_of_value (var self: checker) = (id: node_id): type_id {
 const ends_without_result (var self: checker) = (found: type_id): bool {
     if (not self.tail_may_end) return false
 
+    if (self.is_result(found)) return false
+
     match (self.store.kind_of(self.resolve(found))) {
-        #result(parts) => false,
         #variable(number) => false,
         type_kind.unknown => false,
         else => true
@@ -13182,9 +13223,12 @@ private refuse_unused_result (var self: checker) = (id: node_id, found: type_id)
         )
     }
 
-    let holds_result = self.store.has_part(dropped, (part: type_kind): types.search_step {
+    let store = self.store
+
+    let holds_result = store.has_part(dropped, (part: type_kind): types.search_step {
+        if (store.result_in(part) != #none) return types.search_step.matches
+
         match (part) {
-            #result(parts) => types.search_step.matches,
             #view(element) => types.search_step.pass_over,
             #function(parts) => types.search_step.pass_over,
             else => types.search_step.look_inside
@@ -13203,10 +13247,7 @@ private refuse_unused_result (var self: checker) = (id: node_id, found: type_id)
 
 /** Whether a type is that of a result. */
 private is_result (var self: checker) = (held_as: type_id): bool {
-    match (self.store.kind_of(self.resolve(held_as))) {
-        #result(parts) => true,
-        else => false
-    }
+    self.store.result_of(self.resolve(held_as)) != #none
 }
 
 /** Checks `let`, `var` or `const` inside a function, and brings its name into scope. */
@@ -14192,11 +14233,16 @@ const check_inferred_call (var self: checker) = (
     for (argument in passed) {
         let held_as = self.unit.node_types[argument]
 
-        // What an array or an option holds is found on its own.
-        let inner = self.innermost(held_as)
+        if (self.is_of_open_name(held_as)) {
+            self.note_open_use(held_as, argument, use_of_open.passed)
 
-        if (self.is_of_open_name(held_as)) self.note_open_use(held_as, argument, use_of_open.passed)
-        else if (self.is_of_open_name(inner)) self.note_open_use(inner, argument, use_of_open.passed)
+            continue
+        }
+
+        // What an array, an option or a result holds is found on its own.
+        for (part in self.innermost_parts(held_as)) {
+            if (self.is_of_open_name(part)) self.note_open_use(part, argument, use_of_open.passed)
+        }
     }
 
     // Types that are decided come first, then where the result goes, then numbers
@@ -14306,6 +14352,8 @@ const check_inferred_call (var self: checker) = (
         else => return types.unknown_type
     }
 
+    if (self.refuses_open_result(passed, function.result)) return types.unknown_type
+
     let taken = self.store.parameters_of(function.parameters)
 
     for (place in 0..passed.len()) {
@@ -14339,6 +14387,37 @@ const check_inferred_call (var self: checker) = (
         #some(instance) => self.call_result(instance, function.result),
         #none => function.result
     }
+}
+
+/**
+ * Reports an argument that is a result with a side nothing has said the type of, when what
+ * the call gives has that side too: what is done with it later says nothing of the argument,
+ * as with a `[]` given so. Gives whether there was one.
+ */
+private refuses_open_result (var self: checker) = (passed: [&]node_id, given: type_id): bool {
+    if (not self.store.holds_unknown(given)) return false
+
+    for (argument in passed) {
+        let value = match (self.unit.tree.nodes[argument]) {
+            #argument(shape) => shape.value,
+            else => argument
+        }
+
+        let sides = self.store.result_of(self.innermost(self.unit.node_types[argument])) or continue
+        let is_error_open = self.is_undecided(sides.error)
+
+        if (not is_error_open and not self.is_undecided(sides.value)) continue
+
+        self.fail_with_help(
+            value,
+            "the {if (is_error_open) "error" else "value"} type of this result cannot be told from how it is used",
+            "say what type it is where its value goes, as in let found: int!string = #ok(3)"
+        )
+
+        return true
+    }
+
+    false
 }
 
 /** Whether a parameter's written type is just the name of a `const` parameter of its function. */
@@ -14552,9 +14631,10 @@ const solve (var self: checker) = (
                 else => {}
             }
         },
-        #option_type(inner) => match (self.store.kind_of(top)) {
-            #option(element) => self.solve(home, parameters, inner, element, is_defaulting, var solved),
-            else => {}
+        #option_type(inner) => {
+            if (#some(element) = self.store.option_of(top)) {
+                self.solve(home, parameters, inner, element, is_defaulting, var solved)
+            }
         },
         #reference_type(inner) => match (self.store.kind_of(top)) {
             #reference(target) => self.solve(home, parameters, inner, target, is_defaulting, var solved),
@@ -14568,15 +14648,14 @@ const solve (var self: checker) = (
             #range_of(counted) => self.solve(home, parameters, inner, counted, is_defaulting, var solved),
             else => {}
         },
-        #result_type(written) => match (self.store.kind_of(top)) {
-            #result(sides) => {
-                self.solve(home, parameters, written.value, sides.value, is_defaulting, var solved)
+        #result_type(written) => {
+            let sides = self.store.result_of(top) or return
 
-                if (#some(error) = written.error) {
-                    self.solve(home, parameters, error, sides.error, is_defaulting, var solved)
-                }
-            },
-            else => {}
+            self.solve(home, parameters, written.value, sides.value, is_defaulting, var solved)
+
+            if (#some(error) = written.error) {
+                self.solve(home, parameters, error, sides.error, is_defaulting, var solved)
+            }
         },
         #var_parameter_type(inner) => match (self.store.kind_of(top)) {
             #var_parameter(held) => self.solve(home, parameters, inner, held, is_defaulting, var solved),
@@ -15695,10 +15774,16 @@ const wants_value (self: checker) = (wanted: expectation): bool {
             #variable(number) => false,
             type_kind.nothing or type_kind.unknown => false,
             // The end of a function that gives `!void` is `#ok(void)`.
-            #result(parts) => self.resolve(parts.value) != types.void_type,
-            else => true
+            else => not self.gives_empty_result(expected)
         }
     }
+}
+
+/** Whether a type is that of a result whose value is `void`, as `!void` is. */
+private gives_empty_result (self: checker) = (given: type_id): bool {
+    let sides = self.store.result_of(self.resolve(given)) or return false
+
+    self.resolve(sides.value) == types.void_type
 }
 
 /** Checks `return` against what the function gives. */
@@ -15717,11 +15802,7 @@ const check_return (var self: checker) = (id: node_id, value: ?node_id): type_id
         #some(found) => self.check_returned(found),
         #none => {
             // A function that gives `!void` gives `#ok(void)` when it returns nothing.
-            let gives_empty_result = match (self.store.kind_of(self.resolve(self.return_type))) {
-                #result(parts) => self.resolve(parts.value) == types.void_type,
-                else => false
-            }
-
+            let gives_empty_result = self.gives_empty_result(self.return_type)
             let wanted = self.return_type
 
             if (not gives_empty_result and self.gives_value(id, types.void_type, wanted)) {
@@ -15937,10 +16018,10 @@ const result_to_find (var self: checker) = (literal: node_id): type_id {
     let value = self.value_to_give()
 
     let wrapped =
-        if (is_option) type_kind.option(value)
-        else type_kind.result({ value, error = self.value_to_give() })
+        if (is_option) self.store.option(value)
+        else self.store.result(value, self.value_to_give())
 
-    self.unify(held_as, self.store.add(wrapped))
+    self.unify(held_as, wrapped)
 
     held_as
 }
@@ -15953,11 +16034,7 @@ const result_to_find (var self: checker) = (literal: node_id): type_id {
 const wraps_earlier (var self: checker) = (is_option: bool): bool {
     if (not self.result_is_open or self.attempt_depth == 0 or self.enclosures.len() == 0) return false
 
-    match (self.store.kind_of(self.resolve(self.return_type))) {
-        #option(inner) => return false,
-        #result(parts) => return false,
-        else => {}
-    }
+    if (self.is_result(self.return_type) or self.is_option(self.resolve(self.return_type))) return false
 
     let key = self.key_of_name(self.enclosures[self.enclosures.len() - 1].literal)
 
@@ -16653,10 +16730,7 @@ const check_body (var self: checker) = (id: node_id, signature: type_id) {
         else => self.result_is_open
     }
 
-    self.tail_may_end = match (self.store.kind_of(self.resolve(result))) {
-        #result(found) => self.resolve(found.value) == types.void_type,
-        else => false
-    }
+    self.tail_may_end = self.gives_empty_result(result)
 
     for (parameter in self.unit.tree.children(parts.parameters)) {
         if (#some(made) = self.unit.references[parameter]) {
@@ -16768,7 +16842,7 @@ const is_type_node (self: checker) = (id: node_id): bool {
 const type_from (var self: checker) = (id: node_id): type_id {
     match (self.unit.tree.nodes[id]) {
         #named_type(path) => self.named_type(id, path.first, path.names),
-        #option_type(inner) => self.store.add(type_kind.option(self.type_from(inner))),
+        #option_type(inner) => self.store.option(self.type_from(inner)),
         #reference_type(inner) => self.store.add(type_kind.reference(self.type_from(inner))),
         #range_type(inner) => self.store.add(type_kind.range_of(self.type_from(inner))),
         #task(inner) => self.store.add(type_kind.task(self.type_of_value(inner))),
@@ -16778,10 +16852,10 @@ const type_from (var self: checker) = (id: node_id): type_id {
             // `!T` leaves the error type to be worked out.
             let failure = match (parts.error) {
                 #some(written) => self.type_from(written),
-                #none => self.fresh(binding.free, #none)
+                #none => self.type_to_find(id, #none, false)
             }
 
-            self.store.add(type_kind.result({ value, error = failure }))
+            self.store.result(value, failure)
         },
         #array_type(parts) => self.array_type(parts.is_dynamic, parts.length, parts.element),
         #call_type(parts) => self.built_type(id, parts.callee, parts.arguments),
@@ -17417,7 +17491,8 @@ const build_tags (var self: checker) = (written: node_range, backing: ?type_id):
             continue
         }
 
-        if (self.is_reserved(text)) {
+        // Options and results are declared in the prelude, with the tags that are its names.
+        if (self.is_reserved(text) and not self.is_of_prelude(self.current)) {
             self.fail_with_help(
                 id,
                 "a tag cannot be named {text}, which is a name of the prelude",
@@ -17469,7 +17544,7 @@ const build_tags (var self: checker) = (written: node_range, backing: ?type_id):
         }
 
         next_value = tag_value + 1
-        tags.push({ name, payload, value = tag_value })
+        tags.push({ name, payload, value = tag_value, holds_value = parts.declared_type != #none })
     }
 
     tags
@@ -17503,6 +17578,15 @@ const item_name (self: checker) = (name: ?token_id, value: node_id): ?token_id {
     }
 }
 
+/** What `!` takes out of a value: what an option holds, or the value of a result. */
+private unwrapped (self: checker) = (operand_type: type_id): ?type_id {
+    if (#some(inner) = self.store.option_of(operand_type)) return #some(inner)
+
+    let sides = self.store.result_of(operand_type)?
+
+    #some(sides.value)
+}
+
 /**
  * Checks `value?`, which gives what an option or a result holds, or leaves the
  * function with its `#none` or its error.
@@ -17511,49 +17595,44 @@ const check_propagate (var self: checker) = (id: node_id, operand: node_id): typ
     let operand_type = self.resolve(self.check(operand, expectation.anything))
 
     if (self.leaves_deferred(id, "?", "handle a failure here with catch or match")) {
-        return match (self.store.kind_of(operand_type)) {
-            #option(inner) => inner,
-            #result(parts) => parts.value,
-            else => types.unknown_type
+        return self.unwrapped(operand_type) or types.unknown_type
+    }
+
+    if (#some(inner) = self.store.option_of(operand_type)) {
+        let passed_on = self.store.option(self.value_to_give())
+        let is_passed = self.is_in_function and self.unify(self.return_type, passed_on)
+
+        if (not is_passed and not self.wraps_earlier(true)) {
+            self.fail_with_help(
+                id,
+                "? passes none on, so it needs a function that gives an option",
+                "give a fallback with or, or match on the option"
+            )
         }
+
+        return inner
+    }
+
+    if (#some(sides) = self.store.result_of(operand_type)) {
+        let value = self.value_to_give()
+
+        // A function that cannot fail passes nothing on, whatever the errors of this one are.
+        let cannot_fail = self.resolve(sides.error) == types.never_type
+        let error = if (cannot_fail) self.fresh(binding.free, #none) else sides.error
+        let is_passed = self.is_in_function and self.unify(self.return_type, self.store.result(value, error))
+
+        if (not is_passed and not self.wraps_earlier(false)) {
+            self.fail_with_help(
+                id,
+                "? passes the error on, so it needs a function that gives a result with that error",
+                "handle the error here with catch"
+            )
+        }
+
+        return sides.value
     }
 
     match (self.store.kind_of(operand_type)) {
-        #option(inner) => {
-            let passed_on = self.store.add(type_kind.option(self.value_to_give()))
-
-            let is_passed = self.is_in_function and self.unify(self.return_type, passed_on)
-
-            if (not is_passed and not self.wraps_earlier(true)) {
-                self.fail_with_help(
-                    id,
-                    "? passes none on, so it needs a function that gives an option",
-                    "give a fallback with or, or match on the option"
-                )
-            }
-
-            inner
-        },
-        #result(parts) => {
-            let value = self.value_to_give()
-
-            // A function that cannot fail passes nothing on, whatever the errors of this one are.
-            let cannot_fail = self.resolve(parts.error) == types.never_type
-            let error = if (cannot_fail) self.fresh(binding.free, #none) else parts.error
-            let passed_on = self.store.add(type_kind.result({ value, error }))
-
-            let is_passed = self.is_in_function and self.unify(self.return_type, passed_on)
-
-            if (not is_passed and not self.wraps_earlier(false)) {
-                self.fail_with_help(
-                    id,
-                    "? passes the error on, so it needs a function that gives a result with that error",
-                    "handle the error here with catch"
-                )
-            }
-
-            parts.value
-        },
         type_kind.unknown => types.unknown_type,
         else => {
             if (self.is_to_find(operand_type)) {
@@ -17659,9 +17738,9 @@ private check_await (var self: checker) = (operand: node_id): type_id {
 const check_unwrap (var self: checker) = (id: node_id, operand: node_id): type_id {
     let operand_type = self.resolve(self.check(operand, expectation.anything))
 
+    if (#some(held) = self.unwrapped(operand_type)) return held
+
     match (self.store.kind_of(operand_type)) {
-        #option(inner) => inner,
-        #result(parts) => parts.value,
         type_kind.unknown => types.unknown_type,
         else => {
             if (self.is_to_find(operand_type)) {
@@ -17690,17 +17769,12 @@ const check_catch (var self: checker) = (
 ): type_id {
     let operand_type = self.resolve(self.check(operand, expectation.anything))
 
-    let parts = match (self.store.kind_of(operand_type)) {
-        #result(found) => found,
-        type_kind.unknown => {
-            self.check_catch_body(id, error_name, body)
-
-            return types.unknown_type
-        },
-        else => {
+    let parts = match (self.store.result_of(operand_type)) {
+        #some(found) => found,
+        #none => {
             if (self.is_to_find(operand_type)) {
                 self.note_open_use(operand_type, operand, self.matched_with("ok"))
-            } else {
+            } else if (operand_type != types.unknown_type) {
                 self.fail(operand, "catch handles a result, but this is {self.describe(operand_type)}")
             }
 
@@ -17771,7 +17845,7 @@ const check_errdefer (var self: checker) = (
     let depth = self.visible.len()
     let problem = self.fresh(binding.free, #none)
     let value = self.fresh(binding.free, #none)
-    let given = self.store.add(type_kind.result({ value, error = problem }))
+    let given = self.store.result(value, problem)
 
     if (not self.is_in_function or not self.unify(self.return_type, given)) {
         self.fail_with_help(
@@ -18120,7 +18194,7 @@ const check_array_pattern (var self: checker) = (
         }
     }
 
-    let item_type = if (length == #none) self.store.add(type_kind.option(element)) else element
+    let item_type = if (length == #none) self.store.option(element) else element
     var always_matches = true
 
     for (one in written) {
@@ -18310,8 +18384,6 @@ private choices_of (self: checker) = (id: type_id): []string {
     match (self.store.kind_of(id)) {
         #variant_of(place) => self.tag_names(id),
         type_kind.boolean => ["true", "false"],
-        #option(inner) => ["some", "none"],
-        #result(parts) => ["ok", "err"],
         else => []
     }
 }
@@ -18876,32 +18948,14 @@ const has_var (self: checker) = (name: token_id, count: u32): bool {
 
 /** What a tag of this name holds in a value of type `target`, if it has such a tag. */
 const tag_payload (self: checker) = (target: type_id, text: strand): ?type_id {
-    match (self.store.kind_of(target)) {
-        #option(inner) => {
-            if (text == "some") return #some(inner)
-            if (text == "none") return #some(types.void_type)
+    let found = self.tag_named(target, text)?
 
-            #none
-        },
-        #result(parts) => {
-            if (text == "ok") return #some(parts.value)
-            if (text == "err") return #some(parts.error)
+    #some(found.payload)
+}
 
-            #none
-        },
-        #variant_of(place) => {
-            let name = match (self.store.tables.names.find(text)) {
-                #some(found) => found,
-                #none => return #none
-            }
-
-            match (self.store.find_tag(target, name)) {
-                #some(found) => #some(found.payload),
-                #none => #none
-            }
-        },
-        else => #none
-    }
+/** The tag of this name that a value of type `target` may have. */
+private tag_named (self: checker) = (target: type_id, text: strand): ?types.tag {
+    self.store.find_tag(target, self.store.tables.names.find(text)?)
 }
 
 /**
@@ -18992,7 +19046,7 @@ const check_tag_pattern (var self: checker) = (
         return false
     }
 
-    let held = match (self.tag_payload(target, text)) {
+    let tag = match (self.tag_named(target, text)) {
         #some(found) => found,
         #none => {
             if (target != types.unknown_type) {
@@ -19010,11 +19064,11 @@ const check_tag_pattern (var self: checker) = (
     var payload_matches = true
 
     if (#some(inner) = payload) {
-        if (held == types.void_type) {
+        if (not takes_value(tag)) {
             self.fail(inner, "the tag {text} holds nothing to match")
         }
 
-        payload_matches = self.check_pattern(inner, held, is_mutable, false)
+        payload_matches = self.check_pattern(inner, tag.payload, is_mutable, false)
     }
 
     if (is_top and payload_matches) self.covered.push(self.store.tables.names.intern(text))
@@ -19193,7 +19247,7 @@ const check_test (var self: checker) = (id: node_id) {
         let failure = self.fresh(binding.free, #none)
 
         self.visible = []
-        self.return_type = self.store.add(type_kind.result({ value = types.void_type, error = failure }))
+        self.return_type = self.store.result(types.void_type, failure)
         self.note_failure(self.return_type)
         self.is_in_function = true
         self.result_is_open = false
@@ -19904,7 +19958,7 @@ const integer_method (var self: checker) = (own: type_id, text: strand): ?type_i
     if (gives_own) return #some(self.store.function([own], own))
 
     if (text == "checked_add" or text == "checked_sub" or text == "checked_mul") {
-        let maybe = self.store.add(type_kind.option(own))
+        let maybe = self.store.option(own)
 
         return #some(self.store.function([own], maybe))
     }
@@ -20204,7 +20258,7 @@ const prelude_member (var self: checker) = (target_type: type_id, text: strand):
             if (text == "cancel") return #some(reads(self.store.function([], types.void_type)))
             if (text != "outcome") return #none
 
-            return #some(reads(self.store.function([], self.store.add(type_kind.option(gives)))))
+            return #some(reads(self.store.function([], self.store.option(gives))))
         },
         else => return #none
     }
@@ -20226,12 +20280,12 @@ const prelude_member (var self: checker) = (target_type: type_id, text: strand):
 
     // Bytes may be a text, and are when they are in UTF-8.
     if (text == "to_text" and element == self.store.integer(8, false)) {
-        let written = self.store.add(type_kind.option(types.string_type))
+        let written = self.store.option(types.string_type)
 
         return #some(reads(self.store.function([], written)))
     }
 
-    let maybe = self.store.add(type_kind.option(element))
+    let maybe = self.store.option(element)
 
     if (text == "get") return #some(reads(self.store.function([types.int_type], maybe)))
     if (not is_dynamic) return #none
@@ -21425,6 +21479,12 @@ const note_types_in (var self: checker) = (first: node_id, last: node_id) {
  * variants in a type were declared by, looking into those written inline.
  */
 const note_type_uses (var self: checker) = (found: type_id) {
+    if (#some(built) = self.store.built_of(found)) {
+        for (one in built.arguments) self.note_type_uses(one)
+
+        return
+    }
+
     match (self.store.kind_of(found)) {
         #record_of(place) => {
             let definition = self.store.tables.records[place]
@@ -21459,15 +21519,11 @@ const note_type_uses (var self: checker) = (found: type_id) {
 
             for (member in definition.members) self.note_type_uses(member.signature)
         },
-        #option(inner) or #dynamic_array(inner) or #view(inner) or #pointer(inner) or #reference(inner) => {
+        #dynamic_array(inner) or #view(inner) or #pointer(inner) or #reference(inner) => {
             self.note_type_uses(inner)
         },
         #meta(inner) or #var_parameter(inner) or #move_parameter(inner) or #range_of(inner) or #task(inner) => {
             self.note_type_uses(inner)
-        },
-        #result(parts) => {
-            self.note_type_uses(parts.value)
-            self.note_type_uses(parts.error)
         },
         #fixed_array(parts) => self.note_type_uses(parts.element),
         #function(parts) => {
@@ -21901,7 +21957,7 @@ const check_raw_call (var self: checker) = (
 
 /** A result that holds `value`, or the host's reason for a failure as a string. */
 const failing_with_reason (var self: checker) = (value: type_id): type_id {
-    self.store.add(type_kind.result({ value, error = types.string_type }))
+    self.store.result(value, types.string_type)
 }
 
 /** The declarations of a file with their types, one to a line. */
@@ -25556,6 +25612,39 @@ test "the mistakes of tags" {
     )?
 }
 
+test "a tag declared with a type takes a value where the type is void, and one with no type takes none" {
+    let source = "const held = variant \{bare, full: void\}\nconst plain = variant \{bare, full\}\n"
+
+    std.check.equal(messages(source + "const a: held = #full(void)"), "")?
+    std.check.equal(messages(source + "const a: held = #full"), "")?
+    std.check.equal(messages(source + "const a = held.full(void)"), "")?
+    std.check.equal(messages(source + "const a: held = held.full"), "")?
+    std.check.equal(messages(source + "const a: held = #full(3)"), "expected no value, found a number\n")?
+    std.check.equal(messages(source + "const a: plain = #full(void)"), "the tag full holds nothing\n")?
+    std.check.equal(messages(source + "const a = plain.full(void)"), "a plain cannot be called\n")?
+}
+
+test "a result with a side nothing says the type of is not given back by a function over any type" {
+    let pass = "const pass = (const t: type, a: t): t \{ a \}\n"
+    let help = "help: say what type it is where its value goes, as in let found: int!string = #ok(3)\n"
+
+    std.check.equal(
+        messages_with_help(pass + "const f = () \{\n    var a = pass(#ok(3))\n\n    a = #err(\"bad\")\n\}"),
+        "the error type of this result cannot be told from how it is used\n" + help
+    )?
+    std.check.equal(
+        messages_with_help(pass + "const f = () \{\n    let a = pass(#err(3))\n\}"),
+        "the value type of this result cannot be told from how it is used\n" + help
+    )?
+    std.check.equal(messages(pass + "const f = () \{\n    let a: int!string = pass(#ok(3))\n\}"), "")?
+    std.check.equal(
+        messages(
+            pass + "const f = () \{\n    let a = #ok(3)\n    let b = pass(a)\n    let c: int!string = a\n\}"
+        ),
+        ""
+    )?
+}
+
 test "a variant may store its tags as numbers" {
     let source = "const opcode = variant(u8) \{load = 1, halt = 0xFF\}\nconst last = opcode.halt"
 
@@ -26533,7 +26622,7 @@ test "the mistakes of arrays in brackets and of tags with a #" {
             "a shape has no tag named emty\n" +
             "the tag circle holds an int\n" +
             "the tag empty holds nothing\n" +
-            "#some holds a value\n" +
+            "the tag some holds an int\n" +
             "a shape has no tag named square\n" +
             "expected an int, found a string\n" +
             "this array has 3 items, but its type holds 2\n" +

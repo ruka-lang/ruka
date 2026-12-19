@@ -805,10 +805,7 @@ const add_run_main (var self: lowerer) = () {
     let callee = found or return
     let owner = self.functions[callee].result
 
-    let gives_result = match (self.store.kind_of(owner)) {
-        #result(parts) => true,
-        else => false
-    }
+    let gives_result = self.store.result_of(owner) != #none
 
     if (not gives_result and self.sets_variables == #none) return
 
@@ -1229,8 +1226,6 @@ const is_simple (self: lowerer) = (found: type_id): bool {
         type_kind.no_return => true,
         #record_of(place) => true,
         #variant_of(place) => true,
-        #option(inner) => true,
-        #result(parts) => true,
         #range_of(element) => true,
         type_kind.text or type_kind.text_view => true,
         #dynamic_array(element) => true,
@@ -1796,42 +1791,32 @@ const fit (var self: lowerer) = (
     // A plain value given where an option or a result of it is wanted is held
     // under `#some`, `#ok` or `#err`: the checker let it through because its type is
     // that of one side, as it is or once widened.
-    match (self.store.kind_of(wanted)) {
-        #option(inner) => {
-            let is_option = match (self.store.kind_of(own)) {
-                #option(held) => true,
-                else => false
-            }
+    if (#some(inner) = self.store.option_of(wanted)) {
+        if (own == inner or self.store.option_of(own) == #none) {
+            let held = self.typed(self.fit(id, value, own, inner), inner)
 
-            if (own == inner or not is_option) {
-                let held = self.typed(self.fit(id, value, own, inner), inner)
+            return self.make(wanted, 1, held)
+        }
+    }
 
-                return self.make(wanted, 1, held)
-            }
-        },
-        #result(parts) => {
-            let is_result = match (self.store.kind_of(own)) {
-                #result(found) => true,
-                else => false
-            }
+    if (#some(parts) = self.store.result_of(wanted)) {
+        let is_result = self.store.result_of(own) != #none
 
-            // A body that gives `!void` and ends without a result gives `#ok(void)`.
-            if (not is_result and own == types.void_type and parts.value == types.void_type) {
-                return self.make(wanted, 0, operand.nothing)
-            }
+        // A body that gives `!void` and ends without a result gives `#ok(void)`.
+        if (not is_result and own == types.void_type and parts.value == types.void_type) {
+            return self.make(wanted, 0, operand.nothing)
+        }
 
-            if (own == parts.value or own == parts.error or not is_result) {
-                let is_error =
-                    own != parts.value and
-                    (own == parts.error or not self.widens(own, parts.value))
+        if (own == parts.value or own == parts.error or not is_result) {
+            let is_error =
+                own != parts.value and
+                (own == parts.error or not self.widens(own, parts.value))
 
-                let side = if (is_error) parts.error else parts.value
-                let held = self.typed(self.fit(id, value, own, side), side)
+            let side = if (is_error) parts.error else parts.value
+            let held = self.typed(self.fit(id, value, own, side), side)
 
-                return self.make(wanted, if (is_error) 1 else 0, held)
-            }
-        },
-        else => {}
+            return self.make(wanted, if (is_error) 1 else 0, held)
+        }
     }
 
     // A value given where one of any type is taken goes in a box.
@@ -3675,8 +3660,6 @@ const can_copy (self: lowerer) = (own: type_id): bool {
 
             true
         },
-        #option(inner) => self.can_copy(inner),
-        #result(parts) => self.can_copy(parts.value) and self.can_copy(parts.error),
         #variant_of(place) => {
             for (part in self.store.tags_of(own)) {
                 if (not self.can_copy(part.payload)) return false
@@ -3736,7 +3719,6 @@ const fresh_copy (var self: lowerer) = (source: operand, own: type_id): operand 
 
             operand.held(target)
         },
-        #option or #result => self.fresh_tagged_copy(source, own, 2),
         #variant_of(place) => self.fresh_tagged_copy(source, own, $cast(self.store.tags_of(own).len())),
         else => source
     }
@@ -3958,28 +3940,8 @@ const lower_bare_tag (var self: lowerer) = (id: node_id): operand {
     }
 }
 
-/**
- * The place of a tag among the tags of a variant, by its name. An option is `#none`
- * then `#some`, and a result is `#ok` then `#err`.
- */
+/** The place of a tag among the tags of a variant, by its name. */
 const tag_place (var self: lowerer) = (owner: type_id, text: strand): ?u32 {
-    match (self.store.kind_of(owner)) {
-        #option(inner) => {
-            if (text == "none") return #some(0)
-            if (text == "some") return #some(1)
-
-            return #none
-        },
-        #result(parts) => {
-            if (text == "ok") return #some(0)
-            if (text == "err") return #some(1)
-
-            return #none
-        },
-        #variant_of(place) => {},
-        else => return #none
-    }
-
     let wanted = self.store.tables.names.intern(text)
     let tags = self.store.tags_of(owner)
 
@@ -3992,15 +3954,12 @@ const tag_place (var self: lowerer) = (owner: type_id, text: strand): ?u32 {
 
 /** The type of what a value holds under the tag at `place`. */
 const payload_type (self: lowerer) = (owner: type_id, place: u32): type_id {
-    match (self.store.kind_of(owner)) {
-        #option(inner) => if (place == 0) types.void_type else inner,
-        #result(parts) => if (place == 0) parts.value else parts.error,
-        #variant_of(found) => self.store.tags_of(owner)[place].payload,
-        else => types.unknown_type
-    }
+    let tags = self.store.tags_of(owner)
+
+    if (place < tags.len()) tags[place].payload else types.unknown_type
 }
 
-/** A value of a variant, an option or a result, made from a tag and what it holds. */
+/** A value of a variant, made from a tag and what it holds. */
 const make (var self: lowerer) = (owner: type_id, place: u32, payload: operand): operand {
     let target = self.new_temporary(owner)
     var held = payload
@@ -4590,7 +4549,7 @@ const lower_array_pattern (var self: lowerer) = (
             continue
         }
 
-        let option_type = self.store.add(type_kind.option(element))
+        let option_type = self.store.option(element)
         let taken = self.new_temporary(option_type)
         let is_there = self.new_temporary(types.bool_type)
         let there = self.new_block()
@@ -4790,10 +4749,7 @@ const lower_propagate (var self: lowerer) = (inner: node_id, passes_on: bool): o
     let owner = self.unit.node_types[inner]
     let subject = self.lower(inner)
 
-    let is_option = match (self.store.kind_of(owner)) {
-        #option(held) => true,
-        else => false
-    }
+    let is_option = self.store.option_of(owner) != #none
 
     let good: u32 = if (is_option) 1 else 0
     let fail = self.new_block()
@@ -5107,7 +5063,7 @@ const share_value (var self: lowerer) = (value: operand, held_type: type_id) {
             self.add(instruction.address_of({ target = address, source = whole, taken_for = #changing }))
             self.share_each(operand.held(address), count, shape.element)
         },
-        #option or #result or #variant_of => {
+        #variant_of => {
             let layouts = layout.new(self.store)
             let tags = layouts.payloads_of(held_type).len()
 
@@ -8097,14 +8053,16 @@ const lower_tag_call (var self: lowerer) = (
 
     if (given.len() != 1) return self.not_handled(id)
 
-    // `#ok(void)` holds nothing, and `void` is not a value to lower.
-    if (not self.gives_value(self.payload_type(owner, place))) {
-        return self.make(owner, place, operand.nothing)
-    }
-
     let value = match (self.unit.tree.nodes[given[0]]) {
         #argument(parts) => parts.value,
         else => given[0]
+    }
+
+    // A `void` takes no room, but what gives it is still run.
+    if (not self.gives_value(self.payload_type(owner, place))) {
+        self.lower(value)
+
+        return self.make(owner, place, operand.nothing)
     }
 
     self.make(owner, place, self.lower(value))
@@ -8279,10 +8237,7 @@ const run_leaving (var self: lowerer) = (depth: int, value: operand) {
         }
     }
 
-    let is_result = match (self.store.kind_of(self.result_type)) {
-        #result(parts) => true,
-        else => false
-    }
+    let is_result = self.store.result_of(self.result_type) != #none
 
     let is_held = match (value) {
         #held(found) => true,
@@ -8706,9 +8661,9 @@ const end_at_never (var self: lowerer) = (own: type_id) {
 /** Lowers `return`, with the value it gives if it has one. */
 const lower_return (var self: lowerer) = (value: ?node_id): operand {
     // Where the function gives a result that holds nothing, `return` alone is `#ok`.
-    let gives_ok = match (self.store.kind_of(self.result_type)) {
-        #result(parts) => parts.value == types.void_type,
-        else => false
+    let gives_ok = match (self.store.result_of(self.result_type)) {
+        #some(sides) => sides.value == types.void_type,
+        #none => false
     }
 
     var given = match (value) {

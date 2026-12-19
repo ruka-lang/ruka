@@ -681,22 +681,16 @@ private add_tags (var self: lister) = (owner: type_id, used: check.tag_use) {
                 }
             }
         },
-        #option(inner) => {
-            self.add_tag(state.store.tables.names.intern("some"), inner, "#", used)
-            self.add_tag(state.store.tables.names.intern("none"), types.void_type, "#", used)
-
-            if (is_given) self.add_tags(inner, used)
-        },
-        #result(parts) => {
-            self.add_tag(state.store.tables.names.intern("ok"), parts.value, "#", used)
-            self.add_tag(state.store.tables.names.intern("err"), parts.error, "#", used)
-
-            if (not is_given) return
-
-            self.add_tags(parts.value, used)
-            self.add_tags(parts.error, used)
-        },
         else => {}
+    }
+
+    if (not is_given) return
+
+    if (#some(inner) = state.store.option_of(wanted)) self.add_tags(inner, used)
+
+    if (#some(sides) = state.store.result_of(wanted)) {
+        self.add_tags(sides.value, used)
+        self.add_tags(sides.error, used)
     }
 }
 
@@ -709,8 +703,8 @@ private add_tags_in_scope (var self: lister) = (types_around: [&]type_id) {
     var state = self.state
     let unknown = types.unknown_type
 
-    self.add_tags(state.store.add(type_kind.option(unknown)), #given)
-    self.add_tags(state.store.add(type_kind.result({ value = unknown, error = unknown })), #given)
+    self.add_tags(state.store.option(unknown), #given)
+    self.add_tags(state.store.result(unknown, unknown), #given)
 
     for (one in types_around) self.add_tags_of_variant(one)
 
@@ -997,18 +991,18 @@ test "the tags are offered where a variant is wanted" {
     std.check.equal(offered_at(shapes_source + "const f = (s: shape): bool \{ s == #| \}"), tags)?
     std.check.equal(
         offered_at(shapes_source + "const f = (s: ?shape): bool \{ s == #| \}"),
-        "#some($\{1:value\})\n#none\n"
+        "#none\n#some($\{1:value\})\n"
     )?
     std.check.equal(
         offered_at(shapes_source + "const f = (s: ?shape) \{\n    if (s == #no|\n\}"),
-        "#some($\{1:value\})\n#none\n"
+        "#none\n#some($\{1:value\})\n"
     )?
     // A line that is being added to a literal or to a match has no comma yet.
     std.check.equal(
         offered_at(
             "const pair = record \{ a: ?int, b: int \}\nconst f = (b: int): pair \{\n    \{\n        a = #no|\n        b\n    \}\n\}"
         ),
-        "#some($\{1:value\})\n#none\n"
+        "#none\n#some($\{1:value\})\n"
     )?
     std.check.equal(
         offered_at(
@@ -1016,14 +1010,14 @@ test "the tags are offered where a variant is wanted" {
         ),
         tags
     )?
-    std.check.equal(offered_at(shapes_source + "const f = (): ?shape \{ #| \}"), "#some($\{1:value\})\n#none\n" + tags)?
+    std.check.equal(offered_at(shapes_source + "const f = (): ?shape \{ #| \}"), "#none\n#some($\{1:value\})\n" + tags)?
     std.check.equal(
         offered_at(shapes_source + "const f = (s: shape): int \{\n    match (s) \{\n        #empty => 1,\n        #|\n    \}\n\}"),
         held
     )?
     std.check.equal(
         offered_at(shapes_source + "const f = (s: ?shape) \{\n    if (#| = s) \{\}\n\}"),
-        "#some($\{1:held\})\n#none\n"
+        "#none\n#some($\{1:held\})\n"
     )?
 }
 
@@ -1042,7 +1036,7 @@ test "a tag is offered only once its hash is written" {
 }
 
 test "where nothing says which variant is wanted, a hash is offered the tags of those in scope" {
-    let any = "#some($\{1:value\})\n#none\n#ok($\{1:value\})\n#err($\{1:value\})\n"
+    let any = "#none\n#some($\{1:value\})\n#ok($\{1:value\})\n#err($\{1:value\})\n"
     let tags = any + "#circle($\{1:value\})\n#box($\{1:value\})\n#empty\n"
 
     for (written in ["if (#|", "if (#|) \{\}", "let a = #|", "let a = #ci|", "for (#|"]) {

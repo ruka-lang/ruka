@@ -21,11 +21,9 @@
  *                              offset and entry
  *     g1 8 16                  a range: the entry of its ends, then where its last end
  *                              is and where what says whether that end is in it is
- *     e1 8 2 circle 1 none 3   a variant: the size of its tag, where what a tag holds
- *                              is, its tag count, then each tag's name and entry
- *     o1 8 1                   an option: the size of its tag, which is 0 when zero
- *                              stands for `#none`, where what it holds is, and its entry
- *     x1 8 1 2                 a result: as an option, with the entries of `#ok` and `#err`
+ *     e1 8 2 circle 1 none 3   a variant: the size of its tag, which is 0 when zero stands
+ *                              for its first, where what a tag holds is, its tag count,
+ *                              then each tag's name and entry
  *     a8 1  w8 1               an array that grows and a view: an item's size and entry
  *     f3 8 1                   a fixed array: its count, an item's size and entry
  *     p                        a pointer, of which nothing more is shown
@@ -161,21 +159,6 @@ const write (var self: describer) = (var layouts: layout.t, found: type_id): str
 
             written
         },
-        #option(inner) => {
-            let shape = layouts.tagged_layout(found)
-
-            if (layouts.payload_at(found, 1).is_boxed) return self.cannot(found)
-
-            "o" + number(shape.tag_size) + number(shape.payload_offset) +
-                number(self.entry_of(var layouts, inner))
-        },
-        #result(parts) => {
-            let shape = layouts.tagged_layout(found)
-
-            "x" + number(shape.tag_size) + number(shape.payload_offset) +
-                number(self.entry_of(var layouts, parts.value)) +
-                number(self.entry_of(var layouts, parts.error))
-        },
         #dynamic_array(element) => {
             "a" + number(layouts.of(element).size) + number(self.entry_of(var layouts, element))
         },
@@ -305,12 +288,12 @@ test "a variant, an option and a result say where the tag is and what each holds
         "000019000044000047\ne1 8 2 circle 1 empty 2 \ni8\nv\n"
     )?
 
-    std.check.equal(described(source, "maybe"), "000013000021\no1 1 1 \nu1\n")?
+    std.check.equal(described(source, "maybe"), "000019000041000043\ne1 1 2 none 1 some 2 \nv\nu1\n")?
 
     std.check.equal(
         described(source, "outcome"),
-        "000031000041000066000069000071\n" +
-            "x1 8 1 4 \n" +
+        "000031000050000075000078000080\n" +
+            "e1 8 2 ok 1 err 4 \n" +
             "e1 8 2 circle 2 empty 3 \n" +
             "i8\n" +
             "v\n" +
@@ -343,7 +326,7 @@ test "an array says how large an item is, and a type that holds itself names its
     )?
 
     // An option of an array that grows has no tag: zero is `#none`.
-    std.check.equal(described(source, "next"), "000019000027000033\no0 0 1 \na1 2 \nu1\n")?
+    std.check.equal(described(source, "next"), "000025000047000049000055\ne0 0 2 none 1 some 2 \nv\na1 3 \nu1\n")?
 }
 
 test "a type that cannot be described yet is named" {

@@ -416,7 +416,69 @@ const maybe_void = (is_there: bool): ?void {
 test "void is wrapped as any other value where a result or an option of it is wanted" {
     std.check.equal(done_when(true), #ok(void))?
     std.check.equal(done_when(false), #err("not done"))?
-    std.check.equal("{done_at_end()} {gives_void()}", "#ok(void) void")?
-    std.check.equal("{maybe_void(true)} {maybe_void(false)}", "#some(void) #none")?
+    std.check.equal("{done_at_end()} {gives_void()}", "#ok void")?
+    std.check.equal("{maybe_void(true)} {maybe_void(false)}", "#some #none")?
     std.check.equal(done_at_end() == #ok(void), true)?
+}
+
+const saved = (is_full: bool): !void {
+    if (is_full) return #err("full")
+
+    #ok
+}
+
+const told = (outcome: void!void): string {
+    match (outcome) {
+        #ok => "went well",
+        #err => "did not"
+    }
+}
+
+test "a tag of a result or an option that holds void is written without it" {
+    let found: ?void = #some
+
+    std.check.equal(saved(false), #ok)?
+    std.check.equal(saved(false), #ok(void))?
+    std.check.equal(saved(true), #err("full"))?
+    std.check.equal(found == #some and found != #none, true)?
+    std.check.equal(told(#ok) + ", " + told(#err), "went well, did not")?
+}
+
+const first_of = (const t: type, first: t, second: t): t { first }
+
+test "a result given to a function over any type has the error that is found for it later" {
+    let written: !int = #ok(3)
+    let made = #ok(4)
+    let failed = #err("lost")
+    let several = [#ok(5)]
+    let held = #some(#ok(6))
+
+    std.check.equal(written, #ok(3))?
+    std.check.equal(first_of(made, #ok(1)), #ok(4))?
+    std.check.equal("{first_of(several, several)} {first_of(held, held)}", "[#ok(5)] #some(#ok(6))")?
+    std.check.equal(first_of(failed, failed), #err("lost"))?
+
+    let said = match (written) {
+        #ok(_) => "well",
+        #err(problem) => problem
+    }
+
+    let told = match (made) {
+        #ok(_) => "well",
+        #err(problem) => problem
+    }
+
+    let listed = match (several[0]) {
+        #ok(_) => "well",
+        #err(problem) => problem
+    }
+
+    let wrapped = match (held) {
+        #some(#err(problem)) => problem,
+        else => "well"
+    }
+
+    let count: int = failed catch 7
+
+    std.check.equal("{said} {told} {listed} {wrapped} {count}", "well well well well 7")?
 }

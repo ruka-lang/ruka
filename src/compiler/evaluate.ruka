@@ -260,8 +260,6 @@ const is_data = (store: types.t, found: type_id): bool {
             // A type is its number in the table of types, as a run holds it.
             type_kind.type_value => #look_inside,
             #floating(bits) => #look_inside,
-            #option(inner) => #look_inside,
-            #result(parts) => #look_inside,
             #dynamic_array(element) or #view(element) => #look_inside,
             #fixed_array(parts) => #look_inside,
             #record_of(place) or #variant_of(place) => #look_inside,
@@ -381,7 +379,7 @@ const capture_parts (var self: machine) = (
                 self.capture_part(var captured, fields[index].field_type, part, place, address)
             }
         },
-        #option or #result or #variant_of => self.capture_tagged(var captured, held_as, place, address),
+        #variant_of => self.capture_tagged(var captured, held_as, place, address),
         else => {
             if (not is_data(store, held_as)) self.leave_out()
         }
@@ -407,12 +405,12 @@ const capture_part (var self: machine) = (
     self.capture_parts(var captured, held_as, copied, from)
 }
 
-/** Captures what a value of a variant, an option or a result holds under its tag. */
+/** Captures what a value of a variant holds under its tag. */
 const capture_tagged (var self: machine) = (var captured: value, owner: type_id, place: u64, address: u64) {
     let shape = self.layouts.tagged_layout(owner)
     let payloads = self.layouts.payloads_of(owner)
 
-    // An option with no flag is what it holds, or zero for `#none`.
+    // A variant with no tag of its own is what its second holds, or zero for its first.
     if (shape.tag_size == 0) {
         if (self.read_word(address, 8) != 0) {
             self.capture_parts(var captured, payloads[1], place, address)
@@ -571,7 +569,7 @@ const print_value = (store: types.t, found: value): string {
  * - `text`: a string.
  * - `items`: the items of an array, in order.
  * - `parts`: the fields of a record, in the order written.
- * - `tagged`: a tag of a variant, an option or a result, by its place among the
+ * - `tagged`: a tag of a variant, by its place among the
  *   tags, and what it holds, if anything.
  */
 const known = variant {
@@ -757,7 +755,7 @@ const encode_part = (
             let payloads = layouts.payloads_of(held_as)
             let tag: u64 = $cast(shape.tag)
 
-            // An option with no flag is what it holds, or zero for `#none`.
+            // A variant with no tag of its own is what its second holds, or zero for its first.
             if (tagging.tag_size == 0) {
                 if (#some(inner) = shape.payload) {
                     encode_part(store, var layouts, var made, payloads[1], place, inner)
@@ -855,12 +853,12 @@ const decode_part = (
 
             #some(known.parts(each))
         },
-        #option or #result or #variant_of => decode_tagged(store, var layouts, bytes, held_as, place),
+        #variant_of => decode_tagged(store, var layouts, bytes, held_as, place),
         else => #none
     }
 }
 
-/** The known value of a variant, an option or a result at `place` in the bytes of a value. */
+/** The known value of a variant at `place` in the bytes of a value. */
 const decode_tagged = (
     store: types.t,
     var layouts: layout.t,
@@ -871,7 +869,7 @@ const decode_tagged = (
     let tagging = layouts.tagged_layout(held_as)
     let payloads = layouts.payloads_of(held_as)
 
-    // An option with no flag is what it holds, or zero for `#none`.
+    // A variant with no tag of its own is what its second holds, or zero for its first.
     if (tagging.tag_size == 0) {
         if (get_bytes(bytes, place, 8) == 0) return #some(known.tagged({ tag = 0, payload = #none }))
 
@@ -997,29 +995,21 @@ const print_part = (
 
             printed + " \}"
         },
-        #option(inner) => {
+        #variant_of(number) => {
             let shape = layouts.tagged_layout(held_as)
+            let tags = store.tags_of(held_as)
 
-            // An option with no flag is what it holds, or zero for `#none`.
+            // A variant with no tag of its own is zero for its first, or what its second holds.
             if (shape.tag_size == 0) {
-                if (get_bytes(bytes, place, 8) == 0) return "#none"
+                if (get_bytes(bytes, place, 8) == 0) return "#{store.tables.names.text(tags[0].name)}"
 
-                return "#some({print_part(store, var layouts, bytes, inner, place)})"
+                let held = print_part(store, var layouts, bytes, tags[1].payload, place)
+
+                return "#{store.tables.names.text(tags[1].name)}({held})"
             }
 
-            if (get_bytes(bytes, place, shape.tag_size) == 0) return "#none"
-
-            "#some({print_tagged(store, var layouts, bytes, held_as, 1, place)})"
-        },
-        #result(parts) => {
-            let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
-            let shown = print_tagged(store, var layouts, bytes, held_as, $cast(tag), place)
-
-            if (tag == 0) "#ok({shown})" else "#err({shown})"
-        },
-        #variant_of(number) => {
-            let tag = get_bytes(bytes, place, layouts.tagged_layout(held_as).tag_size)
-            let found = store.tags_of(held_as)[tag]
+            let tag = get_bytes(bytes, place, shape.tag_size)
+            let found = tags[tag]
             let name = store.tables.names.text(found.name)
 
             if (found.payload == types.void_type) return "#{name}"
@@ -1053,7 +1043,7 @@ const print_items = (
     printed + "]"
 }
 
-/** What a value of a variant, an option or a result holds under the tag at `tag`. */
+/** What a value of a variant holds under the tag at `tag`. */
 const print_tagged = (
     store: types.t,
     var layouts: layout.t,
@@ -2462,7 +2452,7 @@ const write_field (var self: machine) = (
     self.put(running, given, running.places[target] + part.offset, held_as)
 }
 
-/** Makes a value of a variant, an option or a result in a temporary, as Emit lays one out. */
+/** Makes a value of a variant in a temporary, as Emit lays one out. */
 const make_variant (var self: machine) = (
     running: frame,
     target: temporary,
@@ -2480,7 +2470,7 @@ const make_variant (var self: machine) = (
         self.memory[to + offset] = 0
     }
 
-    // An option with no flag is what it holds, or zero for `#none`.
+    // A variant with no tag of its own is what its second holds, or zero for its first.
     if (shape.tag_size == 0) {
         if (place != 0) {
             self.put(running, payload, to, held_as)
@@ -2493,7 +2483,7 @@ const make_variant (var self: machine) = (
     self.put(running, payload, to + shape.payload_offset, held_as)
 }
 
-/** The number of the tag a value of a variant, an option or a result has. */
+/** The number of the tag a value of a variant has. */
 const read_tag (var self: machine) = (running: frame, target: temporary, source: operand) {
     let held = match (source) {
         #held(number) => number,
@@ -2503,7 +2493,7 @@ const read_tag (var self: machine) = (running: frame, target: temporary, source:
     let from = running.places[held]
     let tag_size = self.layouts.tagged_layout(self.type_of(running, held)).tag_size
 
-    // An option with no flag is `#some` when what it holds is not zero.
+    // A variant with no tag of its own has its second when what it holds is not zero.
     if (tag_size == 0) {
         return self.set_word(running, target, truth(self.read_word(from, 8) != 0))
     }

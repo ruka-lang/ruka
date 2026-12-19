@@ -225,7 +225,7 @@ let report =
 
 ### Booleans and void
 
-`true` and `false` are the `bool` values. `void` is both the empty type and its only value. It is the value wherever a `void` is wanted, or an option or a result of one, so `return void` gives `#ok(void)` in a function that returns `!void`.
+`true` and `false` are the `bool` values. `void` is both the empty type and its only value. It is the value wherever a `void` is wanted, or an option or a result of one, so `return void` gives `#ok` in a function that returns `!void`.
 
 ### Data literals
 
@@ -393,7 +393,7 @@ let text = sent.to_text()
 
 ### Option and result
 
-`?T` is either `#some(value)` or `#none`. `!T` is either `#ok(value)` or `#err(error)`, where the error type is inferred from the function body; `T!E` names the error type explicitly. Parentheses group when needed: `?(record { a: int })`. See [Errors](#errors).
+`?T` is either `#some(value)` or `#none`. `!T` is either `#ok(value)` or `#err(error)`, where the error type is inferred from the function body; `T!E` names the error type explicitly. A tag that holds `void` may be written without it: `#ok` is `#ok(void)`, and it is shown as `#ok`. Parentheses group when needed: `?(record { a: int })`. See [Errors](#errors).
 
 ```ruka
 let found: ?int = #some(3)
@@ -1143,7 +1143,7 @@ const shape = variant {
 }
 ```
 
-A tag is written after its type, `shape.circle(2.0)`, or without it, with a `#` in front: `#circle(2.0)`. A tag with no payload has no parentheses: `#empty`. A record payload is an ordinary record literal: `#rect({ w = 2.0, h = 3.0 })`. There is no space after the `#`. A tag without its type takes it from the result location or from how the value is used, and otherwise is of the one variant the file names that has the tag and takes what it is given (see [Type inference](#type-inference)). The tags of options and results are written the same way: `#some(x)`, `#none`, `#ok(x)` and `#err(x)`.
+A tag is written after its type, `shape.circle(2.0)`, or without it, with a `#` in front: `#circle(2.0)`. A tag with no payload has no parentheses: `#empty`. One declared with a type that is `void` may be written either way, `#full(void)` or `#full`, so a function whose type parameter is `void` can give it a value as any other can. A record payload is an ordinary record literal: `#rect({ w = 2.0, h = 3.0 })`. There is no space after the `#`. A tag without its type takes it from the result location or from how the value is used, and otherwise is of the one variant the file names that has the tag and takes what it is given (see [Type inference](#type-inference)). The tags of options and results are written the same way: `#some(x)`, `#none`, `#ok(x)` and `#err(x)`.
 
 Beside `==` or `!=`, a tag without its type takes the type of the other side, so a value is compared with a tag without naming the type:
 
@@ -1426,7 +1426,7 @@ const parse_port = (text: string): !u16 {
 }
 ```
 
-A function returning `!void` that reaches its end returns `#ok(void)`; it does not have to be written. A plain value whose type is one side of the result is wrapped for it; see [Automatic wrapping](#automatic-wrapping).
+A function returning `!void` that reaches its end returns `#ok`; it does not have to be written. A plain value whose type is one side of the result is wrapped for it; see [Automatic wrapping](#automatic-wrapping).
 
 ### Propagation
 

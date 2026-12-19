@@ -233,9 +233,11 @@ private part_token = (parsed: tree.t, node: tree.node_id): ?tree.token_id {
 private field_of (self: finder) = (file: int, owner: types.type_id): ?symbol {
     let store = self.every[file].types
 
+    if (#some(held) = store.option_of(owner)) return self.field_of(file, held)
+    if (#some(sides) = store.result_of(owner)) return self.field_of(file, sides.value)
+
     match (store.kind_of(owner)) {
-        #reference(held) or #option(held) => self.field_of(file, held),
-        #result(parts) => self.field_of(file, parts.value),
+        #reference(held) => self.field_of(file, held),
         #record_of(number) => self.part_at(self.records.get(number)?),
         #module(home) => self.declared_by($cast(home)),
         else => #none
@@ -253,14 +255,18 @@ private declared_by (self: finder) = (file: int): ?symbol {
 private tag_of (self: finder) = (file: int, owner: types.type_id): ?symbol {
     let store = self.every[file].types
 
+    if (#some(held) = store.option_of(owner)) return self.tag_of(file, held)
+
+    if (#some(sides) = store.result_of(owner)) {
+        if (#some(found) = self.tag_of(file, sides.value)) return #some(found)
+
+        return self.tag_of(file, sides.error)
+    }
+
     match (store.kind_of(owner)) {
         #variant_of(number) => self.part_at(self.variants.get(number)?),
         #function(parts) => self.tag_of(file, parts.result),
-        #reference(held) or #option(held) => self.tag_of(file, held),
-        #result(parts) => match (self.tag_of(file, parts.value)) {
-            #some(found) => #some(found),
-            #none => self.tag_of(file, parts.error)
-        },
+        #reference(held) => self.tag_of(file, held),
         else => #none
     }
 }

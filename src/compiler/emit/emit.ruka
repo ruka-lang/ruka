@@ -880,12 +880,12 @@ const is_handled (var self: emitter) = (found: type_id): bool {
 
             true
         },
-        #variant_of or #option or #result => self.holds_handled(found),
+        #variant_of => self.holds_handled(found),
         else => false
     }
 }
 
-/** Whether everything a variant, an option or a result may hold is handled. */
+/** Whether everything a variant may hold is handled. */
 const holds_handled (var self: emitter) = (owner: type_id): bool {
     for (one in self.layouts.payloads_of(owner)) {
         // What holds its own owner is kept on the heap, and is a pointer here.
@@ -1448,7 +1448,7 @@ const put_value (var self: emitter) = (value: operand, to: location, held_as: ty
 }
 
 /**
- * Clears each word of a variant, an option or a result that may be a pointer under
+ * Clears each word of a variant that may be a pointer under
  * another tag and that what the tag at `place` holds does not fill. Such a word has
  * what was in that memory before, and the collector, which does not read tags, would
  * keep the block it points to for as long as the value is kept.
@@ -1856,7 +1856,7 @@ private has_within (var self: emitter) = (held_as: type_id, wanted: looked_for):
             #record_of or #range_of => {
                 for (one in self.program.types.fields_of(found)) waiting.push(one.field_type)
             },
-            #variant_of or #option or #result => {
+            #variant_of => {
                 for (payload in self.layouts.payloads_of(found)) waiting.push(payload)
             },
             else => {}
@@ -3056,7 +3056,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             let to = self.slot_of(parts.target)
             let held_as = self.layouts.payloads_of(parts.owner)[parts.place]
 
-            // An option with no flag is the pointer it holds, or zero for `#none`.
+            // A variant with no tag of its own is the pointer its second holds, or zero for its first.
             if (shape.tag_size == 0) {
                 if (parts.place == 0) {
                     self.add(step.store_zero({ base = to.base, offset = to.offset, size = layout.word }))
@@ -3096,7 +3096,7 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             let tag_size = self.layouts.tagged_layout(owner).tag_size
             let into = self.home_or(parts.target, first)
 
-            // An option with no flag is `#some` when the pointer it holds is not zero.
+            // A variant with no tag of its own has its second when the pointer that holds is not zero.
             if (tag_size == 0) {
                 self.load_word(from, first)
 
