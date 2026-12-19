@@ -3867,12 +3867,17 @@ const is_provided = (parsed: tree.t, declared: node_id): bool {
 
     if (statements.len() != 1) return false
 
-    let callee = match (parsed.nodes[statements[0]]) {
-        #call(parts) => parts.callee,
+    let called = match (parsed.nodes[statements[0]]) {
+        #call(parts) => parts,
         else => return false
     }
 
-    is_compilers_own(parsed, callee)
+    if (not is_compilers_own(parsed, called.callee)) return false
+
+    // Where something is laid out is an instruction, so the function it is in is one like any other.
+    let given = parsed.children(called.arguments)
+
+    given.len() == 0 or load.text_argument(parsed, given[0]) != #some("placed")
 }
 
 /** What the compiler provides as the body of a function that `is_provided`, by its name. */
@@ -13744,12 +13749,15 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
 
             self.require(found)
 
+            let named = self.name_at(callee, parts.name)
+
             let home = match (self.store.kind_of(self.resolve(self.program.declarations[found].declared_type))) {
                 #module(place) => place,
+                type_kind.raw_module => self.home_of_raw(named)?,
                 else => return #none
             }
 
-            let generic = self.generic_member(callee, home, self.name_at(callee, parts.name))?
+            let generic = self.generic_member(callee, home, named)?
 
             self.unit.references[parts.target] = #some(found)
             self.unit.node_types[parts.target] = self.program.declarations[found].declared_type
@@ -13770,12 +13778,14 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
                 return self.generic_named(found)
             }
 
+            let member = self.text_of(path.first + 2)
+
             let home = match (self.store.kind_of(self.resolve(self.program.declarations[found].declared_type))) {
                 #module(place) => place,
+                type_kind.raw_module => self.home_of_raw(member)?,
                 else => return #none
             }
 
-            let member = self.text_of(path.first + 2)
             let generic = self.generic_member(callee, home, member)?
 
             if (self.is_kept) {
@@ -13788,6 +13798,18 @@ const generic_callee (var self: checker) = (callee: node_id): ?declaration_id {
         },
         else => #none
     }
+}
+
+/**
+ * The file that declares what raw has under a name, where that is a declaration like any other,
+ * and not one of those whose calls are the compiler's to check.
+ */
+private home_of_raw (self: checker) = (text: strand): ?file_id {
+    for (one in types.raw_members) {
+        if (types.raw_name(one) == text) return #none
+    }
+
+    self.raw_place
 }
 
 /**
@@ -21924,9 +21946,7 @@ const raw_member (var self: checker) = (id: node_id, text: strand): type_id {
         if (types.raw_name(one) == text) return self.store.add(type_kind.raw_member(one))
     }
 
-    self.fail(id, "raw.{text} is not handled yet")
-
-    types.unknown_type
+    self.module_member(id, place, text)
 }
 
 /** The type written as an argument, as `u8` is in `raw.ptr(u8)`. */
@@ -21962,6 +21982,19 @@ const check_own_count (var self: checker) = (id: node_id, listed: u32) {
         self.fail(id, "a function with a varying number of arguments has at least one of its own")
     } else if (fixed > listed) {
         self.fail(id, "the function takes {listed} arguments, so {fixed} cannot be its own")
+    }
+}
+
+/** Whether what is written is the name of a function that a file declares, which is code of its own. */
+private names_function (var self: checker) = (id: node_id): bool {
+    let _ = self.check(id, expectation.anything)
+    let found = self.unit.references[id] or return false
+
+    if (not self.program.declarations[found].is_file_level) return false
+
+    match (self.value_of(found) or return false) {
+        #function_literal => true,
+        else => false
     }
 }
 
@@ -22095,11 +22128,14 @@ const check_raw_call (var self: checker) = (
                 else => false
             }
 
+            if (not is_marked and self.names_function(self.argument_value(given[0]))) return types.uint_type
+
             if (not is_marked) {
                 self.fail_with_help(
                     given[0],
                     "raw.address_of takes a variable that is marked var",
-                    "its address lets the variable be changed, so write raw.address_of(var name)"
+                    "its address lets the variable be changed, so write raw.address_of(var name); " +
+                        "a function has one where a file declares it"
                 )
             }
 
@@ -24605,10 +24641,8 @@ test "what raw gives is what the prelude's raw.ruka declares, and a name read fr
         raw_of(small, "private raw = $import(\"raw\")\nconst a = raw.kept\nconst b = raw.items\n"),
         "raw has nothing named kept\nraw has nothing named items\n"
     )?
-    std.check.equal(
-        raw_of(small, "private raw = $import(\"raw\")\nconst a = raw.mapped(u8)\n"),
-        "raw.mapped is not handled yet\n"
-    )?
+    // What the compiler has no part in is a function like any other.
+    std.check.equal(raw_of(small, "private raw = $import(\"raw\")\nconst a = raw.mapped(u8)\n"), "")?
 }
 
 test "the raw.ruka the tool is built with checks, every declaration of it" {
@@ -27726,6 +27760,42 @@ test "a pointer is seen only as another pointer" {
             "private raw = $import(\"raw\")\n\nconst f = (block: raw.ptr(u8)) \{\n    let _ = block.cast(int)\n\}"
         ),
         "a pointer is seen as another pointer, not as int\n"
+    )?
+}
+
+test "raw.address_of takes a function that a file declares, and raw.placed what the tool lays out" {
+    let source =
+        |"
+        | private raw = $import("raw")
+        |
+        | const double = (n: int): int \{ n * 2 \}
+        |
+        | const f = () \{
+        |     let place: uint = raw.address_of(double)
+        |     let maps: uint = raw.placed(#stack_maps)
+        | \}
+        |"
+
+    std.check.equal(messages_with_runtime(source), "")?
+
+    let wrong =
+        |"
+        | private raw = $import("raw")
+        |
+        | const f = () \{
+        |     let inner = (): int \{ 1 \}
+        |     let place = raw.address_of(inner)
+        |     let maps = raw.placed(#stack_map)
+        | \}
+        |"
+
+    std.check.equal(
+        messages_with_help_of(check_sources(["main.ruka", wrong, "runtime:support.ruka", small_runtime])[0]),
+        "raw.address_of takes a variable that is marked var\n" +
+            "help: its address lets the variable be changed, so write raw.address_of(var name); " +
+            "a function has one where a file declares it\n" +
+            "a laid_out has no tag named stack_map\n" +
+            "help: its tags are stack_maps, cleanups, call_places, values and variables\n"
     )?
 }
 

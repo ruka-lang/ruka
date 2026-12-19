@@ -104,6 +104,29 @@ const address_use = variant {
     raw
 }
 
+/** What the tool lays out in a program beside its code, as the prelude's `raw.placed` names it. */
+const laid_out = variant {
+    stack_maps,
+    cleanups,
+    call_places,
+    values,
+    variables
+}
+
+/** Everything the tool lays out. */
+const all_laid_out = [_]laid_out [#stack_maps, #cleanups, #call_places, #values, #variables]
+
+/** The name of something the tool lays out, as `raw.placed` is given it. */
+const laid_out_name = (found: laid_out): string {
+    match (found) {
+        laid_out.stack_maps => "stack_maps",
+        laid_out.cleanups => "cleanups",
+        laid_out.call_places => "call_places",
+        laid_out.values => "values",
+        laid_out.variables => "variables"
+    }
+}
+
 /**
  * One instruction. An instruction that makes a value writes it to `target`. The last
  * three leave their block, and each block ends in exactly one of them.
@@ -251,6 +274,16 @@ const instruction = variant {
         target: temporary,
         source: temporary,
         taken_for: address_use
+    },
+    /** The address of a function's code, as a number. */
+    function_address: record {
+        target: temporary,
+        callee: function_id
+    },
+    /** The address of something the tool lays out in a program, as a number. */
+    placed: record {
+        target: temporary,
+        what: laid_out
     },
     /** The address of a variable of a file, by its number in the program. */
     variable_address: record {
@@ -460,6 +493,8 @@ const written = (one: instruction): ?temporary {
         #tag(parts) => #some(parts.target),
         #payload(parts) => #some(parts.target),
         #address_of(parts) => #some(parts.target),
+        #function_address(parts) => #some(parts.target),
+        #placed(parts) => #some(parts.target),
         #variable_address(parts) => #some(parts.target),
         #field_address(parts) => #some(parts.target),
         #payload_address(parts) => #some(parts.target),
@@ -739,6 +774,8 @@ const print_instruction (self: program) = (one: instruction): string {
             "t{parts.target} = payload {print_operand(parts.source)}, " +
                 self.tag_name(parts.owner, parts.place),
         #address_of(parts) => "t{parts.target} = address_of t{parts.source}",
+        #function_address(parts) => "t{parts.target} = function_address {self.functions[parts.callee].name}",
+        #placed(parts) => "t{parts.target} = placed {laid_out_name(parts.what)}",
         #variable_address(parts) => {
             "t{parts.target} = variable_address {self.variables[parts.variable].name}"
         },

@@ -6751,6 +6751,7 @@ const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range):
         }
 
         if (name == "shape") return self.lower_shape(id, values[1])
+        if (name == "placed") return self.lower_placed(id, values[1])
 
         if (name == "square_root") {
             let own = self.unit.found_types[id]
@@ -6822,6 +6823,31 @@ private lower_runtime_part (var self: lowerer) = (id: node_id, name: string, giv
     if (self.is_for_runs and name == "wait_until_ended") return operand.truth(true)
 
     self.call_runtime(name, passed, own)
+}
+
+/** Lowers where something the tool lays out in a program is, which is named by a tag known as the program is built. */
+private lower_placed (var self: lowerer) = (id: node_id, written: node_id): operand {
+    let declared = self.program.declarations[self.unit.references[written] or return self.not_handled(id)]
+    let known = declared.value or return self.not_handled(id)
+
+    let tag = match (evaluate.decode(self.store, known) or return self.not_handled(id)) {
+        #tagged(parts) => parts.tag,
+        else => return self.not_handled(id)
+    }
+
+    let name = self.store.tables.names.text(self.store.tags_of(known.held_as)[tag].name)
+
+    for (what in linear.all_laid_out) {
+        if (linear.laid_out_name(what) != name) continue
+
+        let target = self.new_temporary(types.uint_type)
+
+        self.add(instruction.placed({ target, what }))
+
+        return operand.held(target)
+    }
+
+    self.not_handled(id)
 }
 
 /** Lowers what the collector is told of a block of items of a type, which is known as the program is built. */
@@ -8343,7 +8369,19 @@ const lower_raw_call (var self: lowerer) = (
 
             self.item_address(text, first, self.store.integer(8, false))
         },
-        types.raw_member.address_of => self.raw_address(value, true),
+        types.raw_member.address_of => {
+            if (#some(found) = self.unit.references[value]) {
+                if (#some(callee) = self.function_of[self.aliased(found)]) {
+                    let target = self.new_temporary(types.uint_type)
+
+                    self.add(instruction.function_address({ target, callee }))
+
+                    return operand.held(target)
+                }
+            }
+
+            self.raw_address(value, true)
+        },
         else => self.not_handled(id)
     }
 }

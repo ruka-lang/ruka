@@ -403,6 +403,8 @@ const write: (i32, raw.ptr(u8), uint) -> int = raw.extern("write")
 | `raw.items(buffer)` | a `raw.ptr(t)` to the first item of a fixed array, a dynamic array or a view |
 | `raw.bytes(text)` | a `raw.ptr(u8)` to the first byte of a string or a strand |
 | `raw.address_of(var status)` | a pointer to a variable |
+| `raw.address_of(run_first)` | the address of the code of a function that a file declares, as a `uint` |
+| `raw.placed(#stack_maps)` | the address of something the tool lays out in the program, as a `uint`: `stack_maps`, `cleanups`, `call_places`, `values` or `variables` |
 | `raw.text(bytes, length)` | a `strand` over `length` bytes that start at a `raw.ptr(u8)`; the inverse of `raw.bytes` |
 | `raw.view(items, count)` | a `[&]t` over `count` items that start at a `raw.ptr(t)`; the inverse of `raw.items` |
 
@@ -418,7 +420,7 @@ const read_some = (file: i32, var buffer: [4096]u8): !uint {
 }
 ```
 
-A variable whose address is taken is kept in memory, not in a register. `raw.address_of` takes its argument marked `var`, since the address lets the variable be changed. The size and alignment of a type come from the prelude's `$size_of` and `$align_of`, which give a `uint`, the type the C library takes a size as.
+A variable whose address is taken is kept in memory, not in a register. `raw.address_of` takes its argument marked `var`, since the address lets the variable be changed. A function is given by its name with no `var`. One declared in a function has no address, since it may need what it captured. While a program is built nothing is laid out, so `raw.placed` is zero there, and the address of a function is an error. The size and alignment of a type come from the prelude's `$size_of` and `$align_of`, which give a `uint`, the type the C library takes a size as.
 
 ### Outside functions
 
@@ -439,7 +441,7 @@ At least one argument is the function's own, as C asks, and no more than the typ
 - A pointer to a variable must not be used after the variable's function returns.
 - A record laid over memory has the compiler's reordered layout, so it is only laid over memory that Ruka code wrote. A structure from outside is read and written at explicit offsets (see *Values in memory*).
 
-**Built so far:** all of the layer. The checker knows `raw` and its members by name, but for the methods of a pointer, which `prelude/raw.ruka` declares in `ptr`. Lower turns `value` into `load` and `store`, `offset` into `item_address`, `cast`, `address` and `from_address` into a copy, the addresses of data into `address_of` and `item_address`, and a call of a declared outside function into `call_outside`. A program has used it on the machine to print through `write` and to fill and read a block from `malloc`.
+**Built so far:** all of the layer. The checker knows `raw` and its members by name, but for `placed`, which is a function like any other, and the methods of a pointer, which `prelude/raw.ruka` declares in `ptr`. Lower turns `value` into `load` and `store`, `offset` into `item_address`, `cast`, `address` and `from_address` into a copy, the addresses of data into `address_of` and `item_address`, and a call of a declared outside function into `call_outside`. A program has used it on the machine to print through `write` and to fill and read a block from `malloc`.
 
 The system calls `std` needs are `std.host`, the file `std/host.ruka`: an ordinary file of `std`, written in Ruka over `raw` and the functions of the system's C library, and declared like any other. The rest of `std` is written on top of it.
 
@@ -985,7 +987,7 @@ On an M-series Mac a switch takes 16 ns, and making a stack and going to it 2.3 
 - Emit takes a call to lead to its block's cleanup as well as to what follows it, so what the cleanup reads is kept where it can be found at each such call. The start of a cleanup has a stack map, as the collector finds the frame by it until the task runs again. A function with nothing to clean up goes on at the last steps of its own return.
 - The table `_runtime:cleanups` is after the stack maps, in a program that cancels: how many entries it has, then each as where a call returns to and where it goes on, in four bytes each, as bytes before the table. An entry holds for every call up to the next one's, so calls that go on at one place share it.
 
-Nine functions of the runtime are given their bodies by Emit, since Ruka cannot say what they do: `call_places` gives where the table of where calls are written is, `values_start` where the values worked out while the program was built are, `stack_maps` gives where the table of maps is, `frame_start` where the frame of the function that called it starts, `variables_start` where the program's variables are, or zero when it has none, `stack_fault_place` where `stack_fault` is, `first_place` where `run_first` is, which a new stack starts in, `cleanup_places` where the table of cleanups is, and `switch_stack` goes from one stack to another. Each is declared with a body that gives zero or does nothing, since a function has one, and that body is never run. A program built by a compiler that does not give them finds no table, and never collects.
+Two functions of the runtime are given their bodies by Emit, since Ruka cannot say what they do: `frame_start` gives where the frame of the function that called it starts, and `switch_stack` goes from one stack to another. Each is declared with a body that gives zero or does nothing, since a function has one, and that body is never run. Where the tables, the variables and the values are, the runtime reads with `raw.placed`.
 
 A collection starts when a run or a large block is taken and the bytes taken since the last one reach what was alive after it, as a percentage that `RUKA_GC` sets, 100 when it is not set: the heap grows by as much as was alive, and by 4 MB at the least, scaled by the same percentage. The frames of every stack count as alive beside the blocks, since a collection walks them too: a program with many tasks that wait would otherwise collect as often as one with none, and each collection takes as long as there are tasks. The map of a call, once found in the table, is remembered by where the call returns to, for 1,024 calls, as tasks that wait have mostly stopped in the same few. `RUKA_GC=off` never collects but when the program asks, and a setting that is neither a number nor `off` is taken as 100. `std.memory` gives `collect()` and `in_use()`.
 

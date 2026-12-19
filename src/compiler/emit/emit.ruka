@@ -2030,17 +2030,9 @@ private emit_switch (var self: emitter) = () {
 }
 
 /**
- * Gives the body of a function of the runtime that the collector needs and Ruka
- * cannot say, in place of the body the runtime writes for it, which is never run:
- * `stack_maps` gives where the table of the program's stack maps is,
- * `frame_start` where the frame of the function that called it starts,
- * `variables_start` where the program's variables are, or zero when it has none,
- * `stack_fault_place` where `stack_fault` is, which the system calls,
- * `first_place` where `run_first` is, which a new stack starts in,
- * `cleanup_places` where the table of where cancelled calls go on is,
- * `call_places` where the table of where calls are written is,
- * `values_start` where the values worked out while the program was built are, and
- * `switch_stack` goes from one stack to another.
+ * Gives the body of a function of the runtime that Ruka cannot say, in place of the body the
+ * runtime writes for it, which is never run: `frame_start` gives where the frame of the
+ * function that called it starts, and `switch_stack` goes from one stack to another.
  * Says whether the function is one of those.
  */
 const emit_filled (var self: emitter) = (name: string): bool {
@@ -2052,38 +2044,10 @@ const emit_filled (var self: emitter) = (name: string): bool {
         return true
     }
 
-    let made = if (name == "runtime.stack_fault_place") {
-        let called = self.known.get("runtime.stack_fault") or return false
+    if (name != "runtime.frame_start") return false
 
-        step.function_address({ target = given, name = self.symbol_of(called) })
-    } else if (name == "runtime.first_place") {
-        let called = self.known.get("runtime.run_first") or return false
-
-        step.function_address({ target = given, name = self.symbol_of(called) })
-    } else if (name == "runtime.stack_maps") {
-        step.function_address({ target = given, name = assembled.stack_maps_symbol })
-    } else if (name == "runtime.cleanup_places") {
-        self.has_cleanups = true
-
-        step.function_address({ target = given, name = assembled.cleanups_symbol })
-    } else if (name == "runtime.call_places") {
-        self.has_call_places = true
-
-        step.function_address({ target = given, name = assembled.call_places_symbol })
-    } else if (name == "runtime.values_start") {
-        step.constant_address({ target = given, offset = 0 })
-    } else if (name == "runtime.frame_start") {
-        // The frame pointer the function's own frame saved is its caller's.
-        step.load({ target = given, base = register.frame, offset = 0, size = 8, is_signed = false })
-    } else if (name == "runtime.variables_start") {
-        if (self.program.variables.len() == 0) {
-            step.number({ target = given, value = 0 })
-        } else {
-            step.variable_address({ target = given, offset = 0 })
-        }
-    } else {
-        return false
-    }
+    // The frame pointer the function's own frame saved is its caller's.
+    let made = step.load({ target = given, base = register.frame, offset = 0, size = 8, is_signed = false })
 
     self.frame = 0
     self.add(step.enter(0))
@@ -2091,6 +2055,29 @@ const emit_filled (var self: emitter) = (name: string): bool {
     self.add(step.leave(0))
 
     true
+}
+
+/** Puts in a register where something the tool lays out in the program is. */
+private place_of (var self: emitter) = (what: linear.laid_out, target: register): step {
+    match (what) {
+        linear.laid_out.stack_maps => step.function_address({ target, name = assembled.stack_maps_symbol }),
+        linear.laid_out.cleanups => {
+            self.has_cleanups = true
+
+            step.function_address({ target, name = assembled.cleanups_symbol })
+        },
+        linear.laid_out.call_places => {
+            self.has_call_places = true
+
+            step.function_address({ target, name = assembled.call_places_symbol })
+        },
+        linear.laid_out.values => step.constant_address({ target, offset = 0 }),
+        linear.laid_out.variables => {
+            if (self.program.variables.len() == 0) return step.number({ target, value = 0 })
+
+            step.variable_address({ target, offset = 0 })
+        }
+    }
 }
 
 /**
@@ -3053,6 +3040,18 @@ const emit_instruction (var self: emitter) = (found: linear.instruction) {
             let size = self.size_of(parts.target)
 
             self.copy_bytes({ base = first, offset = 0 }, self.slot_of(parts.target), size)
+        },
+        #function_address(parts) => {
+            let into = self.home_or(parts.target, first)
+
+            self.add(step.function_address({ target = into, name = self.symbol_of(parts.callee) }))
+            self.store(into, parts.target)
+        },
+        #placed(parts) => {
+            let into = self.home_or(parts.target, first)
+
+            self.add(self.place_of(parts.what, into))
+            self.store(into, parts.target)
         },
         #variable_address(parts) => {
             let offset = self.variable_places[parts.variable]
@@ -6409,7 +6408,7 @@ test "a program without a runtime that allocates has no collector, and so no map
     std.check.equal(kept_at_calls_of(built), "")?
 }
 
-test "the runtime's stack_maps, frame_start and variables_start are given by Emit, not by their bodies" {
+test "raw.placed is where what the tool lays out is, and the runtime's frame_start is given by Emit" {
     let runtime =
         |"
         | const raw = $import("raw")
@@ -6419,7 +6418,7 @@ test "the runtime's stack_maps, frame_start and variables_start are given by Emi
         | \}
         |
         | const stack_maps = (): uint \{
-        |     0
+        |     raw.placed(#stack_maps)
         | \}
         |
         | const frame_start = (): uint \{
@@ -6427,7 +6426,7 @@ test "the runtime's stack_maps, frame_start and variables_start are given by Emi
         | \}
         |
         | const variables_start = (): uint \{
-        |     0
+        |     raw.placed(#variables)
         | \}
         |"
 
@@ -6435,32 +6434,44 @@ test "the runtime's stack_maps, frame_start and variables_start are given by Emi
     var printed = ""
 
     for (routine in built.routines) {
-        if (routine.symbol == "_runtime.stack_maps" or routine.symbol == "_runtime.frame_start" or
-            routine.symbol == "_runtime.variables_start") {
+        if (routine.symbol == "_placed(#stack_maps)" or routine.symbol == "_runtime.frame_start" or
+            routine.symbol == "_placed(#variables)") {
             printed = printed + aarch64_part.print_routine(routine) + "\n"
         }
     }
 
     std.check.equal(
         printed,
-        "_runtime.stack_maps:\n" +
-            "    stp x29, x30, [sp, #-16]!\n" +
-            "    mov x29, sp\n" +
-            "    adrp x0, _runtime:stack_maps@PAGE\n" +
-            "    add x0, x0, _runtime:stack_maps@PAGEOFF\n" +
-            "    ldp x29, x30, [sp], #16\n" +
-            "    ret\n" +
-            "_runtime.frame_start:\n" +
+        "_runtime.frame_start:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
             "    ldr x0, [x29]\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
-            "_runtime.variables_start:\n" +
+            "_placed(#stack_maps):\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    adrp x0, data+0@PAGE\n" +
-            "    add x0, x0, data+0@PAGEOFF\n" +
+            "    sub sp, sp, #16\n" +
+            "    str x19, [sp]\n" +
+            "L0:\n" +
+            "    adrp x19, _runtime:stack_maps@PAGE\n" +
+            "    add x19, x19, _runtime:stack_maps@PAGEOFF\n" +
+            "    orr x0, xzr, x19\n" +
+            "    ldr x19, [sp]\n" +
+            "    add sp, sp, #16\n" +
+            "    ldp x29, x30, [sp], #16\n" +
+            "    ret\n" +
+            "_placed(#variables):\n" +
+            "    stp x29, x30, [sp, #-16]!\n" +
+            "    mov x29, sp\n" +
+            "    sub sp, sp, #16\n" +
+            "    str x19, [sp]\n" +
+            "L0:\n" +
+            "    adrp x19, data+0@PAGE\n" +
+            "    add x19, x19, data+0@PAGEOFF\n" +
+            "    orr x0, xzr, x19\n" +
+            "    ldr x19, [sp]\n" +
+            "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n"
     )?
@@ -6472,15 +6483,11 @@ test "the runtime's switch_stack saves what a call keeps and where its frame sta
         | const raw = $import("raw")
         |
         | const allocate = (size: uint, shape: uint): raw.ptr(u8) \{
-        |     switch_stack(size, first_place())
+        |     switch_stack(size, raw.address_of(run_first))
         |     raw.from_address(size)
         | \}
         |
         | const switch_stack = (kept_at: uint, frame: uint) \{\}
-        |
-        | const first_place = (): uint \{
-        |     0
-        | \}
         |
         | const run_first = () \{\}
         |"
@@ -6512,7 +6519,7 @@ test "the runtime's switch_stack saves what a call keeps and where its frame sta
             "    ret"
     )?
 
-    // What a new stack runs first is in the program since its place is asked for.
+    // What a new stack runs first is in the program since its address is taken.
     std.check.equal(printed_routine(built, "_runtime.run_first") == "no function _runtime.run_first", false)?
 }
 

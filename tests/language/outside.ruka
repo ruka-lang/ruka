@@ -13,6 +13,30 @@ const allocate: (uint) -> ?raw.ptr(u8) = raw.extern("malloc")
 const format: (raw.ptr(u8), uint, raw.ptr(u8), int, f64, raw.ptr(u8)) -> i32 =
     raw.extern_varying("snprintf", 3)
 
+/** C's `qsort`, which is given the address of the function that compares two items. */
+const sort: (raw.ptr(i32), uint, uint, uint) -> void = raw.extern("qsort")
+
+/** Below zero where the first number is the smaller, as `qsort` asks. */
+private in_order = (left: raw.ptr(i32), right: raw.ptr(i32)): i32 {
+    left.value - right.value
+}
+
+test "C calls a function of the program by the address of its code" {
+    var numbers: [5]i32 = [5]i32 [30, -4, 12, 7, 0]
+
+    sort(raw.items(numbers), 5, 4, raw.address_of(in_order))
+
+    std.check.equal(numbers, [5]i32 [-4, 0, 7, 12, 30])?
+}
+
+private nothing_laid_out = raw.placed(#stack_maps)
+
+test "what the tool lays out is somewhere in a running program, and nowhere while one is built" {
+    std.check.equal(raw.placed(#stack_maps) > 0, true)?
+    std.check.equal(raw.placed(#values) > 0, true)?
+    std.check.equal(nothing_laid_out, 0)?
+}
+
 test "a function whose arguments vary is passed them where the system's library reads them" {
     let block = allocate(64)!
     let count = format(block, 64, raw.bytes("%d %.1f %s\0"), -4, 1.5, raw.bytes("hi\0"))

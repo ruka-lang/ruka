@@ -71,14 +71,6 @@ const macos_bus_signal: i32 = 10
 const linux_bus_signal: i32 = 7
 
 /**
- * Where `stack_fault` is. The compiler gives this function's body, and the one written here
- * is never run.
- */
-private stack_fault_place = (): uint {
-    0
-}
-
-/**
  * Where the frame of the function that called this one starts: the frame pointer
  * it holds. The compiler gives this function's body, and the one written here is
  * never run.
@@ -161,7 +153,7 @@ private watch_stack = (top: uint, megabytes: uint) {
     // program stopped, and on the stack above.
     var action: [19]uint = $fill(0)
 
-    action[0] = stack_fault_place()
+    action[0] = raw.address_of(stack_fault)
 
     const if ($target().os == #linux) {
         action[17] = 0x0800_0004
@@ -318,14 +310,6 @@ private var left_frame: uint = 0
  */
 private switch_stack = (kept_at: uint, frame: uint) {}
 
-/**
- * Where `run_first` is. The compiler gives this function's body, and the one written here
- * is never run.
- */
-private first_place = (): uint {
-    0
-}
-
 /** What a new stack starts in. No frame is above its own, so nothing is there to return to. */
 private run_first = () {
     let known = known_of(running)
@@ -379,7 +363,7 @@ const new_stack = (run: () -> never): uint {
     let words: raw.ptr(uint) = raw.from_address(frame)
 
     words.value = 0
-    words.offset(1).value = first_place()
+    words.offset(1).value = raw.address_of(run_first)
     words.offset(2).value = 0
     known.value.frame = frame
 
@@ -441,15 +425,6 @@ private move_to = (other: uint, kept_at: uint) {
     switch_stack(kept_at, if (other == program_stack) program_frame else known_of(other).value.frame)
 }
 
-/**
- * Where the table of where cancelled calls go on is, which the compiler's `cleanup_table` in
- * `image.ruka` lays out. The compiler gives this function's body, and the one written here is
- * never run.
- */
-private cleanup_places = (): uint {
-    0
-}
-
 /** A number of four bytes in the table. */
 private number_at = (address: uint): uint {
     let place: raw.ptr(u32) = raw.from_address(address)
@@ -462,7 +437,7 @@ private number_at = (address: uint): uint {
  * where that changes from one call to the next, so it is the last that is not after the place.
  */
 private cleanup_of = (place: uint): uint {
-    let table = cleanup_places()
+    let table = raw.placed(#cleanups)
     let before = table - place
     var low: uint = 0
     var high = number_at(table) - 1
