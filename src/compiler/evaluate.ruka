@@ -200,12 +200,12 @@ const expression = (
     run(lowering.for_expression(checked, file, value, result, "the value"), lowering, limit, around)
 }
 
-/** Runs the last function of a program that was lowered to work out a value. */
+/** Runs the function of a program that was lowered last to work out a value. */
 const run = (lowered: lower.t, lowering: &lower.lowerer, limit: u64, around: surroundings): outcome {
     if (lowered.errors.len() > 0) return outcome.left_out
 
     let functions = lowered.program.functions
-    let entry: function_id = $cast(functions.len() - 1)
+    let entry = lowering.entry
     let result = functions[entry].result
 
     if (not is_data(lowered.program.types, result)) return outcome.left_out
@@ -2225,38 +2225,6 @@ const runs_in_place (var self: machine) = (
         return true
     }
 
-    if (name == "pop" and arguments.len() == 1) {
-        let header = self.word_of(running, arguments[0])
-        let length = self.read_word(header + array_length, 8)
-
-        if (length == 0) {
-            self.put_none(running, kept)
-        } else {
-            let size = self.item_size(self.type_of_operand(running, arguments[0], types.unknown_type))
-            let items = self.read_word(header + array_items, 8)
-
-            self.write_word(header + array_length, 8, length - 1)
-            self.put_some_from(running, kept, items + (length - 1) * size)
-        }
-
-        return true
-    }
-
-    // An index below zero is a very large number when it is read without a sign.
-    if (name == "get" and arguments.len() == 2) {
-        let index = self.word_of(running, arguments[1])
-
-        if (index >= self.length_of(running, arguments[0])) {
-            self.put_none(running, kept)
-        } else {
-            let size = self.item_size(self.type_of_operand(running, arguments[0], types.unknown_type))
-
-            self.put_some_from(running, kept, self.start_of(running, arguments[0]) + index * size)
-        }
-
-        return true
-    }
-
     false
 }
 
@@ -2377,36 +2345,6 @@ const rune_bytes = (code: u32): []u8 {
         (0x80 | ((code >> 6) & 0x3F)).truncate(u8),
         (0x80 | (code & 0x3F)).truncate(u8)
     ]
-}
-
-/** Makes the option a temporary holds `#none`. */
-const put_none (var self: machine) = (running: frame, target: temporary) {
-    let place = running.places[target]
-    let size = self.size_of(self.type_of(running, target))
-
-    // An option with no flag is zero, and any other has zero for its tag.
-    for (offset in 0..size) {
-        self.memory[place + offset] = 0
-    }
-}
-
-/** Makes the option a temporary holds `#some` of a copy of the value at `from`. */
-const put_some_from (var self: machine) = (running: frame, target: temporary, from: u64) {
-    let owner = self.type_of(running, target)
-    let shape = self.layouts.tagged_layout(owner)
-    let part = self.layouts.payload_at(owner, 1)
-
-    if (part.is_boxed) return self.leave_out()
-
-    let place = running.places[target]
-
-    self.put_none(running, target)
-
-    if (shape.tag_size > 0) {
-        self.write_word(place, shape.tag_size, 1)
-    }
-
-    self.copy_bytes(from, place + part.offset, part.size)
 }
 
 /** Stops the run, which needs something the interpreter does not do yet, and goes no further. */

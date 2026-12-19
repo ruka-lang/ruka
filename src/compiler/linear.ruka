@@ -354,6 +354,123 @@ const may_be_cancelled = (one: instruction): bool {
     }
 }
 
+/** Adds the temporary an operand reads, if it reads one. */
+private add_read = (var found: []temporary, value: operand) {
+    match (value) {
+        #held(number) => found.push(number),
+        else => {}
+    }
+}
+
+/** Adds to a list every temporary that an instruction reads, in the order it names them. */
+const read_into = (var found: []temporary, one: instruction) {
+    match (one) {
+        #constant(parts) => add_read(var found, parts.value),
+        #copy(parts) => add_read(var found, parts.source),
+        #binary(parts) => {
+            add_read(var found, parts.left)
+            add_read(var found, parts.right)
+        },
+        #unary(parts) => add_read(var found, parts.source),
+        #convert(parts) => add_read(var found, parts.source),
+        #field(parts) => add_read(var found, parts.source),
+        // A field is changed in the record the temporary holds, which keeps the rest.
+        #set_field(parts) => {
+            if (not parts.is_first) found.push(parts.target)
+
+            add_read(var found, parts.value)
+        },
+        #length(parts) => add_read(var found, parts.source),
+        #shared(parts) => add_read(var found, parts.source),
+        #check_index(parts) => {
+            add_read(var found, parts.index)
+            add_read(var found, parts.length)
+        },
+        #check_range(parts) => {
+            add_read(var found, parts.from)
+            add_read(var found, parts.to)
+            add_read(var found, parts.length)
+        },
+        #item_address(parts) => {
+            add_read(var found, parts.source)
+            add_read(var found, parts.index)
+        },
+        // What is at the address is read through it later.
+        #address_of(parts) => found.push(parts.source),
+        #call_runtime(parts) => {
+            for (argument in parts.arguments) {
+                add_read(var found, argument)
+            }
+        },
+        #call_outside(parts) => {
+            for (argument in parts.arguments) {
+                add_read(var found, argument)
+            }
+        },
+        #make_variant(parts) => add_read(var found, parts.payload),
+        #tag(parts) => add_read(var found, parts.source),
+        #payload(parts) => add_read(var found, parts.source),
+        #field_address(parts) => add_read(var found, parts.source),
+        #payload_address(parts) => add_read(var found, parts.source),
+        #load(parts) => add_read(var found, parts.source),
+        #store(parts) => {
+            add_read(var found, parts.address)
+            add_read(var found, parts.value)
+        },
+        #call(parts) => {
+            for (argument in parts.arguments) {
+                add_read(var found, argument)
+            }
+        },
+        #function_value(parts) => add_read(var found, parts.captured),
+        #call_value(parts) => {
+            add_read(var found, parts.callee)
+
+            for (argument in parts.arguments) {
+                add_read(var found, argument)
+            }
+        },
+        #branch(parts) => add_read(var found, parts.condition),
+        #give(value) => add_read(var found, value),
+        #panic(message) => add_read(var found, message),
+        else => {}
+    }
+}
+
+/** The temporary an instruction writes, if it writes one. */
+const written = (one: instruction): ?temporary {
+    match (one) {
+        #constant(parts) => #some(parts.target),
+        #copy(parts) => #some(parts.target),
+        #binary(parts) => #some(parts.target),
+        #unary(parts) => #some(parts.target),
+        #convert(parts) => #some(parts.target),
+        #field(parts) => #some(parts.target),
+        #set_field(parts) => #some(parts.target),
+        #text(parts) => #some(parts.target),
+        #constant_data(parts) => #some(parts.target),
+        #length(parts) => #some(parts.target),
+        #shared(parts) => #some(parts.target),
+        #start_items(target) => #some(target),
+        #item_address(parts) => #some(parts.target),
+        #call_runtime(parts) => parts.target,
+        #call_outside(parts) => parts.target,
+        #make_variant(parts) => #some(parts.target),
+        #tag(parts) => #some(parts.target),
+        #payload(parts) => #some(parts.target),
+        #address_of(parts) => #some(parts.target),
+        #variable_address(parts) => #some(parts.target),
+        #field_address(parts) => #some(parts.target),
+        #payload_address(parts) => #some(parts.target),
+        #load(parts) => #some(parts.target),
+        #call(parts) => parts.target,
+        #function_value(parts) => #some(parts.target),
+        #environment(target) => #some(target),
+        #call_value(parts) => parts.target,
+        else => #none
+    }
+}
+
 /** The blocks a block may go on to, from the instruction that ends it. */
 const next_blocks = (found: block): []block_id {
     var targets: []block_id = []

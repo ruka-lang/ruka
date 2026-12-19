@@ -652,6 +652,12 @@ const checker = record {
     open_names: []open_name = [],
     /** The fields and methods used on values of no known type, innermost function last. */
     open_uses: []open_use = [],
+    /** The members used on types that have something to find, which the prelude declares once it is found. */
+    waiting_members: []waiting_member = [],
+    /** What the prelude was called with to declare the members of a type with its own syntax, by the type. */
+    declared_for: std.map(type_id, declaration_id) = std.map(type_id, declaration_id).empty(),
+    /** The type that stands for every type of the same syntax, as `[]t` does for `[]int`, by the type. */
+    patterns: std.map(type_id, type_id) = std.map(type_id, type_id).empty(),
     /** The record literals and the bare tags of the pass whose types nothing has decided. */
     open_literals: []open_literal = [],
     /** The names that were given where a narrower type than theirs is wanted, with that type. */
@@ -950,6 +956,7 @@ const attempt = record {
     wraps_noted: int,
     open_names: int,
     open_uses: int,
+    waiting_members: int,
     open_literals: int,
     found_names: int,
     narrower: int,
@@ -3848,6 +3855,31 @@ const is_provided = (parsed: tree.t, declared: node_id): bool {
     is_compilers_own(parsed, callee)
 }
 
+/** What the compiler provides as the body of a function that `is_provided`, by its name. */
+const provided_name = (parsed: tree.t, declared: node_id): ?string {
+    if (not is_provided(parsed, declared)) return #none
+
+    let value = match (parsed.nodes[declared]) {
+        #declaration(parts) => parts.value,
+        else => return #none
+    }
+
+    let body = match (parsed.nodes[value]) {
+        #function_literal(parts) => parts.body,
+        else => return #none
+    }
+
+    let statements = match (parsed.nodes[body]) {
+        #block(found) => parsed.children(found),
+        else => return #none
+    }
+
+    match (parsed.nodes[statements[0]]) {
+        #call(parts) => load.text_argument(parsed, parsed.children(parts.arguments)[0]),
+        else => #none
+    }
+}
+
 /**
  * Whether what a call calls is `raw.storage` or `raw.provided`, which the prelude's own
  * files write, `raw.ruka` with no `raw.` before them.
@@ -4446,6 +4478,17 @@ const settle_subtree (var self: checker) = (id: node_id) {
 
         node = node - 1
     }
+
+    // Nothing decides more of these types, so what they are by default is what they are.
+    for (index in 0..self.waiting_members.len()) {
+        let one = self.waiting_members[index]
+
+        if (one.file == self.current and one.node >= node and one.node <= id) {
+            self.waiting_members[index].owner = self.settled(one.owner)
+        }
+    }
+
+    self.give_waiting_members(0)
 }
 
 /**
@@ -7725,6 +7768,7 @@ const begin_attempt (var self: checker) = (owner: node_place, id: ?declaration_i
         wraps_noted = self.wraps_noted,
         open_names = self.open_names.len(),
         open_uses = self.open_uses.len(),
+        waiting_members = self.waiting_members.len(),
         open_literals = self.open_literals.len(),
         found_names = self.found_names.len(),
         narrower = self.narrower.len(),
@@ -9508,9 +9552,9 @@ const shown_value (var self: checker) = (value: node_id): string {
 
 /** Whether a value of a type has every one of these fields and methods, as this file sees it. */
 const has_every (var self: checker) = (held_as: type_id, used: [&]name_id): bool {
-    self.declare_members(held_as)
-
     for (name in used) {
+        self.declare_members(held_as, name)
+
         if (#some(found) = self.store.find_field(held_as, name)) {
             if (self.is_hidden_field(held_as, found.is_private)) return false
 
@@ -9718,6 +9762,7 @@ const start_pass (var self: checker) = (var checking: attempt) {
     while (self.wholes.len() > checking.wholes) self.wholes.pop()
     while (self.open_names.len() > checking.open_names) self.open_names.pop()
     while (self.open_uses.len() > checking.open_uses) self.open_uses.pop()
+    while (self.waiting_members.len() > checking.waiting_members) self.waiting_members.pop()
     while (self.open_literals.len() > checking.open_literals) self.open_literals.pop()
     while (self.narrower.len() > checking.narrower) self.narrower.pop()
     while (self.left_names.len() > checking.left_names) self.left_names.pop()
@@ -9751,6 +9796,7 @@ const finish_attempt (var self: checker) = (var checking: attempt) {
     self.leave_names(checking)
     self.refuse_open_uses(var checking)
     self.settle(checking.variables, checking.literals, checking.wholes)
+    self.give_waiting_members(checking.waiting_members)
 
     if (checking.passes > 1) self.drop_unmade_since(checking)
 
@@ -12532,6 +12578,13 @@ const storage_type (var self: checker) = (id: node_id, text: string, given: [&]n
         let element = self.type_from(self.argument_value(given[1]))
 
         return #some(self.store.add(type_kind.fixed_array({ element, length })))
+    }
+
+    if (text == "array" or text == "view") {
+        let value = self.one_value(id, text, given) or return #some(types.unknown_type)
+        let element = self.type_from(value)
+
+        return #some(self.store.add(if (text == "array") type_kind.dynamic_array(element) else type_kind.view(element)))
     }
 
     if (text == "task") {
@@ -15584,7 +15637,7 @@ const declare_local_member (var self: checker) = (
     let made = self.declare(id, pattern, name, signature, false, false)
     let member_name = self.program.declarations[made].name
 
-    if (self.find_member(owner, member_name) != #none and owner != types.unknown_type) {
+    if (self.has_member(owner, member_name) and owner != types.unknown_type) {
         self.fail(
             pattern,
             "{self.store.print(owner)} already has something named {self.text_of(name)}"
@@ -15595,6 +15648,7 @@ const declare_local_member (var self: checker) = (
 
     self.add_member({ owner, name = member_name, declaration = made, takes_self, changes_self, takes_by_move })
 
+    // What stands for every type of a syntax is asked only for its signatures.
     #some({
         node = id,
         declaration = made,
@@ -15603,7 +15657,7 @@ const declare_local_member (var self: checker) = (
         takes_self,
         changes_self,
         takes_by_move,
-        skips_body = false
+        skips_body = self.is_pattern(owner)
     })
 }
 
@@ -15634,7 +15688,7 @@ const check_local_constant (var self: checker) = (
 
     self.program.declarations[made].folded = self.fold(value)
 
-    if (self.find_member(owner, member_name) != #none and owner != types.unknown_type) {
+    if (self.has_member(owner, member_name) and owner != types.unknown_type) {
         self.fail(pattern, "{self.store.print(owner)} already has something named {self.text_of(name)}")
 
         return
@@ -16427,7 +16481,7 @@ const member_problem (var self: checker) = (
 
     let wanted_signature = self.store.substituted(member.signature, given)
 
-    self.declare_members(given)
+    self.declare_members(given, member.name)
 
     let found = match (self.find_member(given, member.name)) {
         #some(declared) => declared,
@@ -17174,7 +17228,7 @@ private declared_in (var self: checker) = (owner: type_id, text: strand): ?decla
     match (self.store.kind_of(owner)) {
         #module(home) => self.units[home].file_names.get(name),
         #meta(inner) => {
-            self.declare_members(self.resolve(inner))
+            self.declare_members(self.resolve(inner), name)
 
             #some(self.find_member(self.resolve(inner), name)?.declaration)
         },
@@ -19332,36 +19386,189 @@ const add_member (var self: checker) = (made: member) {
     if (not self.declared_members.has(made.declaration)) self.declared_members.set(made.declaration, place)
 }
 
-/**
- * Has the prelude declare what a type with a syntax of its own has, before it is looked for, as
- * `cancel` is for an `async int`: the function of the prelude the syntax is short for is called
- * with what the type is made from, once for each such type that is asked.
- */
-const declare_members (var self: checker) = (owner: type_id) {
-    let gives = match (self.store.kind_of(owner)) {
-        #task(found) => self.settled_open(found),
-        else => return
-    }
+/** A member used on a type that had something to find, for which the prelude declares it once that is found. */
+private waiting_member = record {
+    file: file_id,
+    /** Where it is named. */
+    node: node_id,
+    owner: type_id,
+    name: name_id
+}
 
+/** A call of a function of the prelude that the syntax of a type is short for. */
+private written_out = record {
+    maker: string,
+    arguments: []compile_time_argument
+}
+
+/** What the syntax of a type is short for, when the function of the prelude declares members for it. */
+private short_for (var self: checker) = (owner: type_id): ?written_out {
+    match (self.store.kind_of(owner)) {
+        #task(gives) => #some({ maker = "task", arguments = [#of_type(gives)] }),
+        #dynamic_array(element) => #some({ maker = "array", arguments = [#of_type(element)] }),
+        #view(element) => #some({ maker = "view", arguments = [#of_type(element)] }),
+        #fixed_array(parts) => {
+            let count = evaluate.from_whole(self.store, types.int_type, $cast(parts.length))
+
+            #some({ maker = "fixed", arguments = [#of_value(count), #of_type(parts.element)] })
+        },
+        else => #none
+    }
+}
+
+/** What the type of an array or a task is made from: `int` for `[]int`. */
+const innermost_of = (store: types.t, owner: type_id): type_id {
+    match (store.kind_of(owner)) {
+        #task(inner) or #dynamic_array(inner) or #view(inner) => inner,
+        #fixed_array(parts) => parts.element,
+        else => types.unknown_type
+    }
+}
+
+/** What an array, a fixed array or a view holds, or `#none` for any other type. */
+const item_of = (store: types.t, owner: type_id): ?type_id {
+    match (store.kind_of(owner)) {
+        #dynamic_array(inner) or #view(inner) => #some(inner),
+        #fixed_array(parts) => #some(parts.element),
+        else => #none
+    }
+}
+
+/** Whether a type is one that stands for every type of its syntax, made from a parameter. */
+private is_pattern (self: checker) = (owner: type_id): bool {
+    is_pattern_type(self.store, owner)
+}
+
+/** Whether a type is one that stands for every type of its syntax, whose members no program calls. */
+const is_pattern_type = (store: types.t, owner: type_id): bool {
+    match (store.kind_of(innermost_of(store, owner))) {
+        #parameter(place) => true,
+        else => false
+    }
+}
+
+/** The type that stands for every type of the same syntax: `[]t` for `[]int`, with a parameter for `t`. */
+private pattern_for (var self: checker) = (owner: type_id): type_id {
+    let parameter = self.store.add(type_kind.parameter(0))
+
+    self.store.add(match (self.store.kind_of(owner)) {
+        #task => type_kind.task(parameter),
+        #dynamic_array => type_kind.dynamic_array(parameter),
+        #view => type_kind.view(parameter),
+        #fixed_array(parts) => type_kind.fixed_array({ length = parts.length, element = parameter }),
+        else => return owner
+    })
+}
+
+/** Calls the function of the prelude that a type's syntax is short for, which declares the type's members. */
+private declare_for (var self: checker) = (owner: type_id) {
+    let found = self.short_for(owner) or return
     let home = self.prelude_place or return
     let asking = self.current
 
+    if (#some(made) = self.declared_for.get(owner)) {
+        if (not self.program.is_removed(made)) {
+            self.note_use(self.owner_of(made))
+            self.note_leaning(made)
+            self.note_maker(made)
+
+            return
+        }
+    }
+
     self.enter(home)
 
-    let name = self.store.tables.names.intern("task")
+    if (#some(maker) = self.unit.file_names.get(self.store.tables.names.intern(found.maker))) {
+        let made = self.instance_of(maker, found.arguments, self.program.declarations[maker].node)
 
-    if (#some(maker) = self.unit.file_names.get(name)) {
-        let _ = self.instance_of(maker, [#of_type(gives)], self.program.declarations[maker].node)
+        self.declared_for.set(owner, made)
     }
 
     self.enter(asking)
+}
+
+/**
+ * Has the prelude declare what a type with a syntax of its own has under a name, before it is
+ * looked for, as `push` is for a `[]int`. It is declared once for every type of the syntax, on
+ * one made from a parameter, and for the type itself only where that has nothing of the name,
+ * as only an array of bytes has `to_text`.
+ */
+const declare_members (var self: checker) = (owner: type_id, name: name_id) {
+    let top = self.store.first_original(owner)
+
+    if (self.short_for(top) == #none) return
+
+    let pattern = self.pattern_for(top)
+
+    self.declare_for(pattern)
+
+    if (top != pattern) self.patterns.set(top, pattern)
+    if (self.own_member(pattern, name) != #none) return
+
+    let settled_top = self.settled_open(top)
+
+    if (not self.store.holds_variable(settled_top)) self.declare_for(settled_top)
+}
+
+/** Has the prelude declare all that a type with a syntax of its own has, for the type itself. */
+const declare_every_member (var self: checker) = (owner: type_id) {
+    self.declare_for(self.store.first_original(owner))
+}
+
+/**
+ * Makes the member named at a node the type's own, where it was found on the pattern of the
+ * type's syntax: at once, or when what the type is made from is found.
+ */
+private want_own_member (var self: checker) = (id: node_id, found: member) {
+    let original = found.inherited_from or return
+
+    if (not self.is_pattern(original)) return
+
+    let before = self.waiting_members.len()
+
+    self.waiting_members.push({ file = self.current, node = id, owner = found.owner, name = found.name })
+
+    if (not self.store.holds_variable(self.settled_open(found.owner))) self.give_waiting_members(before)
+}
+
+/** Gives the members that wait since `from` was how many there were, where their types are found now. */
+private give_waiting_members (var self: checker) = (from: int) {
+    if (self.waiting_members.len() == from) return
+
+    let waiting = self.waiting_members[from..self.waiting_members.len()].to_array()
+
+    while (self.waiting_members.len() > from) self.waiting_members.pop()
+
+    for (one in waiting) {
+        let owner = self.store.first_original(self.settled_open(one.owner))
+
+        if (self.store.holds_variable(owner)) {
+            self.waiting_members.push(one)
+
+            continue
+        }
+
+        self.declare_for(owner)
+
+        if (#some(found) = self.own_member(owner, one.name)) {
+            self.units[one.file].references[one.node] = #some(found.declaration)
+        }
+    }
+}
+
+/** Whether a type has a member of this name that was declared for it, or that a copy inherits. */
+private has_member (self: checker) = (owner: type_id, name: name_id): bool {
+    let found = self.find_member(owner, name) or return false
+    let original = found.inherited_from or return true
+
+    not self.is_pattern(original)
 }
 
 /** The member of a type with this name: its own, or one a copy inherits from its original. */
 const find_member (self: checker) = (owner: type_id, name: name_id): ?member {
     if (#some(found) = self.own_member(owner, name)) return #some(found)
 
-    let original = self.store.original_of(owner)?
+    let original = self.store.original_of(owner) or self.patterns.get(owner)?
 
     var found = self.find_member(original, name)?
 
@@ -19387,6 +19594,14 @@ const member_type_of (var self: checker) = (id: node_id, found: member): type_id
 
     match (found.inherited_from) {
         #some(original) => {
+            // One of the pattern of a syntax has what the type is made from where that has its parameter.
+            if (self.is_pattern(original)) {
+                let from: []type_id = [original, innermost_of(self.store, original)]
+                let to: []type_id = [found.owner, innermost_of(self.store, found.owner)]
+
+                return self.store.replaced(self.resolve(declared), from, to)
+            }
+
             let from: []type_id = [original]
             let to: []type_id = [found.owner]
 
@@ -20129,7 +20344,7 @@ const field_of_type (var self: checker) = (
         return found.field_type
     }
 
-    self.declare_members(target_type)
+    self.declare_members(target_type, field_name)
 
     if (#some(found) = self.find_member(target_type, field_name)) {
         return self.check_method(id, target, found)
@@ -20168,7 +20383,24 @@ const check_method (var self: checker) = (id: node_id, target: node_id, found: m
 
     self.unit.references[id] = #some(found.declaration)
 
+    let is_array = match (self.store.kind_of(self.resolve(self.unit.node_types[target]))) {
+        #dynamic_array or #fixed_array or #view => true,
+        else => false
+    }
+
+    // What the compiler does with an array where the call is written is the same for every array.
+    let is_done_here = is_array and self.called == #some(id) and self.is_provided_member(found)
+
+    if (not is_done_here) self.want_own_member(id, found)
+
     self.member_type_of(id, found)
+}
+
+/** Whether the body of a member is what the compiler provides. */
+private is_provided_member (self: checker) = (found: member): bool {
+    let declared = self.program.declarations[found.declaration]
+
+    is_provided(self.units[declared.file].tree, declared.node)
 }
 
 /**
@@ -20190,12 +20422,13 @@ const check_type_member (var self: checker) = (id: node_id, owner: type_id, text
         return self.store.function([found.payload], owner)
     }
 
-    self.declare_members(owner)
+    self.declare_members(owner, name)
 
     if (#some(found) = self.find_member(owner, name)) {
         if (self.refuse_private_member(id, found)) return types.unknown_type
 
         self.unit.references[id] = #some(found.declaration)
+        self.want_own_member(id, found)
 
         // One with a `const` parameter is made an instance of by the call it is in.
         if (self.local_generic_of(found.declaration) != #none) return types.unknown_type
@@ -20273,61 +20506,11 @@ const reads = (signature: type_id): prelude_found {
 
 /** The method the prelude gives a type by this name, if it gives one. */
 const prelude_member (var self: checker) = (target_type: type_id, text: strand): ?prelude_found {
-    var is_dynamic = false
-
-    let element = match (self.store.kind_of(target_type)) {
-        #dynamic_array(found) => {
-            is_dynamic = true
-
-            found
-        },
-        #fixed_array(parts) => parts.element,
-        #view(found) => found,
-        type_kind.text or type_kind.text_view => return self.text_member(target_type, text),
-        #integer(parts) => {
-            let signature = self.integer_method(target_type, text) or return #none
-
-            return #some(reads(signature))
-        },
-        else => return #none
+    match (self.store.kind_of(target_type)) {
+        type_kind.text or type_kind.text_view => self.text_member(target_type, text),
+        #integer(parts) => #some(reads(self.integer_method(target_type, text)?)),
+        else => #none
     }
-
-    if (text == "len") return #some(reads(self.store.function([], types.int_type)))
-    if (text == "is_empty") return #some(reads(self.store.function([], types.bool_type)))
-
-    // Only a view is copied into an array: an array is copied by assigning it.
-    let is_view = match (self.store.kind_of(target_type)) {
-        #view(found) => true,
-        else => false
-    }
-
-    if (text == "to_array" and is_view) {
-        let copied = self.store.add(type_kind.dynamic_array(element))
-
-        return #some(reads(self.store.function([], copied)))
-    }
-
-    // Bytes may be a text, and are when they are in UTF-8.
-    if (text == "to_text" and element == self.store.integer(8, false)) {
-        let written = self.store.option(types.string_type)
-
-        return #some(reads(self.store.function([], written)))
-    }
-
-    let maybe = self.store.option(element)
-
-    if (text == "get") return #some(reads(self.store.function([types.int_type], maybe)))
-    if (not is_dynamic) return #none
-
-    // Only a dynamic array grows and shrinks, and only one that can be changed.
-    let changing = match (text) {
-        "push" => self.store.function([element], types.void_type),
-        "pop" => self.store.function([], maybe),
-        "clear" => self.store.function([], types.void_type),
-        else => return #none
-    }
-
-    #some({ signature = changing, changes_self = true })
 }
 
 /** Whether a node is a literal in brackets, with or without its type. */

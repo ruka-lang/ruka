@@ -282,6 +282,15 @@ const lowerer = record {
      * the parameter at place `n`.
      */
     kept_parameters: std.map(declaration_id, u64) = std.map(declaration_id, u64).empty(),
+    /** The function that the run being lowered starts at. */
+    entry: function_id = 0,
+    /** The members of types that were still being built when a run looked at them. */
+    passed_over: []declaration_id = [],
+    /** The version of a function that owns what it is given, by the function, where a call asked for one. */
+    owning_versions: std.map(function_id, function_id) = std.map(function_id, function_id).empty(),
+    owning: std.set(function_id) = std.set(function_id).empty(),
+    /** Whether the function being lowered is such a version. */
+    owns_given: bool = false,
     /** The values worked out while the program was built that its functions read. */
     data: []linear.data_block = [],
     /** The block of data each constant's value is, at the constant's own place, once it has one. */
@@ -306,11 +315,7 @@ const program = (checked: [&]check.t): t {
     state.find_starters()
     state.place_from(0)
 
-    for (place in 0..state.owner_of.len()) {
-        if (#some(owner) = state.owner_of[place]) {
-            state.lower_function(owner, $cast(place))
-        }
-    }
+    let after_owned = state.lower_functions_from(0)
 
     // The tests of every file come after the functions, in the order written.
     for (file in 0..checked.len()) {
@@ -331,6 +336,9 @@ const program = (checked: [&]check.t): t {
             }
         }
     }
+
+    // The tests may ask for versions of functions that nothing before them did.
+    let _ = state.lower_functions_from(after_owned)
 
     state.add_variable_setter()
     state.add_run_main()
@@ -385,80 +393,107 @@ private find_starters (var self: lowerer) = () {
  * file its number, before any function is lowered, so that each can call any.
  */
 const place_from (var self: lowerer) = (start: int) {
-    for (id in start..self.program.declarations.len()) {
-        // A declaration a program checked again took away is at a node of its file
-        // as it was, which the file may no longer have.
-        if (self.program.is_removed($cast(id))) continue
+    for (id in start..self.program.declarations.len()) self.place_declaration($cast(id))
+}
 
-        // What a library declares and the program never used was never checked, and is no
-        // part of the program. An instance of a function is made only where it is used. A run
-        // is lowered while the checker goes on, and tries again what is not finished.
-        let declared = self.program.declarations[id]
+/**
+ * Lowers the functions that declarations own, from the one at `start`, and gives how many places
+ * were looked at. Lowering one may ask for another version of a function, which comes after them.
+ */
+private lower_functions_from (var self: lowerer) = (start: int): int {
+    var next = start
 
-        let is_unused =
-            declared.state == check.progress.waiting and
-            declared.generic_of == #none and
-            not self.files[declared.file].unit.is_whole
+    while (next < self.owner_of.len()) {
+        if (#some(owner) = self.owner_of[next]) self.lower_function(owner, $cast(next))
 
-        if (is_unused and not self.is_for_runs) continue
+        next = next + 1
+    }
 
-        // A variable of a file is held by its address, as a `var` parameter is.
-        if (self.is_variable($cast(id))) {
-            self.variable_of[id] = #some($cast(self.variables.len()))
-            self.by_address[id] = true
-            self.variable_owners.push($cast(id))
+    next
+}
 
-            self.variables.push({
-                name = self.name_of($cast(id)),
-                held_as = self.program.declarations[id].declared_type
-            })
-        }
+/** Gives one declaration its place, if it is a variable of a file or a function. */
+private place_declaration (var self: lowerer) = (id: declaration_id) {
+    // A declaration a program checked again took away is at a node of its file
+    // as it was, which the file may no longer have.
+    if (self.program.is_removed(id)) return
 
-        if (not self.is_function($cast(id))) continue
+    // What a library declares and the program never used was never checked, and is no
+    // part of the program. An instance of a function is made only where it is used. A run
+    // is lowered while the checker goes on, and tries again what is not finished.
+    let declared = self.program.declarations[id]
 
-        // A function of the prelude is what the compiler does where it is called: its body
-        // names that, and is nothing to lower.
-        let home = self.files[self.program.declarations[id].file]
-        let is_of_prelude = home.path == load.prelude_root or home.path == load.raw_file
+    let is_unused =
+        declared.state == check.progress.waiting and
+        declared.generic_of == #none and
+        not self.files[declared.file].unit.is_whole
 
-        let is_called_by_name = is_of_prelude and self.program.declarations[id].is_file_level
+    if (is_unused and not self.is_for_runs) return
 
-        if (is_called_by_name and check.is_provided(home.unit.tree, self.program.declarations[id].node)) continue
+    // A variable of a file is held by its address, as a `var` parameter is.
+    if (self.is_variable(id)) {
+        self.variable_of[id] = #some($cast(self.variables.len()))
+        self.by_address[id] = true
+        self.variable_owners.push(id)
 
-        let place = self.functions.len()
-
-        self.function_of[id] = #some($cast(place))
-
-        while (self.owner_of.len() <= place) {
-            self.owner_of.push(#none)
-        }
-
-        self.owner_of[place] = #some($cast(id))
-        self.homes.push(self.program.declarations[id].file)
-
-        let name = self.name_of($cast(id))
-
-        if (home.path == load.prelude_root and name == "caller") {
-            self.caller_function = #some($cast(place))
-        }
-
-        if (name.len() > 8 and name[0..8] == "runtime.") {
-            if (not self.runtime_functions.has(name)) self.runtime_functions.set(name, $cast(place))
-        }
-
-        let home = self.files[self.program.declarations[id].file]
-
-        self.starts.push(home.unit.tree.spans[self.program.declarations[id].node].start)
-
-        self.functions.push({
-            name,
-            is_test = false,
-            parameter_count = 0,
-            temporaries = [],
-            result = types.void_type,
-            blocks = []
+        self.variables.push({
+            name = self.name_of(id),
+            held_as = self.program.declarations[id].declared_type
         })
     }
+
+    if (not self.is_function(id)) {
+        // A member of a type that is still being built is no function yet, and is looked at again.
+        let is_member = self.member_of[id] != #none or declared.generic_of != #none
+        let is_unbuilt = is_member and not declared.is_file_level and not declared.is_built_member
+
+        if (self.is_for_runs and is_unbuilt) self.passed_over.push(id)
+
+        return
+    }
+
+    // A function of the prelude is what the compiler does where it is called: its body
+    // names that, and is nothing to lower.
+    let home = self.files[self.program.declarations[id].file]
+    let is_of_prelude = home.path == load.prelude_root or home.path == load.raw_file
+
+    let is_called_by_name = is_of_prelude and self.program.declarations[id].is_file_level
+
+    if (is_called_by_name and check.is_provided(home.unit.tree, self.program.declarations[id].node)) return
+
+    let place = self.functions.len()
+
+    self.function_of[id] = #some($cast(place))
+
+    while (self.owner_of.len() <= place) {
+        self.owner_of.push(#none)
+    }
+
+    self.owner_of[place] = #some(id)
+    self.homes.push(self.program.declarations[id].file)
+
+    let name = self.name_of(id)
+
+    if (home.path == load.prelude_root and name == "caller") {
+        self.caller_function = #some($cast(place))
+    }
+
+    if (name.len() > 8 and name[0..8] == "runtime.") {
+        if (not self.runtime_functions.has(name)) self.runtime_functions.set(name, $cast(place))
+    }
+
+    let home = self.files[self.program.declarations[id].file]
+
+    self.starts.push(home.unit.tree.spans[self.program.declarations[id].node].start)
+
+    self.functions.push({
+        name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = [],
+        result = types.void_type,
+        blocks = []
+    })
 }
 
 /** The function of the runtime that a call of the runtime by `name` reaches, if there is one. */
@@ -500,6 +535,13 @@ const catch_up (var self: lowerer) = (checked: [&]check.t) {
 
     self.members_seen = self.program.members.len()
     self.captures_seen = self.program.captures.len()
+
+    let passed_over = self.passed_over
+
+    self.passed_over = []
+
+    for (id in passed_over) self.place_declaration(id)
+
     self.place_from(self.placed_up_to)
     self.placed_up_to = self.program.declarations.len()
 }
@@ -545,7 +587,6 @@ const for_expression (var self: lowerer) = (
     self.catch_up(checked)
 
     let errors_before = self.errors.len()
-    let entry: function_id = $cast(self.functions.len())
 
     self.enter(file)
 
@@ -553,6 +594,11 @@ const for_expression (var self: lowerer) = (
     self.leave(instruction.give(self.typed(self.lower(value), result)))
     self.homes.push(file)
     self.starts.push(self.unit.tree.spans[value].start)
+
+    // Lowering the expression may have made functions of its own, which are before it.
+    let entry: function_id = $cast(self.functions.len())
+
+    self.entry = entry
 
     self.functions.push({
         name,
@@ -961,6 +1007,11 @@ const is_function (self: lowerer) = (id: declaration_id): bool {
     // for one that builds a type, which is used up when the program is built.
     if (declared.is_generic or declared.builds != #none) return false
     if (not declared.is_file_level and not declared.is_built_member) return false
+
+    // What is declared for every type of a syntax is called for each as its own.
+    if (#some(place) = self.member_of[id]) {
+        if (check.is_pattern_type(self.store, self.program.members[place].owner)) return false
+    }
 
     // One that takes or gives a type, or may reach `$error`, is lowered only for a run.
     if (not self.is_for_runs and check.is_compile_time_only(self.store, declared.declared_type)) return false
@@ -2542,6 +2593,7 @@ const lower_function (var self: lowerer) = (owner: declaration_id, id: function_
     }
 
     self.begin(result)
+    self.owns_given = self.owning.has(id)
 
     var parameter_count: u32 = 0
     var is_handled = self.is_simple(result)
@@ -2991,38 +3043,65 @@ const lower_array (var self: lowerer) = (id: node_id, items: node_range): operan
     }
 }
 
-/** Lowers a method of the prelude, called on an array or a string. */
-const lower_prelude_method (var self: lowerer) = (
+/**
+ * The name of what the compiler provides as the body of a method of an array, where the method
+ * is called on a value.
+ */
+private provided_for_items (var self: lowerer) = (declared: declaration_id, target: node_id): ?string {
+    if (self.element_of(self.unit.node_types[target]) == #none) return #none
+
+    let found = self.program.declarations[declared]
+
+    if (not found.is_built_member) return #none
+
+    check.provided_name(self.files[found.file].unit.tree, found.node)
+}
+
+/** The nodes of the values a call is given. */
+private argument_values (self: lowerer) = (arguments: node_range): []node_id {
+    var values: []node_id = []
+
+    for (one in self.unit.tree.children(arguments)) {
+        values.push(match (self.unit.tree.nodes[one]) {
+            #argument(parts) => parts.value,
+            else => one
+        })
+    }
+
+    values
+}
+
+/**
+ * Lowers what the compiler provides for an array, a fixed array or a view, under the name the
+ * prelude gives it: how many items it has, its block once no other value shares it, and a copy
+ * of a view's items.
+ */
+private lower_array_part (var self: lowerer) = (id: node_id, name: string, target: node_id): operand {
+    if (name == "own") return self.copied(self.owned(target), self.unit.found_types[id])
+
+    let source = self.lower(target)
+
+    if (name == "length") return self.length_of(source)
+    if (name == "to_array") return self.lower_to_array(id, source, self.unit.node_types[target])
+
+    self.not_handled(id)
+}
+
+/** Lowers a method of the prelude, called on a string or a strand. */
+private lower_text_method (var self: lowerer) = (
     id: node_id,
     target: node_id,
     name: strand,
     arguments: node_range
 ): operand {
-    let changes = name == "push" or name == "pop" or name == "clear" or name == "append"
+    let own = self.unit.node_types[target]
+    let changes = name == "push" or name == "clear" or name == "append"
 
-    // A string is laid out as an array of bytes that grows.
-    let growing = match (self.store.kind_of(self.unit.node_types[target])) {
-        #dynamic_array(element) => #some(element),
-        type_kind.text => #some(self.store.integer(8, false)),
-        else => #none
+    if (changes and self.store.kind_of(own) == type_kind.text) {
+        return self.change_in_place(id, target, name, arguments, self.store.integer(8, false))
     }
 
-    // A push or a pop on an array checks here whether the array is shared, as that
-    // check is shorter than the one a call of the runtime makes.
-    if (changes and name != "pop") {
-        if (#some(element) = growing) {
-            if (name == "clear" or self.store.is_text(self.unit.node_types[target])) {
-                return self.change_in_place(id, target, name, arguments, element)
-            }
-        }
-    }
-
-    let is_growing = match (growing) {
-        #some(element) => true,
-        #none => false
-    }
-
-    let source = if (changes and is_growing) self.owned(target) else self.lower(target)
+    let source = self.lower(target)
 
     if (name == "len") return self.length_of(source)
 
@@ -3040,75 +3119,24 @@ const lower_prelude_method (var self: lowerer) = (
         return operand.held(answer)
     }
 
-    let own = self.unit.node_types[target]
-
     // The runtime reads a string to count its runes, list them, or find its ends,
     // and copies a strand's bytes into a string of their own.
-    if (self.store.is_text(own)) {
-        if (name == "rune_count" or name == "runes" or name == "trim") {
-            let seen = self.as_strand(source, own)
+    let seen = self.as_strand(source, own)
 
-            return self.call_runtime(name.to_string(), [seen], self.unit.found_types[id])
-        }
-
-        if (name == "to_string") {
-            let seen = self.as_strand(source, own)
-
-            return self.call_runtime("string_of", [seen], types.string_type)
-        }
-
-        // A strand and a view of bytes are the same two words.
-        if (name == "bytes") {
-            let seen = self.typed(self.as_strand(source, own), types.strand_type)
-
-            return self.copied(seen, self.unit.found_types[id])
-        }
-
-        return self.not_handled(id)
+    if (name == "rune_count" or name == "runes" or name == "trim") {
+        return self.call_runtime(name.to_string(), [seen], self.unit.found_types[id])
     }
 
-    if (name == "to_text") {
-        let bytes = self.store.add(type_kind.view(self.store.integer(8, false)))
-        let seen = self.typed(self.fit(id, source, own, bytes), bytes)
+    if (name == "to_string") return self.call_runtime("string_of", [seen], types.string_type)
 
-        return self.call_runtime("text_in", [seen], self.unit.found_types[id])
-    }
+    // A strand and a view of bytes are the same two words.
+    if (name == "bytes") return self.copied(self.typed(seen, types.strand_type), self.unit.found_types[id])
 
-    if (name == "to_array") return self.lower_to_array(id, source, own)
-
-    let is_known = name == "push" or name == "pop" or name == "get"
-
-    if (not is_known) return self.not_handled(id)
-
-    var given: []operand = [source]
-
-    for (one in self.unit.tree.children(arguments)) {
-        let value = match (self.unit.tree.nodes[one]) {
-            #argument(parts) => parts.value,
-            else => one
-        }
-
-        var passed = self.lower_kept(value)
-
-        // The runtime copies a pushed item from where it is, so it is in a
-        // temporary of the type the array holds.
-        if (name == "push") {
-            if (#some(element) = self.element_of(self.unit.node_types[target])) {
-                passed = self.typed(
-                    self.fit(value, passed, self.unit.node_types[value], element),
-                    element
-                )
-            }
-        }
-
-        given.push(passed)
-    }
-
-    self.call_runtime(name.to_string(), given, self.unit.found_types[id])
+    self.not_handled(id)
 }
 
 /**
- * Lowers a clear of an array or a string, or a change to a string, as a call of the
+ * Lowers a change to a string as a call of the
  * runtime given the address of the place that holds it. The runtime copies a block
  * that is shared before it writes, and puts the copy in the place, so the check and
  * the copy are written once, in the runtime, and not at each change. A clear keeps
@@ -3500,7 +3528,7 @@ const gather (var self: lowerer) = (parts: gathering, next: block_id) {
     if (#some(condition) = parts.filter) {
         let kept = self.new_block()
 
-        self.leave(instruction.branch({ condition = self.lower(condition), then = kept, otherwise = next }))
+        self.branch_on(condition, kept, next)
         self.start(kept)
     }
 
@@ -4852,6 +4880,41 @@ const lower_test (var self: lowerer) = (head: node_id, on_true: block_id, on_fal
         else => {}
     }
 
+    self.branch_on(value, on_true, on_false)
+}
+
+/**
+ * Ends the current block on a `bool`: it goes to `on_true` when it holds and to `on_false` when
+ * it does not. Each side of an `and` or an `or`, and what is after a `not`, is gone on directly,
+ * so no value is made of the whole.
+ */
+private branch_on (var self: lowerer) = (value: node_id, on_true: block_id, on_false: block_id) {
+    match (self.unit.tree.nodes[value]) {
+        #binary(parts) => {
+            let kind = self.unit.tree.tokens[parts.operator].kind
+
+            // With an option on the left, `or` gives a fallback for `#none`.
+            let is_of_bools = self.unit.node_types[parts.left] == types.bool_type
+
+            if (is_of_bools and (kind == token_kind.keyword_and or kind == token_kind.keyword_or)) {
+                let right_block = self.new_block()
+
+                if (kind == token_kind.keyword_and) self.branch_on(parts.left, right_block, on_false)
+                else self.branch_on(parts.left, on_true, right_block)
+
+                self.start(right_block)
+
+                return self.branch_on(parts.right, on_true, on_false)
+            }
+        },
+        #unary(parts) => {
+            if (self.unit.tree.tokens[parts.operator].kind == token_kind.keyword_not) {
+                return self.branch_on(parts.operand, on_false, on_true)
+            }
+        },
+        else => {}
+    }
+
     let passes = self.lower(value)
 
     self.leave(instruction.branch({ condition = passes, then = on_true, otherwise = on_false }))
@@ -4864,7 +4927,9 @@ const lower_test (var self: lowerer) = (head: node_id, on_true: block_id, on_fal
 const lower_constant (var self: lowerer) = (id: node_id, found: declaration_id): operand {
     let declared = self.program.declarations[found]
 
-    if (not declared.is_file_level or declared.whole != #none) return self.not_handled(id)
+    // A function declared on a type that another function built is named through the type.
+    if (not declared.is_file_level and not declared.is_built_member) return self.not_handled(id)
+    if (declared.whole != #none) return self.not_handled(id)
 
     // A function that is named and not called is a value.
     if (#some(callee) = self.function_of[found]) {
@@ -5303,11 +5368,7 @@ const is_fresh (self: lowerer) = (id: node_id): bool {
         // A part of a fresh value is held by nothing else either.
         #field(parts) => self.is_fresh(parts.target),
         #index(parts) => self.is_fresh(parts.target),
-        #call(parts) => match (self.unit.tree.nodes[parts.callee]) {
-            // `get` gives a copy of an item, which the array still holds.
-            #field(callee) => self.name_at(parts.callee, callee.name) != "get",
-            else => true
-        },
+        #call(parts) => true,
         else => false
     }
 }
@@ -5542,9 +5603,22 @@ const call_keeps (var self: lowerer) = (
         #prelude_name(literal) => if (not self.is_written_callee(home, callee)) {
             return home.tree.prelude_text(literal) == "$ref" and self.any_derives(home, arguments, parameter)
         },
-        // A method of the prelude keeps only what `push` adds.
-        #field(parts) => if (home.references[callee] == #none) {
-            return check.name_in(home, callee, parts.name) == "push" and self.any_derives(home, arguments, parameter)
+        // What the compiler provides for a type of the prelude keeps nothing.
+        #field(parts) => {
+            let name = match (home.references[callee]) {
+                #none => return false,
+                #some(found) => {
+                    let declared = self.program.declarations[found]
+
+                    if (declared.is_built_member) {
+                        check.provided_name(self.files[declared.file].unit.tree, declared.node)
+                    } else {
+                        #none
+                    }
+                }
+            }
+
+            if (name != #none) return false
         },
         else => {}
     }
@@ -5631,23 +5705,30 @@ const is_last_use (self: lowerer) = (id: node_id): bool {
     }
 
     let declared = self.unit.references[id] or return false
-
-    if (self.is_captured[declared] or self.by_address[declared]) return false
-    if (self.deferred.len() > 0) return false
-
     let named = self.program.declarations[declared]
+
+    // What a function that owns what it is given has in a parameter is as a local's.
+    let is_given = self.owns_given and match (self.unit.tree.nodes[named.node]) {
+        #parameter => named.file == self.file,
+        else => false
+    }
+
+    if (self.is_captured[declared] or (self.by_address[declared] and not is_given)) return false
+    if (self.deferred.len() > 0) return false
 
     if (named.file != self.file or named.is_file_level) return false
 
     // A name bound by a pattern holds a part of a value that was not marked.
-    let pattern = match (self.unit.tree.nodes[named.node]) {
-        #declaration(parts) => parts.pattern,
-        else => return false
-    }
+    if (not is_given) {
+        let pattern = match (self.unit.tree.nodes[named.node]) {
+            #declaration(parts) => parts.pattern,
+            else => return false
+        }
 
-    match (self.unit.tree.nodes[pattern]) {
-        #bind_pattern(parts) => {},
-        else => return false
+        match (self.unit.tree.nodes[pattern]) {
+            #bind_pattern(parts) => {},
+            else => return false
+        }
     }
 
     let declared_at = self.unit.tree.spans[named.node].start
@@ -6294,7 +6375,26 @@ const lower_provided (var self: lowerer) = (id: node_id, arguments: node_range):
 
     let name = load.text_argument(self.unit.tree, given[0]) or return self.not_handled(id)
 
-    if (not check.is_conversion_name(name) and name != "reshape") return self.lower_runtime_part(id, name, given)
+    if (not check.is_conversion_name(name) and name != "reshape") {
+        let values = self.argument_values(arguments)
+
+        if (name == "length" or name == "own" or name == "to_array") {
+            return self.lower_array_part(id, name, values[1])
+        }
+
+        if (name == "shape") return self.lower_shape(id, values[1])
+
+        // What a pointer leads to, read as a value nothing else holds, so it is not marked.
+        if (name == "taken") {
+            let read = self.new_temporary(self.unit.found_types[id])
+
+            self.add(instruction.load({ target = read, source = self.lower(values[1]) }))
+
+            return operand.held(read)
+        }
+
+        return self.lower_runtime_part(id, name, given)
+    }
 
     let value = match (self.unit.tree.nodes[given[2]]) {
         #argument(parts) => parts.value,
@@ -6339,6 +6439,18 @@ private lower_runtime_part (var self: lowerer) = (id: node_id, name: string, giv
     if (self.is_for_runs and name == "wait_until_ended") return operand.truth(true)
 
     self.call_runtime(name, passed, own)
+}
+
+/** Lowers what the collector is told of a block of items of a type, which is known as the program is built. */
+private lower_shape (var self: lowerer) = (id: node_id, written: node_id): operand {
+    let element = match (self.store.kind_of(self.unit.node_types[written])) {
+        #meta(inner) => inner,
+        else => return self.not_handled(id)
+    }
+
+    var layouts = layout.new(self.store)
+
+    operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
 }
 
 /**
@@ -6924,8 +7036,8 @@ const lower_call (var self: lowerer) = (
                     else => {}
                 }
 
-                if (self.element_of(self.unit.node_types[parts.target]) != #none) {
-                    return self.lower_prelude_method(id, parts.target, text, arguments)
+                if (self.store.is_text(self.unit.node_types[parts.target])) {
+                    return self.lower_text_method(id, parts.target, text, arguments)
                 }
 
                 if (self.is_integer(self.unit.node_types[parts.target])) {
@@ -6967,6 +7079,13 @@ const lower_call (var self: lowerer) = (
         return self.report(id, "{self.name_of(declared)} runs only while the program is built, as it may reach $error")
     }
 
+    // What the compiler provides for an array is done where it is called, as the array is there.
+    if (#some(target) = receiver) {
+        if (#some(name) = self.provided_for_items(declared, target)) {
+            return self.lower_array_part(id, name, target)
+        }
+    }
+
     let target_function = match (self.function_of[declared]) {
         #some(found) => found,
         #none => return self.not_handled(callee)
@@ -7005,6 +7124,8 @@ const lower_call (var self: lowerer) = (
         }
     }
 
+    let callee_function = if (self.gives_up_arguments(declared, arguments)) self.owning_version(target_function) else target_function
+
     self.lower_arguments(id, var given)
     self.mark_kept_views(id, if (self.task_call == #some(id)) #none else #some(declared))
 
@@ -7013,7 +7134,62 @@ const lower_call (var self: lowerer) = (
         self.placed = #some(self.place_data(id))
     }
 
-    self.finish_call(id, called.function(target_function), given)
+    self.finish_call(id, called.function(callee_function), given)
+}
+
+/**
+ * Whether a call of a method that changes an array may give it what it is given: every argument
+ * that holds arrays is held by nothing else, so the array keeps it with no mark.
+ */
+private gives_up_arguments (var self: lowerer) = (declared: declaration_id, arguments: node_range): bool {
+    let own = self.program.members[self.member_of[declared] or return false]
+
+    if (not own.changes_self or self.element_of(own.owner) == #none) return false
+    if (not self.program.declarations[declared].is_built_member) return false
+
+    var gives_one = false
+
+    for (value in self.argument_values(arguments)) {
+        if (not self.holds_array(self.unit.node_types[value])) continue
+        if (self.view_source(value) != #none) return false
+        if (not self.is_fresh(value) and not self.is_last_use(value)) return false
+
+        gives_one = true
+    }
+
+    gives_one
+}
+
+/**
+ * A function lowered again as one that owns what it is given: what it keeps of it has no mark,
+ * as the value of a local that is not read again has none.
+ */
+private owning_version (var self: lowerer) = (written: function_id): function_id {
+    if (#some(known) = self.owning_versions.get(written)) return known
+
+    let made: function_id = $cast(self.functions.len())
+
+    while (self.owner_of.len() <= made) {
+        self.owner_of.push(#none)
+    }
+
+    self.owner_of[made] = self.owner_of[written]
+    self.homes.push(self.homes[written])
+    self.starts.push(self.starts[written])
+
+    self.functions.push({
+        name = self.functions[written].name,
+        is_test = false,
+        parameter_count = 0,
+        temporaries = [],
+        result = types.void_type,
+        blocks = []
+    })
+
+    self.owning_versions.set(written, made)
+    self.owning.add(made)
+
+    made
 }
 
 /** What a call calls, once its arguments are worked out. */
@@ -7834,7 +8010,12 @@ const lower_to_array (var self: lowerer) = (id: node_id, seen: operand, own: typ
     let size = operand.whole({ magnitude = layouts.of(element).size, is_negative = false })
     let shape = operand.whole({ magnitude = layouts.shape_of(element), is_negative = false })
 
-    self.call_runtime("clone", [seen, size, shape], self.unit.found_types[id])
+    let made = self.call_runtime("clone", [seen, size, shape], self.unit.found_types[id])
+
+    // The arrays its items hold are held by the items of the view too.
+    if (self.holds_array(element)) self.share_each(made, self.length_of(made), element)
+
+    made
 }
 
 /** An integer in a temporary of another integer type, changed as `operation` says. */
@@ -8719,10 +8900,32 @@ const lower_jump (var self: lowerer) = (
     operand.nothing
 }
 
+/**
+ * The functions of a program that its own files declare, in the order they were lowered: the
+ * methods the prelude gives the types a program uses are lowered beside them.
+ */
+private functions_written = (files: [&]check.t, made: t): []function_id {
+    var found: []function_id = []
+
+    for (place in 0..made.program.functions.len()) {
+        let name = made.program.functions[place].name
+        let is_of_runtime = name.len() > 8 and name[0..8] == "runtime."
+
+        if (is_of_runtime or files[made.homes[place]].path != load.prelude_root) found.push($cast(place))
+    }
+
+    found
+}
+
 /** The linear form of a file on its own, with what could not be lowered listed after it. */
 private lowered = (source: string): string {
-    let made = program(check.alone(parse.file(source)))
-    var printed = made.program.print()
+    let files = check.alone(parse.file(source))
+    let made = program(files)
+    var printed = ""
+
+    for (place in functions_written(files, made)) {
+        printed = printed + (if (printed == "") "" else "\n\n") + made.program.print_function(place)
+    }
 
     for (problem in made.errors) {
         printed = printed + "\nerror: {problem.found.message}"
@@ -8760,8 +8963,10 @@ private lowered_named = (source: string, headings: [&]string): string {
 
 /** The linear form of the last function of a file, with what could not be lowered. */
 private last_lowered = (source: string): string {
-    let made = program(check.alone(parse.file(source)))
-    var printed = made.program.print_function($cast(made.program.functions.len() - 1))
+    let files = check.alone(parse.file(source))
+    let made = program(files)
+    let written = functions_written(files, made)
+    var printed = made.program.print_function(written[written.len() - 1])
 
     for (problem in made.errors) {
         printed = printed + "\nerror: {problem.found.message}"
@@ -9608,50 +9813,42 @@ test "an array is built, read, changed and cut" {
             "    t9 = copy t5\n" +
             "    t10 = call runtime.fill(0)\n" +
             "    t11 = copy t10\n" +
-            "    t12 = shared t4\n" +
-            "    t13 = copy t4\n" +
-            "    branch t12, block1, block2\n" +
+            "    t12 = address_of t4\n" +
+            "    t13 = length t0\n" +
+            "    check_index 0, t13\n" +
+            "    t14 = item_address t0, 0\n" +
+            "    t15 = load t14\n" +
+            "    call []int.push(t12, t15)\n" +
+            "    t16 = length t9\n" +
+            "    check_index 2, t16\n" +
+            "    t17 = item_address t9, 2\n" +
+            "    t18 = load t17\n" +
+            "    t19 = shared t4\n" +
+            "    t20 = copy t4\n" +
+            "    branch t19, block1, block2\n" +
             "block1:\n" +
-            "    t14 = call runtime.copy_array(t4, 8, 0)\n" +
-            "    t13 = copy t14\n" +
-            "    t4 = copy t14\n" +
+            "    t21 = call runtime.copy_array(t4, 8, 0)\n" +
+            "    t20 = copy t21\n" +
+            "    t4 = copy t21\n" +
             "    jump block2\n" +
             "block2:\n" +
-            "    t15 = length t0\n" +
-            "    check_index 0, t15\n" +
-            "    t16 = item_address t0, 0\n" +
-            "    t17 = load t16\n" +
-            "    call runtime.push(t13, t17)\n" +
-            "    t18 = length t9\n" +
-            "    check_index 2, t18\n" +
-            "    t19 = item_address t9, 2\n" +
-            "    t20 = load t19\n" +
-            "    t21 = shared t4\n" +
-            "    t22 = copy t4\n" +
-            "    branch t21, block3, block4\n" +
-            "block3:\n" +
-            "    t23 = call runtime.copy_array(t4, 8, 0)\n" +
-            "    t22 = copy t23\n" +
-            "    t4 = copy t23\n" +
-            "    jump block4\n" +
-            "block4:\n" +
-            "    t24 = length t22\n" +
-            "    check_index 1, t24\n" +
-            "    t25 = item_address t22, 1\n" +
-            "    store t25, t20\n" +
-            "    t26 = length t9\n" +
-            "    check_index 0, t26\n" +
-            "    t27 = item_address t9, 0\n" +
-            "    store t27, 7\n" +
-            "    t28 = length t4\n" +
-            "    check_range 1, t28, t28\n" +
-            "    t29 = call runtime.slice(t4, 1, t28)\n" +
+            "    t22 = length t20\n" +
+            "    check_index 1, t22\n" +
+            "    t23 = item_address t20, 1\n" +
+            "    store t23, t18\n" +
+            "    t24 = length t9\n" +
+            "    check_index 0, t24\n" +
+            "    t25 = item_address t9, 0\n" +
+            "    store t25, 7\n" +
+            "    t26 = length t4\n" +
+            "    check_range 1, t26, t26\n" +
+            "    t27 = call runtime.slice(t4, 1, t26)\n" +
             "    call runtime.share(t4)\n" +
-            "    t30 = copy t29\n" +
-            "    t31 = length t30\n" +
-            "    t32 = length t4\n" +
-            "    t33 = add checked t31, t32\n" +
-            "    return t33\n" +
+            "    t28 = copy t27\n" +
+            "    t29 = length t28\n" +
+            "    t30 = length t4\n" +
+            "    t31 = add checked t29, t30\n" +
+            "    return t31\n" +
             "\n" +
             "function g(): int\n" +
             "block0:\n" +
@@ -9879,19 +10076,10 @@ test "a local kept where it is used for the last time is not marked, as nothing 
             "block0:\n" +
             "    t1 = call runtime.new_array()\n" +
             "    t2 = copy t1\n" +
-            "    t3 = shared t2\n" +
-            "    t4 = copy t2\n" +
-            "    branch t3, block1, block2\n" +
-            "block1:\n" +
-            "    t5 = call runtime.copy_array(t2, 8, 0)\n" +
-            "    t4 = copy t5\n" +
-            "    t2 = copy t5\n" +
-            "    jump block2\n" +
-            "block2:\n" +
-            "    t6 = constant 1\n" +
-            "    call runtime.push(t4, t6)\n" +
-            "    t7 = field_address t0, items\n" +
-            "    store t7, t2\n" +
+            "    t3 = address_of t2\n" +
+            "    call []int.push(t3, 1)\n" +
+            "    t4 = field_address t0, items\n" +
+            "    store t4, t2\n" +
             "    return\n" +
             "\n" +
             "function keep_twice(t0: raw.ptr(box)): int\n" +
@@ -10071,12 +10259,17 @@ test "clearing an array and changing a string are calls of the runtime given whe
     // The runtime copies a shared block itself, so nothing is checked where the change is.
     std.check.equal(mentions(printed, " = shared "), false)?
 
-    for (called in ["clear_at", "append_at", "push_rune_at"]) {
+    for (called in ["append_at", "push_rune_at"]) {
         std.check.equal(mentions(printed, "call runtime.{called}("), true)?
     }
+
+    let clearing = lowered_named(source, ["function []int.clear("])
+
+    std.check.equal(mentions(clearing, " = shared "), false)?
+    std.check.equal(mentions(clearing, "call runtime.clear_at("), true)?
 }
 
-test "a push or a pop on an array checks where it is whether the array is shared" {
+test "a push or a pop copies an array that is shared, and puts the item or takes it off itself" {
     let source =
         |"
         | const f = () \{
@@ -10088,28 +10281,37 @@ test "a push or a pop on an array checks where it is whether the array is shared
         | \}
         |"
 
-    let printed = last_lowered(source)
+    let pushing = lowered_named(source, ["function []int.push("])
+    let popping = lowered_named(source, ["function []int.pop("])
 
-    // A call of the runtime checks more slowly than the check written here.
-    std.check.equal(occurrences(printed, " = shared "), 2)?
-    std.check.equal(mentions(printed, "call runtime.push("), true)?
-    std.check.equal(mentions(printed, "call runtime.pop("), true)?
+    for (printed in [pushing, popping]) {
+        std.check.equal(occurrences(printed, " = shared "), 1)?
+        std.check.equal(occurrences(printed, "call runtime.copy_array("), 1)?
+    }
+
+    // The runtime is asked only for more room.
+    std.check.equal(occurrences(pushing, "call runtime."), 2)?
+    std.check.equal(mentions(pushing, "call runtime.grow("), true)?
+    std.check.equal(occurrences(popping, "call runtime."), 1)?
 }
 
-test "a change to an array whose items hold arrays marks the items of the copy where it is" {
+test "an array that is pushed to marks what it keeps, unless nothing else holds it" {
     let source =
         |"
         | const f = () \{
         |     var names: []string = ["a"]
+        |     let kept = "b"
         |
-        |     names.push("b")
+        |     names.push(kept)
+        |     names.push(kept)
         | \}
         |"
 
-    let printed = last_lowered(source)
+    let pushing = lowered_named(source, ["function []string.push("])
 
-    std.check.equal(mentions(printed, " = shared "), true)?
-    std.check.equal(mentions(printed, "call runtime.push("), true)?
+    // The first push leaves the string with `kept` too, and the second is the last use of it.
+    std.check.equal(occurrences(pushing, "function []string.push("), 2)?
+    std.check.equal(occurrences(pushing, "call runtime.share("), 1)?
 }
 
 test "a copy of an array whose items hold arrays at known words is marked by the runtime" {
@@ -10126,10 +10328,11 @@ test "a copy of an array whose items hold arrays at known words is marked by the
         | \}
         |"
 
-    let printed = last_lowered(source)
+    let printed = last_lowered(source) + lowered_named(source, ["function []entry.push("])
 
     // A string is the item's first word; an entry's name and tags are its second and third.
-    std.check.equal(occurrences(printed, "call runtime.copy_marking("), 2)?
+    // The push is lowered as it is, and as one that owns what it is given.
+    std.check.equal(occurrences(printed, "call runtime.copy_marking("), 3)?
     std.check.equal(mentions(printed, ", 8, 262, 1)"), true)?
     std.check.equal(mentions(printed, ", 24, 1550, 6)"), true)?
     std.check.equal(mentions(printed, "runtime.copy_array("), false)?
@@ -10933,21 +11136,10 @@ test "a variable of a file is reached by its address, and set before the program
             "    t4 = variable_address hits\n" +
             "    store t4, t3\n" +
             "    t5 = variable_address names\n" +
-            "    t6 = load t5\n" +
-            "    t7 = shared t6\n" +
-            "    t8 = copy t6\n" +
-            "    branch t7, block1, block2\n" +
-            "block1:\n" +
-            "    t9 = call runtime.copy_marking(t6, 8, 262, 1)\n" +
-            "    t8 = copy t9\n" +
-            "    store t5, t9\n" +
-            "    jump block2\n" +
-            "block2:\n" +
-            "    call runtime.share(t0)\n" +
-            "    call runtime.push(t8, t0)\n" +
-            "    t10 = variable_address hits\n" +
-            "    t11 = load t10\n" +
-            "    return t11\n" +
+            "    call []string.push(t5, t0)\n" +
+            "    t6 = variable_address hits\n" +
+            "    t7 = load t6\n" +
+            "    return t7\n" +
             "\n" +
             "function main(): int\n" +
             "block0:\n" +
@@ -10992,14 +11184,13 @@ test "is_empty compares a length, and the runtime copies a view or counts runes"
             "    t4 = call runtime.view(t1)\n" +
             "    t5 = call runtime.rune_count(t4)\n" +
             "    t6 = copy t5\n" +
-            "    t9 = length t3\n" +
-            "    t8 = equal t9, 0\n" +
+            "    t8 = call []u16.is_empty(t3)\n" +
             "    t7 = copy t8\n" +
             "    branch t7, block2, block1\n" +
             "block1:\n" +
-            "    t11 = length t1\n" +
-            "    t10 = equal t11, 0\n" +
-            "    t7 = copy t10\n" +
+            "    t10 = length t1\n" +
+            "    t9 = equal t10, 0\n" +
+            "    t7 = copy t9\n" +
             "    jump block2\n" +
             "block2:\n" +
             "    return t7"

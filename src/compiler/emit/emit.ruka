@@ -2834,147 +2834,46 @@ const emit_with_boxes (var self: emitter) = (
     true
 }
 
-/** Makes the option in a temporary `#none`. */
-const make_none (var self: emitter) = (kept: temporary) {
-    let shape = self.layouts.tagged_layout(self.current.temporaries[kept])
-    let to = self.slot_of(kept)
-
-    // An option with no flag is zero; any other has zero for its tag.
-    let size = if (shape.tag_size == 0) layout.word else shape.tag_size
-
-    self.add(step.store_zero({ base = to.base, offset = to.offset, size }))
-
-    if (shape.tag_size > 0) self.clear_unfilled(self.current.temporaries[kept], 0, to)
-}
-
 /**
- * Makes the option in a temporary `#some` of the value at the address in a register,
- * which is copied. This works in `second` and `fourth`.
- */
-const make_some_of (var self: emitter) = (kept: temporary, from: register) {
-    let owner = self.current.temporaries[kept]
-    let shape = self.layouts.tagged_layout(owner)
-    let part = self.layouts.payload_at(owner, 1)
-    let to = self.slot_of(kept)
-
-    if (shape.tag_size > 0) {
-        self.load_number(1, second)
-        self.add(step.store({
-            source = second,
-            base = to.base,
-            offset = to.offset,
-            size = shape.tag_size
-        }))
-    }
-
-    self.copy_bytes({ base = from, offset = 0 }, further(to, part.offset), part.size)
-}
-
-/**
- * Emits what Lower left to the runtime for an array: `get` and `clear` in place,
- * and `push` and `pop` as calls that are given where an item is and how many bytes
- * it is, since the runtime cannot name the type of what an array holds. Gives
- * whether the name was one of those.
+ * Emits the adding of an item to an array that is being built, as a call that is given
+ * where the item is and how many bytes it is, since the runtime cannot name the type of
+ * what an array holds. Gives whether that is what the name is.
  */
 const emit_for_array (var self: emitter) = (
-    target: ?temporary,
     name: string,
     arguments: []operand
 ): bool {
-    if (name == "push" and arguments.len() == 2) {
-        let from = self.source_of(arguments[1])
+    if (name != "push" or arguments.len() != 2) return false
 
-        let size = match (arguments[1]) {
-            #held(found) => self.layouts.of(self.current.temporaries[found]).size,
-            else => 0
-        }
+    let from = self.source_of(arguments[1])
 
-        self.read(arguments[0], register.argument(0))
-
-        self.add(step.address({
-            target = register.argument(1),
-            base = from.base,
-            offset = from.offset
-        }))
-
-        self.load_number(size, register.argument(2))
-
-        match (arguments[1]) {
-            #held(found) => {
-                let shape = self.layouts.shape_of(self.current.temporaries[found])
-
-                self.load_number(shape, register.argument(3))
-            },
-            else => self.load_number(0, register.argument(3))
-        }
-
-        self.call_runtime_directly("push")
-
-        return true
+    let size = match (arguments[1]) {
+        #held(found) => self.layouts.of(self.current.temporaries[found]).size,
+        else => 0
     }
 
-    let kept = match (target) {
-        #some(found) => found,
-        #none => return false
+    self.read(arguments[0], register.argument(0))
+
+    self.add(step.address({
+        target = register.argument(1),
+        base = from.base,
+        offset = from.offset
+    }))
+
+    self.load_number(size, register.argument(2))
+
+    match (arguments[1]) {
+        #held(found) => {
+            let shape = self.layouts.shape_of(self.current.temporaries[found])
+
+            self.load_number(shape, register.argument(3))
+        },
+        else => self.load_number(0, register.argument(3))
     }
 
-    if (name != "pop" and name != "get") return false
+    self.call_runtime_directly("push")
 
-    let item = self.layouts.payload_at(self.current.temporaries[kept], 1).size
-
-    if (name == "pop" and arguments.len() == 1) {
-        let is_empty = self.new_label()
-        let done = self.new_label()
-
-        self.read(arguments[0], register.argument(0))
-        self.load_number(item, register.argument(1))
-
-        if (not self.call_runtime_directly("pop")) return true
-
-        // The runtime gives where the item is, or zero when there was none.
-        self.add(step.compare_jump({
-            condition = condition.equal,
-            left = register.given(0),
-            right = steps.compared.number(0),
-            to = is_empty
-        }))
-
-        self.make_some_of(kept, register.given(0))
-        self.add(step.jump(done))
-        self.lines.push(steps.line.label(is_empty))
-        self.make_none(kept)
-        self.lines.push(steps.line.label(done))
-
-        return true
-    }
-
-    if (name == "get" and arguments.len() == 2) {
-        let is_outside = self.new_label()
-        let done = self.new_label()
-
-        // An index below zero is a very large number when it is read without a sign.
-        self.read(arguments[1], first)
-        self.length_into(arguments[0], second)
-
-        self.add(step.compare_jump({
-            condition = condition.unsigned_greater_equal,
-            left = first,
-            right = steps.compared.register(second),
-            to = is_outside
-        }))
-
-        self.start_of(arguments[0], first)
-        self.step_over(arguments[1], item)
-        self.make_some_of(kept, first)
-        self.add(step.jump(done))
-        self.lines.push(steps.line.label(is_outside))
-        self.make_none(kept)
-        self.lines.push(steps.line.label(done))
-
-        return true
-    }
-
-    false
+    true
 }
 
 /**
@@ -2993,7 +2892,7 @@ const emit_runtime_call (var self: emitter) = (
     }
 
     if (self.emit_with_boxes(target, name, arguments)) return
-    if (self.emit_for_array(target, name, arguments)) return
+    if (self.emit_for_array(name, arguments)) return
 
     if (#some(callee) = self.runtime_function(name)) {
         self.emit_call(
@@ -4082,7 +3981,7 @@ test "division stops the program on a zero divisor" {
     )?
 }
 
-test "a comparison sets a bool, and a branch tests one" {
+test "a branch on a comparison tests it where it is, and no bool is made" {
     let source =
         |"
         | const f = (a: int, b: uint): int \{
@@ -4095,36 +3994,29 @@ test "a comparison sets a bool, and a branch tests one" {
         "_f:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #32\n" +
+            "    sub sp, sp, #16\n" +
             "    stp x19, x20, [sp]\n" +
-            "    str x21, [sp, #16]\n" +
             "    orr x19, xzr, x0\n" +
             "    orr x20, xzr, x1\n" +
             "L0:\n" +
             "    cmp x19, #3\n" +
-            "    cset x19, lt\n" +
-            "    cbz x19, L5\n" +
+            "    b.ge L2\n" +
             "    b L4\n" +
             "L1:\n" +
-            "    movz x21, #1\n" +
+            "    movz x19, #1\n" +
             "    b L3\n" +
             "L2:\n" +
-            "    movz x21, #2\n" +
+            "    movz x19, #2\n" +
             "L3:\n" +
-            "    orr x0, xzr, x21\n" +
+            "    orr x0, xzr, x19\n" +
             "    ldp x19, x20, [sp]\n" +
-            "    ldr x21, [sp, #16]\n" +
-            "    add sp, sp, #32\n" +
+            "    add sp, sp, #16\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
             "L4:\n" +
             "    cmp x20, #4\n" +
-            "    cset x20, hs\n" +
-            "    cmp x20, #0\n" +
-            "    cset x19, eq\n" +
-            "L5:\n" +
-            "    cbz x19, L2\n" +
-            "    b L1"
+            "    b.lo L1\n" +
+            "    b L2"
     )?
 }
 
@@ -4493,12 +4385,13 @@ test "a cast that may lose the value stops the program when it would" {
             "    orr x20, xzr, x1\n" +
             "    orr x21, xzr, x2\n" +
             "L0:\n" +
+            "    orr x9, xzr, x20\n" +
             "    cmp x19, #0\n" +
             "    b.lt L1\n" +
-            "    orr x20, xzr, x19\n" +
+            "    orr x9, xzr, x19\n" +
             "    lsr x12, x21, #15\n" +
             "    cbnz x12, L1\n" +
-            "    orr x20, xzr, x21\n" +
+            "    orr x9, xzr, x21\n" +
             "    orr x12, xzr, x19\n" +
             "    lsl x12, x12, #56\n" +
             "    lsr x12, x12, #56\n" +
@@ -5669,9 +5562,7 @@ test "an array that grows is a pointer: its items and length are read through it
         |
         | const push = (found: raw.ptr(u8), item: raw.ptr(u8), item_size: uint) \{\}
         |
-        | const pop = (found: raw.ptr(u8), item_size: uint): ?raw.ptr(u8) \{
-        |     #none
-        | \}
+        | const grow = (found: raw.ptr(u8), item_size: uint, shape: uint) \{\}
         |
         | const copy_array = (found: raw.ptr(u8), item_size: uint, shape: uint): raw.ptr(u8) \{
         |     found
@@ -5681,11 +5572,9 @@ test "an array that grows is a pointer: its items and length are read through it
     let main =
         |"
         | const main = (var items: []i16, place: int): i16 \{
-        |     items.push(7)
+        |     items[0] = 7
         |
-        |     let last = items.pop() or 0
-        |
-        |     items[place] + last
+        |     items[place]
         | \}
         |"
 
@@ -5703,114 +5592,64 @@ test "an array that grows is a pointer: its items and length are read through it
         "_main:\n" +
             "    stp x29, x30, [sp, #-16]!\n" +
             "    mov x29, sp\n" +
-            "    sub sp, sp, #80\n" +
+            "    sub sp, sp, #48\n" +
             "    stp x19, x20, [sp]\n" +
-            "    stp x21, x22, [sp, #16]\n" +
-            "    str x23, [sp, #32]\n" +
-            "    str x0, [sp, #40]\n" +
+            "    str x21, [sp, #16]\n" +
+            "    str x0, [sp, #24]\n" +
             "    orr x19, xzr, x1\n" +
             "L0:\n" +
-            "    ldr x10, [sp, #40]\n" +
+            "    ldr x10, [sp, #24]\n" +
             "    ldr x9, [x10]\n" +
-            "    str x9, [sp, #48]\n" +
+            "    str x9, [sp, #32]\n" +
             "    movz x10, #8\n" +
             "    sub x9, x9, x10\n" +
             "    ldr x9, [x9]\n" +
             "    movz x10, #1\n" +
             "    and x9, x9, x10\n" +
             "    orr x20, xzr, x9\n" +
-            "    ldr x9, [sp, #48]\n" +
-            "    str x9, [sp, #56]\n" +
+            "    ldr x21, [sp, #32]\n" +
             "    cbz x20, L2\n" +
             "L1:\n" +
-            "    ldr x0, [sp, #48]\n" +
+            "    ldr x0, [sp, #32]\n" +
             "    movz x1, #2\n" +
             "    movz x2, #0\n" +
             "    bl _runtime.copy_array\n" +
-            "    str x0, [sp, #64]\n" +
-            "    ldr x9, [sp, #64]\n" +
-            "    str x9, [sp, #56]\n" +
-            "    ldr x10, [sp, #40]\n" +
+            "    str x0, [sp, #40]\n" +
+            "    ldr x21, [sp, #40]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    ldr x9, [sp, #40]\n" +
             "    str x9, [x10]\n" +
             "L2:\n" +
-            "    movz x9, #7\n" +
-            "    strh w9, [sp, #48]\n" +
-            "    ldr x0, [sp, #56]\n" +
-            "    add x1, sp, #48\n" +
-            "    movz x2, #2\n" +
-            "    movz x3, #0\n" +
-            "    bl _runtime.push\n" +
-            "    ldr x10, [sp, #40]\n" +
-            "    ldr x9, [x10]\n" +
-            "    str x9, [sp, #48]\n" +
-            "    movz x10, #8\n" +
-            "    sub x9, x9, x10\n" +
-            "    ldr x9, [x9]\n" +
-            "    movz x10, #1\n" +
-            "    and x9, x9, x10\n" +
+            "    ldr x20, [x21, #8]\n" +
+            "    movz x9, #0\n" +
+            "    cmp x9, x20\n" +
+            "    b.hs L3\n" +
+            "    ldr x9, [x21]\n" +
+            "    movz x10, #0\n" +
+            "    movz x11, #2\n" +
+            "    mul x10, x10, x11\n" +
+            "    add x9, x9, x10\n" +
             "    orr x20, xzr, x9\n" +
-            "    ldr x9, [sp, #48]\n" +
-            "    str x9, [sp, #56]\n" +
-            "    cbz x20, L4\n" +
-            "L3:\n" +
-            "    ldr x0, [sp, #48]\n" +
-            "    movz x1, #2\n" +
-            "    movz x2, #0\n" +
-            "    bl _runtime.copy_array\n" +
-            "    str x0, [sp, #64]\n" +
-            "    ldr x9, [sp, #64]\n" +
-            "    str x9, [sp, #56]\n" +
-            "    ldr x10, [sp, #40]\n" +
-            "    str x9, [x10]\n" +
-            "L4:\n" +
-            "    ldr x0, [sp, #56]\n" +
-            "    movz x1, #2\n" +
-            "    bl _runtime.pop\n" +
-            "    cbz x0, L8\n" +
-            "    movz x10, #1\n" +
-            "    strb w10, [sp, #48]\n" +
-            "    ldrh w12, [x0]\n" +
-            "    strh w12, [sp, #50]\n" +
-            "    b L9\n" +
-            "L8:\n" +
-            "    strb wzr, [sp, #48]\n" +
-            "L9:\n" +
-            "    ldrb w20, [sp, #48]\n" +
-            "    cmp x20, #1\n" +
-            "    b.ne L5\n" +
-            "    b L7\n" +
-            "L5:\n" +
-            "    movz x20, #0\n" +
-            "L6:\n" +
-            "    orr x21, xzr, x20\n" +
-            "    ldr x10, [sp, #40]\n" +
-            "    ldr x22, [x10]\n" +
-            "    ldr x23, [x22, #8]\n" +
-            "    cmp x19, x23\n" +
-            "    b.hs L10\n" +
-            "    ldr x9, [x22]\n" +
+            "    movz x9, #7\n" +
+            "    strh w9, [x20]\n" +
+            "    ldr x10, [sp, #24]\n" +
+            "    ldr x20, [x10]\n" +
+            "    ldr x21, [x20, #8]\n" +
+            "    cmp x19, x21\n" +
+            "    b.hs L3\n" +
+            "    ldr x9, [x20]\n" +
             "    movz x11, #2\n" +
             "    mul x10, x19, x11\n" +
             "    add x9, x9, x10\n" +
-            "    orr x22, xzr, x9\n" +
-            "    ldrsh x22, [x22]\n" +
-            "    add x21, x22, x21\n" +
-            "    orr x12, xzr, x21\n" +
-            "    lsl x12, x12, #48\n" +
-            "    asr x12, x12, #48\n" +
-            "    cmp x21, x12\n" +
-            "    b.ne L10\n" +
-            "    orr x0, xzr, x21\n" +
+            "    orr x19, xzr, x9\n" +
+            "    ldrsh x19, [x19]\n" +
+            "    orr x0, xzr, x19\n" +
             "    ldp x19, x20, [sp]\n" +
-            "    ldp x21, x22, [sp, #16]\n" +
-            "    ldr x23, [sp, #32]\n" +
-            "    add sp, sp, #80\n" +
+            "    ldr x21, [sp, #16]\n" +
+            "    add sp, sp, #48\n" +
             "    ldp x29, x30, [sp], #16\n" +
             "    ret\n" +
-            "L7:\n" +
-            "    ldrsh x20, [sp, #50]\n" +
-            "    b L6\n" +
-            "L10:\n" +
+            "L3:\n" +
             "    brk #1"
     )?
 }
@@ -6091,21 +5930,17 @@ test "a number changes between whole and with a fraction, and stops the program 
             "    orr x9, xzr, x19\n" +
             "    scvtf d0, x9\n" +
             "    fmov x9, d0\n" +
-            "    orr x19, xzr, x9\n" +
             "    orr x9, xzr, x20\n" +
             "    ucvtf s0, x9\n" +
             "    fmov w9, s0\n" +
-            "    orr x19, xzr, x9\n" +
             "    orr x9, xzr, x22\n" +
             "    fmov s0, w9\n" +
             "    fcvt d0, s0\n" +
             "    fmov x9, d0\n" +
-            "    orr x19, xzr, x9\n" +
             "    orr x9, xzr, x21\n" +
             "    fmov d0, x9\n" +
             "    fcvt s0, d0\n" +
             "    fmov w9, s0\n" +
-            "    orr x19, xzr, x9\n" +
             "    orr x9, xzr, x22\n" +
             "    fmov s0, w9\n" +
             "    msr fpsr, xzr\n" +
@@ -6113,7 +5948,6 @@ test "a number changes between whole and with a fraction, and stops the program 
             "    mrs x12, fpsr\n" +
             "    lsl x12, x12, #63\n" +
             "    cbnz x12, L1\n" +
-            "    orr x19, xzr, x9\n" +
             "    orr x9, xzr, x21\n" +
             "    fmov d0, x9\n" +
             "    msr fpsr, xzr\n" +

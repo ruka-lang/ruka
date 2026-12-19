@@ -1,0 +1,207 @@
+/*!
+ * Language tests for the methods of arrays, fixed arrays and views, which the
+ * prelude declares: they are called on any item type, named as values, worked out
+ * while the program is built, and satisfy an interface as any method does.
+ *
+ * Author: Devon James Webb <clake.dw@gmail.com>
+ * Created: 2026-12-19
+ */
+
+private std = $import("std")
+
+const ints = []int
+
+const entry = record {
+    name: string,
+    tags: []string
+}
+
+const counted = interface {
+    len: (self) () -> int
+}
+
+/** How many items anything that counts them has. */
+private count_of = (const t: counted, value: t): int {
+    value.len()
+}
+
+/** The squares below `count`, pushed one at a time. */
+private squares = (count: int): []int {
+    var made: []int = []
+
+    for (number in 0..count) made.push(number * number)
+
+    made
+}
+
+/** Rows that hold arrays of their own, pushed one at a time. */
+private rows = (count: int): [][]int {
+    var made: [][]int = []
+
+    for (number in 0..count) made.push([number, number + 1])
+
+    made
+}
+
+const square_count = squares(5).len()
+const second_square = squares(5).get(2)
+const has_squares = not squares(5).is_empty()
+const built_rows = rows(3)
+
+var kept_squares = squares(3)
+
+test "get gives an item, and none outside the array" {
+    let items = [4, 5, 6]
+    let grown = squares(3)
+
+    std.check.equal(items.get(0), #some(4))?
+    std.check.equal(items.get(3), #none)?
+    std.check.equal(items.get(-1), #none)?
+    std.check.equal(grown.get(2), #some(4))?
+    std.check.equal(grown[1..].get(1), #some(4))?
+    std.check.equal(grown[1..].get(2), #none)?
+}
+
+test "push grows an array past its room, and pop takes the items off in turn" {
+    var items = squares(100)
+    var total = 0
+
+    std.check.equal(items.len(), 100)?
+
+    while (#some(last) = items.pop()) {
+        total = total + last
+    }
+
+    std.check.equal(total, 328350)?
+    std.check.equal(items.is_empty(), true)?
+    std.check.equal(items.pop(), #none)?
+
+    items.push(3)
+
+    std.check.equal(items, [3])?
+}
+
+test "clear takes out the items of one array, and not of one assigned from it" {
+    var items: [][]int = [[1], [2]]
+    let before = items
+
+    items.clear()
+    items.push([3])
+
+    std.check.equal(items, [[3]])?
+    std.check.equal(before, [[1], [2]])?
+}
+
+test "an item that is pushed is a copy, whether it is used after or not" {
+    var held: [][]int = []
+    var item: []int = [1]
+
+    held.push(item)
+    item.push(2)
+    held.push(item)
+    held[1].push(3)
+
+    std.check.equal(held, [[1], [1, 2, 3]])?
+}
+
+test "an item that is taken out by pop is its own" {
+    var first = rows(3)
+    var second = first
+
+    var taken = second.pop() or []
+
+    taken.push(9)
+
+    std.check.equal(taken, [2, 3, 9])?
+    std.check.equal(first, [[0, 1], [1, 2], [2, 3]])?
+    std.check.equal(second, [[0, 1], [1, 2]])?
+
+    first[0].push(7)
+
+    std.check.equal(second[0], [0, 1])?
+}
+
+test "an array made of a view has arrays of its own in its items" {
+    var first = rows(2)
+    var second = first[0..2].to_array()
+
+    second[0].push(5)
+
+    std.check.equal(first, [[0, 1], [1, 2]])?
+    std.check.equal(second, [[0, 1, 5], [1, 2]])?
+}
+
+test "items that are records keep every field as they are pushed and popped" {
+    var entries: []entry = []
+    let tags: []string = ["a", "b"]
+
+    for (number in 0..20) entries.push({ name = "entry {number}", tags })
+
+    entries[3].tags.push("c")
+
+    let last = entries.pop()!
+
+    std.check.equal(last.name, "entry 19")?
+    std.check.equal(entries[3].tags, ["a", "b", "c"])?
+    std.check.equal(entries[4].tags, ["a", "b"])?
+    std.check.equal(tags, ["a", "b"])?
+}
+
+test "the type of the items may be found after the methods are called" {
+    var items = []
+
+    let was_empty = items.is_empty()
+    let length = items.len()
+
+    items.push(2.5)
+
+    std.check.equal(was_empty, true)?
+    std.check.equal(length, 0)?
+    std.check.equal(items.get(0), #some(2.5))?
+}
+
+test "a method is a value when it is named through its type" {
+    let length = ints.len
+    let push = ints.push
+
+    var items = squares(2)
+
+    push(var items, 8)
+
+    std.check.equal(length(items), 3)?
+    std.check.equal(items, [0, 1, 8])?
+}
+
+test "arrays satisfy an interface with the methods they have" {
+    std.check.equal(count_of(squares(4)), 4)?
+    std.check.equal(count_of([1, 2, 3]), 3)?
+}
+
+test "the methods are worked out while the program is built" {
+    std.check.equal(square_count, 5)?
+    std.check.equal(second_square, #some(4))?
+    std.check.equal(has_squares, true)?
+    std.check.equal(built_rows, [[0, 1], [1, 2], [2, 3]])?
+
+    kept_squares.push(9)
+
+    std.check.equal(kept_squares, [0, 1, 4, 9])?
+}
+
+test "an array behind a reference is changed where it is" {
+    var shared = $ref(squares(2))
+    let other = shared
+
+    shared.push(4)
+
+    std.check.equal(other.len(), 3)?
+    std.check.equal(other.get(2), #some(4))?
+}
+
+test "bytes are text when they are UTF-8" {
+    let bytes: []u8 = [104, 105]
+    let fixed: [2]u8 = [255, 105]
+
+    std.check.equal(bytes.to_text() or "none", "hi")?
+    std.check.equal(fixed[0..].to_text() == #none, true)?
+}

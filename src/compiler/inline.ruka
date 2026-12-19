@@ -6,6 +6,10 @@
  * it gives is copied to where the call's result went. A function is small when, with its own
  * calls of small functions already replaced, it has few instructions.
  *
+ * Lower gives each value a temporary of its own and then copies it to where it is wanted. Where
+ * nothing else reads that temporary, the value is made where the copy goes, in every function,
+ * and what a callee gives is made where the caller has it.
+ *
  * A parameter is read as the argument itself where nothing can change the argument while
  * the callee's instructions run: the callee writes through no address and calls nothing, or
  * nothing in the caller can lead to the argument. Otherwise the argument is copied first, as
@@ -36,7 +40,7 @@ const operand = linear.operand
 const temporary = linear.temporary
 
 /** The most instructions a function may have and still be put where it is called. */
-private most_instructions = 8
+private most_instructions = 11
 
 /** The functions of the runtime whose bodies Emit writes, which are never read as they are lowered. */
 private filled_names = [_]string [
@@ -57,7 +61,9 @@ private small = record {
     /** Whether it writes through no address and calls nothing. */
     is_pure: bool,
     /** Whether each parameter is only ever read, and never has its address taken. */
-    is_only_read: []bool
+    is_only_read: []bool,
+    /** The temporary it gives, wherever it gives, when that is one of its own that no address leads to. */
+    gives: ?temporary
 }
 
 /** What is known of each function of a program. */
@@ -110,6 +116,12 @@ const new = (functions: []linear.function, caller: ?function_id): t {
     }
 }
 
+/** Where a copy takes a value from, and where it puts it. */
+private copy_made = record {
+    from: temporary,
+    to: temporary
+}
+
 /** How the temporaries and blocks of a callee are named in its caller. */
 private renaming = record {
     /** What is added to a temporary of the callee to give its own in the caller. */
@@ -117,16 +129,22 @@ private renaming = record {
     /** The argument each parameter is read as, where it is not copied. */
     given: []?operand,
     /** The block of the caller that each block of the callee becomes. */
-    blocks: []block_id
+    blocks: []block_id,
+    /** The temporary that is written where the caller, or a copy, has the value go. */
+    moved: ?copy_made
 }
 
 private temporary_of (self: renaming) = (held: temporary): temporary {
+    if (#some(copied) = self.moved) {
+        if (copied.from == held) return copied.to
+    }
+
     held + self.first
 }
 
 private target_of (self: renaming) = (held: ?temporary): ?temporary {
     match (held) {
-        #some(found) => #some(found + self.first),
+        #some(found) => #some(self.temporary_of(found)),
         #none => #none
     }
 }
@@ -138,7 +156,7 @@ private operand_of (self: renaming) = (value: operand): operand {
                 if (#some(read) = self.given[found]) return read
             }
 
-            operand.held(found + self.first)
+            operand.held(self.temporary_of(found))
         },
         else => value
     }
@@ -305,6 +323,11 @@ private renamed (self: renaming) = (one: instruction): instruction {
     }
 }
 
+/** The names for an instruction that writes what it makes where the copy after it goes. */
+private straight_to = (copied: copy_made): renaming {
+    { first = 0, given = [], blocks = [], moved = #some(copied) }
+}
+
 /** The temporary an instruction writes or takes the address of, which a parameter read as its argument cannot be. */
 private changed_by = (one: instruction): ?temporary {
     match (one) {
@@ -349,11 +372,16 @@ private measured (self: t) = (place: function_id, body: linear.function): ?small
     for (block in body.blocks) {
         if (block.cleanup != #none) return #none
 
-        count = count + block.instructions.len()
-
-        if (count > most_instructions) return #none
-
         for (one in block.instructions) {
+            match (one) {
+                #jump or #give => {},
+                else => {
+                    count = count + 1
+                }
+            }
+
+            if (count > most_instructions) return #none
+
             match (one) {
                 #call(parts) => {
                     if (parts.callee == place or self.is_filled[parts.callee]) return #none
@@ -390,7 +418,39 @@ private measured (self: t) = (place: function_id, body: linear.function): ?small
 
     if (not gives) return #none
 
-    #some({ body, is_pure, is_only_read })
+    #some({ body, is_pure, is_only_read, gives = given_by(body) })
+}
+
+/** Whether a temporary is one of the arguments of a call. */
+private is_among = (arguments: [&]operand, held: temporary): bool {
+    for (argument in arguments) {
+        if (argument == operand.held(held)) return true
+    }
+
+    false
+}
+
+/** The one temporary a function gives, if it is always the same and no address leads to it. */
+private given_by = (body: linear.function): ?temporary {
+    var given: ?temporary = #none
+
+    for (block in body.blocks) {
+        for (one in block.instructions) {
+            let found = match (one) {
+                #give(value) => match (value) {
+                    #held(held) => held,
+                    else => return #none
+                },
+                else => continue
+            }
+
+            if (found < body.parameter_count or (given != #none and given != #some(found))) return #none
+
+            given = #some(found)
+        }
+    }
+
+    if (reached_by_address(body)[given?]) #none else given
 }
 
 /** A function as it is put where it is called, or `#none` when a call of it stays a call. */
@@ -466,7 +526,22 @@ const expanded (var self: t) = (place: function_id): linear.function {
 
             is_changed = true
 
-            var names: renaming = { first = $cast(temporaries.len()), given = [], blocks = [] }
+            var names: renaming = { first = $cast(temporaries.len()), given = [], blocks = [], moved = #none }
+
+            // What the callee gives is made where the result of the call goes.
+            if (#some(from) = found.gives) {
+                if (#some(to) = call.target) {
+                    if (reached == #none) {
+                        reached = #some(reached_by_address(written))
+                    }
+
+                    let is_free = not reached![to] and not is_among(call.arguments, to)
+
+                    if (is_free and body.temporaries[from] == temporaries[to]) {
+                        names.moved = #some({ from, to })
+                    }
+                }
+            }
 
             for (held in body.temporaries) temporaries.push(held)
 
@@ -529,7 +604,7 @@ const expanded (var self: t) = (place: function_id): linear.function {
                     }
 
                     if (#some(target) = call.target) {
-                        if (given != operand.nothing) {
+                        if (given != operand.nothing and given != operand.held(target)) {
                             current.push(instruction.copy({ target, source = given }))
                         }
                     }
@@ -552,9 +627,11 @@ const expanded (var self: t) = (place: function_id): linear.function {
     self.known[place] = before
 
     if (not is_changed) {
-        self.done[place] = #some(written)
+        let made = without_copies(written)
 
-        return written
+        self.done[place] = #some(made)
+
+        return made
     }
 
     // What the caller's own blocks go on to, and where its calls go on when cancelled, have moved.
@@ -586,6 +663,7 @@ const expanded (var self: t) = (place: function_id): linear.function {
 
     made.temporaries = temporaries
     made.blocks = blocks
+    made = without_copies(made)
 
     self.done[place] = #some(made)
 
@@ -626,6 +704,120 @@ private reached_by_address = (written: linear.function): []bool {
     found
 }
 
+/** How a function's temporaries are used, by their numbers. */
+private uses = record {
+    /** How many times each is read. */
+    reads: []u32,
+    /** How many times each is written, as a whole or in part. */
+    writes: []u32,
+    is_reached: []bool
+}
+
+/** Counts how a function uses its temporaries. */
+private uses_of = (written: linear.function): uses {
+    var reads: []u32 = [0 for (0..written.temporaries.len())]
+    var writes: []u32 = [0 for (0..written.temporaries.len())]
+    var held: []temporary = []
+
+    for (block in written.blocks) {
+        for (one in block.instructions) {
+            held.clear()
+            linear.read_into(var held, one)
+
+            for (each in held) {
+                reads[each] = reads[each] + 1
+            }
+
+            if (#some(target) = linear.written(one)) {
+                writes[target] = writes[target] + 1
+            }
+        }
+    }
+
+    { reads, writes, is_reached = reached_by_address(written) }
+}
+
+/** The copy an instruction is, if it copies a temporary. */
+private copy_in = (one: instruction): ?copy_made {
+    match (one) {
+        #copy(parts) => match (parts.source) {
+            #held(from) => #some({ from, to = parts.target }),
+            else => #none
+        },
+        else => #none
+    }
+}
+
+/** A function in which each value that was made only to be copied on is made where it goes. */
+private without_copies = (written: linear.function): linear.function {
+    var is_needed = false
+
+    for (block in written.blocks) {
+        for (one in block.instructions) {
+            if (copy_in(one) != #none) {
+                is_needed = true
+
+                break
+            }
+        }
+
+        if (is_needed) break
+    }
+
+    if (not is_needed) return written
+
+    let found = uses_of(written)
+    var made = written
+
+    for (place in 0..written.blocks.len()) {
+        var instructions: []instruction = []
+        let before = written.blocks[place].instructions
+
+        for (one in before) {
+            if (#some(copied) = copy_in(one)) {
+                if (instructions.len() > 0) {
+                    let last = instructions.len() - 1
+
+                    if (goes_straight(written, found, instructions[last], copied)) {
+                        instructions[last] = straight_to(copied).renamed(instructions[last])
+
+                        continue
+                    }
+                }
+            }
+
+            instructions.push(one)
+        }
+
+        if (instructions.len() != before.len()) {
+            made.blocks[place].instructions = instructions
+        }
+    }
+
+    made
+}
+
+/**
+ * Whether what an instruction makes may be written where the copy after it goes. What it
+ * reads cannot be there, since it may write a part of the value before it has read it all.
+ */
+private goes_straight = (written: linear.function, found: uses, one: instruction, copied: copy_made): bool {
+    if (linear.written(one) != #some(copied.from) or copied.from < written.parameter_count) return false
+    if (found.reads[copied.from] != 1 or found.writes[copied.from] != 1) return false
+    if (found.is_reached[copied.to]) return false
+    if (written.temporaries[copied.from] != written.temporaries[copied.to]) return false
+
+    var held: []temporary = []
+
+    linear.read_into(var held, one)
+
+    for (each in held) {
+        if (each == copied.to) return false
+    }
+
+    true
+}
+
 /** One function of a source text, by its name, as it is with its calls replaced. */
 private expanded_text = (source: string, name: string): string {
     var made = lower.program(check.alone(parse.file(source))).program
@@ -658,11 +850,9 @@ test "a call of a small function is its instructions, and reads the argument whe
         expanded_text(source, "f"),
         "function f(t0: int): int\n" +
             "block0:\n" +
-            "    t5 = multiply checked t0, 2\n" +
-            "    t1 = copy t5\n" +
+            "    t1 = multiply checked t0, 2\n" +
             "    t6 = constant 3\n" +
-            "    t7 = multiply checked t6, 2\n" +
-            "    t2 = copy t7\n" +
+            "    t2 = multiply checked t6, 2\n" +
             "    t3 = add checked t1, t2\n" +
             "    return t3"
     )?
@@ -707,8 +897,7 @@ test "a callee of several blocks has them after the call's, and each way out goe
             "    t3 = copy t0\n" +
             "    jump block5\n" +
             "block5:\n" +
-            "    t4 = add checked t3, 1\n" +
-            "    t1 = copy t4\n" +
+            "    t1 = add checked t3, 1\n" +
             "    jump block1\n" +
             "block6:\n" +
             "    return t1"
@@ -744,8 +933,7 @@ test "an argument is copied for a callee that calls or stores, and one it writes
             "    t5 = copy t1\n" +
             "    t6 = field_address t2, x\n" +
             "    store t6, 5\n" +
-            "    t7 = field t5, x\n" +
-            "    t3 = copy t7\n" +
+            "    t3 = field t5, x\n" +
             "    return t3"
     )?
 }
@@ -776,11 +964,8 @@ test "a wrapper of a small function is small with it, and a function that calls 
         expanded_text(source, "f"),
         "function f(t0: int): int\n" +
             "block0:\n" +
-            "    t8 = multiply checked t0, 2\n" +
-            "    t5 = copy t8\n" +
-            "    t10 = multiply checked t5, 2\n" +
-            "    t6 = copy t10\n" +
-            "    t1 = copy t6\n" +
+            "    t5 = multiply checked t0, 2\n" +
+            "    t1 = multiply checked t5, 2\n" +
             "    t2 = call down(t0)\n" +
             "    t3 = add checked t1, t2\n" +
             "    return t3"

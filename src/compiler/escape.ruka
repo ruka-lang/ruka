@@ -1242,6 +1242,21 @@ const callee_of (self: analyser) = (file: file_id, call: node_id): callee_kind {
         },
         #field(parts) => {
             if (#some(found) = unit.references[callee]) {
+                let declared = self.program.declarations[found]
+
+                // What the compiler provides keeps only what is pushed on an array.
+                // An array keeps what a method that changes it is given, as what is pushed.
+                if (declared.is_built_member) {
+                    if (#some(place) = self.member_of[found]) {
+                        let own = self.program.members[place]
+                        let is_array = check.item_of(self.store, own.owner) != #none
+
+                        if (is_array and own.changes_self) return callee_kind.keeping
+                    }
+
+                    if (check.is_provided(self.units[declared.file].tree, declared.node)) return callee_kind.passing
+                }
+
                 let takes_self = match (self.member_of[self.aliased(found)]) {
                     #some(place) => self.program.members[place].takes_self,
                     #none => false
@@ -1259,11 +1274,6 @@ const callee_of (self: analyser) = (file: file_id, call: node_id): callee_kind {
                 #pointer(held) => callee_kind.outside,
                 #integer(shape) => callee_kind.outside,
                 #record_of(place) => callee_kind.through_value,
-                #dynamic_array(element) => {
-                    if (text == "push" or text == "insert") return callee_kind.keeping
-
-                    callee_kind.passing
-                },
                 else => callee_kind.passing
             }
         },
